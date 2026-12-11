@@ -6,8 +6,9 @@
 
 ## Quick Start (No Coding Needed)
 
-1. **Already have Larp / LarpCity / Bandaid?** Download the ZIP from [**Releases**](https://github.com/larp-more-better/larp-more-better/releases) -> drop `larp.exe` into your existing `Larp\bin\` folder (replace) -> play normally.
-2. **Fresh install?** Download the ZIP from [**Releases**](https://github.com/larp-more-better/larp-more-better/releases) -> extract the whole ZIP to a normal folder (like `C:\Larp\`) -> double-click **`PLAY.bat`**. It automatically downloads the official runtime DLLs, helps copy `shader-replace\`, picks your game folder once, offers the one-time NVIDIA fix, and launches. *(Press `S` at startup or run `PLAY.bat --setup` anytime to change settings.)*
+1. **Download & extract:** Grab the ZIP from [**Releases**](https://github.com/larp-more-better/larp-more-better/releases), extract the whole ZIP to a normal folder (like `C:\Larp\`), and double-click **`PLAY.bat`**.
+2. **Already have Larp / LarpCity / Bandaid / VODKA?** `PLAY.bat` automatically finds your existing `larp.exe` install and offers to back it up (`larp.exe.bak`) and replace it with your explicit `[Y/N]` permission (or you can manually drop `larp.exe` into your `Larp\bin\` folder).
+3. **Fresh install?** Pick **`[F]`** in `PLAY.bat` — it automatically downloads the official runtime DLLs, copies `shader-replace\` (1-click if detected, or launches with the built-in translator), picks your game folder once, offers the one-time NVIDIA fix, and launches. *(Press `S` at startup or run `PLAY.bat --setup` anytime to change settings.)*
 
 > **Zero-Asset Notice ([`ASSET-POLICY.md`](ASSET-POLICY.md)):** This repository and its release zips ship **only `larp.exe`, `PLAY.bat`, `play.ps1`, `fetch-runtime-deps.ps1`, and documentation/source** — zero game assets, zero game shaders, and zero third-party DLLs. `PLAY.bat` (via `fetch-runtime-deps.ps1`) pulls official Microsoft, SDL, AMD, and NVIDIA SDK DLLs directly from their publishers and lets you copy your own `shader-replace\` folder (or launch with the built-in translator).
 
