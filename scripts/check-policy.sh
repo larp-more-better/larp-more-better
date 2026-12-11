@@ -6,9 +6,18 @@ set -euo pipefail
 #   bash scripts/check-policy.sh            # check repository tree
 #   bash scripts/check-policy.sh --zip FILE # check packaged release zip
 
+PY=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+: "${PY:?python3 or python is required}"
+
 if [[ "${1:-}" == "--zip" ]]; then
   ZIP="${2:?missing zip path}"
-  python3 - "$ZIP" << 'PY'
+  "$PY" - "$ZIP" << 'PY'
 import sys, zipfile
 
 zip_path = sys.argv[1]
@@ -54,7 +63,7 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-python3 - << 'PY'
+"$PY" - << 'PY'
 import json
 import os
 import re

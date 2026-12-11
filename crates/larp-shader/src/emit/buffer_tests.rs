@@ -1497,9 +1497,13 @@ mod gpu {
     }
     #[test]
     fn w7_cs_barrier_tgsm_changes_dxil_mode_and_counts_affected_shader() {
-        let off = super::super::with_cs_barrier_tgsm(false, || translated(&[S_BARRIER], [64, 1, 1], false, false));
+        let off = super::super::with_cs_barrier_tgsm(false, || {
+            build_cs_with(&[S_BARRIER], false, [64, 1, 1], false, false)
+        });
         let (shaders_before, barriers_before) = super::super::cs_barrier_tgsm_stats();
-        let on = super::super::with_cs_barrier_tgsm(true, || translated(&[S_BARRIER], [64, 1, 1], false, false));
+        let on = super::super::with_cs_barrier_tgsm(true, || {
+            build_cs_with(&[S_BARRIER], false, [64, 1, 1], false, false)
+        });
         let (shaders_after, barriers_after) = super::super::cs_barrier_tgsm_stats();
         assert_ne!(off.dxil, on.dxil, "W7-CS-BARRIER-TGSM=1 must change CS UAV barrier DXIL");
         assert!(shaders_after > shaders_before, "affected_shaders must increment");
