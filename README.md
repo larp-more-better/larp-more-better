@@ -1,4 +1,4 @@
-# larp (`v0.2.4`)
+# larp (`v0.2.5`)
 
 [![CI](https://github.com/larp-more-better/larp-more-better/actions/workflows/ci.yml/badge.svg)](https://github.com/larp-more-better/larp-more-better/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -16,7 +16,7 @@
 
 All verified performance wins (`W4-LOAD-VECTORIZE-ALIGN`, `W9-PR2692`, `LARP_W10_BG_TAME`, and `LARP_DLSS_PRESET=K`) are **ON by default** — just double-click `PLAY.bat` or drop `larp.exe` into an existing `Larp\bin\` folder. See [`MAX-PERFORMANCE.md`](MAX-PERFORMANCE.md) for variant selection (`znver5` vs `x86_64-v3`), `nv-profile`, and overrides, and [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) for save migration and troubleshooting.
 
-## Credits & License (`GPL-3.0-or-later`, modified `2026-12-10`)
+## Credits & License (`GPL-3.0-or-later`, modified `2026-12-11`)
 
 Modified derivative licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Built on the work of:
 

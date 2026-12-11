@@ -49,7 +49,7 @@ jobs:
       - name: Package clean binary-only release zips
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.4" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.5" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
           $readmeTxt = @"

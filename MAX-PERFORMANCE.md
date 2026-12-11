@@ -1,13 +1,13 @@
-# Max Performance Setup (`v0.2.4`)
+# Max Performance Setup (`v0.2.5`)
 
 > **IMPORTANT — Zero-Asset Release:** Just like the original CNF `larp` source, this release does **not** bundle third-party runtime DLLs or game shaders. You need both **(1) runtime DLLs** (automatically fetched by `PLAY.bat` / `.\fetch-runtime-deps.ps1`, or an existing `Larp\bin\` folder) **AND (2) your own `shader-replace\` folder** obtained separately (see [`ASSET-POLICY.md`](ASSET-POLICY.md)).
 
-Three steps to reach steady maximum performance with `v0.2.4` — all verified performance defaults are baked ON inside `larp.exe`:
+Three steps to reach steady maximum performance with `v0.2.5` — all verified performance defaults are baked ON inside `larp.exe`:
 
 ## 1. Pick Your Binary & Set Up Your Runtime Folder
 
-- **`larp-v0.2.4-windows-znver5.zip`** — AMD Ryzen 9000 / Zen 5 (`-C target-cpu=znver5`).
-- **`larp-v0.2.4-windows-x86_64-v3.zip`** — Intel Haswell+ / AMD Zen 1–4 (`x86-64-v3`).
+- **`larp-v0.2.5-windows-znver5.zip`** — AMD Ryzen 9000 / Zen 5 (`-C target-cpu=znver5`).
+- **`larp-v0.2.5-windows-x86_64-v3.zip`** — Intel Haswell+ / AMD Zen 1–4 (`x86-64-v3`).
 
 **Existing `larp` folder:** Extract `larp.exe` directly into your existing `Larp\bin\` folder, keeping the exact filename **`larp.exe`** (NVIDIA driver profiles bind by executable name).
 
@@ -40,7 +40,7 @@ Also install the official **Microsoft Visual C++ Redistributable (`x64`)** if no
 
 All four verified max-performance settings are **ON by default** — no environment variables are required:
 
-| Setting | Default in `v0.2.4` | How to Override (if ever needed) |
+| Setting | Default in `v0.2.5` | How to Override (if ever needed) |
 |---|---|---|
 | `W4-LOAD-VECTORIZE-ALIGN` | **ON** | `$env:LARP_OPT_ACTIVE = "W4-LOAD-VECTORIZE-ALIGN=0"` |
 | `W9-PR2692` | **ON** | `$env:LARP_OPT_ACTIVE = "W9-PR2692=0"` |
