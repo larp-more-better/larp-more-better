@@ -35,6 +35,9 @@ upon which this codebase builds or depends.
 - **`TrustNo1/Darner`** (`GPL-3.0`) — native mouse camera look hook, map mouse, and
   DirectStorage environment variable conventions (`callhook.rs`, `mousehook.rs`,
   `mapmouse.rs`, `dstorage.rs`).
+- **`skuza-oss/vodka`** (`GPL-3.0-or-later`) — D3D12 shader-replacement refusal fallback to
+  the unreplaced translation (`crates/larp-gpu/src/pipeline.rs` and
+  `crates/larp-gpu/src/pipeline/host.rs`, commit `490597c`).
 - **`DelusionFix`** (`GPL-3.0-or-later`) — upstream community compatibility fixes.
 - **`VIctory-xmem`** (`GPL-3.0-or-later`) — memory and streaming research lineage.
 

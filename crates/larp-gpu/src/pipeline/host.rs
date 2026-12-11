@@ -387,6 +387,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage fell back to the unreplaced translation after D3D12 refused
+    /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
+    pub(crate) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -543,8 +546,14 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else if self.fallback {
+            self.shader.unreplaced_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -822,6 +831,17 @@ impl HostPipeline {
         root_mode: RootDataStatic,
         superset_root_sig: bool,
     ) -> Option<HostPipeline> {
+        Self::build(shaders, g, quad, root_mode, superset_root_sig, false)
+    }
+
+    fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        root_mode: RootDataStatic,
+        superset_root_sig: bool,
+        fallback: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -847,7 +867,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, fallback)?),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -871,11 +891,19 @@ impl HostPipeline {
         if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+            if quad {
+                s.quad_translated()
+            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+                s.unreplaced_translated()
+            } else {
+                s.translated()
+            }
         }
+        let can_fallback =
+            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            translation(s, quad, fallback)?;
         }
         let promote_aniso_16 = crate::sampler::aniso_16_active();
 
@@ -896,7 +924,7 @@ impl HostPipeline {
             let mut mapped_stages = Vec::with_capacity(stages.len());
             let mut fallback_reason = None;
             for &(shader, visibility, quad) in &stages {
-                let translated = translation(shader, quad)?;
+                let translated = translation(shader, quad, fallback)?;
                 let t = &translated.host;
                 match super::superset::map_stage(
                     kind,
@@ -921,8 +949,9 @@ impl HostPipeline {
                 match super::superset::serialized_superset_blob(kind, root_mode) {
                     Ok((bytes, hash)) => {
                         for (&(shader, _, quad), mapped) in stages.iter().zip(mapped_stages) {
-                            let translated = translation(shader, quad)?;
+                            let translated = translation(shader, quad, fallback)?;
                             let t = &translated.host;
+                            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
                             let sampler_table = mapped.sampler_param.map(|param| {
                                 let promoted: Vec<larp_shader::emit::StaticSampler> = t
                                     .static_samplers
@@ -940,8 +969,9 @@ impl HostPipeline {
                                 sampler_table,
                                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                                heap_structures: shader.heap_structures(),
+                                heap_structures: !stage_fallback && shader.heap_structures(),
                                 quad,
+                                fallback: stage_fallback,
                                 plan: translated.plan(),
                             });
                         }
@@ -969,8 +999,9 @@ impl HostPipeline {
             // Where the driver keeps the static samplers (`super::samplers`).
             let mut places = Vec::new();
             for &(shader, visibility, quad) in &stages {
-                let translated = translation(shader, quad)?;
+                let translated = translation(shader, quad, fallback)?;
                 let t = &translated.host;
+                let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
                 let mut stage = Stage {
                     shader: shader.clone(),
                     user_data: None,
@@ -980,8 +1011,9 @@ impl HostPipeline {
                     sampler_table: None,
                     walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                    heap_structures: shader.heap_structures(),
+                    heap_structures: !stage_fallback && shader.heap_structures(),
                     quad,
+                    fallback: stage_fallback,
                     plan: translated.plan(),
                 };
                 let dwords = t.user_data_dwords();
@@ -1109,6 +1141,14 @@ impl HostPipeline {
             );
             raw_root_blob = match serialize_root_signature(&params, &samplers, compute.is_some(), deny) {
                 Ok(bytes) => bytes,
+                Err(e) if can_fallback => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host root signature: refused with a shader replacement, retrying with the translation"
+                    );
+                    return Self::build(shaders, g, quad, root_mode, superset_root_sig, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                     note_refusal(&e);
@@ -1121,26 +1161,14 @@ impl HostPipeline {
             root_blob.extend(places);
         }
         let uses_superset_root = used_superset.is_some();
-        let make_root = || match used_superset {
-            Some(kind) => match super::superset::cached_superset_root(&host.device, kind, root_mode, &raw_root_blob) {
-                Ok(root) => Some(root),
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, ?kind, "superset root signature: refused");
-                    note_refusal(&e);
-                    None
-                }
-            },
-            None => match create_or_intern_root_signature(&host.device, &raw_root_blob) {
-                Ok(root) => Some(root),
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                    note_refusal(&e);
-                    None
-                }
-            },
+        let make_root = || -> windows::core::Result<ID3D12RootSignature> {
+            match used_superset {
+                Some(kind) => super::superset::cached_superset_root(&host.device, kind, root_mode, &raw_root_blob),
+                None => create_or_intern_root_signature(&host.device, &raw_root_blob),
+            }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -1150,9 +1178,28 @@ impl HostPipeline {
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)));
         if compute.is_some() {
-            let root = make_root()?;
+            let root = match make_root() {
+                Ok(root) => root,
+                Err(e) if can_fallback => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host root signature: refused with a shader replacement, retrying with the translation"
+                    );
+                    return Self::build(shaders, g, quad, root_mode, superset_root_sig, true);
+                }
+                Err(e) => {
+                    if let Some(kind) = used_superset {
+                        tracing::warn!(error = %e, ?shaders, ?kind, "superset root signature: refused");
+                    } else {
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    }
+                    note_refusal(&e);
+                    return None;
+                }
+            };
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1174,6 +1221,17 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                Err(_) if super::blobs::passed_over() => return None,
+                Err(e) if can_fallback => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host pipeline: refused with a shader replacement, retrying with the translation"
+                    );
+                    host.log_messages();
+                    return Self::build(shaders, g, quad, root_mode, superset_root_sig, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     note_refusal(&e);
@@ -1233,7 +1291,26 @@ impl HostPipeline {
             if super::blobs::skip_if_on_disk(&name) {
                 return None;
             }
-            let root = make_root()?;
+            let root = match make_root() {
+                Ok(root) => root,
+                Err(e) if can_fallback => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host root signature: refused with a shader replacement, retrying with the translation"
+                    );
+                    return Self::build(shaders, Some(g), quad, root_mode, superset_root_sig, true);
+                }
+                Err(e) => {
+                    if let Some(kind) = used_superset {
+                        tracing::warn!(error = %e, ?shaders, ?kind, "superset root signature: refused");
+                    } else {
+                        tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    }
+                    note_refusal(&e);
+                    return None;
+                }
+            };
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1241,6 +1318,15 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
+                Err(e) if can_fallback => {
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "host mesh pipeline: refused with a shader replacement, retrying with the translation"
+                    );
+                    host.log_messages();
+                    return Self::build(shaders, Some(g), quad, root_mode, superset_root_sig, true);
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     note_refusal(&e);
@@ -1279,8 +1365,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback));
+            let vs = &translation(stages[0].0, stages[0].2, fallback)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1301,7 +1387,26 @@ impl HostPipeline {
         if early_skip {
             return None;
         }
-        let root = make_root()?;
+        let root = match make_root() {
+            Ok(root) => root,
+            Err(e) if can_fallback => {
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "host root signature: refused with a shader replacement, retrying with the translation"
+                );
+                return Self::build(shaders, Some(g), quad, root_mode, superset_root_sig, true);
+            }
+            Err(e) => {
+                if let Some(kind) = used_superset {
+                    tracing::warn!(error = %e, ?shaders, ?kind, "superset root signature: refused");
+                } else {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                }
+                note_refusal(&e);
+                return None;
+            }
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1379,6 +1484,15 @@ impl HostPipeline {
             }
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             Fallback::PassedOver => return None,
+            Fallback::Refused(e) if can_fallback => {
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    "host pipeline: refused with a shader replacement, retrying with the translation"
+                );
+                host.log_messages();
+                return Self::build(shaders, Some(g), quad, root_mode, superset_root_sig, true);
+            }
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 note_refusal(&e);

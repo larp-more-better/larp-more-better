@@ -62,6 +62,9 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
+    /// Pure translation without `shader_replace`, made only if D3D12 refuses a
+    /// pipeline that used a shader replacement.
+    unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Cached result of [`of_builder`] on first pipeline creation (PR #3291).
@@ -119,6 +122,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
                 builder: OnceLock::new(),
                 bank_b: false,
@@ -167,6 +171,7 @@ impl Shader {
                         hash: self.hash.clone(),
                         container: self.container.clone(),
                         translated: OnceLock::new(),
+                        unreplaced: OnceLock::new(),
                         quad: OnceLock::new(),
                         builder: OnceLock::new(),
                         bank_b: true,
@@ -297,6 +302,42 @@ impl Shader {
                 done.ok()
             },
         )
+    }
+
+    /// Pure translation of the console container without `shader_replace`,
+    /// used only as a fallback if D3D12 refuses a pipeline built with a
+    /// replaced shader (e.g. an incompatible third-party shader pack).
+    #[inline(always)]
+    pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        if let Some(t) = self.unreplaced.get() {
+            return t.as_ref();
+        }
+        self.unreplaced_translated_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unreplaced_translated_slow(&self) -> Option<&Translated> {
+        timed(&self.unreplaced, self.bank_b, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, false);
+            drop(zone);
+            match done {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unreplaced fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -433,8 +474,13 @@ fn depth_first(container: &[u8]) -> bool {
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let first_t = if fallback && first.translated().is_some_and(|t| t.replaced) {
+        first.unreplaced_translated()?
+    } else {
+        first.translated()?
+    };
+    let host = match larp_shader::emit::quad_mask_ps(&first_t.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -458,6 +504,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
         translated,
+        unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
         builder: OnceLock::new(),
         bank_b: false,
@@ -1280,6 +1327,7 @@ mod lazy_pso_replace_tests {
             hash: "96ccb14ef981fd85".to_owned(),
             container: Vec::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             builder: OnceLock::new(),
             bank_b: false,
@@ -1310,6 +1358,7 @@ mod lazy_pso_replace_tests {
             hash: "96ccb14ef981fd85".to_owned(),
             container: Vec::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             builder: OnceLock::new(),
             bank_b: true,
@@ -1322,6 +1371,84 @@ mod lazy_pso_replace_tests {
         });
         assert!(saw_bank_b_on_b);
         assert!(!crate::shader_replace::in_bank_b_now());
+    }
+
+    #[test]
+    fn stage_translated_uses_unreplaced_fallback_when_flagged() {
+        let make_translated = |replaced: bool, dxil_tag: u8| {
+            Translated {
+                host: larp_shader::emit::HostShader {
+                    stage: larp_shader::HwStage::Cs,
+                    dxil: vec![dxil_tag],
+                    user_data: Vec::new(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                    half_accesses: 0,
+                    lds_meetings: [0; 2],
+                    constant_reads: Vec::new(),
+                    slot_views: Vec::new(),
+                    packed_shifts: false,
+                },
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced,
+                plan: OnceLock::new(),
+            }
+        };
+        let replaced_cell = OnceLock::new();
+        let _ = replaced_cell.set(Some(make_translated(true, 0xAA)));
+        let unreplaced_cell = OnceLock::new();
+        let _ = unreplaced_cell.set(Some(make_translated(false, 0x55)));
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: "0123456789abcdef".to_owned(),
+            container: Vec::new(),
+            translated: replaced_cell,
+            unreplaced: unreplaced_cell,
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+            bank_b: false,
+            twin: OnceLock::new(),
+        });
+        let make_stage = |fallback: bool| host::Stage {
+            shader: shader.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            sampler_table: None,
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback,
+            plan: shader.translated().unwrap().plan(),
+        };
+        assert_eq!(make_stage(false).translated().host.dxil, [0xAA]);
+        assert!(make_stage(false).translated().replaced);
+        assert_eq!(make_stage(true).translated().host.dxil, [0x55]);
+        assert!(!make_stage(true).translated().replaced);
+
+        // An empty container has no unreplaced translation to build.
+        let empty = Shader {
+            stage: "compute",
+            hash: "fedcba9876543210".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+            bank_b: false,
+            twin: OnceLock::new(),
+        };
+        assert!(empty.unreplaced_translated().is_none());
     }
 }
 

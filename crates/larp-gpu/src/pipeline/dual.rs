@@ -1127,6 +1127,7 @@ mod tests {
             hash: hash.to_owned(),
             container: Vec::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             builder: OnceLock::new(),
             bank_b: false,

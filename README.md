@@ -17,7 +17,7 @@ Modified derivative licensed under the **GNU General Public License v3.0 or late
 - `Marvisak/VIctory`, original CNF `larp`, `larpcity/larp` (and ported PRs)
 - `dasidk/bandaid` (`dsvk/bandaid`), `RicerBoy/DropItLikeItsHot` (`larp-dilih`)
 - `Bad3r/larp`, `metrofico/larp`, `ReTerryDavis/ReVIctory`, `Swordpdf/ps5-mvfg`
-- `TrustNo1/Darner`, `DelusionFix`, `VIctory-xmem`
+- `TrustNo1/Darner`, `skuza-oss/vodka`, `DelusionFix`, `VIctory-xmem`
 
 Full per-project credits, PR attributions, and vendored library licenses: [`THIRD-PARTY.md`](THIRD-PARTY.md).
 

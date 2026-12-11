@@ -3121,6 +3121,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
             builder: OnceLock::new(),
             bank_b: false,
