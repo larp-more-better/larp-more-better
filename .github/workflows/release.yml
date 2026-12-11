@@ -55,22 +55,31 @@ jobs:
           $readmeTxt = @"
           larp $tag - Zero-Asset Windows Binary Release (GPL-3.0-or-later)
 
-          IMPORTANT - WILL NOT WORK ON ITS OWN:
+          IMPORTANT - ZERO-ASSET RELEASE:
           Just like the original CNF larp source, this archive contains ONLY larp.exe,
-          fetch-runtime-deps.ps1, and documentation (zero game assets, zero shaders,
-          zero third-party DLLs). You MUST supply:
-            1. Runtime DLLs: drop larp.exe into an existing Larp\bin\ folder, OR run
-               .\fetch-runtime-deps.ps1 to download official Microsoft/SDL/AMD/NVIDIA
-               SDK DLLs directly from their publishers (+ Microsoft VC++ Redist x64).
-            2. Your own shader-replace\ folder beside larp.exe (or LARP_SHADER_REPLACE).
+          PLAY.bat, play.ps1, fetch-runtime-deps.ps1, and documentation (zero game
+          assets, zero shaders, zero third-party DLLs). You MUST supply:
+            1. Runtime DLLs: double-click PLAY.bat (automatically runs
+               fetch-runtime-deps.ps1 to download official Microsoft/SDL/AMD/NVIDIA
+               SDK DLLs directly from their publishers), OR drop larp.exe into an
+               existing Larp\bin\ folder.
+            2. Your own shader-replace\ folder beside larp.exe (PLAY.bat can copy it
+               from an existing Larp / LarpCity / Bandaid / VODKA folder, or set
+               LARP_SHADER_REPLACE).
 
           Quick Setup (see MAX-PERFORMANCE.md for full details):
-          1. Keep the executable named literally larp.exe (NVIDIA profiles bind by name).
-          2. Just run .\larp.exe run - W4-LOAD-VECTORIZE-ALIGN, W9-PR2692,
-             LARP_W10_BG_TAME, and LARP_DLSS_PRESET=K are all ON by default.
-          3. NVIDIA GPUs: run .\larp.exe nv-profile once as Administrator if prompted.
-          4. First launch precompiles pipelines locally on your PC; repeat boots load hot
-             drawn pipelines automatically.
+          1. Double-click PLAY.bat after extracting the entire ZIP to a normal folder
+             like C:\Larp\ (or drop larp.exe into an existing Larp\bin\ folder,
+             keeping the executable named literally larp.exe for NVIDIA profiles).
+          2. Manual CLI launch:
+             .\larp.exe run "C:\path\to\game\game_scarlett_master.exe" --execute
+             (W4-LOAD-VECTORIZE-ALIGN, W9-PR2692, LARP_W10_BG_TAME, and
+             LARP_DLSS_PRESET=K are all ON by default.)
+          3. NVIDIA GPUs: PLAY.bat offers a 1-click fix, or run once as Administrator:
+             .\larp.exe nv-profile --mb 2048   (use --mb 1024 for 8-10 GB VRAM;
+             run plain .\larp.exe nv-profile without admin to check current status.)
+          4. First launch precompiles pipelines locally on your PC; repeat boots load
+             hot drawn pipelines automatically.
 
           See LICENSE, THIRD-PARTY.md, ASSET-POLICY.md, and MAX-PERFORMANCE.md.
           "@
@@ -82,6 +91,8 @@ jobs:
             $stage = "dist/stage-$($variant.Name)"
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
             Copy-Item $variant.Bin "$stage/larp.exe"
+            Copy-Item scripts/PLAY.bat "$stage/PLAY.bat"
+            Copy-Item scripts/play.ps1 "$stage/play.ps1"
             Copy-Item scripts/fetch-runtime-deps.ps1 "$stage/fetch-runtime-deps.ps1"
             Copy-Item LICENSE, THIRD-PARTY.md, ASSET-POLICY.md, MAX-PERFORMANCE.md $stage
             Set-Content -Path "$stage/README.txt" -Value $readmeTxt -Encoding UTF8

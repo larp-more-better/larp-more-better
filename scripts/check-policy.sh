@@ -24,6 +24,8 @@ zip_path = sys.argv[1]
 forbidden_exts = (".hlsl", ".hlsli", ".views", ".interface", ".dxil", ".cso", ".dll", ".pdb", ".wpix")
 required = {
     "larp.exe",
+    "PLAY.bat",
+    "play.ps1",
     "fetch-runtime-deps.ps1",
     "LICENSE",
     "THIRD-PARTY.md",

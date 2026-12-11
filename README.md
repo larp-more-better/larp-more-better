@@ -2,13 +2,18 @@
 
 [![CI](https://github.com/larp-more-better/larp-more-better/actions/workflows/ci.yml/badge.svg)](https://github.com/larp-more-better/larp-more-better/actions/workflows/ci.yml) [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-[**Releases**](https://github.com/larp-more-better/larp-more-better/releases) · [**Max Performance Guide (`MAX-PERFORMANCE.md`)**](MAX-PERFORMANCE.md) · [**Asset Policy**](ASSET-POLICY.md) · [**Third-Party Notices**](THIRD-PARTY.md)
+[**Releases**](https://github.com/larp-more-better/larp-more-better/releases) · [**Setup Guide**](docs/setup-and-quickstart.md) · [**Max Performance Guide**](MAX-PERFORMANCE.md) · [**Asset Policy**](ASSET-POLICY.md) · [**Third-Party Notices**](THIRD-PARTY.md)
 
-> **IMPORTANT — Will NOT work on its own:** This repository and its releases ship **only `larp.exe`, `fetch-runtime-deps.ps1`, and source code** (just as the original CNF `larp` source did not bundle third-party DLLs or game shaders). To run it, you MUST supply both **(1) runtime DLLs** (drop `larp.exe` into an existing `larp` folder or run `.\fetch-runtime-deps.ps1` to pull official Microsoft/SDL/AMD/NVIDIA SDK DLLs) **AND (2) a `shader-replace\` folder obtained separately** beside `larp.exe` (`LARP_SHADER_REPLACE`, or `LARP_SHADERS_DIR` at build time — see [`ASSET-POLICY.md`](ASSET-POLICY.md)).
+## Quick Start (No Coding Needed)
+
+1. **Already have Larp / LarpCity / Bandaid?** Download the ZIP from [**Releases**](https://github.com/larp-more-better/larp-more-better/releases) -> drop `larp.exe` into your existing `Larp\bin\` folder (replace) -> play normally.
+2. **Fresh install?** Download the ZIP from [**Releases**](https://github.com/larp-more-better/larp-more-better/releases) -> extract the whole ZIP to a normal folder (like `C:\Larp\`) -> double-click **`PLAY.bat`**. It automatically downloads the official runtime DLLs, helps copy `shader-replace\`, picks your game folder once, offers the one-time NVIDIA fix, and launches. *(Press `S` at startup or run `PLAY.bat --setup` anytime to change settings.)*
+
+> **Zero-Asset Notice ([`ASSET-POLICY.md`](ASSET-POLICY.md)):** This repository and its release zips ship **only `larp.exe`, `PLAY.bat`, `play.ps1`, `fetch-runtime-deps.ps1`, and documentation/source** — zero game assets, zero game shaders, and zero third-party DLLs. `PLAY.bat` (via `fetch-runtime-deps.ps1`) pulls official Microsoft, SDL, AMD, and NVIDIA SDK DLLs directly from their publishers and lets you copy your own `shader-replace\` folder (or launch with the built-in translator).
 
 ## Zero-Config Max Performance
 
-All verified performance wins (`W4-LOAD-VECTORIZE-ALIGN`, `W9-PR2692`, `LARP_W10_BG_TAME`, and `LARP_DLSS_PRESET=K`) are **ON by default** — just drop `larp.exe` in and run it. See [`MAX-PERFORMANCE.md`](MAX-PERFORMANCE.md) for variant selection (`znver5` vs `x86_64-v3`), `nv-profile`, and overrides.
+All verified performance wins (`W4-LOAD-VECTORIZE-ALIGN`, `W9-PR2692`, `LARP_W10_BG_TAME`, and `LARP_DLSS_PRESET=K`) are **ON by default** — just double-click `PLAY.bat` or drop `larp.exe` into an existing `Larp\bin\` folder. See [`MAX-PERFORMANCE.md`](MAX-PERFORMANCE.md) for variant selection (`znver5` vs `x86_64-v3`), `nv-profile`, and overrides, and [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) for save migration and troubleshooting.
 
 ## Credits & License (`GPL-3.0-or-later`, modified `2026-12-10`)
 
