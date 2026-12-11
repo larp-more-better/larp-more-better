@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+
+# Zero-game-asset policy: replacement shaders and binaries stay outside git
+shaders/replace/*.hlsl
+*.hlsli
+*.views
+*.interface
+*.dxil
+*.cso
+*.dll
+*.exe
+*.wpix
+*.jsonl
+*.zip

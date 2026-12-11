@@ -1,0 +1,11 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate (`libdeflater`, LARP_INFLATE=fast) requires C11 atomics on MSVC 14.5x / clang-cl.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
+
+[target.x86_64-pc-windows-msvc]
+# The Windows host build requires AVX2, BMI2 and FMA.
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -1,0 +1,385 @@
+//! Frame pacing: the title sets a frame interval and waits for each frame
+//! to begin. Ours is a clock started by the first interval set, ticking
+//! once per interval; the token is the frame number. Each event kind
+//! (origin, vblank, flip) happens once per tick, so two waits for the same
+//! kind never end on the same tick: the title polls the origin
+//! with "token on time-out" (starting its next frame at once) and is paced
+//! by a blocking wait for the flip before each present.
+//!
+//! shortcut: event offsets are ignored (every event is at the tick); tie
+//! the clock to presentation if a title paces by them.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use larp_core::opts::{LiveToggle, Runtime};
+
+use crate::object::{HRESULT, S_FALSE, S_OK, This};
+
+/// What a wait returns when its time is up first.
+const TIMEOUT: HRESULT = S_FALSE;
+/// The frame-origin event: the one that starts frames and makes tokens.
+const ORIGIN: u32 = 0;
+/// Make the frame's token even if the wait times out (the title starts the
+/// frame early).
+const TOKEN_ON_TIMEOUT: u32 = 2;
+const SIXTIETH: Duration = Duration::from_micros(16_667);
+
+static PACER: larp_core::framepace::Pacer = larp_core::framepace::Pacer::new();
+static UNLOCK: LiveToggle = LiveToggle::new(Runtime::UnlockFps);
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn last_tick() -> u64 {
+    // A new interval starts from now, after the last tick handed out.
+    LAST.iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Notes the frame-rate cap the title's settings hold now (0 is none). A running clock is made again from it and
+/// the interval the title asked for last.
+pub fn cap_changed(cap: u32) {
+    if let Some(pace) = PACER.set_cap(cap, || UNLOCK.get(), Instant::now, last_tick()) {
+        tracing::info!(
+            asked = ?pace.asked,
+            interval = ?pace.interval,
+            cap = pace.cap,
+            "frame interval: made from the frame-rate cap"
+        );
+    }
+}
+
+/// Device method: a frame every `length` microseconds. The period is how
+/// many intervals a frame may take to reach the display (pipeline depth),
+/// not part of the rate.
+pub(crate) extern "system" fn set_interval(
+    _: This,
+    _output: This,
+    length: u32,
+    period: u32,
+    _flags: u32,
+) -> HRESULT {
+    let interval = match length {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    };
+    let paced = PACER.ask(interval, || UNLOCK.get(), Instant::now, last_tick());
+    tracing::info!(?interval, length, period, ?paced, "frame interval: asked by the title");
+    S_OK
+}
+
+/// The clock's interval now (a sixtieth before the title set one).
+fn clock_interval() -> Duration {
+    PACER.pace(|| UNLOCK.get()).interval
+}
+
+/// Device method: events are scheduled at every tick.
+pub(crate) extern "system" fn schedule(
+    _: This,
+    _kind: u32,
+    _offset: u32,
+    _list: *const u8,
+    _flags: u32,
+) -> HRESULT {
+    S_OK
+}
+
+/// Frames begun so far (frame waits that ended).
+pub fn current() -> u64 {
+    FRAME.load(Ordering::Relaxed)
+}
+
+/// Per event kind (origin, vblank, flip and later kinds): the last tick a
+/// wait for it ended on.
+static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn last(kind: u32) -> &'static AtomicU64 {
+    &LAST[(kind as usize).min(LAST.len() - 1)]
+}
+
+/// The next tick after now and after the last one a wait for `kind` ended
+/// on (an event happens once per tick: a wait woken a little early must not
+/// let the next one end on the same tick), and how long until it.
+fn next_tick(kind: u32) -> (u64, Duration) {
+    PACER.next_tick(|| UNLOCK.get(), Instant::now, last(kind).load(Ordering::Relaxed))
+}
+
+fn parse_pace_waitable_timer(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES"))
+}
+
+/// `LARP_PACE_WAITABLE_TIMER=0|1` (default `0` / off).
+fn pace_waitable_timer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pace_waitable_timer(std::env::var("LARP_PACE_WAITABLE_TIMER").ok().as_deref());
+        if on {
+            tracing::info!("frame: high-resolution waitable timer pacing enabled (LARP_PACE_WAITABLE_TIMER=1)");
+        }
+        on
+    })
+}
+
+/// Spin window at the tail of a paced wait for sub-millisecond wakeup precision.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPIN_FINISH: Duration = Duration::from_micros(450);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_wait(now: Instant, wait: Duration) -> Option<(Option<Duration>, Instant)> {
+    let target = now.checked_add(wait)?;
+    let timer = wait.checked_sub(SPIN_FINISH).filter(|d| !d.is_zero());
+    Some((timer, target))
+}
+
+#[cfg(windows)]
+mod timer {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct WaitableTimer(HANDLE);
+
+    impl Drop for WaitableTimer {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned valid timer handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    impl WaitableTimer {
+        fn create() -> Option<Self> {
+            // SAFETY: anonymous high-resolution waitable timer; null return is handled by caller.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() { None } else { Some(Self(handle)) }
+        }
+
+        #[cfg(test)]
+        fn raw(&self) -> usize {
+            self.0 as usize
+        }
+
+        fn wait_for(&self, duration: Duration) -> bool {
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due = -ticks_100ns;
+            // SAFETY: valid timer handle and non-null `due` pointer.
+            let armed = unsafe { SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) } != 0;
+            if !armed {
+                return false;
+            }
+            // SAFETY: valid timer handle armed above.
+            unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
+        }
+    }
+
+    thread_local! {
+        static TIMER: RefCell<Option<Option<WaitableTimer>>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_handle() -> Option<usize> {
+        TIMER.with(|cell| cell.borrow().as_ref().and_then(|opt| opt.as_ref().map(WaitableTimer::raw)))
+    }
+
+    pub(super) fn pace_sleep_waitable(wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some((timer_wait, target)) = super::split_wait(now, wait) else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let ok = TIMER
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let timer = slot.get_or_insert_with(WaitableTimer::create);
+                let Some(timer) = timer.as_ref() else {
+                    return false;
+                };
+                if let Some(d) = timer_wait
+                    && !timer.wait_for(d)
+                {
+                    return false;
+                }
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !ok {
+            let remaining = target.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
+    }
+}
+
+fn pace_sleep(wait: Duration) {
+    if !pace_waitable_timer_on() {
+        std::thread::sleep(wait);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        timer::pace_sleep_waitable(wait);
+    }
+    #[cfg(not(windows))]
+    {
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+/// Device method: blocks until the next tick (or the time-out); an origin
+/// wait then hands out the new frame's token. Other events keep the token
+/// the title passes. Ticks are absolute (start plus whole intervals), so
+/// lateness never accumulates.
+pub(crate) extern "system" fn wait(
+    _: This,
+    kind: u32,
+    timeout_ms: u32,
+    _list: *const u8,
+    flags: u32,
+    token: *mut u64,
+) -> HRESULT {
+    larp_tracy::title_thread_name("title: waits for frame events");
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
+    let origin = kind == ORIGIN;
+    let (mut tick, mut wait) = next_tick(kind);
+    let limit = Duration::from_millis(u64::from(timeout_ms));
+    // A poll: its time is up before the clock's next tick can come.
+    let _timed = crate::framewaits::call(if limit < clock_interval() {
+        crate::framewaits::Call::EventPoll
+    } else {
+        crate::framewaits::Call::EventWait
+    });
+    // A blocking wait for an event that has happened since the last wait
+    // for it ended (a frame took longer than a tick) ends at once, on the
+    // tick that passed: sleeping on to the next one cost 17 ms of every
+    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+    // time-out shorter than a tick) answer as before.
+    if limit >= wait
+        && tick > last(kind).load(Ordering::Relaxed) + 1
+    {
+        tick -= 1;
+        wait = Duration::ZERO;
+    }
+    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let hr = if wait > limit {
+        pace_sleep(limit);
+        TIMEOUT
+    } else {
+        pace_sleep(wait);
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+        S_OK
+    };
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::PaceWaits, 1);
+        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+    }
+    // A frame begun on a time-out takes no tick: its flip still does.
+    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        // Tokens count frames (consecutive), not ticks.
+        let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        // The title's frame as it begins one: the origin event's new token.
+        larp_tracy::frame_mark_named!("title frame (origin event)");
+        crate::host::tick();
+        crate::stall::start();
+        crate::reflex::submit_begin();
+        if !token.is_null() {
+            // SAFETY: checked non-null; the title passes its token.
+            unsafe { token.write(frame) };
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    tracing::trace!(
+        kind,
+        timeout_ms,
+        flags,
+        hr,
+        tick,
+        wait_us = wait.as_micros() as u64,
+        frame = current(),
+        "frame wait: returned"
+    );
+    hr
+}
+
+/// Device method: no statistics are kept, so none are returned.
+pub(crate) extern "system" fn statistics(
+    _: This,
+    _token: u64,
+    _kinds: u32,
+    count: *mut u32,
+    _out: *mut u8,
+) -> HRESULT {
+    if !count.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+    }
+    S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_waitable_timer_defaults_off_and_splits_wait() {
+        assert!(!parse_pace_waitable_timer(None));
+        assert!(!parse_pace_waitable_timer(Some("0")));
+        assert!(parse_pace_waitable_timer(Some("1")));
+
+        assert!(SPIN_FINISH < Duration::from_micros(500));
+        let now = Instant::now();
+
+        let (timer_part, target) = split_wait(now, Duration::from_micros(16_667)).unwrap();
+        assert_eq!(timer_part, Some(Duration::from_micros(16_667) - SPIN_FINISH));
+        assert_eq!(target.duration_since(now), Duration::from_micros(16_667));
+
+        let (short_timer, short_target) = split_wait(now, Duration::from_micros(300)).unwrap();
+        assert_eq!(short_timer, None);
+        assert_eq!(short_target.duration_since(now), Duration::from_micros(300));
+    }
+
+    #[test]
+    fn waitable_timer_handles_zero_and_reuses_tls_handle() {
+        #[cfg(windows)]
+        {
+            timer::pace_sleep_waitable(Duration::ZERO);
+            let before = Instant::now();
+            timer::pace_sleep_waitable(Duration::from_millis(2));
+            assert!(before.elapsed() >= Duration::from_millis(2));
+            let first = timer::current_handle();
+            timer::pace_sleep_waitable(Duration::from_millis(2));
+            assert_eq!(first, timer::current_handle());
+        }
+        #[cfg(not(windows))]
+        {
+            pace_sleep(Duration::ZERO);
+        }
+    }
+}

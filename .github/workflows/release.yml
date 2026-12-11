@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  policy:
+    name: Asset Policy Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run asset-policy and hygiene checks
+        run: bash scripts/check-policy.sh
+
+  build-windows:
+    name: Build Windows larp.exe (x86_64-v3 & znver5)
+    needs: policy
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build portable x86_64-v3 release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc -p larp --bin larp
+
+      - name: Build AMD Zen 5 (znver5) release binary
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-cpu=znver5"
+        run: cargo build --profile release-znver5 --target x86_64-pc-windows-msvc -p larp --bin larp
+
+      - name: Package clean binary-only release zips
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.4" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $readmeTxt = @"
+          larp $tag - Zero-Asset Windows Binary Release (GPL-3.0-or-later)
+
+          IMPORTANT - WILL NOT WORK ON ITS OWN:
+          Just like the original CNF larp source, this archive contains ONLY larp.exe,
+          fetch-runtime-deps.ps1, and documentation (zero game assets, zero shaders,
+          zero third-party DLLs). You MUST supply:
+            1. Runtime DLLs: drop larp.exe into an existing Larp\bin\ folder, OR run
+               .\fetch-runtime-deps.ps1 to download official Microsoft/SDL/AMD/NVIDIA
+               SDK DLLs directly from their publishers (+ Microsoft VC++ Redist x64).
+            2. Your own shader-replace\ folder beside larp.exe (or LARP_SHADER_REPLACE).
+
+          Quick Setup (see MAX-PERFORMANCE.md for full details):
+          1. Keep the executable named literally larp.exe (NVIDIA profiles bind by name).
+          2. Just run .\larp.exe run - W4-LOAD-VECTORIZE-ALIGN, W9-PR2692,
+             LARP_W10_BG_TAME, and LARP_DLSS_PRESET=K are all ON by default.
+          3. NVIDIA GPUs: run .\larp.exe nv-profile once as Administrator if prompted.
+          4. First launch precompiles pipelines locally on your PC; repeat boots load hot
+             drawn pipelines automatically.
+
+          See LICENSE, THIRD-PARTY.md, ASSET-POLICY.md, and MAX-PERFORMANCE.md.
+          "@
+
+          foreach ($variant in @(
+            @{ Name = "x86_64-v3"; Bin = "target/x86_64-pc-windows-msvc/release/larp.exe" },
+            @{ Name = "znver5";    Bin = "target/x86_64-pc-windows-msvc/release-znver5/larp.exe" }
+          )) {
+            $stage = "dist/stage-$($variant.Name)"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item $variant.Bin "$stage/larp.exe"
+            Copy-Item scripts/fetch-runtime-deps.ps1 "$stage/fetch-runtime-deps.ps1"
+            Copy-Item LICENSE, THIRD-PARTY.md, ASSET-POLICY.md, MAX-PERFORMANCE.md $stage
+            Set-Content -Path "$stage/README.txt" -Value $readmeTxt -Encoding UTF8
+            $zip = "dist/larp-$tag-windows-$($variant.Name).zip"
+            Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          }
+
+          Get-ChildItem dist/*.zip | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
+
+      - name: Verify zero-asset release zips
+        shell: bash
+        run: |
+          for z in dist/*.zip; do
+            bash scripts/check-policy.sh --zip "$z"
+          done
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/larp-*.zip
+            dist/SHA256SUMS.txt
