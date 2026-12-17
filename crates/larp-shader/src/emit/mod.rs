@@ -120,6 +120,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+mod postfx;
 mod rect;
 mod sampler;
 mod shader;
@@ -602,7 +603,8 @@ pub fn dense_user_data_in(raw: Option<&std::ffi::OsStr>) -> bool {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply_asked(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -824,7 +826,8 @@ pub fn no_live_quads_key() -> Option<String> {
 /// regardless of `LARP_NO_LIVE_QUADS` (for tools and unit tests).
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply_asked(&mut native);
     let p = crate::spill::build(&native)?;
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
 }

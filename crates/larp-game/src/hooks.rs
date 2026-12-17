@@ -1344,6 +1344,8 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
 }
 
 /// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes
@@ -1368,6 +1370,24 @@ pub struct SpinFixes {
     pub frameheap_buffers: usize,
     pub frameheap_buffer_stride: usize,
     pub frameheap_state: usize,
+}
+
+/// The darker vignette when aiming or moving fast (`aim_vignette`, `LARP_AIM_VIGNETTE=0`).
+/// Ported from VODKA v0.7.7 (`crates/larp-game/src/hooks.rs` AimVignette, originally
+/// Darner's vi_patch / ZiZc3's VI-Patch, GPL-3.0) for title build 1.0.2.1 (same blake3).
+/// title+0x49_6970 applies the exposure spot meter's modifiers by the camera's state:
+/// SPOTMETER_aiming when aiming and SPOTMETER_fast when moving fast. Turning each block's
+/// `jne rel8` ahead of the block into `jmp rel8` skips both.
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2328,6 +2348,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         frameheap_buffers: 0x77A_E1D0,
         frameheap_buffer_stride: 0x18,
         frameheap_state: 0x77A_E340,
+    }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // SPOTMETER_aiming: cmp byte [rip+7700FF6h], 1; jne +27h.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // SPOTMETER_fast: test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
     }),
 }];
 

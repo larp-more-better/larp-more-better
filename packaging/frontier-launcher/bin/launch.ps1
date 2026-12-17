@@ -1156,6 +1156,12 @@ if ($opt['vignette'] -eq 'off') {
     $env:LARP_VIGNETTE = '0'
     if (-not $env:LARP_HDR_VIGNETTE) { $env:LARP_HDR_VIGNETTE = '0' }
 }
+if ($opt['aim_vignette'] -eq 'off') {
+    $env:LARP_AIM_VIGNETTE = '0'
+}
+if ($opt['dark_edges'] -eq 'off') {
+    $env:LARP_DARK_EDGES = '0'
+}
 $env:LARP_WEATHER_FIX = $(if ($opt['weather_fix'] -eq 'off') { '0' } else { '1' })
 $env:LARP_HAIR_TILE_SHADOWS = $(if ($opt['hair_tile_shadows'] -eq 'off') { '0' } else { '1' })
 if (-not $env:LARP_TEXTURE_BIAS) { $env:LARP_TEXTURE_BIAS = 'auto' }
