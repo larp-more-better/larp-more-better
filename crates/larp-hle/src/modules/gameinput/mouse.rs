@@ -3117,7 +3117,7 @@ fn process_raw_input_lparam(lparam: isize) {
                 RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                 RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                 crate::vehicle::note_mouse_motion();
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) && !crate::mousehook::stick_routed() {
                     crate::mousehook::add_motion(m.lLastX, m.lLastY);
                 }
             }
@@ -3937,6 +3937,57 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// VODKA-style positional 360-degree virtual right stick for auto-detected
+/// locked-camera minigames: mouse counts integrate into the stick position and
+/// the stick holds its exact angle/deflection when the mouse stops moving.
+struct PositionalStick {
+    x: f32,
+    y: f32,
+    mode: u8,
+}
+static POSITIONAL_STICK: Mutex<PositionalStick> = Mutex::new(PositionalStick { x: 0.0, y: 0.0, mode: 0 });
+/// LMB camera sensitivity is ~1.15 at VODKA's 0.135 stick sensitivity scale;
+/// 0.135 * 0.06 / 1.15 = 0.00704, so this matches VODKA's positional feel.
+const POSITIONAL_STICK_SCALE: f32 = 0.007;
+
+fn positional_stick_mode(mode: u8) {
+    let entered = {
+        let mut p = POSITIONAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
+        if p.mode == mode {
+            false
+        } else {
+            p.x = 0.0;
+            p.y = 0.0;
+            p.mode = mode;
+            mode != 0
+        }
+    };
+    if entered {
+        crate::mousehook::clear_motion();
+    }
+}
+
+fn positional_stick_integrate(x: f32, y: f32, dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32) {
+    let scale = sens * POSITIONAL_STICK_SCALE;
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    let mut nx = x + dx * scale;
+    let mut ny = y + dy * y_sign * scale;
+    let r = nx.hypot(ny);
+    if r > 1.0 {
+        nx /= r;
+        ny /= r;
+    }
+    (nx, ny)
+}
+
+fn positional_stick_step(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32) {
+    let mut p = POSITIONAL_STICK.lock().unwrap_or_else(|e| e.into_inner());
+    let (nx, ny) = positional_stick_integrate(p.x, p.y, dx, dy, sens, invert_y);
+    p.x = nx;
+    p.y = ny;
+    (nx, ny)
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     match vk {
         0x01 => mb & MB_LEFT != 0,
@@ -3995,11 +4046,30 @@ fn eval_buttons_in_context(
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let handbrake_active = driving_gameplay && !cinematic && cfg.handbrake_vk != 0;
     let vehicle_pedal = |vk| driving_gameplay && cfg.vehicle_pedal_keys().any(|bound| vk_matches(bound, vk));
+    // VODKA NativeActions: while aiming on foot, the SwitchShoulder key (X)
+    // must not also press its normal pad button (jump/melee). The native
+    // INPUT_SWITCH_SHOULDER hook fires from the same physical key instead.
+    let shoulder_suppress = {
+        let vk = crate::native_actions::shoulder_suppression_vk();
+        let aiming = bound_vk_held(keys, mb, cfg.left_trigger_vk)
+            || (!is_mouse_vk(cfg.left_trigger_vk) && (mb & MB_RIGHT) != 0);
+        if vk != 0
+            && !driving
+            && !ui_or_wheel
+            && aiming
+            && crate::vehicle::seat() == crate::vehicle::Seat::None
+        {
+            vk
+        } else {
+            0
+        }
+    };
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving_gameplay && lean_key(vk))
+            !(shoulder_suppress != 0 && vk == shoulder_suppress)
+                && !(driving_gameplay && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 && !vehicle_pedal(vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
@@ -4351,6 +4421,8 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     if !mnk_enabled() {
+        crate::mousehook::set_stick_routed(false);
+        positional_stick_mode(0);
         return PadState::default();
     }
     let cfg = load_config();
@@ -4388,6 +4460,32 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
+
+    // VODKA-style seamless minigame switch: when the title hands the right
+    // stick to a minigame (known context / right-stick active without camera
+    // look / LookInputBlock locked), route raw mouse motion to a positional
+    // 360-degree right stick without holding RightStickMouse (Alt).
+    let stick_seat = crate::vehicle::seat();
+    let looking_aiming = bound_vk_held(keys, mb, cfg.left_trigger_vk)
+        || (!is_mouse_vk(cfg.left_trigger_vk) && (mb & MB_RIGHT) != 0);
+    let auto_in_world = captured
+        && !map_open
+        && !wheel_open
+        && matches!(crate::mousehook::pause_state(), larp_ingame_ui::GamePauseState::Playing)
+        && !crate::mousehook::is_ui_or_wheel_active();
+    let stick_context = crate::native_actions::right_stick_context(|| stick_seat);
+    let cinematic_now = crate::vehicle::is_cinematic_camera_active();
+    let camera_locked = direct_active
+        && auto_in_world
+        && (stick_context == crate::native_actions::StickContext::Minigame
+            || (stick_seat == crate::vehicle::Seat::None
+                && !looking_aiming
+                && !cinematic_now
+                && (stick_context == crate::native_actions::StickContext::Inferred
+                    || (stick_context == crate::native_actions::StickContext::Idle
+                        && crate::mousehook::camera_locked_for_minigame()))));
+    let auto_stick = camera_locked && !rs_mouse_held;
+    crate::mousehook::set_stick_routed(auto_stick);
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
@@ -4500,6 +4598,7 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
+    positional_stick_mode(if auto_stick { 3 } else { 0 });
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
@@ -4511,7 +4610,9 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
-    let (mut rx, mut ry) = if let Some(r) = right_drag {
+    let (mut rx, mut ry) = if auto_stick {
+        positional_stick_step(dx, dy, sens, invert_y)
+    } else if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
         (0.0, 0.0)
@@ -6384,5 +6485,20 @@ melee = Mouse4
         assert_eq!(overlay_wheel_notches(true), 0, "the half notch from before the close is gone");
         assert!(window_message(hwnd, WM_MOUSEWHEEL, turn(60), 0, || true, || false));
         assert_eq!(overlay_wheel_notches(true), 1);
+    }
+
+    #[test]
+    fn positional_stick_holds_its_angle_and_clamps_to_the_unit_circle() {
+        // A small rightward move stays deflected when the mouse stops (zero delta).
+        let (x, y) = positional_stick_integrate(0.0, 0.0, 10.0, 0.0, 1.0, false);
+        assert!(x > 0.0 && y == 0.0, "right move: x={x} y={y}");
+        let (hx, hy) = positional_stick_integrate(x, y, 0.0, 0.0, 1.0, false);
+        assert_eq!((hx, hy), (x, y), "stick holds when the mouse stops");
+        // Large movement clamps radially to unit length; exact direction preserved.
+        let (cx, cy) = positional_stick_integrate(0.9, 0.0, 10_000.0, 10_000.0, 1.0, false);
+        assert!((cx.hypot(cy) - 1.0).abs() < 1e-4, "clamped radius: {cx} {cy}");
+        // Invert-Y flips only the vertical component.
+        let (ix, iy) = positional_stick_integrate(0.0, 0.0, 0.0, 10.0, 1.0, true);
+        assert!(ix == 0.0 && iy > 0.0, "invert_y: {ix} {iy}");
     }
 }
