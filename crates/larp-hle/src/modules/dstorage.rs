@@ -1660,8 +1660,13 @@ fn retry_archive(
         return Err(RetryError::Decode);
     }
     let end = offset.checked_add(len as u64).ok_or(RetryError::Decode)?;
-    let tail = if out.len() == 64 << 10 && archive.is_some_and(|name| name.ends_with(".rpf")) {
-        length.unwrap_or(end).saturating_sub(end).min(4) as usize
+    // A 64 KiB chunk may need a short trailer its declared size leaves out.
+    // Smaller pages can also be cut a few bytes short (a known body-mod case:
+    // a 2400-byte page whose declared 418-byte stream needs 423): give such
+    // reads a bounded window past the declared source, never past the file.
+    let tail = if archive.is_some_and(|name| name.ends_with(".rpf")) {
+        let want = if out.len() == 64 << 10 { 4 } else if out.len() <= 1 << 20 { 4096 } else { 0 };
+        length.unwrap_or(end).saturating_sub(end).min(want) as usize
     } else {
         0
     };
@@ -2203,6 +2208,46 @@ mod scratch_tests {
             retry_archive(lost, &mut vec![0; ARCHIVE_RETRY_BYTES + 1], Some("world.rpf"), 0, None, |_, _| panic!("retry exceeded cap")),
             Err(RetryError::Decode),
         );
+    }
+
+    #[test]
+    fn original_handle_recovers_a_short_stream_in_a_small_rpf_page() {
+        // 2400 bytes of mixed data compressed to a stream whose declared length
+        // is five bytes shorter than the stream actually needs: the body-mod
+        // physics page case that used to fail with INVALID_DATA.
+        let mut bytes = vec![0u8; 2400];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2654435761) >> 13) as u8;
+        }
+        let mut compressed = vec![0; zlib_rs::compress_bound(bytes.len())];
+        let (encoded, state) = zlib_rs::compress_slice(&mut compressed, &bytes, Default::default());
+        assert_eq!(state, zlib_rs::ReturnCode::Ok);
+        let declared = encoded.len() - 5;
+        let lost = &encoded[..declared];
+        let disk = encoded.to_vec();
+        let mut out = vec![0xa5; bytes.len()];
+        assert!(inflate_zlib(lost, &mut out).is_err());
+        let got = retry_archive(lost, &mut out, Some("packs.rpf"), 40, Some(40 + disk.len() as u64), |dest, at| {
+            let start = (at - 40) as usize;
+            let from = disk.get(start..start + dest.len()).ok_or((0, END_OF_FILE))?;
+            dest.copy_from_slice(from);
+            Ok(())
+        });
+        assert_eq!(got, Ok(bytes.len()));
+        assert_eq!(out, bytes);
+        // Non-rpf files keep the old behaviour: the declared window is read
+        // once and no speculative tail read follows it.
+        let mut other = vec![0xa5; bytes.len()];
+        let mut reads = 0;
+        assert_eq!(retry_archive(lost, &mut other, Some("other.bin"), 40, Some(40 + disk.len() as u64), |dest, at| {
+            reads += 1;
+            let start = (at - 40) as usize;
+            let from = disk.get(start..start + dest.len()).ok_or((0, END_OF_FILE))?;
+            dest.copy_from_slice(from);
+            Ok(())
+        }), Err(RetryError::Decode));
+        assert_eq!(reads, 1);
+        assert!(other.iter().all(|&v| v == 0xa5));
     }
 
     #[test]
