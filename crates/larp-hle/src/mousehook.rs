@@ -48,6 +48,9 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently (350 ms so a brief
 /// streaming hitch does not discard accumulated mouse motion).
 const LIVE_US: u64 = 350_000;
+/// If look_pull has not asked for the camera for this long while captured
+/// in-world, treat it as a locked-camera minigame (same rule as VODKA mouselook).
+const MINIGAME_LOCK_US: u64 = 250_000;
 /// Fallback wall-clock window for two-camera blend sharing when `ENGINE_TIME_MS` is 0;
 /// primary sharing keys on identical `ENGINE_TIME_MS` within `BLEND_MAX_US`.
 const BLEND_US: u64 = 2_500;
@@ -262,6 +265,11 @@ impl AtomicPair {
 
 /// Mouse counts not yet given to the camera (indivisible `(dx, dy)` pair).
 static CAM_DELTA: AtomicPair = AtomicPair::new();
+/// True while raw mouse counts are being routed to the virtual right stick
+/// instead of the 1:1 camera (locked-camera minigame auto mode).
+static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
+/// Whether the title look_pull block disabled camera look on the current tick.
+static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
 
 static WARP_BASE: AtomicUsize = AtomicUsize::new(0);
 static CUM_MOUSE_COUNTS: AtomicPair = AtomicPair::new();
@@ -484,6 +492,9 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
+    if STICK_ROUTED.load(Ordering::Relaxed) {
+        return;
+    }
     if BASE.load(Ordering::Relaxed) != 0 {
         if larp_gpu::framewarp::wanted() {
             CUM_MOUSE_COUNTS.add(dx, dy);
@@ -520,11 +531,39 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0
         || !mouse::mnk_enabled()
         || mouse::right_stick_mouse_active()
+        || STICK_ROUTED.load(Ordering::Relaxed)
     {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+}
+
+/// True when the mouse layer has routed raw motion to the virtual right stick
+/// (locked-camera minigame auto mode).
+pub fn stick_routed() -> bool {
+    STICK_ROUTED.load(Ordering::Relaxed)
+}
+
+/// Routes raw mouse motion to the virtual right stick instead of the 1:1 camera.
+pub fn set_stick_routed(on: bool) {
+    if STICK_ROUTED.swap(on, Ordering::Relaxed) != on {
+        clear_motion();
+    }
+}
+
+/// Whether the gameplay look camera is locked (hotwiring, lockpicking, fishing, ...).
+/// Mirrors VODKA mouselook::camera_locked_for_minigame: either the look_pull
+/// block disabled camera look this tick, or the title has not asked for look for 250 ms.
+pub fn camera_locked_for_minigame() -> bool {
+    if !active() || !mouse::mnk_enabled() || !mouse::mouse_captured() {
+        return false;
+    }
+    if LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
+        return true;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
 }
 
 /// Whether a second look camera `block` belongs to the same engine tick as `last_block`.
@@ -630,6 +669,33 @@ fn take_motion(block: usize, engine_ms: u32, warp: bool) -> (f32, f32, f32, [i32
     (ex, ey, hold, latch.taken)
 }
 
+/// VODKA mouselook TickLock: a lock is confirmed only when every look block
+/// in an engine tick has disabled camera look; any live block cancels it.
+struct TickLock {
+    start_us: u64,
+    start_ms: u32,
+    all_locked: bool,
+    locked: bool,
+}
+static TICK_LOCK: Mutex<TickLock> = Mutex::new(TickLock { start_us: 0, start_ms: 0, all_locked: false, locked: false });
+fn same_engine_tick(last_us: u64, now: u64, last_ms: u32, engine_ms: u32) -> bool {
+    let dt = now.saturating_sub(last_us);
+    dt < 1_500 || (engine_ms != 0 && engine_ms == last_ms && dt < 50_000)
+}
+impl TickLock {
+    fn record(&mut self, now: u64, engine_ms: u32, block_locked: bool) -> bool {
+        if self.start_us == 0 || !same_engine_tick(self.start_us, now, self.start_ms, engine_ms) {
+            self.locked = self.all_locked;
+            self.start_us = now;
+            self.start_ms = engine_ms;
+            self.all_locked = true;
+        }
+        self.all_locked &= block_locked;
+        self.locked &= block_locked;
+        self.locked
+    }
+}
+
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
@@ -649,12 +715,48 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
 
     if !mouse::mnk_enabled() || !mouse::mouse_captured() {
+        LOOK_LOCKED_BY_BLOCK.store(false, Ordering::Relaxed);
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
+    // Detect the title's LookInputBlock disabling camera look (weights at
+    // +0x20/+0x24 and +0x30/+0x34 are zero, or the count at +0x34c is zero).
+    let block_locked = unsafe {
+        let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
+        let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
+        let s24 = (block as *const u8).add(0x24).cast::<f32>().read_unaligned();
+        let s30 = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
+        let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+        count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
+    };
+    let base_for_time = BASE.load(Ordering::Relaxed);
+    let now_ms = if base_for_time != 0 {
+        unsafe { ((base_for_time + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+    } else { 0 };
+    let tick_locked = {
+        let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tick.record(now_us(), now_ms, block_locked)
+    };
+    if LOOK_LOCKED_BY_BLOCK.swap(tick_locked, Ordering::Relaxed) != tick_locked {
+        tracing::info!(locked = tick_locked, "mouse aiming: LookInputBlock camera-look lock state changed");
+        clear_motion();
+    }
+    if block_locked {
+        if tick_locked {
+            clear_motion();
+        }
+        return;
+    }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        return;
+    }
+    if STICK_ROUTED.load(Ordering::Relaxed) {
+        // Keep the look timestamp fresh so leaving a minigame restores the
+        // 1:1 camera immediately; the motion itself belongs to the stick.
+        clear_motion();
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     let base = BASE.load(Ordering::Relaxed);
@@ -916,7 +1018,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, MotionSmoother, SmoothMode, parse_direct_camera, same_tick_blend};
+    use super::{AtomicPair, MotionSmoother, SmoothMode, TickLock, parse_direct_camera, same_tick_blend};
 
     #[test]
     fn atomic_pair_accumulates_and_drains_signed_deltas_without_carry_leak() {
@@ -995,5 +1097,22 @@ mod tests {
         assert!(!same_tick_blend(0x1000, 0x1000, 5000, 5000, 500));
         assert!(!same_tick_blend(0x2000, 0x1000, 5025, 5000, 12_000));
         assert!(!same_tick_blend(0x2000, 0x1000, 5000, 5000, 60_000));
+    }
+
+    #[test]
+    fn tick_lock_requires_every_look_block_in_a_tick_to_be_locked() {
+        let mut tick = TickLock { start_us: 0, start_ms: 0, all_locked: false, locked: false };
+        // First tick: a locked block alone does not confirm the lock yet.
+        assert!(!tick.record(1_000, 10, true));
+        assert!(!tick.record(1_200, 10, true));
+        // Next tick starts with the previous tick all locked, and confirms it.
+        assert!(tick.record(3_000, 11, true));
+        // A live block in the same tick cancels the lock.
+        assert!(!tick.record(3_100, 11, false));
+        // A tick containing a live block cannot confirm on the next tick.
+        assert!(!tick.record(5_000, 12, true));
+        assert!(!tick.record(5_200, 12, true));
+        assert!(!tick.record(5_300, 12, false));
+        assert!(!tick.record(7_000, 13, true));
     }
 }
