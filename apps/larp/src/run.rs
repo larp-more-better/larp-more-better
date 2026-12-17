@@ -295,6 +295,7 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)

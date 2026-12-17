@@ -131,6 +131,48 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
 }
 
+/// `LARP_AIM_VIGNETTE=0`: leaves out the aim and speed vignette (two title code guards).
+/// Ported from VODKA 0.7.7 `apps/larp/src/hooks.rs::aim_vignette`. Checks both guards before
+/// writing either, and restores the first if the second patch fails. Call before title threads run.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    let off = match std::env::var("LARP_AIM_VIGNETTE") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => false,
+    };
+    if !off {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): the aim_vignette option does nothing");
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the table is for this exact image (its hash), mapped at base; a read of its code.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!("hook: aim and speed vignette not left out: title+{rva:#x} is {found:02x?}, expected {bytes:02x?}");
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    // SAFETY: the table is for this exact image (hash), mapped at base, both guards compared above,
+    // and no title code runs yet; each write is a whole jne rel8 made a jmp rel8 with the same displacement.
+    let done = unsafe {
+        larp_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
+            larp_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
+                let _ = larp_loader::patch(base + aim, &jmp(a), &jne(a));
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!("hook: aim and speed vignette left out (aim_vignette): jne -> jmp at title+{aim:#x} and title+{fast:#x}"),
+        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    }
+}
+
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
 /// them for (`larp_game::hooks::Hooks::constant_alignments`): a table's
