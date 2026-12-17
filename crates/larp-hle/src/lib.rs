@@ -33,6 +33,7 @@ pub mod firstperson;
 pub mod rtultra;
 mod host;
 pub mod joinwake;
+pub mod minigame_detect;
 pub mod mousehook;
 pub mod modules;
 mod registry;

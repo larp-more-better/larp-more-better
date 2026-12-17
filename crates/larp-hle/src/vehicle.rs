@@ -450,6 +450,22 @@ pub fn is_cinematic_camera_active() -> bool {
     active
 }
 
+/// True only when one of the dedicated `camCinematicDirector` instances (`0x098c_1470`
+/// or `0x098c_1478`) is actively rendering (excludes scripted hotwire/lockpick directors).
+pub fn is_true_cinematic_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; director globals lie in `.data`.
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant)
+    }
+}
+
 /// # Safety
 /// `map` and `pools` may be any values.
 unsafe fn ecs_slot_ptr_with_size(

@@ -378,6 +378,41 @@ fn warp_input() -> larp_gpu::framewarp::Input {
 static RAW_PKTS: AtomicU64 = AtomicU64::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
+static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
+/// Live vertical FOV (degrees) published by GTA VI's camera handoff (`0x00c6_cb20`).
+static LIVE_FOV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Unzoomed gameplay vertical FOV (degrees) tracked while not holding right-click aim.
+static BASE_FOV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Last logged zoom FOV (tenths of a degree) and timestamp (µs) for throttled diagnostics.
+static LAST_ZOOM_LOG_FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_ZOOM_LOG_US: AtomicU64 = AtomicU64::new(0);
+
+const FOV_PUBLISH_CALL: usize = 0x00c6_cb20;
+const FOV_PUBLISH_TARGET: usize = 0x00f5_1cb0;
+const FOV_PUBLISH_LEA_RCX: [u8; 8] = [0x48, 0x8d, 0x8c, 0x24, 0xd0, 0x01, 0x00, 0x00];
+const CAM_FRAME_FOV_OFF: usize = 0x50;
+
+unsafe extern "C" fn fov_published(regs: *mut Regs) {
+    // SAFETY: `callhook::redirect_call` verified `lea rcx, [rsp+0x1d0]; call 0x00f5_1cb0`.
+    let frame = unsafe { (*regs).rcx };
+    if !ptr_ok(frame) {
+        return;
+    }
+    let fov = unsafe { ((frame as usize + CAM_FRAME_FOV_OFF) as *const f32).read_unaligned() };
+    if fov.is_finite() && (1.0..=130.0).contains(&fov) {
+        LIVE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+        if !mouse::right_mouse_held() && (35.0..=120.0).contains(&fov) {
+            BASE_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn set_stick_routed(on: bool) {
+    if STICK_ROUTED.swap(on, Ordering::Relaxed) != on {
+        clear_motion();
+    }
+}
 /// Multi-camera blend latch + residual smoother.
 static BLEND_LATCH: LazyLock<Mutex<CameraLatch>> = LazyLock::new(|| Mutex::new(CameraLatch::default()));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -520,11 +555,31 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0
         || !mouse::mnk_enabled()
         || mouse::right_stick_mouse_active()
+        || STICK_ROUTED.load(Ordering::Relaxed)
+        || LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed)
     {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+}
+
+pub fn camera_locked_for_minigame() -> bool {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || !mouse::mnk_enabled() || !mouse::mouse_captured() {
+        return false;
+    }
+    if crate::mapmouse::is_map_active()
+        || cached_radial_wheel_active()
+        || crate::vehicle::is_true_cinematic_camera_active()
+    {
+        return false;
+    }
+    if LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
+        return true;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= 250_000
 }
 
 /// Whether a second look camera `block` belongs to the same engine tick as `last_block`.
@@ -648,6 +703,24 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    let block_locked = unsafe {
+        let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
+        let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
+        let s24 = (block as *const u8).add(0x24).cast::<f32>().read_unaligned();
+        let s30 = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
+        let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+        count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
+    };
+    LOOK_LOCKED_BY_BLOCK.store(block_locked, Ordering::Relaxed);
+    if block_locked {
+        clear_motion();
+        return;
+    }
+    LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+    if STICK_ROUTED.load(Ordering::Relaxed) {
+        clear_motion();
+        return;
+    }
     if !mouse::mnk_enabled() || !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -672,10 +745,52 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
             if warp || dx != 0.0 || dy != 0.0 {
+                let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
                 let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
                 let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
-                let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
-                let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+                // Fix the 0.02 floor bug: never snap sub-0.02 zoom scales back to 1.0.
+                let clamp_scale = |v: f32| -> f32 {
+                    if v.is_finite() && v > 0.0 { v.clamp(0.002, 2.0) } else { 1.0 }
+                };
+                let raw_sx = clamp_scale(zoom_x);
+                let raw_sy = clamp_scale(zoom_y);
+                let live_fov = f32::from_bits(LIVE_FOV_BITS.load(Ordering::Relaxed));
+                let base_fov_raw = f32::from_bits(BASE_FOV_BITS.load(Ordering::Relaxed));
+                let base_fov = if base_fov_raw.is_finite() && (35.0..=120.0).contains(&base_fov_raw) {
+                    base_fov_raw
+                } else {
+                    54.0
+                };
+                let (sx, sy) = if live_fov.is_finite()
+                    && (1.0..130.0).contains(&live_fov)
+                    && live_fov < base_fov * 0.92
+                {
+                    let half_tan = |deg: f32| (f64::from(deg).to_radians() * 0.5).tan();
+                    let fov_ratio = (half_tan(live_fov) / half_tan(base_fov)).clamp(0.01, 1.0) as f32;
+                    let mult = mouse::zoom_sensitivity_multiplier();
+                    let scaled = (fov_ratio * mult).clamp(0.005, 2.0);
+                    let fov_tenths = (live_fov * 10.0).round() as u32;
+                    let prev = LAST_ZOOM_LOG_FOV.load(Ordering::Relaxed);
+                    let now_t = now_us();
+                    let last_t = LAST_ZOOM_LOG_US.load(Ordering::Relaxed);
+                    if prev.abs_diff(fov_tenths) >= 15 && now_t.saturating_sub(last_t) >= 500_000 {
+                        LAST_ZOOM_LOG_FOV.store(fov_tenths, Ordering::Relaxed);
+                        LAST_ZOOM_LOG_US.store(now_t, Ordering::Relaxed);
+                        tracing::info!(
+                            live_fov,
+                            base_fov,
+                            s20,
+                            zoom_x,
+                            zoom_y,
+                            fov_ratio,
+                            final_scale = scaled,
+                            "mouse zoom: focal-length FOV sensitivity active"
+                        );
+                    }
+                    (scaled, scaled)
+                } else {
+                    (raw_sx, raw_sy)
+                };
                 // Z up, right handed: the mouse right (+dx) turns clockwise
                 // (-heading), the mouse up (-dy) raises the pitch.
                 if warp {
@@ -899,6 +1014,14 @@ pub unsafe fn install(base: usize) {
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
+    if image_size(base) > FOV_PUBLISH_CALL + 5
+        && bytes(base, FOV_PUBLISH_CALL - 8, FOV_PUBLISH_LEA_RCX.len()) == FOV_PUBLISH_LEA_RCX
+    {
+        match unsafe { callhook::redirect_call(base + FOV_PUBLISH_CALL, base + FOV_PUBLISH_TARGET, fov_published) } {
+            Ok(()) => tracing::info!("mouse zoom: hooked camera FOV handoff for focal-length zoom scaling"),
+            Err(e) => tracing::warn!(error = %e, "mouse zoom: FOV handoff hook skipped; using LookInputBlock scale only"),
+        }
+    }
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),

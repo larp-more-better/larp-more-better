@@ -288,6 +288,10 @@ static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static OVERLAY_WHEEL: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Latched down-edges so fast clicks between 8 ms polls are never dropped (ported from VODKA).
+static MOUSE_LATCHED: AtomicU32 = AtomicU32::new(0);
+/// True once raw-input `RI_MOUSE_WHEEL` packets are arriving (dedups `WM_MOUSEWHEEL`).
+static RAW_WHEEL_SEEN: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 /// True once the dedicated high-priority Raw Input thread (`larp-rawinput`) owns `WM_INPUT`.
@@ -309,6 +313,8 @@ static LMB_MELEE: AtomicBool = AtomicBool::new(false);
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// `zoom_sensitivity` multiplier applied to FOV-scaled scope/binocular zoom (default 1.0).
+static ZOOM_SENS_BITS: AtomicU32 = AtomicU32::new(0);
 /// Aiming a weapon on foot now (set by `mnk_pad`).
 static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
@@ -1414,6 +1420,7 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
             | "enabled"
             | "lmb_melee"
             | "ads_sensitivity"
+            | "zoom_sensitivity"
             | "walk_scale"
             | "flight_mouse"
             | "stick_drag_range"
@@ -1435,6 +1442,7 @@ fn parse_bindings_ini_entries(text: &str) -> HashMap<String, String> {
                 | "enabled"
                 | "lmb_melee"
                 | "ads_sensitivity"
+                | "zoom_sensitivity"
                 | "walk_scale"
                 | "flight_mouse"
                 | "stick_drag_range"
@@ -1805,7 +1813,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::On);
         let mut keyboard_driving =
-            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
+            !std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "0");
 
         let mut bindings_entries: HashMap<String, String> = HashMap::new();
         let mut bindings_path: Option<PathBuf> = None;
@@ -1899,7 +1907,15 @@ fn store() -> &'static Mutex<LiveStore> {
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+        let zoom_sens = custom
+            .get("zoom_sensitivity")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .or_else(|| env_f32("LARP_ZOOM_SENS"))
+            .unwrap_or(1.0)
+            .clamp(0.1, 3.0);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
+        ZOOM_SENS_BITS.store(zoom_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
         PARTIAL_TRIGGER_BITS.store(partial_trigger_level_from(&custom).to_bits(), Ordering::Relaxed);
 
@@ -2882,6 +2898,15 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+pub fn right_mouse_held() -> bool {
+    (MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_RIGHT) != 0
+}
+
+pub fn zoom_sensitivity_multiplier() -> f32 {
+    let bits = ZOOM_SENS_BITS.load(Ordering::Relaxed);
+    if bits == 0 { 1.0 } else { f32::from_bits(bits).clamp(0.1, 3.0) }
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2908,6 +2933,7 @@ pub(super) fn discard_motion() {
 /// without needing an eaten left click (#66).
 pub(super) fn clear_latched_state() {
     MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+    MOUSE_LATCHED.store(0, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     discard_motion();
 }
@@ -3107,6 +3133,22 @@ fn process_raw_input_lparam(lparam: isize) {
         let raw = unsafe { raw.assume_init() };
         if raw.header.dwType == RIM_TYPEMOUSE as u32 {
             let m = unsafe { raw.data.mouse };
+            // Capture hardware scroll wheel directly from Raw Input (`RI_MOUSE_WHEEL = 0x0400`)
+            // so scope/binocular zoom works even if `WM_MOUSEWHEEL` is not delivered to WNDPROC.
+            let ul_buttons = unsafe { m.Anonymous.ulButtons };
+            if (ul_buttons & 0x0400) != 0 && mnk_enabled() {
+                let delta = ((ul_buttons >> 16) as u16) as i16;
+                if delta != 0 {
+                    RAW_WHEEL_SEEN.store(true, Ordering::Relaxed);
+                    super::note_kbm_activity();
+                    let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
+                        -i32::from(delta)
+                    } else {
+                        i32::from(delta)
+                    };
+                    WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                }
+            }
             if (m.usFlags & 1) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
                 if !mnk_enabled() {
                     return;
@@ -3742,6 +3784,7 @@ fn window_message(
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            MOUSE_LATCHED.fetch_or(MB_LEFT, Ordering::Relaxed);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -3753,6 +3796,7 @@ fn window_message(
                 super::note_kbm_activity();
             }
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            MOUSE_LATCHED.fetch_or(MB_RIGHT, Ordering::Relaxed);
             false
         }
         wm::WM_RBUTTONUP => {
@@ -3768,6 +3812,7 @@ fn window_message(
                 super::note_kbm_activity();
             }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            MOUSE_LATCHED.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             false
         }
         wm::WM_MBUTTONUP => {
@@ -3790,8 +3835,10 @@ fn window_message(
             }
             if hi == 1 {
                 MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                MOUSE_LATCHED.fetch_or(MB_X1, Ordering::Relaxed);
             } else if hi == 2 {
                 MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                MOUSE_LATCHED.fetch_or(MB_X2, Ordering::Relaxed);
             }
             false
         }
@@ -3805,8 +3852,9 @@ fn window_message(
             false
         }
         wm::WM_MOUSEWHEEL => {
-            if CAPTURED.load(Ordering::Relaxed)
-                || (unsafe { wm::GetForegroundWindow() == hwnd } && partial_trigger_key_down())
+            let captured = CAPTURED.load(Ordering::Relaxed);
+            if (!captured || !RAW_WHEEL_SEEN.load(Ordering::Relaxed))
+                && (captured || (unsafe { wm::GetForegroundWindow() == hwnd } && partial_trigger_key_down()))
             {
                 super::note_kbm_activity();
                 let delta = ((wparam >> 16) as u16) as i16;
@@ -4084,7 +4132,7 @@ fn apply_driving_overrides(
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
-        *left_trigger = (*left_trigger).max(brake);
+        *left_trigger = on(cfg.left_trigger_vk).max(brake);
         *right_trigger = (*right_trigger).max(gas);
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(brake);
@@ -4092,6 +4140,9 @@ fn apply_driving_overrides(
         if !radial_wheel_active && (mb & MB_LEFT) != 0 && !cfg.vehicle_pedal_keys().any(|vk| vk == 0x01) {
             *buttons |= RIGHT_SHOULDER;
         }
+    }
+    if !radial_wheel_active && (mb & MB_RIGHT) != 0 {
+        *buttons |= UP;
     }
     if !radial_wheel_active {
         *left_y = on(0x10) - on(0x11);
@@ -4325,8 +4376,11 @@ fn apply_flight_overrides(
     };
     *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&[cfg.move_right]) - free(&[cfg.move_left])).clamp(-1.0, 1.0);
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
-    *right_trigger = right_trigger.max(held(&f.throttle_up));
-    *left_trigger = left_trigger.max(held(&f.throttle_down));
+    let kb_trigger = |vk: u8| -> f32 {
+        if !is_mouse_vk(vk) && key_held(keys, vk) { 1.0 } else { 0.0 }
+    };
+    *right_trigger = kb_trigger(cfg.right_trigger_vk).max(held(&f.throttle_up));
+    *left_trigger = kb_trigger(cfg.left_trigger_vk).max(held(&f.throttle_down));
     // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
@@ -4335,8 +4389,11 @@ fn apply_flight_overrides(
     if held(&f.yaw_right) > 0.0 {
         *buttons |= B;
     }
-    if held(&f.fire) > 0.0 {
+    if held(&f.fire) > 0.0 || (mb & MB_LEFT) != 0 {
         *buttons |= RIGHT_SHOULDER;
+    }
+    if (mb & MB_RIGHT) != 0 {
+        *buttons |= UP;
     }
     if held(&f.gear) > 0.0 {
         *buttons |= LEFT_STICK;
@@ -4370,8 +4427,21 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        let mut bits = MOUSE_BUTTONS.load(Ordering::Relaxed)
+            | MOUSE_LATCHED.swap(0, Ordering::AcqRel);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            for (vk, bit) in [(0x01, MB_LEFT), (0x02, MB_RIGHT), (0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+                // SAFETY: plain Win32 query while game window owns mouse capture.
+                if unsafe { GetAsyncKeyState(vk) } < 0 {
+                    bits |= bit;
+                }
+            }
+        }
+        bits
     } else {
+        MOUSE_LATCHED.store(0, Ordering::Relaxed);
         0
     };
 
@@ -4392,9 +4462,38 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
-    // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let manual_right_drag = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let raw_seat = crate::vehicle::seat();
+    let actual_seat = if driving {
+        crate::vehicle::Seat::Driver
+    } else if flying {
+        crate::vehicle::Seat::AircraftPilot
+    } else {
+        raw_seat
+    };
+    let in_any_vehicle = matches!(
+        actual_seat,
+        crate::vehicle::Seat::Driver | crate::vehicle::Seat::AircraftPilot
+    );
+    let stick_ctx = crate::minigame_detect::right_stick_context(actual_seat);
+    let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
+    let radio_open = stick_ctx == crate::minigame_detect::StickContext::Radio;
+    let auto_minigame_drag = direct_active
+        && drag_ok
+        && !ui_or_wheel
+        && !radio_open
+        && !true_cinematic
+        && !flight_mouse
+        && !left_drag_held
+        && (matches!(
+            stick_ctx,
+            crate::minigame_detect::StickContext::Minigame
+                | crate::minigame_detect::StickContext::Inferred
+        ) || crate::mousehook::camera_locked_for_minigame());
+    let right_drag_held = manual_right_drag || auto_minigame_drag;
+    // Pause 1:1 mousehook look while a minigame or radio list owns the right stick.
+    crate::mousehook::set_stick_routed(auto_minigame_drag || radio_open);
+    let mouse_on_pad = rs_mouse_held || left_drag_held || manual_right_drag || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
     if mouse_on_pad && !was_on_pad {
         crate::mousehook::clear_motion();
@@ -4403,18 +4502,52 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons_in_context(&cfg, keys, mb, driving, cinematic, ui_or_wheel, direct_active)
+        eval_buttons_in_context(&cfg, keys, mb, driving && !auto_minigame_drag, cinematic, ui_or_wheel || radio_open, direct_active)
     };
 
     let partial_held = any_bound_vk_held(keys, mb, &cfg.partial_trigger_vks);
     let partial_level = f32::from_bits(PARTIAL_TRIGGER_BITS.load(Ordering::Relaxed));
+    let raw_wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let aiming_zoom = !partial_held
+        && !in_any_vehicle
+        && !ui_or_wheel
+        && !radio_open
+        && (mb & MB_RIGHT) != 0;
     let level = keyboard_pressure(
         &mut buttons,
         &PARTIAL_KEYS_HELD,
         partial_held,
-        WHEEL_ACCUM.swap(0, Ordering::Relaxed),
+        if aiming_zoom { 0 } else { raw_wheel },
         partial_level,
     );
+    static AIM_ZOOM_HOLD: std::sync::Mutex<(u32, Option<std::time::Instant>)> =
+        std::sync::Mutex::new((0, None));
+    if let Ok(mut hold) = AIM_ZOOM_HOLD.lock() {
+        let now = std::time::Instant::now();
+        if !aiming_zoom {
+            *hold = (0, None);
+        } else {
+            if raw_wheel != 0 {
+                let dir = if raw_wheel > 0 { UP } else { DOWN };
+                let notches = u64::from((raw_wheel.unsigned_abs() / 120).max(1));
+                let add = std::time::Duration::from_millis((notches * 200).min(500));
+                let base = if hold.0 == dir {
+                    hold.1.filter(|&t| t > now).unwrap_or(now)
+                } else {
+                    now
+                };
+                let max_until = now + std::time::Duration::from_millis(500);
+                *hold = (dir, Some((base + add).min(max_until)));
+            }
+            if let Some(until) = hold.1 {
+                if now < until {
+                    buttons |= hold.0;
+                } else {
+                    *hold = (0, None);
+                }
+            }
+        }
+    }
     if level != partial_level {
         PARTIAL_TRIGGER_BITS.store(level.to_bits(), Ordering::Relaxed);
         tracing::info!(level, "controls: partial trigger level");
@@ -4437,19 +4570,19 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
-    if driving {
+    if driving && !auto_minigame_drag {
         apply_driving_overrides(
             &cfg,
             keys,
             mb,
-            ui_or_wheel,
+            ui_or_wheel || radio_open,
             cinematic,
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
             &mut left_y,
         );
-    } else if flying {
+    } else if flying && !auto_minigame_drag {
         apply_flight_overrides(
             &cfg,
             keys,
@@ -4460,6 +4593,31 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+    // Guarantee Mouse2 = DpadUp (never LT) and Mouse1 = RB fire (never RT) in ANY
+    // car, boat, or aircraft seat even if controls.ini disabled keyboard_driving or flight keys.
+    if in_any_vehicle
+        && !ui_or_wheel
+        && !radio_open
+        && !auto_minigame_drag
+        && !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
+    {
+        if (mb & MB_RIGHT) != 0 {
+            let kb_lt = if is_mouse_vk(cfg.left_trigger_vk) { 0.0 } else { on(cfg.left_trigger_vk) };
+            let kb_brake = cfg.vehicle_brake.iter().copied().any(|vk| !is_mouse_vk(vk) && key_held(keys, vk))
+                || cfg.flight.throttle_down.iter().copied().any(|vk| !is_mouse_vk(vk) && key_held(keys, vk))
+                || key_held(keys, cfg.move_down);
+            left_trigger = kb_lt.max(f32::from(u8::from(kb_brake)));
+            buttons |= UP;
+        }
+        if (mb & MB_LEFT) != 0 && !cfg.vehicle_pedal_keys().any(|vk| vk == 0x01) {
+            let kb_rt = if is_mouse_vk(cfg.right_trigger_vk) { 0.0 } else { on(cfg.right_trigger_vk) };
+            let kb_gas = cfg.vehicle_throttle.iter().copied().any(|vk| !is_mouse_vk(vk) && key_held(keys, vk))
+                || cfg.flight.throttle_up.iter().copied().any(|vk| !is_mouse_vk(vk) && key_held(keys, vk))
+                || key_held(keys, cfg.move_up);
+            right_trigger = kb_rt.max(f32::from(u8::from(kb_gas)));
+            buttons |= RIGHT_SHOULDER;
+        }
     }
     left_trigger = press_partially(partial_held, level, left_trigger);
     right_trigger = press_partially(partial_held, level, right_trigger);
@@ -4502,7 +4660,7 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
+        let range = if auto_minigame_drag && !manual_right_drag { drag_range().min(200.0) } else { drag_range() };
         (
             advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
@@ -5520,10 +5678,10 @@ mod tests {
             "LMB must not press RB while the radial wheel is open"
         );
 
-        // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
+        // In Cinematic Camera, RMB triggers D-Pad Up (no LT brake) while LMB keeps RT.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
-        assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+        assert_eq!((cin_buttons, cin_lt, cin_rt), (UP, 0.0, 1.0));
     }
 
     #[test]
@@ -5771,10 +5929,10 @@ mod tests {
         }
         // G landing gear (L3), not walk.
         assert_eq!(fly(&b, &[ks(b'G')], 0).0, LEFT_STICK);
-        // LMB / RMB keep RT / LT (the triggers mnk_pad sets are not cleared).
+        // LMB / RMB map to RB (fire) / D-Pad Up without pulling RT / LT throttle.
         let (mut buttons, mut lt, mut rt, mut lx, mut ly) = (0, 1.0, 1.0, 0.0, 0.0);
         apply_flight_overrides(&b, &[], MB_LEFT | MB_RIGHT, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
-        assert_eq!((lt, rt), (1.0, 1.0));
+        assert_eq!((buttons, lt, rt), (RIGHT_SHOULDER | UP, 0.0, 0.0));
         // Diagonals: nose up + roll right together.
         let (_, _, _, lx, ly) = fly(&b, &[ks(0x65), ks(0x66)], 0);
         assert_eq!((lx, ly), (1.0, -1.0));
@@ -6110,8 +6268,8 @@ melee = Mouse4
     #[test]
     fn a_handbrake_off_space_keeps_its_key_over_dual_use_binds() {
         for (key, vk, foot_bit) in [
-            ("C", b'C', RIGHT_STICK),
-            ("E", b'E', Y),
+            ("C", b'C', B),
+            ("E", b'E', X),
             ("Q", b'Q', RIGHT_SHOULDER),
         ] {
             let cfg = build_bindings(&loaded(
@@ -6129,8 +6287,8 @@ melee = Mouse4
     #[test]
     fn rebinding_the_handbrake_off_space_in_f10_keeps_on_foot_binds() {
         for (vk, alias, kept) in [
-            (b'E', "y", "E"),
-            (0x11, "b", "Ctrl, Backspace"),
+            (b'F', "y", "F"),
+            (b'C', "b", "C, Backspace"),
             (b'Q', "rb", "Q"),
             (0x09, "lb", "Tab"),
         ] {
