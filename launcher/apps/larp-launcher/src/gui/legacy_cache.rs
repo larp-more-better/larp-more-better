@@ -1,4 +1,5 @@
 use super::*;
+use larp_ui::i18n::tf;
 use std::{ffi::OsStr, sync::atomic::AtomicBool, thread::JoinHandle, time::Duration};
 
 const OLD: &str = "cache-w5-experimental";
@@ -268,11 +269,11 @@ impl Cleanup {
     pub(super) fn label(&self, home: bool) -> Option<String> {
         let amount = readable(self.bytes?);
         Some(if self.armed() {
-            format!("Click again to delete {amount} old v0.5 cache")
+            tf("Click again to delete {0} old v0.5 cache", &[&amount])
         } else if home {
-            format!("Old v0.5 cache · {amount}")
+            tf("Old v0.5 cache · {0}", &[&amount])
         } else {
-            format!("Clean up old v0.5 shader cache · {amount}")
+            tf("Clean up old v0.5 shader cache · {0}", &[&amount])
         })
     }
 }

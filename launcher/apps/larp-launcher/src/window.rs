@@ -27,7 +27,7 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, Interface, w},
+    core::{HSTRING, Interface, PCWSTR, w},
 };
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -468,10 +468,11 @@ impl Surface {
                 WINDOW_EX_STYLE(0),
                 dpi as u32,
             )?;
+            let title = HSTRING::from(larp_ui::i18n::tr("Compatibility Launcher"));
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("Compatibility Launcher"),
+                PCWSTR(title.as_ptr()),
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -667,9 +668,11 @@ fn executable(hwnd: HWND) -> Result<Option<PathBuf>> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-        dialog.SetTitle(w!("Select target executable"))?;
+        let picker_title = HSTRING::from(larp_ui::i18n::tr("Select target executable"));
+        dialog.SetTitle(PCWSTR(picker_title.as_ptr()))?;
+        let filter_name = HSTRING::from(larp_ui::i18n::tr("Executables (*.exe)"));
         let spec = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
-            pszName: w!("Executables (*.exe)"),
+            pszName: PCWSTR(filter_name.as_ptr()),
             pszSpec: w!("*.exe"),
         }];
         dialog.SetFileTypes(&spec)?;
@@ -875,8 +878,10 @@ impl View {
         } else {
             self.app.log(&format!("Paint retry: {e:#}"));
         }
-        self.app
-            .toast(format!("Could not draw window · {e:#}"), None);
+        self.app.toast(
+            larp_ui::i18n::tf("Could not draw window · {0}", &[&format!("{e:#}")]),
+            None,
+        );
         self.retry = Some(Instant::now() + Duration::from_millis(250));
     }
 }

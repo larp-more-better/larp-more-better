@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use fontdue::{Font, FontSettings};
 
@@ -7,6 +11,96 @@ const PAD: u32 = 1;
 
 pub static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 pub static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+
+/// System fonts used for characters Inter does not cover (CJK and other
+/// non-Latin scripts). Loaded lazily on the first missing glyph.
+struct FallbackFonts {
+    regular: Font,
+    semibold: Font,
+}
+
+impl FallbackFonts {
+    fn pick(&self, weight: Weight) -> &Font {
+        match weight {
+            Weight::Regular => &self.regular,
+            Weight::Semibold => &self.semibold,
+        }
+    }
+}
+
+fn load_font_file(path: &Path, collection_index: u32) -> Option<Font> {
+    let bytes = std::fs::read(path).ok()?;
+    Font::from_bytes(
+        bytes,
+        FontSettings {
+            scale: 64.0,
+            collection_index,
+            ..FontSettings::default()
+        },
+    )
+    .ok()
+}
+
+fn font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(dir) = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")) {
+        dirs.push(PathBuf::from(dir).join("Fonts"));
+    }
+    #[cfg(not(windows))]
+    dirs.extend([
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+        PathBuf::from("/System/Library/Fonts"),
+    ]);
+    dirs
+}
+
+fn first_font(candidates: &[(&str, u32)], dirs: &[PathBuf]) -> Option<Font> {
+    for (name, index) in candidates {
+        for dir in dirs {
+            if let Some(font) = load_font_file(&dir.join(name), *index) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+fn load_fallback_fonts() -> Option<FallbackFonts> {
+    if let Some(path) = std::env::var_os("LARP_UI_FONT_REGULAR").map(PathBuf::from) {
+        let regular = load_font_file(&path, 0)?;
+        let semibold = std::env::var_os("LARP_UI_FONT_SEMIBOLD")
+            .map(PathBuf::from)
+            .and_then(|p| load_font_file(&p, 0))
+            .unwrap_or_else(|| regular.clone());
+        return Some(FallbackFonts { regular, semibold });
+    }
+    let dirs = font_dirs();
+    let regular = first_font(
+        &[
+            ("msyh.ttc", 0),
+            ("msyh.ttf", 0),
+            ("Deng.ttf", 0),
+            ("simhei.ttf", 0),
+            ("simsun.ttc", 0),
+            ("NotoSansCJK-Regular.ttc", 0),
+            ("NotoSansSC-Regular.otf", 0),
+            ("NotoSansSC-Regular.ttf", 0),
+        ],
+        &dirs,
+    )?;
+    let semibold = first_font(
+        &[
+            ("msyhbd.ttc", 0),
+            ("msyhbd.ttf", 0),
+            ("Dengb.ttf", 0),
+            ("simhei.ttf", 0),
+        ],
+        &dirs,
+    )
+    .unwrap_or_else(|| regular.clone());
+    Some(FallbackFonts { regular, semibold })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
@@ -134,6 +228,7 @@ impl GlyphAtlas {
 
 pub struct TextSystem {
     fonts: [Font; 2],
+    fallback: OnceCell<Option<FallbackFonts>>,
     cache: HashMap<(Weight, u32, char), AtlasGlyph>,
     atlas: GlyphAtlas,
     overflowed: bool,
@@ -164,6 +259,7 @@ impl TextSystem {
         };
         Self {
             fonts: [load(INTER_REGULAR), load(INTER_SEMIBOLD)],
+            fallback: OnceCell::new(),
             cache: HashMap::with_capacity(1024),
             atlas: GlyphAtlas::new(),
             overflowed: false,
@@ -202,8 +298,19 @@ impl TextSystem {
         }
     }
 
-    pub fn has_glyph(&self, weight: Weight, c: char) -> bool {
+    fn fallback(&self) -> Option<&FallbackFonts> {
+        self.fallback.get_or_init(load_fallback_fonts).as_ref()
+    }
+
+    fn has_inter_glyph(&self, weight: Weight, c: char) -> bool {
         c == ' ' || self.font(weight).lookup_glyph_index(c) != 0
+    }
+
+    pub fn has_glyph(&self, weight: Weight, c: char) -> bool {
+        self.has_inter_glyph(weight, c)
+            || self
+                .fallback()
+                .is_some_and(|f| f.pick(weight).lookup_glyph_index(c) != 0)
     }
 
     pub fn missing_glyphs(&self, text: &str) -> Vec<char> {
@@ -231,7 +338,18 @@ impl TextSystem {
         if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let (metrics, coverage) = self.font(weight).rasterize(c, key.1 as f32 / 4.0);
+        let (metrics, coverage) = {
+            let inter = self.font(weight);
+            let font = if self.has_inter_glyph(weight, c) {
+                inter
+            } else {
+                self.fallback()
+                    .map(|f| f.pick(weight))
+                    .filter(|f| f.lookup_glyph_index(c) != 0)
+                    .unwrap_or(inter)
+            };
+            font.rasterize(c, key.1 as f32 / 4.0)
+        };
         if metrics.width == 0 || metrics.height == 0 {
             let g = AtlasGlyph {
                 uv: [0; 4],
@@ -277,6 +395,9 @@ impl TextSystem {
     }
 
     fn kern(&self, weight: Weight, px: f32, a: char, b: char) -> f32 {
+        if !self.has_inter_glyph(weight, a) || !self.has_inter_glyph(weight, b) {
+            return 0.0;
+        }
         self.font(weight).horizontal_kern(a, b, px).unwrap_or(0.0)
     }
 

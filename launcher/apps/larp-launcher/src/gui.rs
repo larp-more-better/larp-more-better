@@ -6,6 +6,7 @@ use larp_launcher::{
 use larp_settings::{Map, legacy, store::Ini};
 use larp_ui::{
     hits::{HitMap, Part},
+    i18n::{tf, tr},
     motion::Spring,
     primitives::{FramePacket, OutputSpec, Rect, SLOT_MIDDLE, Shape},
     raster::Image,
@@ -467,7 +468,7 @@ impl AppState {
         let verified = discover::verify(&root);
         let (release, banner) = match verified {
             Ok(r) => (Some(r), None),
-            Err(e) => (None, Some(format!("Read only · {e:#}"))),
+            Err(e) => (None, Some(tf("Read only · {0}", &[&format!("{e:#}")]))),
         };
         let version = release
             .as_ref()
@@ -585,7 +586,7 @@ impl AppState {
             probe: None,
         };
         if let Err(e) = s.reload() {
-            s.banner = Some(format!("Settings unavailable · {e:#}"));
+            s.banner = Some(tf("Settings unavailable · {0}", &[&format!("{e:#}")]));
             s.goto(Page::Home);
         }
         s.reduce = s.options.get("launcher_reduce").is_some_and(|v| v == "on");
@@ -619,7 +620,9 @@ impl AppState {
                 })
             }) {
                 Ok(p) => s.probe = Some(p),
-                Err(e) => s.heap_status = format!("Cannot start NVIDIA profile check · {e}"),
+                Err(e) => {
+                    s.heap_status = tf("Cannot start NVIDIA profile check · {0}", &[&e.to_string()])
+                }
             }
         }
         Ok(s)
@@ -848,7 +851,7 @@ impl AppState {
         }
         o.insert("launcher_preset".into(), name.into());
         o.insert("launcher_pacing".into(), "manual".into());
-        self.save(o, g, &format!("{name} applied"))
+        self.save(o, g, &tf("{0} applied", &[tr(name)]))
     }
     fn low_ram(&self) -> bool {
         self.options
@@ -973,7 +976,7 @@ impl AppState {
             }
             _ => {}
         }
-        self.stage(o, g, &format!("{} saved", f.title))
+        self.stage(o, g, &tf("{0} saved", &[tr(f.title)]))
     }
     fn row(&self, i: usize) -> Field<'_> {
         if i < FIELDS.len() {
@@ -1008,7 +1011,7 @@ impl AppState {
             .filter(|&i| {
                 self.search.as_ref().is_none_or(|q| {
                     let f = self.row(i);
-                    format!("{} {}", f.title, f.key)
+                    format!("{} {} {}", f.title, tr(f.title), f.key)
                         .to_lowercase()
                         .contains(&q.to_lowercase())
                 })
@@ -1096,7 +1099,7 @@ impl AppState {
                 Ok(r) => self.heap = Some(r),
                 Err(e) => {
                     self.log(&format!("NVIDIA profile check failed: {e:#}"));
-                    self.heap_status = format!("Profile check failed · {e:#}")
+                    self.heap_status = tf("Profile check failed · {0}", &[&format!("{e:#}")])
                 }
             }
         }
@@ -1125,9 +1128,9 @@ impl AppState {
         };
         match job {
             Job::Cleaned(bytes) => self.toast(
-                format!(
-                    "Freed {} from old v0.5 shader cache",
-                    legacy_cache::readable(bytes)
+                tf(
+                    "Freed {0} from old v0.5 shader cache",
+                    &[&legacy_cache::readable(bytes)],
                 ),
                 None,
             ),
@@ -1145,7 +1148,14 @@ impl AppState {
                 return Ok(Action::Reveal(p));
             }
             Job::Heap(r) => {
-                self.toast(format!("NVIDIA shader heap · {:?}", r.state), None);
+                self.toast(
+                    format!(
+                        "{} · {}",
+                        tr("NVIDIA shader heap"),
+                        tr(&format!("{:?}", r.state))
+                    ),
+                    None,
+                );
                 self.heap = Some(r)
             }
         }
@@ -1158,7 +1168,13 @@ impl AppState {
     fn optional_failed(&mut self, e: anyhow::Error) {
         self.first_steam = false;
         self.close_steam = false;
-        self.toast(format!("Play now · Retry in Help & Tools · {e:#}"), None);
+        self.toast(
+            tf(
+                "Play now · Retry in Help & Tools · {0}",
+                &[&format!("{e:#}")],
+            ),
+            None,
+        );
     }
     pub fn closing(&mut self) {
         self.cleanup.cancel();
@@ -1247,7 +1263,7 @@ impl AppState {
                     self.check()?;
                     fs::File::create_new(&path)?;
                 }
-                ensure!(path.is_file(), "Cannot open {name}");
+                ensure!(path.is_file(), "{}", tf("Cannot open {0}", &[name]));
                 return Ok(Action::OpenIni(path));
             }
             BACK => self.goto(match self.page {

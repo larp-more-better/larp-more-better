@@ -3,6 +3,7 @@ use image::{
     DynamicImage,
     imageops::{self, FilterType},
 };
+use larp_ui::i18n::{tf, tr};
 const WHITE: Rgba = Rgba::hex(0xfffaff);
 const SUB: Rgba = Rgba::hex(0xc9c6dc);
 const CYAN: Rgba = Rgba::hex(0x67f4ed);
@@ -89,7 +90,7 @@ impl Field<'_> {
     }
 }
 fn memory_help(low: bool, prewarm: Option<&str>, ini: Option<&str>) -> String {
-    let mut help = String::from(if low { MEMORY_LOW } else { MEMORY_AUTO });
+    let mut help = String::from(tr(if low { MEMORY_LOW } else { MEMORY_AUTO }));
     let mode_tier = if low { "essential" } else { "full" };
     let note = match (ini, low, prewarm) {
         (Some(tier), _, _) if tier.eq_ignore_ascii_case(mode_tier) => None,
@@ -100,7 +101,7 @@ fn memory_help(low: bool, prewarm: Option<&str>, ini: Option<&str>) -> String {
     };
     if let Some(note) = note {
         help.push(' ');
-        help.push_str(note);
+        help.push_str(tr(note));
     }
     help
 }
@@ -183,11 +184,11 @@ fn display_value(key: &str, raw: &str) -> String {
 fn preset_subtitle(preset: &legacy::Quality) -> String {
     let game = &preset.game;
     let rate = match game["frame_rate"].as_str() {
-        "unlimited" => "Uncapped".into(),
+        "unlimited" => tr("Uncapped").to_string(),
         fps => format!("{fps} fps"),
     };
-    let res = if preset.launcher["resolution"] == "monitor" {
-        "Match monitor"
+    let res: &str = if preset.launcher["resolution"] == "monitor" {
+        tr("Match monitor")
     } else {
         &game["resolution"]
     };
@@ -205,7 +206,7 @@ fn label(p: &mut Painter, s: &str, x: f32, y: f32, size: f32, c: Rgba) {
     p.text(s, x, y, ty(size), c, false);
 }
 fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
-    let mut t = s.chars().take(150).collect::<String>();
+    let mut t = tr(s).chars().take(150).collect::<String>();
     if p.measure(&t, ty(size), false) > w {
         while p.measure(&t, ty(size), false) > w - 22. && !t.is_empty() {
             t.pop();
@@ -385,16 +386,23 @@ impl AppState {
         }
         let size = if id == PLAY { 25. } else { 16. };
         let t = fit(p, s, r.w - 16., size);
+        let text_center = r.x + r.w * 0.5 + if id == PLAY { 12. } else { 0. };
         p.text_center(
             &t,
-            r.x + r.w * 0.5 + if id == PLAY { 12. } else { 0. },
+            text_center,
             r.y + r.h * 0.5 + size * 0.35,
             ty(size),
             if hot || active { DARK } else { WHITE },
         );
         if id == PLAY {
+            let tw = p.measure(&t, ty(size), false);
             p.shape(
-                Rect::new(r.x + r.w * 0.5 - 53., r.y + r.h * 0.5 - 10., 17., 20.),
+                Rect::new(
+                    text_center - tw * 0.5 - 27.,
+                    r.y + r.h * 0.5 - 10.,
+                    17.,
+                    20.,
+                ),
                 Shape::TriangleRight,
                 DARK,
             );
@@ -571,11 +579,11 @@ impl AppState {
             let msg = if let Some(t) = &self.task {
                 let n = t.progress.load(Ordering::Relaxed);
                 if n == 0 {
-                    format!("{}…", t.label)
+                    format!("{}…", tr(t.label))
                 } else if n < 6 {
-                    format!("{} · {n} / 6", t.label)
+                    format!("{} · {n} / 6", tr(t.label))
                 } else {
-                    "Preparing artwork…".into()
+                    tr("Preparing artwork…").into()
                 }
             } else {
                 self.message.clone()
@@ -646,7 +654,7 @@ impl AppState {
             (
                 GAME,
                 if self.game.is_some() {
-                    format!("Target ready  ·  {}", self.version)
+                    tf("Target ready  ·  {0}", &[&self.version])
                 } else {
                     "Select target executable".into()
                 },
@@ -664,7 +672,7 @@ impl AppState {
         ];
         let n = self.guard.edits.len() + self.guard.blocked.len();
         if n > 0 {
-            chips.push((NAV + 1, format!("{n} need attention")))
+            chips.push((NAV + 1, tf("{0} need attention", &[&n.to_string()])))
         }
         if self.offer() {
             chips.push((HEAP, "NVIDIA shader heap".into()))
@@ -734,7 +742,7 @@ impl AppState {
         );
         label(
             p,
-            &format!("STEP  0{n}  /  03"),
+            &tf("STEP  0{0}  /  03", &[&n.to_string()]),
             x + 1055.,
             y + 113.,
             15.,
@@ -826,7 +834,10 @@ impl AppState {
                         p,
                         ACCOUNT,
                         Rect::new(left, y + 502., 310., 44.),
-                        &format!("Steam account  ·  {}", self.steam[self.account].1),
+                        &tf(
+                            "Steam account  ·  {0}",
+                            &[&self.steam[self.account].1.to_string()],
+                        ),
                         false,
                     )
                 }
@@ -931,7 +942,7 @@ impl AppState {
             let q = self
                 .search
                 .as_ref()
-                .map(|s| format!("Find   {s}|"))
+                .map(|s| tf("Find   {0}|", &[s]))
                 .unwrap_or_else(|| "Search    Ctrl + F".into());
             let width = if niche_page { 470. } else { 255. };
             self.button(
@@ -954,11 +965,13 @@ impl AppState {
             let count = if rows.is_empty() {
                 "0 results".into()
             } else {
-                format!(
-                    "{}–{} of {}",
-                    self.offset + 1,
-                    (self.offset + 7).min(rows.len()),
-                    rows.len()
+                tf(
+                    "{0}–{1} of {2}",
+                    &[
+                        &(self.offset + 1).to_string(),
+                        &(self.offset + 7).min(rows.len()).to_string(),
+                        &rows.len().to_string(),
+                    ],
                 )
             };
             label(p, &count, x + 355., y + 146., 17., SUB);
@@ -1013,7 +1026,7 @@ impl AppState {
                 p.rect(Rect::new(track.x, cy - 3., pos.max(1.), 6.), CYAN, 3.);
                 p.rect(Rect::new(track.x + pos - 9., cy - 9., 18., 18.), WHITE, 9.);
                 p.text_right(
-                    &format!("{current} nits"),
+                    &tf("{0} nits", &[&current]),
                     r.right() - 23.,
                     cy + 6.,
                     ty(18.),
@@ -1055,7 +1068,7 @@ impl AppState {
                 } else if i == 18
                     && let Some(custom) = &self.custom
                 {
-                    format!("Custom  {custom}|")
+                    tf("Custom  {0}|", &[custom])
                 } else {
                     fit(p, &value, 212., 17.)
                 };
@@ -1099,12 +1112,8 @@ impl AppState {
             .find(|&&i| self.highlighted(ROW + i as u32))
             .map(|&i| self.row(i));
         if let Some(f) = focused {
-            let title = fit(
-                p,
-                &format!("{} · {}", f.title, display_value(f.key, self.value(f))),
-                338.,
-                18.,
-            );
+            let value = display_value(f.key, self.value(f));
+            let title = fit(p, &tf("{0} · {1}", &[tr(f.title), tr(&value)]), 338., 18.);
             label(p, &title, a, y + 237., 18., CYAN);
             let blurb = if f.key == "low_memory" {
                 self.memory_blurb()
@@ -1171,7 +1180,7 @@ impl AppState {
                                 .iter()
                                 .find(|f| f.key == k)
                                 .map_or("Setting", |f| f.title);
-                            format!("{} → {}", title, display_value(k, v))
+                            tf("{0} → {1}", &[tr(title), tr(&display_value(k, v))])
                         })
                         .collect::<Vec<_>>()
                         .join("  ·  ");
@@ -1220,7 +1229,7 @@ impl AppState {
                     p,
                     45,
                     Rect::new(a, y + 655., 340., 43.),
-                    &format!("{count} advanced changes active"),
+                    &tf("{0} advanced changes active", &[&count.to_string()]),
                     false,
                 );
             } else if n == 0 {
@@ -1258,7 +1267,7 @@ impl AppState {
                 .hw
                 .refresh
                 .and_then(|hz| launch::vrr_rate(hz, &self.settings));
-            p.wrap(&cap.map(|fps|format!("Auto VRR targets {fps} base fps. Use it only if the screen supports a variable refresh rate.")).unwrap_or_else(||"Connect an active display to use Auto VRR.".into()),a,y+466.,333.,ty(17.),SUB);
+            p.wrap(&cap.map(|fps| tf("Auto VRR targets {0} base fps. Use it only if the screen supports a variable refresh rate.", &[&fps.to_string()])).unwrap_or_else(||"Connect an active display to use Auto VRR.".into()),a,y+466.,333.,ty(17.),SUB);
             if self.custom.is_some() {
                 p.wrap(
                     "Type fps, then Enter · On a controller use left/right (±5), then A.",
@@ -1346,7 +1355,7 @@ impl AppState {
             let list = if history {
                 self.snapshots
                     .iter()
-                    .map(|id| format!("Restore   ·   {id}"))
+                    .map(|id| tf("Restore   ·   {0}", &[id]))
                     .collect::<Vec<_>>()
             } else {
                 self.env
@@ -1395,7 +1404,10 @@ impl AppState {
                 p,
                 ACCOUNT,
                 Rect::new(x + 936., y + 113., 296., 46.),
-                &format!("Steam account · {}", self.steam[self.account].1),
+                &tf(
+                    "Steam account · {0}",
+                    &[&self.steam[self.account].1.to_string()],
+                ),
                 false,
             )
         }
@@ -1407,7 +1419,7 @@ impl AppState {
                 .as_ref()
                 .map(|r| match r.state {
                     Unknown => "NVIDIA driver profile not found".into(),
-                    Offer => format!("Ready to apply · {} MiB", r.target),
+                    Offer => tf("Ready to apply · {0} MiB", &[&r.target.to_string()]),
                     Adequate | Verified => "Already configured".into(),
                     Requested => "Waiting for driver confirmation".into(),
                     Failed => "Update failed · Select to retry".into(),

@@ -10,7 +10,7 @@ use std::{env, fs, path::Path, process::ExitCode};
 struct GameStart;
 impl std::fmt::Display for GameStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Failed to launch the game process")
+        f.write_str(larp_ui::i18n::tr("Failed to launch the game process"))
     }
 }
 fn self_test() -> Result<()> {
@@ -99,7 +99,21 @@ fn run() -> Result<()> {
     let exe = env::current_exe()?;
     let root = exe.parent().context("launcher path")?;
     let args: Vec<_> = env::args().skip(1).collect();
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut lang = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--lang" && i + 1 < args.len() {
+            lang = Some(args[i + 1].to_string());
+            args.drain(i..=i + 1);
+        } else if let Some(tag) = args[i].strip_prefix("--lang=") {
+            lang = Some(tag.to_string());
+            args.drain(i..=i);
+        } else {
+            i += 1;
+        }
+    }
+    larp_ui::i18n::init(lang.as_deref());
     match args.as_slice() {
         ["--hardware-json"] => {
             println!("{}", serde_json::to_string(&discover::hardware())?);
@@ -164,7 +178,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "expected --play, --inventory, --report, --add-steam ROOT ACCOUNT, --self-test, --steam-test DIR, or --report-test DIR"
+            "expected [--lang TAG] --play, --inventory, --report, --add-steam ROOT ACCOUNT, --self-test, --steam-test DIR, --gui-smoke DIR, or --report-test DIR"
         ),
     }
 }
@@ -175,11 +189,15 @@ fn main() -> ExitCode {
             eprintln!("{e:#}");
             if env::args_os().nth(1).is_none_or(|s| s == "--play") {
                 let message = if env::args_os().nth(1).is_some() || e.is::<GameStart>() {
-                    format!(
-                        "Could not start the game.\n\n{e:#}\n\nSee logs/play.log.err for details."
+                    larp_ui::i18n::tf(
+                        "Could not start the game.\n\n{0}\n\nSee logs/play.log.err for details.",
+                        &[&format!("{e:#}")],
                     )
                 } else {
-                    format!("Could not open Compatibility Launcher.\n\n{e:#}")
+                    larp_ui::i18n::tf(
+                        "Could not open Compatibility Launcher.\n\n{0}",
+                        &[&format!("{e:#}")],
+                    )
                 };
                 if let Ok(path) = env::current_exe()
                     && let Some(root) = path.parent()
@@ -190,12 +208,13 @@ fn main() -> ExitCode {
                 unsafe {
                     use windows::{
                         Win32::UI::WindowsAndMessaging::*,
-                        core::{HSTRING, w},
+                        core::{HSTRING, PCWSTR},
                     };
+                    let title = HSTRING::from(larp_ui::i18n::tr("Compatibility Launcher"));
                     let _ = MessageBoxW(
                         None,
                         &HSTRING::from(message),
-                        w!("Compatibility Launcher"),
+                        PCWSTR(title.as_ptr()),
                         MB_OK | MB_ICONERROR,
                     );
                 }

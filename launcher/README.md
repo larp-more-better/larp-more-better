@@ -1,5 +1,7 @@
 # Compatibility Launcher · Xbox Series (GDK) Runtime Shell for Windows x64
 
+The launcher UI follows the Windows display language and bundles Simplified Chinese (`zh-CN`) with English as the fallback. Set `LARP_LANGUAGE=en` or `LARP_LANGUAGE=zh-CN` to override it, or pass `--lang en` / `--lang zh-CN` on the command line. Chinese text uses the system Microsoft YaHei font when present; override it with `LARP_UI_FONT_REGULAR` (and optionally `LARP_UI_FONT_SEMIBOLD`) pointing at a font file.
+
 This clean-room launcher supports v0.6.x runtimes. It stores launcher preferences in options.ini under launcher_* keys. Run setup again after switching from an older launcher. Earlier private keys are ignored.
 
 Place `larp-launcher.exe` beside the extracted release's `bin` folder. Double-click to open setup or Home. Select the target GDK `.exe` executable (or a folder containing `MicrosoftGame.config` or a single target `.exe`). Use Tab or the D-pad to move, left and right to adjust, Enter or A to select, Esc or B to go back and Ctrl+F to search Graphics. Settings save when changed. Undo reverses the last edit while the toast is visible. Help & Tools lists older snapshots and the current env.ini overrides.
