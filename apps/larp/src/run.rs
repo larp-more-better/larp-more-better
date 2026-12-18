@@ -46,7 +46,11 @@ pub(crate) unsafe fn install_spin_and_recomp(hash: &str, base: usize, size: usiz
 }
 
 fn is_native_ultrawide(res: (u32, u32)) -> bool {
-    matches!(res, (3440, 1440) | (5120, 1440) | (5120, 2160))
+    matches!(res, (2560, 1600) | (3440, 1440) | (5120, 1440) | (5120, 2160))
+}
+
+fn should_auto_enable_virtual_hud(res: (u32, u32), series_s: bool, hash: &str) -> bool {
+    u64::from(res.0) * 9 < u64::from(res.1) * 16 && !series_s && crate::hud_virtual::supports(hash)
 }
 
 pub fn run(
@@ -258,6 +262,9 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if is_native_ultrawide(res) {
+            if should_auto_enable_virtual_hud(res, series_s, &hash) {
+                larp_hle::modules::d3d12x::enable_auto_virtual_hud();
+            }
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -956,16 +963,26 @@ fn menu_sets(key: &str, in_env: bool, bench: bool) -> bool {
 
 #[cfg(test)]
 mod output_tests {
-    use super::is_native_ultrawide;
+    use super::{is_native_ultrawide, should_auto_enable_virtual_hud};
 
     #[test]
     fn native_ultrawide_output_routing() {
-        for size in [(3440, 1440), (5120, 1440), (5120, 2160)] {
+        for size in [(2560, 1600), (3440, 1440), (5120, 1440), (5120, 2160)] {
             assert!(is_native_ultrawide(size), "{size:?}");
         }
         for size in [(3840, 2160), (2560, 1440)] {
             assert!(!is_native_ultrawide(size), "{size:?}");
         }
+    }
+
+    #[test]
+    fn taller_16_10_auto_enables_virtual_hud_on_supported_series_x() {
+        let retail = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        assert!(should_auto_enable_virtual_hud((2560, 1600), false, retail));
+        assert!(!should_auto_enable_virtual_hud((2560, 1600), true, retail));
+        assert!(!should_auto_enable_virtual_hud((2560, 1600), false, "other"));
+        assert!(!should_auto_enable_virtual_hud((3440, 1440), false, retail));
+        assert!(!should_auto_enable_virtual_hud((2560, 1440), false, retail));
     }
 }
 

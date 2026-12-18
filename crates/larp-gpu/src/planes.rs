@@ -370,6 +370,21 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+fn native_hud_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2], source: [u64; 2]) -> D3D12_VIEWPORT {
+    if source[1] > 0 && source[0] * 9 == source[1] * 16 && size[0] > 0 && size[1] > 0 {
+        if u64::from(size[0]) * 9 > u64::from(size[1]) * 16 {
+            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+            vp.TopLeftX += (vp.Width - width) * 0.5;
+            vp.Width = width;
+        } else if u64::from(size[0]) * 9 < u64::from(size[1]) * 16 {
+            let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
+            vp.TopLeftY += (vp.Height - height) * 0.5;
+            vp.Height = height;
+        }
+    }
+    vp
+}
+
 #[inline(never)]
 pub(crate) fn record(
     host: &crate::host::Host,
@@ -428,11 +443,7 @@ pub(crate) fn record(
         if blend && !crate::hud_layout::active()
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            vp = native_hud_viewport(vp, size, [source.Width, u64::from(source.Height)]);
         }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -463,5 +474,29 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn native_hud_viewport_centers_16_9_on_16_10_and_21_9() {
+        let base = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 2560.0,
+            Height: 1600.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let hud_16_10 = native_hud_viewport(base, [2560, 1600], [3840, 2160]);
+        assert_eq!(hud_16_10.TopLeftX, 0.0);
+        assert!((hud_16_10.TopLeftY - 80.0).abs() < 0.01);
+        assert_eq!(hud_16_10.Width, 2560.0);
+        assert!((hud_16_10.Height - 1440.0).abs() < 0.01);
+
+        let base_uw = D3D12_VIEWPORT { Width: 3440.0, Height: 1440.0, ..base };
+        let hud_21_9 = native_hud_viewport(base_uw, [3440, 1440], [3840, 2160]);
+        assert!((hud_21_9.TopLeftX - 440.0).abs() < 0.01);
+        assert_eq!(hud_21_9.TopLeftY, 0.0);
+        assert!((hud_21_9.Width - 2560.0).abs() < 0.01);
+        assert_eq!(hud_21_9.Height, 1440.0);
     }
 }

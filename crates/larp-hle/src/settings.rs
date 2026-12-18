@@ -1887,6 +1887,7 @@ mod tests {
 
         assert_eq!(res.env, Some("LARP_RESOLUTION"));
         assert_eq!(super::env_value(res, "5120x2160").map(size_of), Some((5120, 2160)));
+        assert_eq!(super::env_value(res, "2560x1600").map(size_of), Some((2560, 1600)));
     }
 
     #[test]
