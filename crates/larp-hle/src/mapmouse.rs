@@ -89,6 +89,25 @@ const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
+const MAP_SET_CURSOR_X_SITE: usize = 0x0232_470f;
+const MAP_SET_CURSOR_FLOAT: usize = 0x0232_47b0;
+const MAP_SET_CURSOR_NORM_TO_X: [u8; 0x44] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x50, 0xc5, 0xfb, 0x10, 0x02, 0x4c, 0x8d, 0x44, 0x24, 0x30,
+    0x48, 0x89, 0xcf, 0x48, 0x8d, 0x5c, 0x24, 0x38, 0x48, 0x89, 0xda, 0xc5, 0xfb, 0x11, 0x81, 0xa8,
+    0x00, 0x00, 0x00, 0xc4, 0xc1, 0x7b, 0x11, 0x00, 0x48, 0x8b, 0x49, 0x30, 0xe8, 0x6f, 0x00, 0x00,
+    0x00, 0xc5, 0xfa, 0x10, 0x0b, 0x48, 0x8d, 0xb7, 0x40, 0x01, 0x00, 0x00, 0x48, 0x89, 0xf1, 0xe8,
+    0x9c, 0x00, 0x00, 0x00,
+];
+const UI_BIND_FLOAT_SITE: usize = 0x0059_2e7e;
+const UI_BIND_FLOAT: usize = 0x00a2_deb0;
+const UI_BIND_FLOAT_TO_READ: [u8; 0x3d] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x30, 0xc4, 0xc1, 0x7a, 0x10,
+    0x31, 0x48, 0x8b, 0xbc, 0x24, 0x80, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xce, 0x41, 0x80, 0xf8, 0x07,
+    0x0f, 0x85, 0x8c, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x0f, 0x84, 0xaa, 0x00, 0x00, 0x00, 0x83,
+    0x7f, 0x10, 0x02, 0x0f, 0x84, 0xa9, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x10, 0x01,
+];
+const UI_BIND_TYPE_FLOAT: u64 = 7;
+
 const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
@@ -147,6 +166,11 @@ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
 
 /// The image, once the map hooks are in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+const MAP_CURSOR_X: u64 = 0x140;
+static MAP_CURSOR_AT: AtomicU64 = AtomicU64::new(0);
+static MAP_HANDLER_VTABLE: AtomicU64 = AtomicU64::new(0);
+static MAP_CURSOR_CANVAS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static LOGGED_CANVAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
@@ -185,29 +209,83 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// Convert the centered authored stage into the map camera's output pixels.
-fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
+fn map_stage_to_canvas(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
     let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
     let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    [
-        (point[0] * scale + ox) * output.0 as f32 / sw,
-        (point[1] * scale + oy) * output.1 as f32 / sh,
-    ]
+    [(point[0] - ox) / scale, (point[1] - oy) / scale]
 }
 
-unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
-    // The title passes a temporary stack copy in r8, leaving the cursor's
-    // stored coordinates and its drawing unchanged.
-    let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
-    if !ptr_ok(at) { return; }
-    let point = at as *mut f32;
-    let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
-    unsafe { point.write(converted[0]); point.add(1).write(converted[1]); }
+unsafe extern "C" fn map_set_cursor_x_before(regs: *mut Regs) {
+    let at = unsafe { (*regs).rcx };
+    if ptr_ok(at) {
+        MAP_CURSOR_AT.store(at, Ordering::Relaxed);
+    }
+}
+
+fn cursor_axis(source: u64, at: u64, map_vtable: u64, vtable_of: impl FnOnce(u64) -> u64) -> Option<usize> {
+    if at < MAP_CURSOR_X || (source != at && source != at + 4) || vtable_of(at - MAP_CURSOR_X) != map_vtable {
+        return None;
+    }
+    Some(usize::from(source != at))
+}
+
+fn forget_cursor_of(handler: u64) {
+    let _ = MAP_CURSOR_AT.compare_exchange(handler + MAP_CURSOR_X, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    let at = MAP_CURSOR_AT.load(Ordering::Relaxed);
+    let source = regs.rcx;
+    if regs.r8 & 0xff != UI_BIND_TYPE_FLOAT {
+        return;
+    }
+    let map_vtable = MAP_HANDLER_VTABLE.load(Ordering::Relaxed);
+    let vtable_of = |handler: u64| unsafe { (handler as *const u64).read_unaligned() };
+    let Some(axis) = cursor_axis(source, at, map_vtable, vtable_of) else { return };
+    let Some(stage) = larp_gpu::hud_layout::active_virtual_size() else { return };
+    if stage.0 < 16 || stage.1 < 16 {
+        return;
+    }
+    let value = unsafe { (source as *const f32).read() };
+    let canvas = map_stage_to_canvas([value; 2], stage)[axis];
+    if !canvas.is_finite() || (canvas - value).abs() < 0.01 {
+        return;
+    }
+    if !LOGGED_CANVAS_CURSOR.swap(true, Ordering::Relaxed) {
+        tracing::info!(axis, value, canvas, ?stage, "virtual HUD: map reticle placed in the UI's canvas");
+    }
+    MAP_CURSOR_CANVAS[axis].store(canvas.to_bits(), Ordering::Relaxed);
+    regs.rcx = MAP_CURSOR_CANVAS[axis].as_ptr() as u64;
+}
+
+unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
+    if !larp_gpu::hud_layout::virtual_hud() || larp_core::NATIVE_OUTPUT.get().is_none() {
+        return false;
+    }
+    if !bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_TO_X)
+        || !bytes_match(base, UI_BIND_FLOAT, &UI_BIND_FLOAT_TO_READ)
+    {
+        tracing::warn!("virtual HUD: not build 1.0.2.1's map cursor: map reticle hook not placed");
+        return false;
+    }
+    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
+    let placed = unsafe {
+        callhook::redirect_call(base + MAP_SET_CURSOR_X_SITE, base + MAP_SET_CURSOR_FLOAT, map_set_cursor_x_before)
+            .and_then(|()| callhook::redirect_call(base + UI_BIND_FLOAT_SITE, base + UI_BIND_FLOAT, ui_bind_float_before))
+    };
+    match placed {
+        Ok(()) => {
+            tracing::info!("virtual HUD: map reticle hook installed");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "virtual HUD: map reticle hook not placed");
+            false
+        }
+    }
 }
 
 fn image_size(base: usize) -> usize {
@@ -382,8 +460,11 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
-    if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
-        forget_map();
+    if handler != 0 {
+        forget_cursor_of(handler as u64);
+        if LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
+            forget_map();
+        }
     }
 }
 
@@ -973,7 +1054,15 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
+    // Display correction applies to the physical controller as well as the mouse.
+    let reticle = unsafe { install_virtual_hud_reticle(base) };
     if !*ON {
+        if reticle
+            && bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
+            && let Err(e) = unsafe { callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbind_or_dtor_entered) }
+        {
+            tracing::warn!(error = %e, "virtual HUD: map destructor hook not placed");
+        }
         return;
     }
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
@@ -982,14 +1071,6 @@ pub unsafe fn install(base: usize) {
     {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
-    }
-    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
-        // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
-            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
-        } else {
-            tracing::info!("virtual HUD: map hover coordinate hook installed");
-        }
     }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
@@ -1110,13 +1191,16 @@ mod tests {
     }
 
     #[test]
-    fn virtual_hud_map_hover_uses_output_coordinates() {
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)), [1720.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (5160, 2160), (3440, 1440)), [440.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (5160, 2160), (3440, 1440)), [3000.0, 1440.0]);
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    fn virtual_hud_map_reticle_uses_canvas_coordinates() {
+        assert_eq!(map_stage_to_canvas([2580.0, 1080.0], (5160, 2160)), [1920.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([0.0, 0.0], (5160, 2160)), [-660.0, 0.0]);
+        assert_eq!(map_stage_to_canvas([3840.0, 1080.0], (7680, 2160)), [1920.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([1920.0, 1080.0], (3840, 2160)), [1920.0, 1080.0]);
+        // The title's movie canvas remains centered at 1920 even when its
+        // interface dimensions span a native 5120x2160 display.
+        assert_eq!(map_stage_to_canvas([0.0, 1080.0], (5120, 2160)), [-640.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([2560.0, 1080.0], (5120, 2160)), [1920.0, 1080.0]);
+        assert_eq!(map_stage_to_canvas([5120.0, 1080.0], (5120, 2160)), [4480.0, 1080.0]);
     }
 
     #[test]
@@ -1152,4 +1236,21 @@ mod tests {
         let d = map_drag_world_delta(10, 0, 90.0, 1.0, 1.0, false);
         assert!(d[0].abs() < 1e-3 && (d[1] - 10.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn only_a_live_map_handlers_cursor_is_moved() {
+        let (at, map) = (0x2_0000_0140, 0x1_4000_1000);
+        let live = |handler| if handler == at - MAP_CURSOR_X { map } else { 0 };
+        assert_eq!(cursor_axis(at, at, map, live), Some(0));
+        assert_eq!(cursor_axis(at + 4, at, map, live), Some(1));
+        assert_eq!(cursor_axis(at + 8, at, map, live), None);
+        assert_eq!(cursor_axis(at, at, map, |_| 0x1_4000_2000), None);
+        assert_eq!(cursor_axis(4, 0, map, |_| panic!("read")), None);
+        MAP_CURSOR_AT.store(at, Ordering::Relaxed);
+        forget_cursor_of(at);
+        assert_eq!(MAP_CURSOR_AT.load(Ordering::Relaxed), at, "another handler");
+        forget_cursor_of(at - MAP_CURSOR_X);
+        assert_eq!(MAP_CURSOR_AT.load(Ordering::Relaxed), 0);
+    }
+
 }

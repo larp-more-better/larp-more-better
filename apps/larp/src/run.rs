@@ -49,6 +49,10 @@ fn is_native_ultrawide(res: (u32, u32)) -> bool {
     matches!(res, (3440, 1440) | (5120, 1440) | (5120, 2160))
 }
 
+fn native_5k_ui(res: (u32, u32), series_s: bool, hash: &str) -> bool {
+    res == (5120, 2160) && !series_s && hash == larp_game::KNOWN_BUILDS[0].blake3
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -258,6 +262,9 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if is_native_ultrawide(res) {
+            if native_5k_ui(res, series_s, &hash) {
+                larp_gpu::hud_layout::enable_native_5k_ui();
+            }
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -956,7 +963,18 @@ fn menu_sets(key: &str, in_env: bool, bench: bool) -> bool {
 
 #[cfg(test)]
 mod output_tests {
-    use super::is_native_ultrawide;
+    use super::{is_native_ultrawide, native_5k_ui};
+
+    #[test]
+    fn native_5k_ui_is_limited_to_the_supported_series_x_output() {
+        let retail = larp_game::KNOWN_BUILDS[0].blake3;
+        assert!(native_5k_ui((5120, 2160), false, retail));
+        assert!(!native_5k_ui((5120, 2160), true, retail));
+        assert!(!native_5k_ui((5120, 2160), false, "another build"));
+        for res in [(3840, 2160), (3440, 1440), (5120, 1440), (2560, 1600)] {
+            assert!(!native_5k_ui(res, false, retail));
+        }
+    }
 
     #[test]
     fn native_ultrawide_output_routing() {
