@@ -648,6 +648,44 @@ fn order_lighting_producer(tasks: &mut [usize], a2: usize, b: usize) {
     }
 }
 
+/// `LARP_LIGHTING_4WAY_A1_FIRST` (default on; `0`/`false`/`off`/`no` disables): in a
+/// 4-way frame, Part A1 (`0x3e..0x15b511b`) is moved to the head of the queued batch.
+/// It is short (~1.8 ms), so the heavy-first order left it near the tail (~9.5 ms
+/// into `run_phases`), and Part C waits for it ([`c_after_a1_enabled`]).
+fn a1_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_LIGHTING_4WAY_A1_FIRST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// `LARP_LIGHTING_4WAY_C_AFTER_A1` (default on; `0`/`false`/`off`/`no` disables): in a
+/// 4-way frame, Part C (`0x15b63ab..0x53`) waits at `0x15b63b4` until Part A1
+/// (`0x3e..0x15b511b`) has ended. Retail runs C's code after A1's; with both recorded
+/// side by side, the full-size `R8_UNORM` tiled shadow mask A1 draws came out empty in
+/// roughly one frame in eight (sun shadows on sand dropping out for single frames).
+fn c_after_a1_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_LIGHTING_4WAY_C_AFTER_A1").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        );
+        tracing::info!("lighting split: 4-way Part C waits for Part A1 (LARP_LIGHTING_4WAY_C_AFTER_A1) on={on}");
+        on
+    })
+}
+
+/// Moves `first` to the head of `tasks`; every other task keeps its order.
+fn order_lighting_first(tasks: &mut [usize], first: usize) {
+    if let Some(at) = tasks.iter().position(|&task| task == first) {
+        tasks[..=at].rotate_right(1);
+    }
+}
+
 fn hoist_room(workers: u32, active: u32) -> usize {
     workers.saturating_sub(2).saturating_sub(active) as usize
 }
@@ -940,6 +978,21 @@ fn segment_bound_stops_at_a_wrapped_sentinel() {
 
 #[cfg(test)]
 #[test]
+fn four_way_lighting_takes_part_a1_first_and_keeps_the_others_in_order() {
+    let mut tasks = [13, 22, 17, 12, 93];
+    order_lighting_first(&mut tasks, 12);
+    assert_eq!(tasks, [12, 13, 22, 17, 93]);
+    order_lighting_first(&mut tasks, 12);
+    assert_eq!(tasks, [12, 13, 22, 17, 93], "already first");
+    order_lighting_first(&mut tasks, 93);
+    assert_eq!(tasks, [93, 12, 13, 22, 17], "from the tail");
+    // Control: a task that is not queued moves nothing.
+    order_lighting_first(&mut tasks, 27);
+    assert_eq!(tasks, [93, 12, 13, 22, 17]);
+}
+
+#[cfg(test)]
+#[test]
 fn four_way_lighting_runs_the_producer_first_when_both_tasks_are_queued() {
     let mut tasks = [13, 22, 17, 12, 93];
     order_lighting_producer(&mut tasks, 12, 22);
@@ -1127,7 +1180,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     }
 
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || a2_first_enabled()) {
+    let a1_first = a1_first_enabled() && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    if mode != LptMode::Off && (room > 0 || a2_first_enabled() || a1_first) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -1329,6 +1383,25 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     }
                     if let (Some(a2), Some(b)) = (a2, b) {
                         order_lighting_producer(&mut out[..count], a2, b);
+                    }
+                }
+                if a1_first {
+                    // Part A1 is the title's own `phase=1` task (`0x15b4aa0`); A2/B/C are ours.
+                    let lighting = base + 0x015B_4AA0;
+                    let a1 = tasks[..count].iter().map(|t| t.0).find(|&task| {
+                        if task == 0 {
+                            return false;
+                        }
+                        let phase = (task as *const usize).read();
+                        phase != 0
+                            && phase != (&raw const PART_A2_PHASE) as usize
+                            && phase != (&raw const PART_B_PHASE) as usize
+                            && phase != (&raw const PART_C_PHASE) as usize
+                            && ((phase + 0x08) as *const usize).read() == lighting
+                            && ((phase + 0x1C) as *const u32).read() == 1
+                    });
+                    if let Some(a1) = a1 {
+                        order_lighting_first(&mut out[..count], a1);
                     }
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
@@ -1769,6 +1842,8 @@ static PAST_46_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static PAST_47_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PART_A_DONE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static PART_B_DONE_FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+// 4-way: Part A1 of this frame has not ended yet. Written under `LIGHT_SYNC`'s lock.
+static PART_A1_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
 static LIGHT_SYNC: (std::sync::Mutex<(u64, bool, bool, bool, bool)>, std::sync::Condvar) =
     (std::sync::Mutex::new((0, true, true, true, true)), std::sync::Condvar::new());
@@ -1826,7 +1901,7 @@ unsafe fn read_tls_base() -> usize {
     }
 }
 
-fn light_sync_reset() -> u64 {
+fn light_sync_reset(four_way: bool) -> u64 {
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = g.0.wrapping_add(1);
     g.1 = false;
@@ -1839,7 +1914,39 @@ fn light_sync_reset() -> u64 {
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_PENDING.store(four_way, Ordering::Release);
+    // A waiter left from the previous frame sees the new epoch.
+    LIGHT_SYNC.1.notify_all();
     epoch
+}
+
+/// Part A1 of a 4-way frame has ended (at `0x15b5120`, or its task returned by any
+/// path): releases a Part C that waits for it ([`light_wait_part_a1`]).
+fn light_signal_part_a1_done() {
+    if !PART_A1_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let _g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    PART_A1_PENDING.store(false, Ordering::Release);
+    LIGHT_SYNC.1.notify_all();
+}
+
+/// Waits until Part A1 of this 4-way frame has ended. Returns at once in a 2-way or
+/// 3-way frame, and when the frame's epoch has passed.
+fn light_wait_part_a1() {
+    if !PART_A1_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
+    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && PART_A1_PENDING.load(Ordering::Acquire) {
+        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    if t0 != 0 {
+        LIGHT_PROF_C_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
+    }
 }
 
 fn light_signal_past_46() {
@@ -2152,7 +2259,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         write_ptr.write(((write_idx + add_n) % 128) as u32);
         count_ptr.write((count + add_n) as u32);
 
-        light_sync_reset();
+        light_sync_reset(want_4way);
         (true, want_3way, want_4way)
     }
 }
@@ -2348,6 +2455,7 @@ extern "C" fn on_light_at_5120() -> usize {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(|c| c.get()) == 1 {
+        light_signal_part_a1_done();
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     0
@@ -2415,8 +2523,9 @@ extern "C" fn on_p11_at_6d() -> usize {
 /// `LockRT(1)` + `Marker 0x4e..0x53`, at exact RT-depth=0).
 /// - In 3-way split mode, Part B (`role == 2`) signals `PART_B_DONE` and jumps
 ///   directly to Epilog (`0x15b6d84`).
-/// - Part C (`role == 3`) waits for the configured sync point before calling
-///   `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
+/// - Part C (`role == 3`) waits for Part A1's end in a 4-way frame
+///   (`LARP_LIGHTING_4WAY_C_AFTER_A1`), then for the configured sync point, before
+///   calling `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
 extern "C" fn on_light_at_63b4() -> usize {
     if !SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
         return 0;
@@ -2427,6 +2536,9 @@ extern "C" fn on_light_at_63b4() -> usize {
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     if role == 3 {
+        if SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) && c_after_a1_enabled() {
+            light_wait_part_a1();
+        }
         light_wait_part_c();
     }
     0
@@ -2872,6 +2984,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
         if (light_kind == 1 && !is_4way) || light_kind == 5 {
             light_signal_part_a_done();
+        } else if light_kind == 1 {
+            // Part A1 of a 4-way frame: also when it never reached `0x15b5120`.
+            light_signal_part_a1_done();
         } else if light_kind == 2 {
             light_signal_part_b_done();
         }
@@ -3797,5 +3912,51 @@ mod tests {
         assert_eq!(blend.0[8], (-0.25_f32).exp());
         assert_eq!(blend.0[9], (-1.0_f32).exp());
         assert_eq!(&blend.0[10..], &[0.0; 2]);
+    }
+
+    /// One test: the cases share the split's statics.
+    #[test]
+    fn four_way_part_c_waits_for_part_a1_and_not_in_other_frames() {
+        fn waiter(epoch: u64) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+            let (said, heard) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                light_wait_part_a1();
+                said.send(()).unwrap();
+            });
+            (heard, thread)
+        }
+        let soon = std::time::Duration::from_millis(100);
+        let late = std::time::Duration::from_secs(10);
+
+        // 4-way: Part C is held until Part A1 ends.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err(), "Part C waits while Part A1 records");
+        light_signal_part_a1_done();
+        heard.recv_timeout(late).expect("Part C goes on when Part A1 ends");
+        thread.join().unwrap();
+
+        // Part A1 first, the order the head-of-batch move gives: no wait at all.
+        let epoch = light_sync_reset(true);
+        light_signal_part_a1_done();
+        let (heard, thread) = waiter(epoch);
+        heard.recv_timeout(late).expect("nothing to wait for");
+        thread.join().unwrap();
+
+        // A waiter left behind is released by the next frame's reset, not stranded.
+        let epoch = light_sync_reset(true);
+        let (heard, thread) = waiter(epoch);
+        assert!(heard.recv_timeout(soon).is_err());
+        light_sync_reset(true);
+        heard.recv_timeout(late).expect("released at the next frame's reset");
+        thread.join().unwrap();
+
+        // Control: a 2-way or 3-way frame has no Part A1 to wait for.
+        let epoch = light_sync_reset(false);
+        let (heard, thread) = waiter(epoch);
+        heard.recv_timeout(late).expect("no wait outside 4-way");
+        thread.join().unwrap();
+        light_signal_part_a1_done();
     }
 }
