@@ -21,7 +21,7 @@ pub fn check() {
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", nv_heap_fix(&own));
         }
     }
 
@@ -33,6 +33,16 @@ pub fn check() {
 
 #[cfg(not(windows))]
 pub fn check() {}
+
+/// The shader-heap remedy for the binary that is running. The NVIDIA driver
+/// matches profiles by file name, and `nv-profile` without `--exe` covers
+/// `larp.exe` plus the binary it was invoked as, so naming `larp.exe` here
+/// would leave `larp-znver5.exe` (or any renamed copy) on the 512 MiB
+/// default the warning just reported.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(own: &str) -> String {
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&own])
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -114,7 +124,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{nv_heap_fix, parse_smbios_ram_below_rated};
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -173,5 +183,22 @@ mod tests {
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn nv_heap_remedy_names_the_running_binary() {
+        // The command itself is not translated, so this holds in any locale:
+        // following the advice must set the profile for the binary whose
+        // heap was just found wanting, not for `larp.exe` beside it.
+        for own in ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"] {
+            let line = nv_heap_fix(own);
+            assert!(
+                line.contains(&format!("{own} nv-profile --mb 2048")),
+                "{line}"
+            );
+        }
+        let znver5 = nv_heap_fix("larp-znver5.exe");
+        assert!(!znver5.contains(" larp.exe nv-profile"), "{znver5}");
+        assert!(!znver5.contains("{0}"), "{znver5}");
     }
 }

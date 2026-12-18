@@ -14261,10 +14261,16 @@ impl Host {
             // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
             // a reset), which a switch on what the lists do will not change.
             if progress.is_empty() && fault_va.is_none() {
-                text.push_str(
+                // The driver matches profiles by file name, so name the
+                // binary that is running, not `larp.exe` beside it.
+                let own = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "larp.exe".to_owned());
+                text.push_str(&format!(
                     "; no list was in flight and no page fault: the device was removed outside our command \
-                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
-                );
+                     lists (on NVIDIA check the shader heap: {own} nv-profile)"
+                ));
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
