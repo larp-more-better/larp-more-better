@@ -50,6 +50,30 @@ impl Decompressor {
         };
         if r == 0 { Ok(written) } else { Err(Error(r)) }
     }
+
+    /// Like [`Self::zlib`], writing directly into an uninitialized buffer so callers
+    /// avoid zero-filling multi-megabyte destinations before decompression.
+    pub fn zlib_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
+        let (mut used, mut written) = (0usize, 0usize);
+        // SAFETY: a live decompressor; libdeflate only writes to `out[..written]`
+        // and never reads uninitialized bytes from `out`.
+        let r = unsafe {
+            libdeflate_zlib_decompress_ex(
+                self.0,
+                input.as_ptr().cast(),
+                input.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut used,
+                &mut written,
+            )
+        };
+        if r == 0 { Ok(written) } else { Err(Error(r)) }
+    }
 }
 
 impl Drop for Decompressor {

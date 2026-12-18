@@ -52,14 +52,16 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    // Returns evicted entries so the caller can drop multi-MiB buffers outside the shard lock.
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut evicted = Vec::new();
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
-            return;
+            return evicted;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
             let Some(old) = self.order.pop_front() else {
-                return;
+                return evicted;
             };
             if let Some((_, referenced)) = self.data.get_mut(&old)
                 && std::mem::take(referenced)
@@ -67,7 +69,9 @@ impl Shard {
                 self.order.push_back(old);
                 continue;
             }
-            self.remove(&old);
+            if let Some(dead) = self.remove(&old) {
+                evicted.push(dead);
+            }
         }
         self.order.push_back(key);
         self.used += cost;
@@ -75,6 +79,7 @@ impl Shard {
             *self.files.entry(generation).or_default() += 1;
         }
         self.data.insert(key, (value, false));
+        evicted
     }
 
     fn remove(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
@@ -227,15 +232,19 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Arc<Vec<u8>>> {
     // so `dstorage::execute` falls through cleanly to `unpack` + `retry_archive`
     // (including the 64 KiB `.rpf` 4-byte tail recovery path).
     let compressed = super::unpacked_source(request, 0).ok()?;
-    let mut data = vec![0; size as usize];
-    let n = super::inflate(&compressed, &mut data).ok()?;
-    data.truncate(n);
+    let mut data = super::inflate_vec(&compressed, size as usize).ok()?;
+    // Shrink oversized allocations (>25% slack) so short inflates don't pin
+    // up to 4 MiB of RAM and cache budget.
+    if data.len().saturating_mul(4) <= data.capacity().saturating_mul(3) {
+        data.shrink_to_fit();
+    }
 
     let decoded = Arc::new(data);
-    bucket
+    let evicted = bucket
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, decoded.clone(), limit);
+    drop(evicted);
     Some(decoded)
 }
 

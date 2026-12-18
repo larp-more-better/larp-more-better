@@ -2,12 +2,14 @@ use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub(super) type Payload = Box<dyn Any + Send>;
 const BATCH: usize = 64;
 const HIGH_WATER: usize = 4096;
 const BYTE_WATERMARK: u128 = 64 * 1024 * 1024;
+const MAX_FREE_DEQUES: usize = 64;
 
 #[derive(Default)]
 struct Submission {
@@ -19,10 +21,12 @@ struct Submission {
 struct Pending {
     finished: u64,
     dropping: bool,
+    stopped: bool,
     queued: usize,
     ready_items: usize,
     ready_bytes: u128,
     by_submission: BTreeMap<u64, Submission>,
+    free_deques: Vec<VecDeque<(usize, Payload)>>,
 }
 
 impl Pending {
@@ -38,7 +42,10 @@ impl Pending {
         // Already-ready arrivals join the newest ready stamp, so a steady
         // stream of immediate releases cannot starve an older stamp.
         let at = at.max(self.finished);
-        let submission = self.by_submission.entry(at).or_default();
+        let submission = self.by_submission.entry(at).or_insert_with(|| Submission {
+            bytes: 0,
+            items: self.free_deques.pop().unwrap_or_default(),
+        });
         submission.items.push_back((bytes, item));
         submission.bytes += bytes as u128;
         self.queued += 1;
@@ -81,7 +88,11 @@ impl Pending {
             self.queued -= take;
             self.ready_items -= take;
             if submission.items.is_empty() {
-                entry.remove();
+                let mut empty = entry.remove().items;
+                if self.free_deques.len() < MAX_FREE_DEQUES && empty.capacity() <= BATCH * 8 {
+                    empty.clear();
+                    self.free_deques.push(empty);
+                }
             }
         }
     }
@@ -92,46 +103,65 @@ impl Pending {
 /// and destroys them after releasing it. A partially drained stamp stays
 /// ready even if there are no more submissions or completion notifications.
 #[derive(Default)]
-pub(super) struct Reaper {
+struct ReaperInner {
     pending: Mutex<Pending>,
     changed: Condvar,
     pressure: AtomicBool,
 }
 
+#[derive(Default)]
+pub(super) struct Reaper {
+    inner: Arc<ReaperInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        {
+            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.stopped = true;
+            self.inner.changed.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Reaper {
     #[inline(never)]
-    pub(super) fn start() -> Option<Arc<Self>> {
-        let reaper = Arc::new(Self::default());
-        let reader = reaper.clone();
-        std::thread::Builder::new()
+    pub(super) fn start() -> Option<Self> {
+        let inner = Arc::new(ReaperInner::default());
+        let reader = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
             .name("larp-completion-reap".into())
             .spawn(move || reader.run())
             .inspect_err(|error| tracing::warn!(%error, "submit: completion reaper unavailable"))
             .ok()?;
-        Some(reaper)
+        Some(Self { inner, worker: Mutex::new(Some(handle)) })
     }
 
     #[inline(never)]
     pub(super) fn defer(&self, at: u64, bytes: usize, item: Payload) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.defer(at, bytes, item) {
-            self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            self.inner.pressure.store(pending.under_pressure(), Ordering::Relaxed);
+            self.inner.changed.notify_all();
         }
     }
 
     #[inline(never)]
     pub(super) fn complete(&self, at: u64) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.complete(at);
         if pending.ready() {
-            self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            self.inner.pressure.store(pending.under_pressure(), Ordering::Relaxed);
+            self.inner.changed.notify_all();
         }
     }
 
     pub(super) fn waiting(&self) -> usize {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.queued
     }
 
@@ -140,27 +170,32 @@ impl Reaper {
     /// waiting on an uncompleted stamp never gates submission.
     #[inline(never)]
     pub(super) fn wait_for_room(&self, on_pressure: impl FnOnce()) {
-        if !self.pressure.load(Ordering::Relaxed) {
+        if !self.inner.pressure.load(Ordering::Relaxed) {
             return;
         }
         on_pressure();
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.changed.wait_while(pending, |p| p.under_pressure())
+        let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.inner.changed.wait_while(pending, |p| p.under_pressure() && !p.stopped)
             .unwrap_or_else(|e| e.into_inner()));
     }
 
     pub(super) fn flush_ready(&self, budget: Duration) -> bool {
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (pending, _) = self.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
+        let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, _) = self.inner.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
             .unwrap_or_else(|e| e.into_inner());
         !pending.ready() && !pending.dropping
     }
+}
 
+impl ReaperInner {
     fn run(&self) {
         let mut batch = Vec::with_capacity(BATCH);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            pending = self.changed.wait_while(pending, |p| !p.ready()).unwrap_or_else(|e| e.into_inner());
+            pending = self.changed.wait_while(pending, |p| !p.ready() && !p.stopped).unwrap_or_else(|e| e.into_inner());
+            if !pending.ready() && pending.stopped {
+                break;
+            }
             let was_full = pending.under_pressure();
             pending.take_ready(&mut batch);
             pending.dropping = true;
@@ -279,7 +314,7 @@ mod tests {
         reaper.complete(2);
         reaper.defer(0, 0, Box::new(3u32));
         let mut batch = Vec::new();
-        reaper.pending.lock().unwrap().take_ready(&mut batch);
+        reaper.inner.pending.lock().unwrap().take_ready(&mut batch);
         let order: Vec<u32> = batch.into_iter().map(|item| *item.downcast::<u32>().unwrap()).collect();
         assert_eq!(order, [1, 2, 3]);
     }
@@ -299,5 +334,18 @@ mod tests {
         reaper.complete(1);
         assert!(reaper.flush_ready(Duration::from_secs(5)));
         assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn reaper_shuts_down_cleanly_on_drop_and_recycles_deques() {
+        let reaper = Reaper::start().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        reaper.defer(1, 0, Box::new(CountDrop(drops.clone())));
+        reaper.complete(1);
+        assert!(reaper.flush_ready(Duration::from_secs(5)));
+        assert_eq!(drops.load(Relaxed), 1);
+        assert_eq!(reaper.inner.pending.lock().unwrap().free_deques.len(), 1);
+        // Dropping `reaper` must cleanly stop and join the worker thread.
+        drop(reaper);
     }
 }

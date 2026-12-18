@@ -158,22 +158,31 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     }
 }
 
+#[repr(align(64))]
+struct AlignedPair([AtomicU64; 2]);
+
+impl AlignedPair {
+    const fn new() -> Self {
+        Self([AtomicU64::new(0), AtomicU64::new(0)])
+    }
+}
+
 /// Bytes alive by pool and place: committed resources, heaps used whole,
 /// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
-/// [`now`]).
-static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+/// [`now`]). Cache-line padded per pool to eliminate cross-thread false sharing.
+static BYTES: [AlignedPair; N] = [const { AlignedPair::new() }; N];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
-static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HEAPS: AlignedPair = AlignedPair::new();
+static IN_HEAPS: AlignedPair = AlignedPair::new();
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
 fn add(pool: Pool, place: Place, bytes: u64) {
-    BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    BYTES[pool as usize].0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
-    BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    BYTES[pool].0[place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
@@ -202,25 +211,25 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    HEAPS.0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
-    HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    HEAPS.0[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
     add(pool, place, bytes);
-    IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    IN_HEAPS.0[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
-    IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    IN_HEAPS.0[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
@@ -331,9 +340,9 @@ impl Account {
 pub(crate) fn now() -> Account {
     let mut pools = [[0u64; 2]; N];
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
-        *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
+        *p = [0, 1].map(|i| bytes.0[i].load(Ordering::Relaxed));
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
+    let free_of = |i: usize| HEAPS.0[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS.0[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);

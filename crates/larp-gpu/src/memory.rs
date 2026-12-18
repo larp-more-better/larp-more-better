@@ -353,22 +353,38 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
                 let mut at = first.next_multiple_of(PAGE);
+                let max_pages = ((first + len).saturating_sub(at) / PAGE) as usize;
+                let mut pages = Vec::with_capacity(max_pages);
+                let copy_num = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+                // Pass 1: write offsets to write-combined directory for all pages.
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
+                    let p = at / PAGE;
+                    if self.copy_number(p) == 0 {
+                        let offset = (at - first) as u32;
+                        // SAFETY: inside the directory's mapping.
+                        unsafe {
+                            self.directory.1.add((p as usize) * 2 + 1).write_volatile(offset);
+                        }
+                        pages.push(p as u32);
                     }
                     at += PAGE;
+                }
+                // One fence orders all offsets before publishing copy numbers
+                // (replaces up to 1,024 per-page MFENCE stalls).
+                if !pages.is_empty() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    for &p in &pages {
+                        self.copy_numbers[p as usize] = copy_num;
+                        // SAFETY: inside the directory's mapping.
+                        unsafe {
+                            self.directory.1.add((p as usize) * 2).write_volatile(u32::from(copy_num));
+                        }
+                    }
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
@@ -421,6 +437,7 @@ impl Memory {
 
     /// Empties directory entry `page`: the number first, so that a shader
     /// that sees no number reads no offset.
+    #[allow(dead_code)]
     fn empty(&mut self, page: u64) {
         let page = page as usize;
         let at = page * 2;
@@ -470,9 +487,26 @@ impl Memory {
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        let mut cleared = false;
         for &page in &c.pages {
             if self.copy_number(u64::from(page)) == number {
-                self.empty(u64::from(page));
+                self.copy_numbers[page as usize] = 0;
+                // SAFETY: inside the directory's mapping; zero copy numbers first.
+                unsafe {
+                    self.directory.1.add((page as usize) * 2).write_volatile(0);
+                }
+                cleared = true;
+            }
+        }
+        if cleared {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            for &page in &c.pages {
+                if self.copy_numbers[page as usize] == 0 {
+                    // SAFETY: inside the directory's mapping.
+                    unsafe {
+                        self.directory.1.add((page as usize) * 2 + 1).write_volatile(0);
+                    }
+                }
             }
         }
         self.by_shadow.remove(&c.key());

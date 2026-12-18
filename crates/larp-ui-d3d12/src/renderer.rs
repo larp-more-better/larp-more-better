@@ -1131,9 +1131,20 @@ impl UiRenderer {
     }
 
     pub fn prepare_target(&mut self, gpu: &mut Gpu, rtv_format: DXGI_FORMAT) -> Result<()> {
+        self.prepare_target_inner(gpu, rtv_format, false)
+    }
+
+    fn prepare_target_inner(
+        &mut self,
+        gpu: &mut Gpu,
+        rtv_format: DXGI_FORMAT,
+        already_idle: bool,
+    ) -> Result<()> {
         if rtv_format == TEN_BIT {
             if self.ten.is_none() {
-                gpu.idle()?;
+                if !already_idle {
+                    gpu.idle()?;
+                }
                 let ten = TenBit::new(gpu, self.core.spec())?;
                 self.core.forget_shown();
                 self.scratch = None;
@@ -1149,7 +1160,9 @@ impl UiRenderer {
         {
             return Ok(());
         }
-        gpu.idle()?;
+        if !already_idle {
+            gpu.idle()?;
+        }
         let spec = self.core.spec();
         let device = gpu.device.clone();
         let res = committed(
@@ -1188,11 +1201,11 @@ impl UiRenderer {
         let device = gpu.device.clone();
         self.glass = Self::glass_textures(&device, &self.views, width, height)?;
         if self.ten.take().is_some() {
-            self.prepare_target(gpu, TEN_BIT)?;
+            self.prepare_target_inner(gpu, TEN_BIT, true)?;
         }
         let scratch_format = self.scratch.take().map(|s| s.rtv_format);
         if let Some(f) = scratch_format {
-            self.prepare_target(gpu, f)?;
+            self.prepare_target_inner(gpu, f, true)?;
         }
         Ok(spec)
     }

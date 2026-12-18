@@ -385,8 +385,10 @@ pub(crate) fn trim_spill() {
 
 fn trim_spill_caches() {
     // Trim only non-required caches; never touch Class::Required or Class::TitleDemand.
-    // Preserve SPARE_LEAST on texheap (late-read GPU-fault floor) and match sweep's card_pool floor.
-    crate::texheap::keep_empty(SPARE_LEAST);
+    // Reclaim empty heaps immediately down to SPARE_LEAST, and aged empty heaps (>=2s)
+    // down to two active-size blocks (32-64 MiB on 6-8 GiB cards).
+    let spill_floor = (2 * crate::texheap::block()).min(SPARE_LEAST);
+    crate::texheap::keep_empty_ttl(SPARE_LEAST, spill_floor, 2_000);
     crate::rt::trim_spare_slabs();
     crate::mips::trim_if_needed();
     crate::heaps::trim_idle();
@@ -445,7 +447,8 @@ pub(crate) fn past_target_now() -> Option<bool> {
 
 fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
     if let Some(figures) = refreshed {
-        crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+        let ceiling = spare_bytes(figures, crate::texheap::empty_bytes());
+        crate::texheap::keep_empty_ttl(ceiling, SPARE_LEAST, 10_000);
         check_wddm_spill_guard(figures);
     }
 }

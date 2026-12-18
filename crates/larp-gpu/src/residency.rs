@@ -32,7 +32,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, D3D12_RESIDENCY_PRIORITY,
@@ -218,15 +218,32 @@ static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
 const SETTLE_WAIT: Duration = Duration::from_millis(50);
 const GATE_WAIT: Duration = Duration::from_secs(2);
 const PAGING_FALLBACK_POLL: Duration = Duration::from_millis(1);
+const MAX_FREE_FENCES: usize = 64;
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),
     pending: Vec::new(),
 });
 
+struct PagingEvent(Option<HANDLE>);
+
+impl Drop for PagingEvent {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: thread-owned event handle; closing it removes our handle
+            // table entry while the kernel keeps the KEVENT alive if any fence
+            // wait still references it.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static PAGING_EVENT: Option<HANDLE> =
-        // SAFETY: The event is unnamed and its handle stays open for late fence signals.
-        unsafe { CreateEventW(None, false, false, None) }.ok();
+    static PAGING_EVENT: PagingEvent = PagingEvent(
+        // SAFETY: unnamed auto-reset event closed on thread exit by `PagingEvent::drop`.
+        unsafe { CreateEventW(None, false, false, None) }.ok(),
+    );
 }
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] skip the lock.
@@ -324,7 +341,14 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     let mut p = paging();
     if let Err(e) = asked {
-        p.free.push(f);
+        let excess = if p.free.len() < MAX_FREE_FENCES {
+            p.free.push(f);
+            None
+        } else {
+            Some(f)
+        };
+        drop(p);
+        drop(excess);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -345,7 +369,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     true
 }
 
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>, excess_fences: &mut Vec<PagingFence>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: plain fence query (`u64::MAX` once device is removed).
@@ -354,11 +378,16 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
             if completed != u64::MAX {
-                p.free.push(PagingFence {
+                let pf = PagingFence {
                     device: done.device,
                     fence: done.fence,
                     value: done.value,
-                });
+                };
+                if p.free.len() < MAX_FREE_FENCES {
+                    p.free.push(pf);
+                } else {
+                    excess_fences.push(pf);
+                }
             }
         } else {
             i += 1;
@@ -401,11 +430,12 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
 #[inline(never)]
 fn gate_pending(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
     let mut retired = Vec::new();
+    let mut excess_fences = Vec::new();
     let key = queue.as_raw() as usize;
     // Derive the queue's owning device key identically via ID3D12DeviceChild::GetDevice.
     let queue_dev_key = device_key_of(queue);
     let mut p = paging();
-    prune(&mut p, &mut retired);
+    prune(&mut p, &mut retired, &mut excess_fences);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
         if e.waited.contains(&key) {
@@ -442,6 +472,12 @@ fn gate_pending(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
         }
     }
     drop(p);
+    if !retired.is_empty() {
+        crate::host::retire_release(0, retired);
+    }
+    if !excess_fences.is_empty() {
+        crate::host::retire_release(0, excess_fences);
+    }
     if !fallback.is_empty() {
         let deadline = Instant::now() + GATE_WAIT;
         for (fence, value) in fallback {
@@ -504,15 +540,22 @@ pub(crate) fn settle(resource: &ID3D12Resource, nonblocking: bool) -> Result<(),
 #[inline(never)]
 fn settle_pending(resource: &ID3D12Resource, nonblocking: bool) -> Result<(), Option<PublicationFence>> {
     let mut retired = Vec::new();
+    let mut excess_fences = Vec::new();
     let key = resource.as_raw() as usize;
     let waits: Vec<_> = {
         let mut p = paging();
         let waits = p.pending.iter().filter(|e| e.resource.as_raw() as usize == key).map(|e| {
             PublicationFence { fence: e.fence.clone(), value: e.value }
         }).collect();
-        prune(&mut p, &mut retired);
+        prune(&mut p, &mut retired, &mut excess_fences);
         waits
     };
+    if !retired.is_empty() {
+        crate::host::retire_release(0, retired);
+    }
+    if !excess_fences.is_empty() {
+        crate::host::retire_release(0, excess_fences);
+    }
     let mut deadline = None;
     for wait in waits {
         match wait.status() {
@@ -569,7 +612,7 @@ fn wait_until(
 ) -> windows::core::Result<()> {
     let mut done = completed();
     if done < value && Instant::now() < deadline {
-        let mut event = PAGING_EVENT.with(|event| *event).filter(|&event| register(event).is_ok());
+        let mut event = PAGING_EVENT.with(|event| event.0).filter(|&event| register(event).is_ok());
         let mut spins = 32;
         while done < value {
             let left = deadline.saturating_duration_since(Instant::now());

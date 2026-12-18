@@ -996,7 +996,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -1501,7 +1501,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // Only guest (`Destination::Title`) file reads need a bounce buffer to
+        // avoid write-watch guard faults during kernel `ReadFile`. Internal
+        // `Destination::Buffer(_)` targets (`mips::Memory`) have no write-watch
+        // guards and can be read directly without an extra allocation + memcpy.
+        let needs_bounce = options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title));
+        let bytes = if needs_bounce {
             Some(read_file_source(request)?)
         } else { None };
         return stats::timed(Phase::Write, || {
@@ -1514,7 +1519,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(data) = inflate_cache::serve(request) {
+    // Skip CPU inflate cache for `Destination::Buffer(_)` (streamed mips) since
+    // decoded textures already reside in VRAM (`mips::Store`) and caching them
+    // in CPU RAM duplicates hundreds of MiB.
+    if !matches!(into, Some(Destination::Buffer(_)))
+        && let Some(data) = inflate_cache::serve(request)
+    {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..data.len()].copy_from_slice(&data);
@@ -1758,6 +1768,45 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             r
         }
     }
+}
+
+/// Inflates a zlib stream into a newly allocated `Vec<u8>` of capacity `cap`,
+/// bypassing zero-initialization when using the default `libdeflate` backend.
+fn inflate_vec(source: &[u8], cap: usize) -> Result<Vec<u8>, HRESULT> {
+    let _zone = larp_tracy::zone!("dstorage: inflate");
+    stats::timed(Phase::Inflate, || {
+        if inflate_mode() == 1 {
+            let mut data = Vec::with_capacity(cap);
+            let n = inflate_libdeflate_uninit(source, data.spare_capacity_mut())?;
+            // SAFETY: `libdeflate_zlib_decompress_ex` initialized `data[..n]`.
+            unsafe { data.set_len(n) };
+            Ok(data)
+        } else {
+            let mut data = vec![0u8; cap];
+            let n = inflate_into(source, &mut data)?;
+            data.truncate(n);
+            Ok(data)
+        }
+    })
+}
+
+fn inflate_libdeflate_uninit(source: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static D: std::cell::RefCell<Option<larp_deflate::Decompressor>> = const { std::cell::RefCell::new(None) };
+    }
+    D.with_borrow_mut(|d| {
+        if d.is_none() {
+            *d = larp_deflate::Decompressor::new();
+        }
+        let Some(d) = d.as_mut() else {
+            tracing::debug!("dstorage: libdeflate: no decompressor");
+            return Err(INVALID_DATA);
+        };
+        d.zlib_uninit(source, out).map_err(|e| {
+            tracing::debug!(result = e.0, "dstorage: zlib stream (libdeflate)");
+            INVALID_DATA
+        })
+    })
 }
 
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {

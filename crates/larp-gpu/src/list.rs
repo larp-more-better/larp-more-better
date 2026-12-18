@@ -993,6 +993,56 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut seen_len = 0usize;
     let mut seen_spilled: Vec<(This, usize, usize)> = Vec::new();
     let mut order = Vec::with_capacity(lists.len());
+
+    // Batch-pop spare host lists and draw states once per `detach` call instead
+    // of acquiring `IDLE` and `SPARE_STATES` 2*N times inside the per-list loop.
+    let mut distinct_count = 0usize;
+    let mut unique_inline: [This; 16] = [std::ptr::null(); 16];
+    let mut unique_spilled: Vec<This> = Vec::new();
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        let slice = if !unique_spilled.is_empty() {
+            unique_spilled.as_slice()
+        } else {
+            &unique_inline[..distinct_count]
+        };
+        if slice.contains(&this) {
+            continue;
+        }
+        if !unique_spilled.is_empty() {
+            unique_spilled.push(this);
+        } else if distinct_count < unique_inline.len() {
+            unique_inline[distinct_count] = this;
+        } else {
+            unique_spilled.reserve(lists.len());
+            unique_spilled.extend_from_slice(&unique_inline);
+            unique_spilled.push(this);
+        }
+        distinct_count += 1;
+    }
+
+    let mut spare_lists: Vec<Idle> = Vec::with_capacity(distinct_count);
+    let mut spare_states: Vec<Box<crate::draw::State>> = Vec::with_capacity(distinct_count);
+    if distinct_count > 0 {
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            while spare_lists.len() < distinct_count {
+                let Some(entry) = idle.0.pop() else { break };
+                idle.1 -= entry.1;
+                spare_lists.push(entry);
+            }
+        }
+        {
+            let mut states = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            while spare_states.len() < distinct_count {
+                let Some(state) = states.pop() else { break };
+                spare_states.push(state);
+            }
+        }
+    }
+
     for &this in lists {
         if this.is_null() {
             continue;
@@ -1006,7 +1056,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(start..end);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_lists.pop().map(|Idle(list, _)| list).or_else(|| {
+            crate::host::host().and_then(|h| h.new_closed_list().ok().map(Box::new))
+        }) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1018,7 +1070,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = spare_states.pop().unwrap_or_default();
         let state = std::mem::replace(&mut *list.state.lifecycle(), spare);
         let first_place = taken.len();
         for part in earlier {
@@ -1045,6 +1097,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             seen_spilled.extend_from_slice(&seen_inline);
             seen_spilled.push((this, first_place, end_place));
         }
+    }
+    // Return any unused pre-popped spares (e.g., if a list had `host == None`).
+    if !spare_lists.is_empty() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in spare_lists {
+            idle.1 += entry.1;
+            idle.0.push(entry);
+        }
+    }
+    if !spare_states.is_empty() {
+        let mut states = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        states.extend(spare_states);
     }
     (taken, order)
 }

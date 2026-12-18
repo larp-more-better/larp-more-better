@@ -1201,6 +1201,8 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    /// Last time upload memory was cut from this queue (for idle arena trimming).
+    last_cut: Option<std::time::Instant>,
     /// Raised each time a drain takes the queue and sets `bytes` to 0
     /// ([`Queue::taken`]): bytes a read reserved in an earlier epoch are no
     /// longer in `bytes`, so its undo leaves `bytes` alone ([`Queue::unreserve`]).
@@ -1299,6 +1301,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        self.last_cut = Some(std::time::Instant::now());
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare))
     }
@@ -1435,7 +1438,15 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let out = f(bytes);
+        // Avoid permanently pinning multi-MiB spikes in every thread's TLS after
+        // reading giant textures (16-64 MiB), while keeping <= 4 MiB hot.
+        const READ_TLS_KEEP: usize = 4 << 20;
+        if read.capacity() > READ_TLS_KEEP {
+            read.clear();
+            read.shrink_to_fit();
+        }
+        (out, missing)
     })
 }
 
@@ -4377,6 +4388,7 @@ fn video_pool_bucket(size: u64) -> Option<u64> {
 struct StagingEntry<T> {
     cap: u64,
     buf: Arc<T>,
+    last_used: std::time::Instant,
 }
 
 /// Lock-isolated staging buffer pool for Bink video planes (`512x512` looping
@@ -4401,13 +4413,15 @@ impl<T> StagingPool<T> {
     fn try_acquire(&mut self, bucket: u64) -> Option<Arc<T>> {
         for entry in &mut self.entries {
             if entry.cap == bucket && Arc::get_mut(&mut entry.buf).is_some() {
+                entry.last_used = std::time::Instant::now();
                 return Some(entry.buf.clone());
             }
         }
         None
     }
 
-    fn insert(&mut self, cap: u64, buf: Arc<T>) {
+    fn insert(&mut self, cap: u64, buf: Arc<T>) -> Vec<Arc<T>> {
+        let mut evicted = Vec::new();
         // Evict idle entries first if adding `cap` would exceed either bound.
         let mut i = 0;
         while i < self.entries.len()
@@ -4416,19 +4430,59 @@ impl<T> StagingPool<T> {
             if Arc::get_mut(&mut self.entries[i].buf).is_some() {
                 let removed = self.entries.swap_remove(i);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.cap);
+                evicted.push(removed.buf);
             } else {
                 i += 1;
             }
         }
         if self.entries.len() < self.max_entries && self.total_bytes.saturating_add(cap) <= self.max_bytes {
             self.total_bytes += cap;
-            self.entries.push(StagingEntry { cap, buf });
+            self.entries.push(StagingEntry { cap, buf, last_used: std::time::Instant::now() });
         }
+        evicted
+    }
+
+    fn trim_idle(&mut self, now: std::time::Instant, ttl: std::time::Duration) -> Vec<Arc<T>> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if Arc::get_mut(&mut self.entries[i].buf).is_some()
+                && now.saturating_duration_since(self.entries[i].last_used) >= ttl
+            {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.cap);
+                evicted.push(removed.buf);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
     }
 }
 
 static VIDEO_STAGING: Mutex<StagingPool<crate::host::PooledUpload>> =
     Mutex::new(StagingPool::new(VIDEO_POOL_MAX_ENTRIES, VIDEO_POOL_MAX_BYTES));
+
+/// Releases idle Bink video staging buffers and idle `QUEUE.arena` upload arenas
+/// back to `UPLOAD_POOL` after `ttl` of inactivity. Runs on the background reaper.
+pub(crate) fn trim_idle(now: std::time::Instant, ttl: std::time::Duration) {
+    let evicted = VIDEO_STAGING.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, ttl);
+    drop(evicted);
+    let stale_arena = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some(q)
+                if q.bytes == 0
+                    && !q.making
+                    && q.last_cut.is_some_and(|at| now.saturating_duration_since(at) >= ttl) =>
+            {
+                q.arena.take()
+            }
+            _ => None,
+        }
+    };
+    drop(stale_arena);
+}
 
 fn take_video_staging(size: u64) -> Option<Cut> {
     let bucket = video_pool_bucket(size)?;
@@ -4446,7 +4500,8 @@ fn take_video_staging(size: u64) -> Option<Cut> {
         return None;
     }
     larp_core::flight::record_bink_pool(false);
-    VIDEO_STAGING.lock().unwrap_or_else(|e| e.into_inner()).insert(bucket, buf.clone());
+    let evicted = VIDEO_STAGING.lock().unwrap_or_else(|e| e.into_inner()).insert(bucket, buf.clone());
+    drop(evicted);
     Some((buf, 0, data))
 }
 

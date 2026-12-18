@@ -15,7 +15,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,9 @@ struct Class {
 
 struct Slabs {
     classes: Vec<Mutex<Class>>,
+    /// Bitmask of size classes requested at least once; avoids eagerly
+    /// committing ~60 MiB of L0 heaps for unused classes at startup.
+    active: AtomicU32,
     bytes: AtomicU64,
     heaps_released: AtomicU64,
     wake: Condvar,
@@ -141,6 +144,7 @@ fn slabs() -> Option<&'static Slabs> {
             classes: (0..CLASSES)
                 .map(|_| Mutex::new(Class { heaps: Vec::new(), free: Vec::new(), dirty: Vec::new(), parked: Vec::new() }))
                 .collect(),
+            active: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             heaps_released: AtomicU64::new(0),
             wake: Condvar::new(),
@@ -361,13 +365,6 @@ fn worker() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    for i in 0..CLASSES {
-        make_heap(s, i);
-    }
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        let (heaps, bytes, ..) = summary();
-        tracing::debug!(mb = bytes >> 20, heaps, "LARP_COPY_SLABS: initial standing PC heaps ready");
-    }
     let mut trimmed_at = Instant::now();
     loop {
         {
@@ -404,12 +401,14 @@ fn worker() {
             for p in free_again {
                 crate::host::retire(Back { piece: Some(p), class: i });
             }
-            let stock = {
-                let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
-                (c.free.len() + c.dirty.len()) as u64
-            };
-            if stock < pieces_per_heap(i) / 4 + 1 {
-                make_heap(s, i);
+            if (s.active.load(Relaxed) & (1u32 << i)) != 0 {
+                let stock = {
+                    let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
+                    u64::try_from(c.free.len().saturating_add(c.dirty.len())).unwrap_or(u64::MAX)
+                };
+                if stock < pieces_per_heap(i) / 4 + 1 {
+                    make_heap(s, i);
+                }
             }
         }
         if trimmed_at.elapsed() >= Duration::from_secs(1) {
@@ -463,6 +462,7 @@ pub(crate) fn warm() {
 pub(crate) fn take(size: u64) -> Option<Slab> {
     let i = class_of(size)?;
     let s = slabs()?;
+    s.active.fetch_or(1u32 << i, Relaxed);
     let bytes = class_bytes(i);
     let piece = loop {
         let (p, here) = {
@@ -477,10 +477,11 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
             zero(&p, bytes);
         }
         if crate::host::references(&p.resource) != 1 {
-            tracing::error!("LARP_COPY_SLABS: piece still referenced at hand-out; retiring from stock");
-            // This piece never rejoins the free list, so its heap cannot
-            // pass the all-pieces-free check.
-            std::mem::forget(p);
+            tracing::error!("LARP_COPY_SLABS: piece still referenced at hand-out; re-parking until refs drop");
+            // Re-park instead of `mem::forget` so the COM ref and its 4 MiB heap
+            // can be reclaimed safely once external references finish.
+            s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).parked.push(p);
+            nudge(s);
             continue;
         }
         break Some(p);

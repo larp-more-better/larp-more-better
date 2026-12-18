@@ -412,6 +412,11 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+thread_local! {
+    static ENQUEUE_FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ENQUEUE_SENDS: std::cell::RefCell<Vec<(usize, usize, Event)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -438,8 +443,17 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
-    let mut sends = Sends::new(heapfeed::fast_copy_on(), heapfeed::written, heapfeed::written_all);
+    let mut freed = ENQUEUE_FREED.try_with(|c| c.take()).unwrap_or_default();
+    freed.clear();
+    let batch_on = heapfeed::fast_copy_on();
+    let mut batched = if batch_on {
+        let mut v = ENQUEUE_SENDS.try_with(|c| c.take()).unwrap_or_default();
+        v.clear();
+        Some(v)
+    } else {
+        None
+    };
+    let mut sends = Sends { batched: batched.take(), write: heapfeed::written, write_all: heapfeed::written_all };
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
@@ -448,9 +462,20 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
                 sends.send(from, len, Event::TransientRelease);
             }
         });
+        let sorted = freed.len() > 8;
+        if sorted {
+            freed.sort_unstable();
+        }
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                sends.send(memory, page, Event::TransientRetired);
+            if memory != 0 && memory != held.kept {
+                let is_freed = if sorted {
+                    freed.binary_search(&memory).is_ok()
+                } else {
+                    freed.contains(&memory)
+                };
+                if !is_freed {
+                    sends.send(memory, page, Event::TransientRetired);
+                }
             }
         });
     }
@@ -463,7 +488,19 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     {
         sends.send(memory, cursor - memory, Event::TransientRetired);
     }
-    sends.finish();
+    if let Some(mut all) = sends.batched.take() {
+        if !all.is_empty() {
+            (sends.write_all)(&all);
+        }
+        if all.capacity() <= 4096 {
+            all.clear();
+            let _ = ENQUEUE_SENDS.try_with(|c| c.replace(all));
+        }
+    }
+    if freed.capacity() <= 4096 {
+        freed.clear();
+        let _ = ENQUEUE_FREED.try_with(|c| c.replace(freed));
+    }
 }
 
 struct Sends {
@@ -473,6 +510,7 @@ struct Sends {
 }
 
 impl Sends {
+    #[cfg(test)]
     fn new(batch: bool, write: fn(usize, usize, Event), write_all: fn(&[(usize, usize, Event)])) -> Self {
         Sends { batched: batch.then(Vec::new), write, write_all }
     }
@@ -484,6 +522,7 @@ impl Sends {
         }
     }
 
+    #[cfg(test)]
     fn finish(self) {
         if let Some(all) = self.batched
             && !all.is_empty()

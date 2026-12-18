@@ -1012,16 +1012,22 @@ mod extents {
             #[cfg(test)]
             self.fills.set(self.fills.get() + 1);
             let bytes = Arc::new(bytes);
-            let mut lru = shard.lock().unwrap_or_else(|e| e.into_inner());
-            if lru.len() == PER_SHARD {
-                lru.pop_back();
-            }
-            lru.push_front(Block {
-                id: self.id,
-                generation: self.generation,
-                start,
-                bytes: bytes.clone(),
-            });
+            let evicted = {
+                let mut lru = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let evicted = if lru.len() == PER_SHARD {
+                    lru.pop_back()
+                } else {
+                    None
+                };
+                lru.push_front(Block {
+                    id: self.id,
+                    generation: self.generation,
+                    start,
+                    bytes: bytes.clone(),
+                });
+                evicted
+            };
+            drop(evicted);
             Some(bytes)
         }
     }
@@ -1036,12 +1042,21 @@ mod extents {
 
     impl Drop for Open {
         fn drop(&mut self) {
+            let mut removed = Vec::new();
             for shard in &CACHE {
-                shard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|b| b.generation != self.generation);
+                let mut lru = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut i = 0;
+                while i < lru.len() {
+                    if lru[i].generation == self.generation {
+                        if let Some(dead) = lru.remove(i) {
+                            removed.push(dead);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
             }
+            drop(removed);
         }
     }
 
@@ -1082,9 +1097,12 @@ mod extents {
         let end = offset + count as u64;
         let first = offset / BLOCK as u64 * BLOCK as u64;
         let fill = || {
-            let mut blocks = Vec::with_capacity(3);
+            // `len <= 256 KiB` and `BLOCK == 128 KiB`, so any read spans at most 3 blocks.
+            let mut blocks: [Option<Arc<Vec<u8>>>; 4] = Default::default();
+            let mut block_count = 0usize;
             for start in (first..end).step_by(BLOCK) {
-                blocks.push(file.block(start)?);
+                blocks[block_count] = Some(file.block(start)?);
+                block_count += 1;
             }
             if file.lease.as_ref().is_some_and(|lease| !lease.valid()) {
                 return None;
@@ -1093,7 +1111,7 @@ mod extents {
             // Ask the kernel to copy, so a newly protected page fails the
             // operation instead of faulting in an ordinary user-mode memcpy.
             let mut copied = 0;
-            for block in blocks {
+            for block in blocks[..block_count].iter().flatten() {
                 let skip = (offset as usize + copied) % BLOCK;
                 let n = (block.len() - skip).min(count - copied);
                 if unsafe {

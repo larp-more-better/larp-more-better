@@ -170,6 +170,21 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     return S_OK;
 }
 
+extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+    if (!heaps) return;
+    for (D3D12MA::Pool*& pool : heaps->pools) {
+        if (pool) {
+            pool->Release();
+            pool = nullptr;
+        }
+    }
+    if (heaps->allocator) {
+        heaps->allocator->Release();
+        heaps->allocator = nullptr;
+    }
+    delete heaps;
+}
+
 // The most a texture takes at the default alignment for the small alignment to be asked for it.
 // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
@@ -275,6 +290,8 @@ static HRESULT made_in(Heaps* heaps, ID3D12Device* device, D3D12MA::Allocation* 
     return made_at(device, piece, desc, state, texture);
 }
 
+extern "C" void larp_d3d12ma_keep_empty_ttl(Heaps* heaps, UINT64 max_bytes, UINT64 min_bytes, UINT64 max_age_ms);
+
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, CheckGrowth check_growth,
                      ID3D12Resource** texture, UINT32* how) {
@@ -303,6 +320,18 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             // AllocateMemory has returned and holds no allocator lock here.
             // Keep required textures even when the budget is already tight.
             const BOOL within_budget = check_growth(heaps->block);
+            if (!within_budget) {
+                // `check_growth` may have triggered a non-blocking pressure trim
+                // of kept textures; retry existing heaps once before growing.
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+                if (SUCCEEDED(hr)) {
+                    *how = 8;
+                    return made_in(heaps, device, piece, pool, desc, state, texture);
+                }
+                // Release aged empty blocks (>=2s idle) down to 2*block before growing over budget.
+                const UINT64 floor = heaps->block * 2;
+                larp_d3d12ma_keep_empty_ttl(heaps, floor, floor, 2000);
+            }
             in.Flags = texheap_fit();
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = within_budget ? 0 : 1;
@@ -504,6 +533,27 @@ extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
         UINT64 since = 0;
         D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
         if (oldest == nullptr || !oldest->ReleaseOldestEmptyBlock()) break;
+        empty -= heaps->block;
+    }
+}
+
+// Like `larp_d3d12ma_keep_empty`, and additionally releases any remaining empty
+// heaps above `min_bytes` that have been empty for at least `max_age_ms` ms.
+extern "C" void larp_d3d12ma_keep_empty_ttl(Heaps* heaps, UINT64 max_bytes, UINT64 min_bytes, UINT64 max_age_ms) {
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    while (empty > max_bytes) {
+        UINT64 since = 0;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
+        if (oldest == nullptr || !oldest->ReleaseOldestEmptyBlock()) return;
+        empty -= heaps->block;
+    }
+    if (max_age_ms == 0) return;
+    const UINT64 now = GetTickCount64();
+    while (empty > min_bytes) {
+        UINT64 since = 0;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
+        if (oldest == nullptr || now < since || (now - since) < max_age_ms) break;
+        if (!oldest->ReleaseOldestEmptyBlock()) break;
         empty -= heaps->block;
     }
 }

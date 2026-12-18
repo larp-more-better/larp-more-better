@@ -516,7 +516,12 @@ impl Pool {
         let mut expired = Vec::new();
         for (class, free) in self.free.iter_mut().enumerate() {
             let cap = 1 << (POOL_MIN_SHIFT as usize + class);
-            while free.len() > 1 && free.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ttl) {
+            // Keep at most one warm block for small classes (<= 1 MiB); release
+            // all expired multi-MiB blocks so idle large buffers don't pin ~128 MiB.
+            let min_keep = usize::from(cap <= (1 << 20));
+            while free.len() > min_keep
+                && free.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= ttl)
+            {
                 let (at, _) = free.pop_front().expect("nonempty size class");
                 self.bytes -= cap;
                 self.trimmed += 1;
@@ -578,6 +583,19 @@ mod read_pool_idle_tests {
         assert_eq!(pool.take(small, small_cap), Some(2));
         assert_eq!(pool.take(large, large_cap), Some(3));
         assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn idle_trim_releases_all_expired_multi_mib_blocks() {
+        let mut pool = Pool::new();
+        let start = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let (big, big_cap) = class_of(4 << 20).unwrap();
+        assert!(pool.give_at(big, big_cap, 99, start));
+        assert!(pool.expired(start + ttl - Duration::from_millis(1), ttl).is_empty());
+        assert_eq!(pool.expired(start + ttl, ttl), [(99, big_cap)]);
+        assert_eq!(pool.bytes, 0);
+        assert_eq!(pool.trimmed, 1);
     }
 }
 
@@ -1690,11 +1708,48 @@ fn detile(
         };
         let these: Vec<_> =
             parts.iter().filter(|p| p.1 == slice).collect();
+        // When the title's CPU reads level 0, detile level 0 once into normal
+        // cached RAM and copy rows sequentially into the write-combined upload
+        // buffer instead of detiling level 0 twice.
+        let mut cpu_mip0_done = false;
+        if cpu
+            && let Some(&&(_, _, _, f0, rows0, _, _)) = these.iter().find(|p| p.0 == 0)
+            && shift == 0
+        {
+            let m = &layout.mips[0];
+            let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
+            let height = m.height as usize;
+            let pitch = f0.Footprint.RowPitch as usize;
+            if rows0 as usize == height && f0.Footprint.Depth == 1 && pitch >= row_bytes {
+                let mut image = vec![0u8; row_bytes * height];
+                let slice_bytes = image.len();
+                if r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).is_ok() {
+                    // SAFETY: `data` holds `f0.Offset + height * pitch` bytes of upload memory.
+                    unsafe {
+                        let dst_base = data.add(f0.Offset as usize);
+                        if pitch == row_bytes {
+                            std::ptr::copy_nonoverlapping(image.as_ptr(), dst_base, slice_bytes);
+                        } else {
+                            for y in 0..height {
+                                std::ptr::copy_nonoverlapping(
+                                    image.as_ptr().add(y * row_bytes),
+                                    dst_base.add(y * pitch),
+                                    row_bytes,
+                                );
+                            }
+                        }
+                    }
+                    d.cpu.push((slice, image));
+                    cpu_mip0_done = true;
+                }
+            }
+        }
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
+            .filter(|p| !(cpu_mip0_done && p.0 == 0))
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1710,8 +1765,8 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Fallback if level 0 could not take the single-pass fast path above.
+        if cpu && !cpu_mip0_done && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -2033,6 +2088,14 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_inner(false);
+    }
+
+    fn trim_forced(&mut self) {
+        self.trim_inner(true);
+    }
+
+    fn trim_inner(&mut self, force: bool) {
         if self.kept.is_empty() {
             return;
         }
@@ -2041,7 +2104,7 @@ impl Store {
             self.hold_share();
             crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
-        if self.looked == Some(frame) {
+        if !force && self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
         }
@@ -2323,9 +2386,20 @@ pub(crate) fn trim_if_needed() {
     }
     with_mips(|m| {
         if !m.store.kept.is_empty() {
-            m.store.trim();
+            m.store.trim_forced();
         }
     });
+}
+
+/// Non-blocking pressure trim invoked before growing texture heaps over budget.
+/// Uses `try_lock` on `MIPS` so it can never deadlock regardless of caller lock order.
+pub(crate) fn try_trim_for_pressure() {
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+        && !m.store.kept.is_empty()
+    {
+        m.store.trim_forced();
+    }
 }
 
 /// Keep the first submission's budget check each frame. Store::release

@@ -253,6 +253,7 @@ impl Limiter {
 
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+#[repr(align(64))]
 struct TimeCounter {
     ns: AtomicU64,
     max_us: AtomicU64,

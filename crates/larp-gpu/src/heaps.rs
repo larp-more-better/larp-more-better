@@ -802,11 +802,13 @@ pub(crate) fn buffer(
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
+        // Drop the freshly created (never GPU-referenced) buffer first, then
+        // drop `unknown` so `Piece::Release` returns the slice to the heap
+        // instead of leaking the slice and pinning the entire heap forever.
+        drop(buffer);
+        drop(unknown);
         COUNT[2].fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);

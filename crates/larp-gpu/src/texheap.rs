@@ -48,6 +48,8 @@ use windows::core::{HRESULT, Interface};
 unsafe extern "C" {
     fn larp_d3d12ma_set_narrow_search(enabled: i32);
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, track: i32, heaps: *mut *mut c_void) -> HRESULT;
+    #[allow(dead_code)]
+    fn larp_d3d12ma_destroy(heaps: *mut c_void);
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -63,7 +65,9 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    #[allow(dead_code)]
     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn larp_d3d12ma_keep_empty_ttl(heaps: *mut c_void, max_bytes: u64, min_bytes: u64, max_age_ms: u64);
     fn larp_d3d12ma_best_fit() -> i32;
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -115,8 +119,33 @@ pub(crate) fn block() -> u64 {
     CHOSEN.load(Ordering::Relaxed)
 }
 
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+static LAST_PRESSURE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_draining: bool) -> bool {
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
 extern "C" fn check_growth(bytes: u64) -> i32 {
-    i32::from(crate::cardmem::may_grow(bytes))
+    if crate::cardmem::may_grow(bytes) {
+        return 1;
+    }
+    if should_trim_for_pressure(crate::host::now_ms(), &LAST_PRESSURE_TRIM_MS, crate::poolheap::has_replaced()) {
+        crate::mips::try_trim_for_pressure();
+    }
+    0
 }
 
 #[cfg(test)]
@@ -183,6 +212,8 @@ mod tests {
             assert_ne!(hit_flags & 16, 0);
             assert_eq!(small_flags & 4, hit_flags & 4);
             assert_eq!(small_bytes, hit_bytes);
+            drop((_first, _second, _third, _small, _same));
+            larp_d3d12ma_destroy(heaps);
         }
         Ok(())
     }
@@ -351,15 +382,29 @@ pub(crate) fn empty_bytes() -> u64 {
 /// pool holds it. The ceiling is `crate::cardmem::spare_bytes`'s, said once
 /// a frame. Trims are serialized so two callers cannot both release heaps
 /// counted in the same empty reserve.
+static EMPTY_TRIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[allow(dead_code)]
 pub(crate) fn keep_empty(most: u64) {
-    static TRIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _trim = TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _trim = EMPTY_TRIM_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     EMPTY_CEILING.store(most, Ordering::Relaxed);
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
         return;
     };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
+}
+
+/// Like [`keep_empty`], and additionally releases empty heaps above `min_bytes`
+/// that have remained empty for at least `max_age_ms` milliseconds.
+pub(crate) fn keep_empty_ttl(most: u64, min_bytes: u64, max_age_ms: u64) {
+    let _trim = EMPTY_TRIM_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    EMPTY_CEILING.store(most, Ordering::Relaxed);
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_keep_empty_ttl(allocator.0, most, min_bytes, max_age_ms) };
 }
 
 /// For the budget's line: the most bytes of empty heaps a look found since
@@ -852,5 +897,24 @@ mod relocate_tests {
         unsafe { larp_d3d12ma_keep_empty(own.0, 0) };
         assert_eq!(own.blocks(), [1, TINY_CARD_BLOCK, 0], "the 4 KiB pool's sparse heap is released");
         drop((moved, ours));
+    }
+
+    #[test]
+    fn pressure_trim_respects_cooldown_and_alias_drain() {
+        let last = AtomicU64::new(0);
+        // Suppressed while a replaced alias pool is draining; does not consume cooldown.
+        assert!(!should_trim_for_pressure(1_000, &last, true));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        // Fires once normal pressure is observed, then enforces the 500 ms cooldown.
+        assert!(should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_499, &last, false));
+
+        // Fires again once the cooldown expires, unless an alias pool is draining.
+        assert!(!should_trim_for_pressure(1_500, &last, true));
+        assert!(should_trim_for_pressure(1_500, &last, false));
+        assert!(!should_trim_for_pressure(1_999, &last, false));
+        assert!(should_trim_for_pressure(2_000, &last, false));
     }
 }

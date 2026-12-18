@@ -1435,14 +1435,14 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-static COMPLETION_REAPER: OnceLock<Option<std::sync::Arc<completion_reaper::Reaper>>> = OnceLock::new();
+static COMPLETION_REAPER: OnceLock<Option<completion_reaper::Reaper>> = OnceLock::new();
 
 #[inline(never)]
 fn completion_reaper() -> Option<&'static completion_reaper::Reaper> {
     if !crate::perf_flags::host_bounded_reap() {
         return None;
     }
-    COMPLETION_REAPER.get_or_init(completion_reaper::Reaper::start).as_deref()
+    COMPLETION_REAPER.get_or_init(completion_reaper::Reaper::start).as_ref()
 }
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
@@ -5805,6 +5805,7 @@ impl PoolTrim {
     fn run(self) {
         if let Self::Expired { now, ttl } = self {
             crate::mips::trim_idle(now, ttl);
+            crate::texevents::trim_idle(now, ttl);
         }
         trim_upload_pool(self);
         self.pending().store(false, Ordering::Relaxed);
@@ -13160,6 +13161,13 @@ impl Host {
             self.settle(submitted, WHY_POOL);
             crate::descriptor::remake_placed_in(&slots, &heaps)
         };
+        // Flush already-completed retired resources (including view slots just
+        // cleared by `remake_placed_in` and old pool members from landed flights)
+        // before `replaced_looked` checks remaining heap refcounts.
+        bury(finished());
+        if let Some(reaper) = completion_reaper() {
+            let _ = reaper.flush_ready(std::time::Duration::from_millis(50));
+        }
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 
