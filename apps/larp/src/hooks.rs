@@ -458,6 +458,8 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 2160)), 150 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2400), (2560, 1600)), 104 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1600)), 98 << 20);
     }
 }
 

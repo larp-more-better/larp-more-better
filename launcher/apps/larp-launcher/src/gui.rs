@@ -170,7 +170,7 @@ const FIELDS: &[Field<'static>] = &[
     field(
         "Resolution",
         "resolution",
-        "default|monitor|1280x720|1920x1080|2560x1080|2560x1440|3440x1440|3840x1600|3840x2160|5120x1440|5120x2160",
+        "default|monitor|1280x720|1920x1080|2560x1080|2560x1440|2560x1600|3440x1440|3840x1600|3840x2160|5120x1440|5120x2160",
         false,
     ),
     field(

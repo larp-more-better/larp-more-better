@@ -4,7 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 static EDGES: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_VIRTUAL: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Enable the virtual HUD stage automatically when the output layout needs it
+/// and the user did not explicitly set `LARP_EXPERIMENTAL_VIRTUAL_HUD`.
+pub fn enable_auto_virtual_hud() {
+    AUTO_VIRTUAL.store(true, Ordering::Release);
+}
 
 pub fn enable_live(stage: (u32, u32)) {
     set_active_virtual_size(stage);
@@ -34,17 +41,23 @@ pub fn ask_scale(value: f64) {
 }
 
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
-/// once for the run. Every reader of the switch asks here, so all agree.
+/// once for the run (`Some(true)` for `"1"`, `Some(false)` for `"0"`, else
+/// `None` so an automatic native layout can opt in).
 pub fn virtual_hud() -> bool {
-    static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
-        virtual_hud_said(value.as_deref())
-    })
+        virtual_hud_explicit(value.as_deref())
+    });
+    explicit.unwrap_or_else(|| AUTO_VIRTUAL.load(Ordering::Acquire))
 }
 
-fn virtual_hud_said(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+fn virtual_hud_explicit(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
 }
 
 pub(crate) fn active() -> bool {
@@ -62,11 +75,19 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
     if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=1.5).contains(&scale) {
         return None;
     }
-    let base_height = 2160.0_f64 / f64::from(scale);
-    let base_width = if edges {
-        base_height * f64::from(width) / f64::from(height)
+    let (base_width, base_height) = if u64::from(width) * 9 < u64::from(height) * 16 {
+        // Taller than 16:9 (e.g. 2560x1600): allocate the full 16:10 UI/map stage.
+        let base_width = 3840.0_f64 / f64::from(scale);
+        let base_height = base_width * f64::from(height) / f64::from(width);
+        (base_width, base_height)
     } else {
-        base_height * 16.0 / 9.0
+        let base_height = 2160.0_f64 / f64::from(scale);
+        let base_width = if edges {
+            base_height * f64::from(width) / f64::from(height)
+        } else {
+            base_height * 16.0 / 9.0
+        };
+        (base_width, base_height)
     };
     if base_width > 16384.0 || base_height > 16384.0 {
         return None;
@@ -88,17 +109,36 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
-pub(crate) fn viewport(
+fn viewport_for(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+    output: (u32, u32),
     minimap: bool,
+    edges: bool,
+    scale: f32,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() { return None; }
-    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-    let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
-    let edges = minimap && EDGES.load(Ordering::Relaxed);
+    let (width, height) = output;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let ratio = (height as f32 * 16.0) / (width as f32 * 9.0);
+    let scale = if minimap { scale } else { 1.0 };
+    let edges = minimap && edges;
     virtual_size((width, height), edges, scale)?;
+    if u64::from(width) * 9 < u64::from(height) * 16 {
+        let h = 2160.0 * ratio * scale;
+        let top = if edges {
+            2160.0 * (1.0 - scale)
+        } else {
+            1080.0 * (1.0 - ratio) + 2160.0 * ratio * (1.0 - scale)
+        };
+        return Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: top,
+            Width: 3840.0 * scale,
+            Height: h,
+            ..original
+        });
+    }
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
         TopLeftX: left,
@@ -109,21 +149,33 @@ pub(crate) fn viewport(
     })
 }
 
+pub(crate) fn viewport(
+    original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
+    minimap: bool,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
+    if !active() { return None; }
+    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
+    let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
+    let edges = EDGES.load(Ordering::Relaxed);
+    viewport_for(original, (width, height), minimap, edges, scale)
+}
+
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{viewport_for, virtual_hud_explicit, virtual_size};
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
-    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
+    fn explicit_virtual_hud_env_allows_opt_in_and_opt_out() {
         for on in ["1", "1 ", " 1", "1\r\n"] {
-            assert!(virtual_hud_said(Some(on)), "{on:?} turns it on");
+            assert_eq!(virtual_hud_explicit(Some(on)), Some(true), "{on:?} turns it on");
         }
-        for off in ["0", "", " ", "10", "on"] {
-            assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
+        assert_eq!(virtual_hud_explicit(Some("0")), Some(false));
+        for unset in ["", " ", "10", "on"] {
+            assert_eq!(virtual_hud_explicit(Some(unset)), None, "{unset:?} leaves auto");
         }
-        assert!(!virtual_hud_said(None));
+        assert_eq!(virtual_hud_explicit(None), None);
     }
 
     #[test]
@@ -132,9 +184,33 @@ mod tests {
         assert_eq!(virtual_size((3440, 1440), true, 1.0), Some((5160, 2160)));
         assert_eq!(virtual_size((3440, 1440), true, 0.75), Some((6880, 2880)));
         assert_eq!(virtual_size((5120, 1440), true, 1.0), Some((7680, 2160)));
+        assert_eq!(virtual_size((2560, 1600), false, 1.0), Some((3840, 2400)));
+        assert_eq!(virtual_size((2560, 1600), true, 1.0), Some((3840, 2400)));
         assert_eq!(virtual_size((2560, 1440), true, 1.0), Some((3840, 2160)));
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+    }
+
+    #[test]
+    fn viewport_preserves_16_9_and_edges_on_16_10() {
+        let orig = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 3840.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let centered = viewport_for(orig, (2560, 1600), true, false, 1.0).unwrap();
+        assert_eq!(centered.TopLeftX, 0.0);
+        assert!((centered.TopLeftY - (-120.0)).abs() < 0.5);
+        assert_eq!(centered.Width, 3840.0);
+        assert!((centered.Height - 2400.0).abs() < 0.5);
+
+        let edged = viewport_for(orig, (2560, 1600), true, true, 1.0).unwrap();
+        assert_eq!(edged.TopLeftY, 0.0);
+        assert_eq!(edged.Width, 3840.0);
+        assert!((edged.Height - 2400.0).abs() < 0.5);
     }
 }

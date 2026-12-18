@@ -86,6 +86,20 @@ const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+const MAP_CURSOR_NORM_TO_STAGE_SITE: usize = 0x0232_46fc;
+const MAP_CURSOR_NORM_TO_STAGE_TARGET: usize = 0x0232_4770;
+const MAP_CURSOR_SET_RENDERER_SITE: usize = 0x0232_4757;
+const MAP_CURSOR_SET_RENDERER_TARGET: usize = 0x02a7_ebe0;
+const MAP_CURSOR_HOVER_SITE: usize = 0x0232_3009;
+const MAP_CURSOR_HOVER_TARGET: usize = 0x0232_4d50;
+const MAP_CURSOR_RAYCAST_SITE: usize = 0x0232_4f38;
+const MAP_CURSOR_RAYCAST_TARGET: usize = 0x02a7_eb60;
+const MAP_CURSOR_HIT_TEST_SITE: usize = 0x0232_4198;
+const MAP_CURSOR_HIT_TEST_TARGET: usize = 0x022d_a890;
+const MAP_GET_CURSOR_POS_ENTRY: usize = 0x0232_40d0;
+const MAP_GET_CURSOR_POS_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
+const MAP_GET_CURSOR_NORM_ENTRY: usize = 0x0232_4330;
+const MAP_GET_CURSOR_NORM_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30];
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 
@@ -148,6 +162,9 @@ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
 /// The image, once the map hooks are in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
+static MAP_CURSOR_WRITE_AFTER: AtomicUsize = AtomicUsize::new(0);
+static MAP_CURSOR_POS_AFTER: AtomicUsize = AtomicUsize::new(0);
+static MAP_CURSOR_NORM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +187,9 @@ static UI: Mutex<Ui> = Mutex::new(Ui::new());
 thread_local! {
     /// Calls of the `MapCam` getter under way on this thread: their real return.
     static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static MAP_CURSOR_WRITE_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static MAP_CURSOR_POS_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    static MAP_CURSOR_NORM_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -185,12 +205,82 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// Convert the centered authored stage into the map camera's output pixels.
-fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
+fn is_taller_than_16_9(size: (u32, u32)) -> bool {
+    u64::from(size.0) * 9 < u64::from(size.1) * 16
+}
+
+fn active_virtual_stage() -> Option<((u32, u32), (u32, u32))> {
+    let &output = larp_core::NATIVE_OUTPUT.get()?;
+    let stage = larp_gpu::hud_layout::active_virtual_size()
+        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output))?;
+    Some((stage, output))
+}
+
+fn stage_layout(stage: (u32, u32)) -> (f32, f32, f32) {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
     let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
     let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
+    (scale, ox, oy)
+}
+
+unsafe fn transform_point_at(at: u64, f: impl FnOnce([f32; 2]) -> [f32; 2]) {
+    if !ptr_ok(at) {
+        return;
+    }
+    let point = at as *mut f32;
+    // SAFETY: caller passes a validated writable `[f32; 2]` buffer.
+    unsafe {
+        let converted = f([point.read(), point.add(1).read()]);
+        point.write(converted[0]);
+        point.add(1).write(converted[1]);
+    }
+}
+
+/// Convert full virtual-stage coordinates (e.g. `3840x2400`) into the centered
+/// `16:9` Scaleform cursor space (`3840x2160`) stored at `[MapInputHandler + 0x140]`.
+fn stage_to_scaleform_cursor(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
+    if !is_taller_than_16_9(stage) {
+        return point;
+    }
+    let (scale, ox, oy) = stage_layout(stage);
+    [(point[0] - ox) / scale, (point[1] - oy) / scale]
+}
+
+/// Convert centered `16:9` Scaleform cursor coordinates (`[MapInputHandler + 0x140]`)
+/// back into the full virtual stage (`grcViewport` pixels, e.g. `3840x2400`).
+fn scaleform_cursor_to_stage(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
+    if !is_taller_than_16_9(stage) {
+        return point;
+    }
+    let (scale, ox, oy) = stage_layout(stage);
+    [point[0] * scale + ox, point[1] * scale + oy]
+}
+
+/// Convert a normalized cursor value computed from Scaleform cursor space back
+/// into normalized full-stage coordinates (`[0..1, 0..1]`).
+fn scaleform_norm_to_stage_norm(norm: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
+    if !is_taller_than_16_9(stage) || stage.0 == 0 || stage.1 == 0 {
+        return norm;
+    }
+    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
+    let p = scaleform_cursor_to_stage([norm[0] * sw, norm[1] * sh], stage);
+    [p[0] / sw, p[1] / sh]
+}
+
+/// Convert the centered authored stage into the map camera's pixels.
+///
+/// On `16:10` / taller-than-`16:9` virtual stages (`stage.0 * 9 < stage.1 * 16`,
+/// e.g. `3840x2400` on `2560x1600`), the map's `grcViewport` already uses
+/// `TITLE_SIZE` (`3840x2400`), so Scaleform cursor space (`3840x2160` centered
+/// with `oy = +120`) maps directly back into `3840x2400` without scaling by
+/// `output / stage`.
+fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
+    if is_taller_than_16_9(stage) {
+        return scaleform_cursor_to_stage(point, stage);
+    }
+    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
+    let (scale, ox, oy) = stage_layout(stage);
     [
         (point[0] * scale + ox) * output.0 as f32 / sw,
         (point[1] * scale + oy) * output.1 as f32 / sh,
@@ -201,13 +291,70 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
     // The title passes a temporary stack copy in r8, leaving the cursor's
     // stored coordinates and its drawing unchanged.
     let at = unsafe { (*regs).r8 };
-    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
-    if !ptr_ok(at) { return; }
-    let point = at as *mut f32;
-    let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
-    unsafe { point.write(converted[0]); point.add(1).write(converted[1]); }
+    let Some((stage, output)) = active_virtual_stage() else { return };
+    unsafe { transform_point_at(at, |p| map_stage_to_output(p, stage, output)) };
+}
+
+unsafe extern "C" fn map_cursor_rdx_to_stage(regs: *mut Regs) {
+    // Temporary stack copy of `[MapInputHandler + 0x140]` in `rdx`.
+    let at = unsafe { (*regs).rdx };
+    let Some((stage, _)) = active_virtual_stage() else { return };
+    if !is_taller_than_16_9(stage) { return; }
+    unsafe { transform_point_at(at, |p| scaleform_cursor_to_stage(p, stage)) };
+}
+
+unsafe extern "C" fn map_cursor_write_before(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    let after = MAP_CURSOR_WRITE_AFTER.load(Ordering::Relaxed);
+    if after == 0 { return; }
+    MAP_CURSOR_WRITE_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rdx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn map_cursor_write_after(_rax: u64, slot: *mut u64) {
+    let Some((ret, out_ptr)) = MAP_CURSOR_WRITE_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    unsafe { *slot = ret };
+    let Some((stage, _)) = active_virtual_stage() else { return };
+    if !is_taller_than_16_9(stage) { return; }
+    unsafe { transform_point_at(out_ptr, |p| stage_to_scaleform_cursor(p, stage)) };
+}
+
+unsafe extern "C" fn map_get_cursor_pos_before(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    let after = MAP_CURSOR_POS_AFTER.load(Ordering::Relaxed);
+    if after == 0 { return; }
+    MAP_CURSOR_POS_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rdx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn map_get_cursor_pos_after(_rax: u64, slot: *mut u64) {
+    let Some((ret, out_ptr)) = MAP_CURSOR_POS_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    unsafe { *slot = ret };
+    let Some((stage, _)) = active_virtual_stage() else { return };
+    if !is_taller_than_16_9(stage) { return; }
+    unsafe { transform_point_at(out_ptr, |p| scaleform_cursor_to_stage(p, stage)) };
+}
+
+unsafe extern "C" fn map_get_cursor_norm_before(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    let after = MAP_CURSOR_NORM_AFTER.load(Ordering::Relaxed);
+    if after == 0 { return; }
+    MAP_CURSOR_NORM_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rdx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn map_get_cursor_norm_after(_rax: u64, slot: *mut u64) {
+    let Some((ret, out_ptr)) = MAP_CURSOR_NORM_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    unsafe { *slot = ret };
+    let Some((stage, _)) = active_virtual_stage() else { return };
+    if !is_taller_than_16_9(stage) { return; }
+    unsafe { transform_point_at(out_ptr, |p| scaleform_norm_to_stage_norm(p, stage)) };
 }
 
 fn image_size(base: usize) -> usize {
@@ -966,6 +1113,80 @@ pub(crate) fn pad() -> MapPad {
     pad
 }
 
+fn call_matches(base: usize, site: usize, target: usize) -> bool {
+    if site.saturating_add(5) > image_size(base) {
+        return false;
+    }
+    // SAFETY: inside the mapped image, whose headers gave its size.
+    let code = unsafe { std::slice::from_raw_parts((base + site) as *const u8, 5) };
+    callhook::is_call_to(code, base + site, base + target)
+}
+
+unsafe fn install_virtual_map_hooks(base: usize) {
+    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else {
+        return;
+    };
+    if !larp_gpu::hud_layout::virtual_hud() {
+        return;
+    }
+    if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE) {
+        return;
+    }
+    if !is_taller_than_16_9(output) {
+        // SAFETY: checked call site in the mapped image, before title threads start.
+        if let Err(e) = unsafe {
+            callhook::redirect_call(base + MAP_CURSOR_HOVER_SITE, base + MAP_CURSOR_HOVER_TARGET, map_hover_coordinates)
+        } {
+            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
+        } else {
+            tracing::info!("virtual HUD: map hover coordinate hook installed");
+        }
+        return;
+    }
+    // On taller-than-16:9 stages (e.g. 3840x2400 on 2560x1600), Scaleform centers
+    // the 16:9 Pause Map cursor widget vertically by +oy (+120 stage px). Validate
+    // every site up front so write and read transforms are never half-installed.
+    let all_sites_match = call_matches(base, MAP_CURSOR_HOVER_SITE, MAP_CURSOR_HOVER_TARGET)
+        && call_matches(base, MAP_CURSOR_NORM_TO_STAGE_SITE, MAP_CURSOR_NORM_TO_STAGE_TARGET)
+        && call_matches(base, MAP_CURSOR_SET_RENDERER_SITE, MAP_CURSOR_SET_RENDERER_TARGET)
+        && call_matches(base, MAP_CURSOR_RAYCAST_SITE, MAP_CURSOR_RAYCAST_TARGET)
+        && call_matches(base, MAP_CURSOR_HIT_TEST_SITE, MAP_CURSOR_HIT_TEST_TARGET)
+        && bytes_match(base, MAP_GET_CURSOR_POS_ENTRY, &MAP_GET_CURSOR_POS_PROLOGUE)
+        && bytes_match(base, MAP_GET_CURSOR_NORM_ENTRY, &MAP_GET_CURSOR_NORM_PROLOGUE);
+    if !all_sites_match {
+        tracing::warn!("virtual HUD: map cursor-space sites differ; skipping 16:10 cursor transform");
+        return;
+    }
+    let (Ok(write_after), Ok(pos_after), Ok(norm_after)) = (
+        callhook::after_stub(map_cursor_write_after),
+        callhook::after_stub(map_get_cursor_pos_after),
+        callhook::after_stub(map_get_cursor_norm_after),
+    ) else {
+        tracing::warn!("virtual HUD: failed to allocate after_stub for 16:10 map cursor transform");
+        return;
+    };
+    MAP_CURSOR_WRITE_AFTER.store(write_after, Ordering::Relaxed);
+    MAP_CURSOR_POS_AFTER.store(pos_after, Ordering::Relaxed);
+    MAP_CURSOR_NORM_AFTER.store(norm_after, Ordering::Relaxed);
+    // SAFETY: every site was validated above before any title thread runs.
+    let results = unsafe {
+        [
+            callhook::redirect_call(base + MAP_CURSOR_HOVER_SITE, base + MAP_CURSOR_HOVER_TARGET, map_hover_coordinates),
+            callhook::redirect_call(base + MAP_CURSOR_NORM_TO_STAGE_SITE, base + MAP_CURSOR_NORM_TO_STAGE_TARGET, map_cursor_write_before),
+            callhook::redirect_call(base + MAP_CURSOR_SET_RENDERER_SITE, base + MAP_CURSOR_SET_RENDERER_TARGET, map_cursor_rdx_to_stage),
+            callhook::redirect_call(base + MAP_CURSOR_RAYCAST_SITE, base + MAP_CURSOR_RAYCAST_TARGET, map_cursor_rdx_to_stage),
+            callhook::redirect_call(base + MAP_CURSOR_HIT_TEST_SITE, base + MAP_CURSOR_HIT_TEST_TARGET, map_cursor_rdx_to_stage),
+            callhook::hook_entry(base + MAP_GET_CURSOR_POS_ENTRY, &MAP_GET_CURSOR_POS_PROLOGUE, map_get_cursor_pos_before),
+            callhook::hook_entry(base + MAP_GET_CURSOR_NORM_ENTRY, &MAP_GET_CURSOR_NORM_PROLOGUE, map_get_cursor_norm_before),
+        ]
+    };
+    if let Some(err) = results.into_iter().find_map(Result::err) {
+        tracing::warn!(error = %err, "virtual HUD: 16:10 map cursor-space hook failed");
+    } else {
+        tracing::info!("virtual HUD: 16:10 map cursor-space hooks installed (write + 6 readers)");
+    }
+}
+
 /// Places the map hooks when the image is build 1.0.2.1.
 ///
 /// # Safety
@@ -973,6 +1194,8 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
+    // SAFETY: the caller's promise; every site is verified before patching.
+    unsafe { install_virtual_map_hooks(base) };
     if !*ON {
         return;
     }
@@ -982,14 +1205,6 @@ pub unsafe fn install(base: usize) {
     {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
-    }
-    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
-        // SAFETY: this is a checked call site in the mapped image, before title threads start.
-        if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
-            tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
-        } else {
-            tracing::info!("virtual HUD: map hover coordinate hook installed");
-        }
     }
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` checks the prologue.
@@ -1117,6 +1332,23 @@ mod tests {
         assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
         assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
         assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+        // 16:10 (3840x2400): [MapInputHandler + 0x140] stores centered 16:9 Scaleform coords (oy = +120).
+        assert_eq!(stage_to_scaleform_cursor([1920.0, 1200.0], (3840, 2400)), [1920.0, 1080.0]);
+        assert_eq!(stage_to_scaleform_cursor([0.0, 0.0], (3840, 2400)), [0.0, -120.0]);
+        assert_eq!(stage_to_scaleform_cursor([3840.0, 2400.0], (3840, 2400)), [3840.0, 2280.0]);
+        assert_eq!(map_stage_to_output([1920.0, 1080.0], (3840, 2400), (2560, 1600)), [1920.0, 1200.0]);
+        assert_eq!(map_stage_to_output([0.0, -120.0], (3840, 2400), (2560, 1600)), [0.0, 0.0]);
+        assert_eq!(map_stage_to_output([3840.0, 2280.0], (3840, 2400), (2560, 1600)), [3840.0, 2400.0]);
+        assert_eq!(scaleform_norm_to_stage_norm([0.5, 0.45], (3840, 2400)), [0.5, 0.5]);
+        assert_eq!(scaleform_norm_to_stage_norm([0.0, -0.05], (3840, 2400)), [0.0, 0.0]);
+        assert_eq!(scaleform_norm_to_stage_norm([1.0, 0.95], (3840, 2400)), [1.0, 1.0]);
+        // Scaled 16:10 stage (HUD scale 0.75 -> 5120x3200, scale = 4/3, oy = 160).
+        let ui_center = stage_to_scaleform_cursor([2560.0, 1600.0], (5120, 3200));
+        assert!((ui_center[0] - 1920.0).abs() < 1e-3 && (ui_center[1] - 1080.0).abs() < 1e-3);
+        let stage_center = scaleform_cursor_to_stage(ui_center, (5120, 3200));
+        assert!((stage_center[0] - 2560.0).abs() < 1e-3 && (stage_center[1] - 1600.0).abs() < 1e-3);
+        // 16:9 centered stage on 5K2K ultrawide stays unchanged from upstream.
+        assert_eq!(map_stage_to_output([1920.0, 1080.0], (3840, 2160), (5120, 2160)), [2560.0, 1080.0]);
     }
 
     #[test]
