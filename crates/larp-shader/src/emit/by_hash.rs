@@ -2203,7 +2203,12 @@ mod shadow_classifier_tests {
         assert!(!rules.is_empty(), "{:016x}", c.hash);
         for rule in rules {
             assert!(rule.every_host, "{:016x}", c.hash);
-            assert!(rule.to <= c.endpgm && 4 * rule.words.len() <= rule.to - rule.from);
+            // The wide-X writer branches into bounded padding after the original
+            // endpgm and returns to the live store. Other classifier edits remain
+            // before endpgm, and no edit may overwrite the termination instruction.
+            let wide_cave = c.fnv == 0x4fdb_e2f0_c8d3_ea21 && rule.from == 0x1104 && rule.to == 0x1128;
+            assert!((rule.to <= c.endpgm || wide_cave) && rule.to <= c.len);
+            assert!(4 * rule.words.len() <= rule.to - rule.from);
             let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
             for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
                 code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -2259,3 +2264,7 @@ mod shadow_classifier_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "by_hash/wide_tiles_tests.rs"]
+mod wide_tiles_tests;
