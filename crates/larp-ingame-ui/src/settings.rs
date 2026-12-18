@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum When {
     Now,
@@ -7,11 +9,11 @@ pub enum When {
 
 impl When {
     pub fn badge(self) -> &'static str {
-        match self {
+        tr(match self {
             When::Now => "Live",
             When::Reset => "Resets frame",
             When::Start => "Restart needed",
-        }
+        })
     }
 }
 
@@ -27,12 +29,12 @@ impl Tab {
     pub const ALL: [Tab; 4] = [Tab::Quick, Tab::Upscaling, Tab::Display, Tab::Controls];
 
     pub fn label(self) -> &'static str {
-        match self {
+        tr(match self {
             Tab::Quick => "Quick",
             Tab::Upscaling => "Upscaling & FG",
             Tab::Display => "Display & HDR",
             Tab::Controls => "Controls & HUD",
-        }
+        })
     }
 
     pub fn index(self) -> usize {
@@ -126,6 +128,21 @@ pub struct SettingSpec {
     pub options: &'static [&'static str],
     pub default: u8,
     pub blurb: [&'static str; 2],
+}
+
+impl SettingSpec {
+    /// The label shown in the overlay (localised; [`Self::label`] stays the English key).
+    pub fn display_label(&self) -> &'static str {
+        tr(self.label)
+    }
+
+    pub fn display_option(&self, index: usize) -> &'static str {
+        tr(self.options.get(index).copied().unwrap_or(""))
+    }
+
+    pub fn display_blurb(&self, line: usize) -> &'static str {
+        tr(self.blurb[line])
+    }
 }
 
 pub mod value {
@@ -228,7 +245,14 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: true,
         when: When::Reset,
         control: Control::Choice,
-        options: &["Auto", "Native", "Quality", "Balanced", "Performance", "Ultra Perf"],
+        options: &[
+            "Auto",
+            "Native",
+            "Quality",
+            "Balanced",
+            "Performance",
+            "Ultra Perf",
+        ],
         default: 0,
         blurb: [
             "How sharp the picture is while Ray Reconstruction runs.",
@@ -348,7 +372,9 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Slider,
-        options: &["Off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0"],
+        options: &[
+            "Off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1.0",
+        ],
         default: 0,
         blurb: [
             "Makes the upscaled picture look crisper.",
@@ -542,6 +568,11 @@ impl Settings {
         id.spec().options[self.get(id) as usize]
     }
 
+    /// The value shown in the overlay (localised; [`Self::label`] stays the English key).
+    pub fn display_label(&self, id: SettingId) -> &'static str {
+        tr(self.label(id))
+    }
+
     pub fn stepped(&self, id: SettingId, delta: i32, wrap: bool) -> u8 {
         let n = id.spec().options.len() as i32;
         if !self.is_known(id) {
@@ -644,15 +675,34 @@ mod tests {
                 SettingId::PerfHud,
             ]
         );
-        assert!(Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::StreamlineFg));
-        assert!(Rows::for_tab(Tab::Display, false).as_slice().contains(&SettingId::RtQuality));
-        assert!(Rows::for_tab(Tab::Upscaling, true).as_slice().contains(&SettingId::RrMode));
-        assert!(!Rows::for_tab(Tab::Upscaling, false).as_slice().contains(&SettingId::RrMode));
+        assert!(
+            Rows::for_tab(Tab::Upscaling, false)
+                .as_slice()
+                .contains(&SettingId::StreamlineFg)
+        );
+        assert!(
+            Rows::for_tab(Tab::Display, false)
+                .as_slice()
+                .contains(&SettingId::RtQuality)
+        );
+        assert!(
+            Rows::for_tab(Tab::Upscaling, true)
+                .as_slice()
+                .contains(&SettingId::RrMode)
+        );
+        assert!(
+            !Rows::for_tab(Tab::Upscaling, false)
+                .as_slice()
+                .contains(&SettingId::RrMode)
+        );
     }
 
     #[test]
     fn the_new_live_rows_carry_their_choices_and_timing() {
-        assert_eq!(SettingId::TextureDetail.spec().options, &["Full", "1 level down", "2 levels down"]);
+        assert_eq!(
+            SettingId::TextureDetail.spec().options,
+            &["Full", "1 level down", "2 levels down"]
+        );
         assert_eq!(SettingId::TextureDetail.spec().when, When::Now);
         assert_eq!(SettingId::MotionBlur.spec().when, When::Reset);
         assert_eq!(SettingId::MotionBlur.spec().control, Control::Toggle);
@@ -691,7 +741,10 @@ mod tests {
         assert!(s.set(SettingId::FrameGen, to));
         assert_eq!(s.label(SettingId::FrameGen), "4×");
         assert_eq!(s.stepped(SettingId::FrameGen, 9, false), value::FG_6X);
-        assert_eq!(SettingId::FrameGen.spec().options, &["Off", "2×", "3×", "4×", "5×", "6×"]);
+        assert_eq!(
+            SettingId::FrameGen.spec().options,
+            &["Off", "2×", "3×", "4×", "5×", "6×"]
+        );
     }
 
     #[test]
@@ -715,16 +768,31 @@ mod tests {
         assert_eq!(s.label(SettingId::UpscaleQuality), "Performance");
         assert_eq!(s.label(SettingId::MenuStyle), "Quick side panel");
         assert_eq!(SettingId::Upscaler.spec().options[3], "Off");
-        assert_eq!(s.get(SettingId::PadChord), value::OFF, "Start and Select pass straight through");
+        assert_eq!(
+            s.get(SettingId::PadChord),
+            value::OFF,
+            "Start and Select pass straight through"
+        );
     }
 
     #[test]
     fn the_controller_chord_is_a_live_controls_toggle() {
         let spec = SettingId::PadChord.spec();
         assert_eq!(spec.label, "Controller Menu Chord");
-        assert_eq!((spec.home, spec.when, spec.control), (Tab::Controls, When::Now, Control::Toggle));
-        assert!(Rows::for_tab(Tab::Controls, false).as_slice().contains(&SettingId::PadChord));
-        assert!(!Rows::for_tab(Tab::Quick, true).as_slice().contains(&SettingId::PadChord));
+        assert_eq!(
+            (spec.home, spec.when, spec.control),
+            (Tab::Controls, When::Now, Control::Toggle)
+        );
+        assert!(
+            Rows::for_tab(Tab::Controls, false)
+                .as_slice()
+                .contains(&SettingId::PadChord)
+        );
+        assert!(
+            !Rows::for_tab(Tab::Quick, true)
+                .as_slice()
+                .contains(&SettingId::PadChord)
+        );
         assert!(spec.blurb[0].contains("F10") && spec.blurb[1].contains("Start+Select"));
     }
 

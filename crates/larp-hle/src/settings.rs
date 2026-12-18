@@ -865,6 +865,10 @@ fn ours(target: Target, value: Option<f64>) {
 
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+            return larp_core::i18n::text("menu.choice.auto").to_owned();
+        }
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
     let key = match text {
@@ -887,7 +891,10 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         _ => None,
     };
-    key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
+    key.map_or_else(
+        || larp_ingame_ui::i18n::tr(text).to_owned(),
+        |k| larp_core::i18n::text(k).to_owned(),
+    )
 }
 
 /// How one of the layer's own options stands, where it can say: a line

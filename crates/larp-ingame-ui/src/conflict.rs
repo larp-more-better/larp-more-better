@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::settings::{SettingId, Settings, value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -7,25 +8,22 @@ pub enum Conflict {
 }
 
 impl Conflict {
-    pub const ALL: [Conflict; 2] = [
-        Conflict::RayReconstruction,
-        Conflict::Fixed60TripleFg,
-    ];
+    pub const ALL: [Conflict; 2] = [Conflict::RayReconstruction, Conflict::Fixed60TripleFg];
 
     pub fn title(self) -> &'static str {
-        match self {
+        tr(match self {
             Conflict::RayReconstruction => "Ray Reconstruction mismatch",
             Conflict::Fixed60TripleFg => "Skodar 3× or more on a fixed 60 Hz",
-        }
+        })
     }
 
     pub fn why(self) -> &'static str {
-        match self {
+        tr(match self {
             Conflict::RayReconstruction => "It only works with DLSS as the upscaler.",
             Conflict::Fixed60TripleFg => {
                 "3× or more under a 60 FPS cap leaves 20 or fewer real frames a second, which feels sluggish."
             }
-        }
+        })
     }
 
     pub fn involves(self) -> &'static [SettingId] {
@@ -46,13 +44,13 @@ impl Conflict {
         match self {
             Conflict::RayReconstruction => {
                 s.known(SettingId::RayReconstruction) == Some(value::ON)
-                    && s
-                        .known(SettingId::Upscaler)
+                    && s.known(SettingId::Upscaler)
                         .is_some_and(|u| u != value::UPSCALER_DLSS)
             }
             Conflict::Fixed60TripleFg => {
                 s.known(SettingId::Refresh) == Some(value::FPS_60)
-                    && s.known(SettingId::FrameGen).is_some_and(|fg| fg >= value::FG_3X)
+                    && s.known(SettingId::FrameGen)
+                        .is_some_and(|fg| fg >= value::FG_3X)
             }
         }
     }
@@ -142,11 +140,18 @@ mod tests {
     fn every_multiplier_from_3x_up_conflicts_with_a_60_fps_cap_and_2x_does_not() {
         let at_60 = clean().with(SettingId::Refresh, value::FPS_60);
         for fg in [value::FG_OFF, value::FG_2X] {
-            assert!(ConflictSet::detect(&at_60.with(SettingId::FrameGen, fg)).is_empty(), "{fg}");
+            assert!(
+                ConflictSet::detect(&at_60.with(SettingId::FrameGen, fg)).is_empty(),
+                "{fg}"
+            );
         }
         for fg in value::FG_3X..=value::FG_6X {
             let s = at_60.with(SettingId::FrameGen, fg);
-            assert_eq!(ConflictSet::detect(&s).iter().collect::<Vec<_>>(), vec![Conflict::Fixed60TripleFg], "{fg}");
+            assert_eq!(
+                ConflictSet::detect(&s).iter().collect::<Vec<_>>(),
+                vec![Conflict::Fixed60TripleFg],
+                "{fg}"
+            );
             let (id, v) = Conflict::Fixed60TripleFg.fix();
             assert!(ConflictSet::detect(&s.with(id, v)).is_empty(), "{fg}");
         }
@@ -156,7 +161,12 @@ mod tests {
     fn ray_reconstruction_is_fine_with_dlss_whatever_the_denoiser_tuning() {
         let s = clean().with(SettingId::RayReconstruction, value::ON);
         assert!(ConflictSet::detect(&s).is_empty());
-        for rt in [value::RT_STOCK, value::RT_CRISP, value::RT_MAX, value::RT_AUTO] {
+        for rt in [
+            value::RT_STOCK,
+            value::RT_CRISP,
+            value::RT_MAX,
+            value::RT_AUTO,
+        ] {
             assert!(ConflictSet::detect(&s.with(SettingId::RtQuality, rt)).is_empty());
         }
         let s = s.with(SettingId::Upscaler, 1);

@@ -470,6 +470,7 @@ dependencies = [
 name = "larp-ingame-ui"
 version = "0.1.0"
 dependencies = [
+ "larp-core",
  "larp-ui",
 ]
 

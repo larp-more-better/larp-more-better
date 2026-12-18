@@ -1,0 +1,383 @@
+# Simplified Chinese strings for the in-game overlay (F10 "Dusk Settings" and F9 perf HUD).
+# One "English source<TAB>中文" pair per line; {0}, {1} are positional arguments.
+Quick	快捷
+Upscaling & FG	超分与帧生成
+Display & HDR	显示与 HDR
+Controls & HUD	控制与 HUD
+Live	实时
+Resets frame	重置帧
+Restart needed	需重启
+Custom	自定义
+Upscaler	超分辨率
+Upscale Quality	超分质量
+DLSS Preset	DLSS 预设
+Ray Reconstruction	光线重建
+Ray Reconstruction Mode	光线重建模式
+Frame Generation	帧生成
+Streamline Frame Gen	Streamline 帧生成
+RT denoiser tuning	光追降噪调节
+Frame Rate Limit	帧率上限
+HDR Output	HDR 输出
+HDR Peak Brightness	HDR 峰值亮度
+Sharpening	锐化
+Texture Detail	纹理细节
+Motion Blur	动态模糊
+Perf HUD	性能 HUD
+Button Prompts	按键提示
+Reduce Motion	减少动态效果
+Boot Hint	启动提示
+In-game menu style	游戏内菜单样式
+Controller Menu Chord	手柄菜单组合键
+Off	关
+On	开
+Performance	性能
+Balanced	平衡
+Quality	质量
+Native	原生
+Preset J	预设 J
+Preset K	预设 K
+Auto	自动
+Ultra Perf	超级性能
+On + Boost	开 + 增强
+Default (stock)	默认（原版）
+Crisp	锐利
+Max	最大
+Unlimited	无限制
+30 FPS	30 帧/秒
+60 FPS	60 帧/秒
+120 FPS	120 帧/秒
+400 nits	400 尼特
+600 nits	600 尼特
+800 nits	800 尼特
+1000 nits	1000 尼特
+1400 nits	1400 尼特
+Full	完整
+1 level down	降低 1 级
+2 levels down	降低 2 级
+Compact	紧凑
+Expanded	展开
+Keyboard	键盘
+Quick side panel	快捷侧边栏
+Classic full menu	经典完整菜单
+Draws fewer pixels, then rebuilds a sharp full-size image.	以较少像素渲染，再重建出清晰的全尺寸画面。
+Off keeps the game's own scaler; DLSS suits NVIDIA.	关闭则使用游戏自带的缩放；DLSS 适合 NVIDIA 显卡。
+How far below your screen's resolution the game is drawn.	游戏实际渲染分辨率比屏幕低多少。
+Performance gives the most frames; Native keeps every pixel.	性能模式帧数最高；原生模式保留每个像素。
+Picks which NVIDIA image model cleans up the picture.	选择由哪个 NVIDIA 图像模型来优化画面。
+Most players can leave this alone.	大多数玩家保持默认即可。
+Uses NVIDIA's AI to clean up ray-traced light and reflections.	使用 NVIDIA AI 优化光线追踪的光照与反射。
+Needs DLSS as the upscaler.	需要将超分辨率设为 DLSS。
+How sharp the picture is while Ray Reconstruction runs.	光线重建运行时的画面锐度。
+Auto follows Upscale Quality.	自动会跟随超分质量设置。
+Adds extra frames between real ones so motion looks smoother.	在真实帧之间插入额外帧，让运动更流畅。
+Adds a little input delay, so it works best above 60 FPS.	会增加少量输入延迟，建议在 60 帧以上使用。
+Sends DLSS frame generation through NVIDIA Streamline.	通过 NVIDIA Streamline 运行 DLSS 帧生成。
+Takes effect the next time the game starts.	下次启动游戏时生效。
+Cuts the delay between pressing a button and seeing it happen.	减少按下按键到画面响应之间的延迟。
+Boost goes a bit further at the cost of a little more power.	增强模式效果更强，但会多消耗一点功耗。
+Fine-tunes how ray-traced lighting is cleaned up each frame.	微调每帧光线追踪光照的降噪方式。
+Default keeps the stock look; Crisp and Max look sharper.	默认保持原版观感；锐利和最大更清晰。
+Caps how many frames the game draws each second.	限制游戏每秒绘制的帧数。
+A cap keeps motion steady and fans quieter.	限制帧率可让画面更稳定、风扇更安静。
+Brighter highlights and richer colour on an HDR screen.	在 HDR 屏幕上呈现更亮的亮部和更丰富的色彩。
+Turn it on only if your display supports HDR.	仅在显示器支持 HDR 时开启。
+Tells the game how bright your screen can get.	告诉游戏你的屏幕能有多亮。
+Match your display so highlights neither clip nor look dull.	匹配显示器亮度，让亮部既不过曝也不发灰。
+Makes the upscaled picture look crisper.	让超分后的画面看起来更清晰。
+Too much can make edges look harsh.	数值过高会让边缘显得生硬。
+Lower detail frees video memory and steadies the frame rate.	降低细节可释放显存并稳定帧率。
+Use it when the VRAM bar fills; Full looks sharpest.	显存条快满时使用；完整最清晰。
+Smears fast movement the way a camera would.	像相机一样对快速运动产生拖影。
+Turn it off for a crisper picture in motion.	关闭后运动中的画面更清晰。
+Shows frame rate and frame time on screen while you play.	游玩时在屏幕上显示帧率和帧时间。
+Press F9 to cycle it at any time.	随时按 F9 切换显示模式。
+Chooses which button icons the game shows.	选择游戏显示的按键图标样式。
+Auto follows the controller or keyboard you used last.	自动会跟随你最近使用的设备。
+Turns off the sliding and fading animations in this menu.	关闭本菜单中的滑动和淡入淡出动画。
+Changes apply straight away.	更改立即生效。
+Shows a short reminder of the menu keys when the game starts.	游戏启动时短暂显示菜单按键提示。
+It hides itself after a few seconds.	几秒后会自动隐藏。
+Picks which menu F10 and the controller chord open.	选择按 F10 或手柄组合键时打开哪种菜单。
+Classic opens the full settings menu.	经典模式会打开完整设置菜单。
+Off: Start and Select act instantly; F10 opens this menu.	关闭：Start 和 Select 立即生效；按 F10 打开本菜单。
+On: Start+Select also opens it, with a short wait on each press.	开启：Start+Select 也可打开本菜单，每次按下会稍有延迟。
+Ray Reconstruction mismatch	光线重建不匹配
+Skodar 3× or more on a fixed 60 Hz	固定 60 Hz 下使用 Skodar 3× 或更高
+It only works with DLSS as the upscaler.	它只支持以 DLSS 作为超分辨率。
+3× or more under a 60 FPS cap leaves 20 or fewer real frames a second, which feels sluggish.	在 60 帧上限下开启 3× 或更高时，真实帧率只剩 20 帧或更低，操作会显得迟钝。
+Save Bug Bundle (Ctrl+F12)	保存错误报告包 (Ctrl+F12)
+Graphics: 	图形：
+Perf HUD: 	性能 HUD：
+1 setting needs a game restart to apply	1 项设置需要重启游戏后生效
+{0} settings need a game restart to apply	{0} 项设置需要重启游戏后生效
+Keep playing or Restart later	继续游玩或稍后重启
+Restart later	稍后重启
+Dusk Settings	Dusk 设置
+All Settings (Full Menu)	所有设置（完整菜单）
++{0} FPS	+{0} 帧/秒
+-{0} FPS	-{0} 帧/秒
+DUSK SETTINGS	DUSK 设置
+Graphics	图形
+Simple	简单
+Advanced	高级
+Fixed	固定
+Set at launch	启动时已固定
+Simple / Advanced	简单 / 高级
+Change	更改
+Close	关闭
+Undo	撤销
+Auto-Fix	自动修复
+Tabs	标签页
+FPS	帧/秒
+1% LOW	1% 低帧
+Auto-Fix undone	已撤销自动修复
+Capturing bug bundle...	正在抓取错误报告包…
+Saved {0}/{1}	已保存 {0}/{1}
+Saved {0}	已保存 {0}
+Couldn't save the bug bundle	无法保存错误报告包
+Couldn't change {0}, kept {1}	无法更改 {0}，已保持 {1}
+{0} changed but couldn't be saved	{0} 已更改但无法保存
+Auto-Fix: {0} turned {1}	自动修复：{0} 已改为 {1}
+Auto-Fix changed {0} settings	自动修复已更改 {0} 项设置
+{0} · +{1} more	{0} · 另有 {1} 项
+Why?	为什么？
+-- FPS · -- ms	-- 帧/秒 · -- 毫秒
+{0} FPS · {1} ms	{0} 帧/秒 · {1} 毫秒
+{0} × {1} · {2} Hz {3} · HDR {4} nits	{0} × {1} · {2} Hz {3} · HDR {4} 尼特
+ · Reflex {0} fps cap	 · Reflex {0} 帧率上限
+Frame generation off{0}	帧生成已关闭{0}
+Smooth	平滑
+Uneven pacing	帧节奏不稳
+{0} {1}× paused{2}	{0} {1}× 已暂停{2}
+{0} fell back to 1×{1}	{0} 已回退到 1×{1}
+Controls	控制
+Confirm opens the Quick side panel now. Use left or right to change the style. Shift+F10 opens all settings.	确认会立即打开快捷侧边栏。用左/右方向键切换菜单样式。Shift+F10 打开全部设置。
+HDR black floor	HDR 黑位基准
+Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).	在不过度压暗阴影的前提下把抬起的黑色拉向纯黑（OLED：0.05 到 0.2）。
+HDR blowout	HDR 高光溢出
+Desaturates the brightest highlights toward white (0 off).	把最亮的亮部去饱和并趋向白色（0 为关闭）。
+HDR blowout restoration (RenoDX)	HDR 高光溢出恢复 (RenoDX)
+With the RenoDX tone mapper: how much colour it brings back into highlights the game's grade blew out to white (0 by default, neutral; RenoDX's own 0.2).	使用 RenoDX 色调映射时：为游戏调色后过曝发白的亮部恢复多少色彩（默认 0 为中性；RenoDX 自身为 0.2）。
+HDR contrast	HDR 对比度
+Contrast around mid grey (1 neutral).	以中灰为中心的对比度（1 为中性）。
+HDR dither	HDR 抖动
+Fine noise in the HDR picture against banding in smooth gradients (the sky, fog, dark scenes), in 10-bit steps, 0.01 at a time: 1 the default, 0 none, higher if steps still show.	在 HDR 画面中加入细微噪点以抑制平滑渐变（天空、雾气、暗场景）的色带，以 10 位色阶为单位、每次 0.01：默认 1，0 为不抖动，若仍见色阶可调高。
+HDR exposure	HDR 曝光
+A linear exposure multiplier before tone mapping (1 neutral).	色调映射前的线性曝光倍率（1 为中性）。
+HDR scene paper white	HDR 场景白亮度
+How bright the scene's white is in HDR, in nits (203 the reference; 150 to 300 to taste). The HUD's own brightness is the launcher's.	HDR 下场景白色的亮度，单位为尼特（参考值 203；可按喜好设 150 到 300）。HUD 自身亮度由启动器控制。
+HDR gamma correction (RenoDX)	HDR 伽马校正 (RenoDX)
+With the RenoDX tone mapper: the game was graded on sRGB screens that show gamma 2.2; 2.2 deepens the shadows as such a screen showed them (RenoDX's default for its games), none leaves them as computed.	使用 RenoDX 色调映射时：游戏原本是在伽马 2.2 的 sRGB 屏幕上调色的；2.2 会把阴影加深到那种屏幕上的观感（RenoDX 在其游戏中默认使用），none 则保持计算出的原始值。
+HDR grade hue correction (RenoDX)	HDR 调色色相校正 (RenoDX)
+With the RenoDX tone mapper: how far hues are pulled back toward the untonemapped picture's (0 by default, neutral; RenoDX's own 0.2).	使用 RenoDX 色调映射时：色相向未色调映射画面的色相拉回的程度（默认 0 为中性；RenoDX 自身为 0.2）。
+HDR colour grade	HDR 调色强度
+How much of the game's own colour grade (LUT) is kept (1 all).	保留多少游戏自身的调色（LUT）（1 为全部保留）。
+HDR highlight saturation	HDR 亮部饱和度
+Chroma in highlights (1 neutral).	亮部的色彩饱和度（1 为中性）。
+HDR highlights	HDR 亮部增益
+Highlight gain (1 neutral).	亮部增益（1 为中性）。
+HDR hue correction	HDR 色相校正
+Keeps hues as the game graded them through the curve (1 the default: the game's; 0.5 reference).	在曲线映射过程中保持游戏调色的色相（默认 1：游戏原值；参考值 0.5）。
+HDR hue processor (RenoDX)	HDR 色相处理器 (RenoDX)
+With the RenoDX tone mapper: the colour space its hue correction works in (OKLab RenoDX's default; ICtCp; darktable UCS).	使用 RenoDX 色调映射时：色相校正所使用的色彩空间（OKLab 是 RenoDX 默认；另有 ICtCp；darktable UCS）。
+HDR peak brightness	HDR 峰值亮度
+The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (run Windows HDR Calibration for it to be right), or the launcher's HDR peak.	色调映射允许亮部达到的最亮值，单位为尼特；display 表示 Windows 报告的显示器亮度（运行 Windows HDR 校准可使其准确），或使用启动器的 HDR 峰值。
+HDR per-channel tone mapping (RenoDX)	HDR 分通道色调映射 (RenoDX)
+With the RenoDX tone mapper: each colour channel tone mapped on its own (bright colours drift toward white, as film does) instead of by luminance.	使用 RenoDX 色调映射时：每个颜色通道单独进行色调映射（亮色会像胶片一样偏向白色），而不是按亮度统一映射。
+HDR grade upgrade (RenoDX)	HDR 调色升级 (RenoDX)
+With the RenoDX tone mappers: the game's SDR grade carried into HDR by RenoDX's UpgradeToneMap (on), or the older path (off).	使用 RenoDX 色调映射器时：通过 RenoDX 的 UpgradeToneMap 把游戏的 SDR 调色带入 HDR（开），或使用旧路径（关）。
+HDR saturation	HDR 饱和度
+Global saturation (1 neutral).	全局饱和度（1 为中性）。
+HDR saturation correction (RenoDX)	HDR 饱和度校正 (RenoDX)
+With the RenoDX tone mapper: how much of the graded picture's saturation it keeps against the untonemapped one (1 by default).	使用 RenoDX 色调映射时：调色后的画面相对未映射画面保留多少饱和度（默认 1）。
+HDR shadows	HDR 阴影
+Shadow lift or depth (1 neutral).	阴影提亮或压暗程度（1 为中性）。
+HDR tone mapper	HDR 色调映射器
+Tone mapping and grading before the HUD in HDR (native RenoDX-style HDR). RenoDRT is the reference; RenoDX: clshortfuse's own RenoDRT and grading (its shader library, with the four RenoDX rows below); Game keeps the game's own curve with the grading below; Off leaves the game's picture untouched. Taken now; whether it runs at all is decided at the start (HDR on).	HDR 模式下在 HUD 之前进行色调映射与调色（原生 RenoDX 风格 HDR）。RenoDRT 为参考实现；RenoDX 使用 clshortfuse 自带的 RenoDRT 与调色（其着色器库，配合下方四个 RenoDX 选项）；Game 保留游戏自身曲线并应用下方调色；Off 不修改游戏画面。此项立即采用；是否真正运行在启动时决定（需开启 HDR）。
+HDR vignette	HDR 暗角
+Controls HDR vignette strength for the current picture. 1 keeps the game's strength and 0 removes it.	控制当前画面的 HDR 暗角强度。1 保持游戏原本强度，0 则去除。
+HDR white clip (RenoDX)	HDR 白点裁切 (RenoDX)
+With the RenoDX tone mapper: where RenoDRT's curve reaches white, in scene units (100 RenoDX's default; lower: highlights reach the peak sooner).	使用 RenoDX 色调映射时：RenoDRT 曲线达到白色的位置，以场景单位计（默认 100 为 RenoDX 默认值；数值越低，高光越早达到峰值）。
+Ray Reconstruction mode	光线重建模式
+Render scale used when DLSS Ray Reconstruction is active (default follows upscaler_mode).	DLSS 光线重建启用时使用的渲染比例（默认跟随超分模式 upscaler_mode）。
+Ray Reconstruction preset	光线重建预设
+DLSS Ray Reconstruction transformer model preset (D, E, F or the NVIDIA default).	DLSS 光线重建变换器模型预设（D、E、F 或 NVIDIA 默认值）。
+Texture sharpness bias	纹理锐度偏移
+Upscaler mip LOD bias offset (auto adjusts by render scale to keep textures sharp without moire; 0 uses raw title bias).	超分 mip LOD 偏移（auto 会按渲染比例调整，让纹理清晰且不产生摩尔纹；0 使用游戏原始偏移）。
+Video memory limit	显存上限
+Holds the layer to a share of the card's own memory (50% to 90%): kept textures and pools stay under it.	把运行层限制在显卡自身显存的一定比例内（50% 到 90%）：保留的纹理和内存池不会超过该上限。
+as Upscaler mode	跟随超分模式
+centered	居中
+screen edges	屏幕边缘
+the launcher's tone mapper, where HDR is on	启动器色调映射器（开启 HDR 时）
+the launcher's peak, else the display's	启动器峰值，否则使用显示器峰值
+the launcher's screen vignette setting	启动器的屏幕暗角设置
+1 (the game's hues)	1（游戏原色相）
+the launcher's value (no change unless set)	启动器的值（未设置则不更改）
+unlimited	无限制
+dlss-rr	DLSS RR
+dlss	DLSS
+fsr	FSR
+xess	XeSS
+dittosr	DittoSR
+ditto	DittoSR
+mvfg	MVFG
+skodar	Skodar
+none	无
+oklab	OKLab
+ictcp	ICtCp
+dtucs	darktable UCS
+game	游戏
+renodrt	RenoDRT
+aces	ACES
+dice	DICE
+reinhard	Reinhard
+renodx	RenoDX
+psychov	PsychoV
+borderless	无边框
+windowed	窗口化
+fullscreen	全屏
+manual	手动
+fixed	固定
+uncapped	不限帧
+custom	自定义
+primary	主显示器
+d	预设 D
+e	预设 E
+f	预设 F
+D	预设 D
+E	预设 E
+F	预设 F
+on	开
+off	关
+auto (1.5s)	自动（1.5 秒）
+cancel	取消
+Standard PC	标准 PC 布局
+Standard FPS	标准 FPS 布局
+Modern PC (default)	现代 PC（默认）
+Classic PC	经典 PC
+Depth of field	景深
+Toggles depth of field blur passes live (LARP_DOF).	实时开关景深模糊渲染通道（LARP_DOF）。
+Mixed input	混合输入
+Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT).	同时使用手柄与键鼠；关闭后由当前活动的手柄接管（LARP_MIXED_INPUT）。
+Controls profile	控制配置
+Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.	现代 PC = 内置布局，经典 PC = 传统 PC 动作布局。选择后会替换所有按键绑定；改动任意一个绑定都会变为自定义。
+Mouse & keyboard	鼠标和键盘
+Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).	启用 PC 键鼠输入（手柄仍可使用；LARP_CONTROLS=pad 会锁定为关闭）。
+Mixed input	混合输入
+Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT=0|1).	同时使用手柄与键鼠；关闭后由当前活动的手柄接管（LARP_MIXED_INPUT=0|1）。
+Mouse sensitivity	鼠标灵敏度
+Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).	鼠标视角速度倍率（摇杆和直接视角均适用；游戏中可用 [ 和 ] 实时调整）。
+Invert mouse Y	反转鼠标 Y 轴
+Invert vertical mouse camera look.	反转鼠标垂直视角。
+Invert wheel scroll	反转滚轮方向
+Reverse scroll wheel direction for weapon/radio cycling.	反转滚轮切换武器/电台的方向。
+Vehicle auto-center	载具镜头自动回正
+Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).	载具镜头自动回正：开（原版）、自动（鼠标停止移动 1.5 秒后回正）或关闭（挂钩生效时可用 F8 实时切换）。
+Reset / Preset	重置 / 预设
+choose...	请选择…
+Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).	重置为标准 PC 默认布局，或应用标准 FPS 预设（蹲下=Shift，冲刺=Ctrl）。
+Live Mouse & Keyboard settings (saved to controls.ini).	实时键鼠设置（保存到 controls.ini）。
+[ Press key... ]	[ 请按键… ]
+listening	等待按键
+Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.	按任意键或鼠标侧键 3/4/5 进行绑定。Esc 取消；Delete 清除绑定。
+Default: {0}. Applies immediately and updates controls.ini (keycap prompts update on restart).	默认：{0}。立即生效并写入 controls.ini（按键图标提示需重启后更新）。
+Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity.	立即生效并写入 controls.ini。捕获状态下快捷键：[ / ] 调整灵敏度。
+File: {0}	文件：{0}
+Press new key/Mouse3-5   Esc cancel   Delete clear	按新按键/鼠标 3-5   Esc 取消   Delete 清除
+Left/Right choose   A/Enter set   B/Esc cancel	左/右 选择   A/Enter 确定   B/Esc 取消
+Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide	上/下 移动  左/右 切换标签  Enter 编辑/重绑  Esc 关闭  F10 隐藏
+env	环境变量
+now	立即
+restart	需重启
+action	操作
+preset	预设
+rebind	重新绑定
+Move forward / Gas	前进 / 油门
+Move forward on foot, or accelerate in a vehicle.	步行时向前移动，驾驶载具时加速。
+Move backward / Brake	后退 / 刹车
+Move backward on foot, or brake/reverse in a vehicle.	步行时向后移动，驾驶载具时刹车/倒车。
+Move left / Steer left	左移 / 左转
+Strafe left on foot, or steer left in a vehicle.	步行时向左平移，驾驶载具时向左转向。
+Move right / Steer right	右移 / 右转
+Strafe right on foot, or steer right in a vehicle.	步行时向右平移，驾驶载具时向右转向。
+Sprint / Handbrake (A)	冲刺 / 手刹 (A)
+Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.	Xbox A：步行冲刺，载具手刹，菜单确认。
+Jump / Melee (X)	跳跃 / 近战 (X)
+Xbox X: jump/climb/melee on foot, switch weapon in vehicles.	Xbox X：步行时跳跃/攀爬/近战，载具中切换武器。
+Reload / Cancel (B)	装弹 / 取消 (B)
+Xbox B: reload weapon, melee/cancel, back in menus.	Xbox B：武器装弹，近战/取消，菜单返回。
+Enter / Hijack (Y)	进入 / 劫车 (Y)
+Xbox Y: enter, hijack, or exit vehicles.	Xbox Y：进入、劫取或离开载具。
+Interact (D-pad Right)	交互 (十字键右)
+Context interact action (also drives D-pad Right).	情境交互操作（同时驱动十字键右）。
+Weapon wheel (LB)	武器轮盘 (LB)
+Left bumper: hold to open the weapon/item wheel.	左肩键：按住打开武器/物品轮盘。
+Cover / Car fire (RB)	掩护 / 车载射击 (RB)
+Right bumper: take cover on foot, fire weapon from vehicle.	右肩键：步行时寻找掩护，载具中射击。
+Crouch / Horn (LS)	蹲下 / 鸣笛 (LS)
+Left stick click: crouch/stealth on foot, horn in vehicles.	按下左摇杆：步行时蹲下/潜行，载具中鸣笛。
+Look behind (RS)	向后看 (RS)
+Right stick click: look behind you (MMB also triggers RS).	按下右摇杆：向后看（鼠标中键也可触发 RS）。
+Focus / Special (LS+RS)	专注 / 特殊能力 (LS+RS)
+Presses LS + RS together in one button (CapsLock, Mouse4, Mouse5, or any key).	用一个按键同时按下 LS + RS（CapsLock、鼠标 4/5 或任意键）。
+Pause / Menu (Start)	暂停 / 菜单 (Start)
+Open the pause menu.	打开暂停菜单。
+Camera / View (Back)	视角 / 视图 (Back)
+Cycle camera distance or view mode.	切换镜头距离或视图模式。
+D-pad Up (Phone)	十字键上 (手机)
+D-pad Up: phone / menu up.	十字键上：打开手机 / 菜单向上。
+D-pad Down	十字键下
+D-pad Down: character switch / menu down.	十字键下：切换角色 / 菜单向下。
+D-pad Left	十字键左
+D-pad Left: context action / menu left.	十字键左：情境动作 / 菜单向左。
+D-pad Right	十字键右
+D-pad Right: interact / menu right.	十字键右：交互 / 菜单向右。
+Shoot fallback (RT)	射击备用键 (RT)
+Keyboard fallback for Right Trigger (LMB always fires/accelerates).	右扳机的键盘备用键（鼠标左键始终射击/加速）。
+Aim fallback (LT)	瞄准备用键 (LT)
+Keyboard fallback for Left Trigger (RMB always aims/brakes).	左扳机的键盘备用键（鼠标右键始终瞄准/刹车）。
+Partial trigger	半程扳机
+Hold with aim or shoot for partial trigger pressure. Use the mouse wheel or the D-pad Up/Down keys to adjust the level while held.	与瞄准或射击键一起按住以模拟半程扳机压力。按住时可用鼠标滚轮或十字键上/下调整力度。
+Throttle (in vehicle)	油门（载具中）
+Driver seat with keyboard driving enabled. Defaults to the Move Forward binding.	启用键盘驾驶时的驾驶座操作。默认与“前进”绑定相同。
+Brake / reverse (in vehicle)	刹车 / 倒车（载具中）
+Driver seat with keyboard driving enabled. Defaults to the Move Back binding.	启用键盘驾驶时的驾驶座操作。默认与“后退”绑定相同。
+Driving handbrake (A)	驾驶手刹 (A)
+Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).	keyboard_driving=1 时的载具手刹（在电影视角自动行驶时让位给 X）。
+Mouse -> Right stick	鼠标 -> 右摇杆
+Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).	在 LARP_MOUSE_CAMERA=direct 下按住，用鼠标操控 360 度右摇杆（小游戏）。
+Walk (hold)	慢走（按住）
+Hold to walk slowly: the left stick is shortened to walk_scale (LARP_WALK_SCALE, 0.4). Unbound unless set here or by LARP_WALK_KEY.	按住缓慢行走：左摇杆幅度缩短为 walk_scale（LARP_WALK_SCALE，0.4）。未在此处或通过 LARP_WALK_KEY 设置时默认不绑定。
+Horn (in vehicle)	鸣笛（载具中）
+Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.	驾驶时按住鸣笛（按下 LS；需要 keyboard_driving）。在载具中会替代该按键的步行功能。默认不绑定。
+Radio / vehicle menu (in vehicle)	电台 / 载具菜单（载具中）
+While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.	驾驶时（keyboard_driving）：发送十字键左，步行时为电台，驾驶时为转向灯/载具菜单。在载具中会替代该按键的步行功能。默认不绑定。
+Headlights (in vehicle)	车灯（载具中）
+While driving (keyboard_driving): toggles headlights (presses B; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.	驾驶时（keyboard_driving）：开关车灯（发送 B；按住时也可低头躲避）。在载具中会替代该按键的步行功能。默认不绑定。
+Puzzle drag: left stick (hold)	解谜拖动：左摇杆（按住）
+Hold and move the mouse: the left stick follows the mouse and stays where you leave it (slide / drag / turn puzzles). Released: centered. The camera pauses meanwhile. Unbound by default (Classic PC profile: Mouse4).	按住并移动鼠标：左摇杆跟随鼠标并停在松开位置（滑动/拖动/旋转类解谜）。松开后回到中心。期间镜头暂停。默认不绑定（经典 PC 配置：鼠标 4）。
+Puzzle drag: right stick (hold)	解谜拖动：右摇杆（按住）
+Hold and move the mouse: the right stick follows the mouse and stays where you leave it (dials, lock picks, rotate puzzles). Released: centered. The camera pauses meanwhile. Unbound by default (Classic PC profile: Mouse5).	按住并移动鼠标：右摇杆跟随鼠标并停在松开位置（拨盘、开锁、旋转类解谜）。松开后回到中心。期间镜头暂停。默认不绑定（经典 PC 配置：鼠标 5）。
+Aircraft: throttle up / climb	飞行：加大油门 / 爬升
+Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Unbound by default (Classic PC profile: Num+).	仅驾驶座：飞机加油门、直升机爬升（右扳机）。飞行时替代该按键的普通功能。默认不绑定（经典 PC 配置：小键盘 +）。
+Aircraft: throttle down / descend	飞行：收油门 / 下降
+Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Unbound by default (Classic PC profile: Num-).	仅驾驶座：飞机刹车/倒车、直升机下降（左扳机）。默认不绑定（经典 PC 配置：小键盘 -）。
+Aircraft: yaw left (X)	飞行：左偏航 (X)
+Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).	仅驾驶座：向左偏航/方向舵（发送 X，游戏原生飞行方案）。默认不绑定（经典 PC 配置：Q、小键盘 7）。
+Aircraft: yaw right (B)	飞行：右偏航 (B)
+Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).	仅驾驶座：向右偏航/方向舵（发送 B，游戏原生飞行方案）。默认不绑定（经典 PC 配置：E、小键盘 9）。
+Aircraft: pitch forward (nose down)	飞行：前推（压机头）
+Pilot seat only: left stick forward. Unbound by default (Classic PC profile: W, Num8).	仅驾驶座：左摇杆向前。默认不绑定（经典 PC 配置：W、小键盘 8）。
+Aircraft: pitch back (nose up)	飞行：后拉（抬机头）
+Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: S, Num5).	仅驾驶座：左摇杆向后（起飞/爬升）。默认不绑定（经典 PC 配置：S、小键盘 5）。
+Aircraft: roll left	飞行：左滚转
+Pilot seat only: left stick left. Unbound by default (Classic PC profile: A, Num4).	仅驾驶座：左摇杆向左。默认不绑定（经典 PC 配置：A、小键盘 4）。
+Aircraft: roll right	飞行：右滚转
+Pilot seat only: left stick right. Unbound by default (Classic PC profile: D, Num6).	仅驾驶座：左摇杆向右。默认不绑定（经典 PC 配置：D、小键盘 6）。
+Aircraft: fire (RB)	飞行：开火 (RB)
+Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).	仅驾驶座：发射飞行器武器（发送 RB，游戏原生飞行方案）。默认不绑定（经典 PC 配置：空格、小键盘 0）。
+Aircraft: landing gear (L3)	飞行：起落架 (L3)
+Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).	仅驾驶座：起落架（发送左摇杆按下）。默认不绑定（经典 PC 配置：G）。
+Volumetrics quality	体积效果品质
+Quality of volumetric effects (fog, light shafts).	体积效果（雾气、体积光）的品质。

@@ -6,6 +6,7 @@ use larp_ui::views::{Painter, SHEET_MAX_W, SHEET_MIN_W};
 use crate::bundle;
 use crate::conflict::ConflictSet;
 use crate::host::{DisplayInfo, ToastKind};
+use crate::i18n::{tr, write_tf};
 use crate::input::Device;
 use crate::line::Line;
 use crate::restart::PendingSet;
@@ -56,9 +57,13 @@ pub fn box_width(full_w: f32) -> f32 {
 pub fn delta_label(delta: f32) -> Option<(Line<16>, Rgba)> {
     let n = delta.round();
     if n >= 1.0 {
-        Some((Line::format(format_args!("+{n:.0} FPS")), vd::STATUS_SUCCESS))
+        let mut l = Line::new();
+        let _ = write_tf(&mut l, "+{0} FPS", &[&(n as i32)]);
+        Some((l, vd::STATUS_SUCCESS))
     } else if n <= -1.0 {
-        Some((Line::format(format_args!("-{:.0} FPS", -n)), vd::ACCENT_CORAL))
+        let mut l = Line::new();
+        let _ = write_tf(&mut l, "-{0} FPS", &[&((-n) as i32)]);
+        Some((l, vd::ACCENT_CORAL))
     } else {
         None
     }
@@ -91,10 +96,10 @@ pub fn menu_keys(settings: &Settings) -> &'static str {
 
 pub fn hint_segments(settings: &Settings) -> [(&'static str, Tone); 5] {
     [
-        ("Graphics: ", Tone::Muted),
+        (tr("Graphics: "), Tone::Muted),
         (menu_keys(settings), Tone::Strong),
         ("  ·  ", Tone::Faint),
-        ("Perf HUD: ", Tone::Muted),
+        (tr("Perf HUD: "), Tone::Muted),
         ("F9", Tone::Strong),
     ]
 }
@@ -108,12 +113,17 @@ pub fn hint_text(settings: &Settings) -> Line<64> {
 }
 
 pub fn restart_banner_lines(n: u32) -> (Line<64>, &'static str) {
-    let head = if n == 1 {
-        Line::format(format_args!("1 setting needs a game restart to apply"))
+    let mut head = Line::new();
+    if n == 1 {
+        let _ = write_tf(&mut head, "1 setting needs a game restart to apply", &[]);
     } else {
-        Line::format(format_args!("{n} settings need a game restart to apply"))
-    };
-    (head, "Keep playing or Restart later")
+        let _ = write_tf(
+            &mut head,
+            "{0} settings need a game restart to apply",
+            &[&n],
+        );
+    }
+    (head, tr("Keep playing or Restart later"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -176,7 +186,9 @@ impl View {
         if !self.sheet_open {
             return None;
         }
-        self.hover.or(Some(self.focus)).and_then(|i| rows.get(i).copied())
+        self.hover
+            .or(Some(self.focus))
+            .and_then(|i| rows.get(i).copied())
     }
 }
 
@@ -298,7 +310,11 @@ fn sheet(p: &mut Painter, v: &View) {
     p.pop_clip();
 
     if let Some(id) = explained {
-        blurb_card(p, id, Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H));
+        blurb_card(
+            p,
+            id,
+            Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H),
+        );
     }
     if !v.conflicts.is_empty() {
         conflict_card(p, v, Rect::new(x - 12.0, card_y, right - x + 24.0, CARD_H));
@@ -327,21 +343,42 @@ fn sheet(p: &mut Painter, v: &View) {
 }
 
 fn full_menu_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.rows.len() + v.banner as usize, FULL_MENU_LABEL, node::FULL_MENU);
+    footer_button(
+        p,
+        v,
+        r,
+        v.rows.len() + v.banner as usize,
+        FULL_MENU_LABEL,
+        node::FULL_MENU,
+    );
 }
 
 fn bundle_button(p: &mut Painter, v: &View, r: Rect) {
-    footer_button(p, v, r, v.rows.len() + v.banner as usize + 1, bundle::BUTTON_LABEL, node::BUG_BUNDLE);
+    footer_button(
+        p,
+        v,
+        r,
+        v.rows.len() + v.banner as usize + 1,
+        bundle::BUTTON_LABEL,
+        node::BUG_BUNDLE,
+    );
 }
 
 fn footer_button(p: &mut Painter, v: &View, r: Rect, slot: usize, label: &str, node: u32) {
+    let label = tr(label);
     if v.sheet_open && v.focus_visible && v.focus == slot {
         focus_frame(p, r);
     } else {
         p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
         p.border(r, vd::BORDER_STRONG, 1.0, vd::RADIUS_PILL, None);
     }
-    p.text_center(label, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, FOOTER_TYPE, vd::TEXT_PRIMARY);
+    p.text_center(
+        label,
+        r.x + r.w * 0.5,
+        r.y + r.h * 0.5 + 5.0,
+        FOOTER_TYPE,
+        vd::TEXT_PRIMARY,
+    );
     p.hit(node, Part::Button, r);
 }
 
@@ -354,14 +391,21 @@ pub fn row_scroll(focus_y: f32, rows: usize, view_h: f32) -> f32 {
 
 fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
     p.text(
-        "DUSK SETTINGS",
+        tr("DUSK SETTINGS"),
         x,
         54.0,
         ty::OVERLINE,
         vd::ACCENT_CYAN,
         false,
     );
-    p.text("Graphics", x, 88.0, ty::TITLE_L, vd::TEXT_PRIMARY, false);
+    p.text(
+        tr("Graphics"),
+        x,
+        88.0,
+        ty::TITLE_L,
+        vd::TEXT_PRIMARY,
+        false,
+    );
     let rate_left = rate_badge(p, v, right, 114.0);
     let long = display_line(&v.display, true);
     let fits = x + p.measure(long.as_str(), ty::CAPTION, true) + GAP <= rate_left;
@@ -379,7 +423,7 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
         true,
     );
 
-    let labels = ["Simple", "Advanced"];
+    let labels = [tr("Simple"), tr("Advanced")];
     let seg_w = 104.0;
     let seg = Rect::new(right - seg_w * 2.0, 58.0, seg_w * 2.0, 38.0);
     p.rect(seg, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_PILL);
@@ -415,21 +459,32 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
 }
 
 fn display_line(d: &DisplayInfo, long: bool) -> Line<96> {
-    let sync = if d.vrr { "VRR" } else { "Fixed" };
+    let sync = tr(if d.vrr { "VRR" } else { "Fixed" });
+    let mut line = Line::new();
     match (long, d.hdr) {
-        (false, _) => Line::format(format_args!(
-            "{} × {} · {} Hz",
-            d.width, d.height, d.refresh_hz
-        )),
-        (true, true) => Line::format(format_args!(
-            "{} × {} · {} Hz {} · HDR {} nits",
-            d.width, d.height, d.refresh_hz, sync, d.peak_nits
-        )),
-        (true, false) => Line::format(format_args!(
-            "{} × {} · {} Hz {} · SDR",
-            d.width, d.height, d.refresh_hz, sync
-        )),
+        (false, _) => {
+            let _ = write_tf(
+                &mut line,
+                "{0} × {1} · {2} Hz",
+                &[&d.width, &d.height, &d.refresh_hz],
+            );
+        }
+        (true, true) => {
+            let _ = write_tf(
+                &mut line,
+                "{0} × {1} · {2} Hz {3} · HDR {4} nits",
+                &[&d.width, &d.height, &d.refresh_hz, &sync, &d.peak_nits],
+            );
+        }
+        (true, false) => {
+            let _ = write_tf(
+                &mut line,
+                "{0} × {1} · {2} Hz {3} · SDR",
+                &[&d.width, &d.height, &d.refresh_hz, &sync],
+            );
+        }
     }
+    line
 }
 
 fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
@@ -439,7 +494,14 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
         let pill = Rect::new(right - w, baseline - 17.0, w, 24.0);
         p.rect(pill, faded(vd::SURFACE_VOID, PILL_PLATE), vd::RADIUS_PILL);
         p.rect(pill, faded(color, PILL_TINT), vd::RADIUS_PILL);
-        p.text(label.as_str(), pill.x + 10.0, baseline, ty::CAPTION, color, true);
+        p.text(
+            label.as_str(),
+            pill.x + 10.0,
+            baseline,
+            ty::CAPTION,
+            color,
+            true,
+        );
         edge = pill.x - 8.0;
     }
     p.text_right(
@@ -458,9 +520,30 @@ fn blurb_card(p: &mut Painter, id: SettingId, r: Rect) {
     p.push_clip(r);
     let spec = id.spec();
     let x = r.x + 16.0;
-    p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-    p.text(spec.blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.text(spec.blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    p.text(
+        spec.display_label(),
+        x,
+        r.y + 28.0,
+        ty::LABEL,
+        vd::TEXT_PRIMARY,
+        false,
+    );
+    p.text(
+        spec.display_blurb(0),
+        x,
+        r.y + 52.0,
+        ty::CAPTION,
+        vd::TEXT_SECONDARY,
+        false,
+    );
+    p.text(
+        spec.display_blurb(1),
+        x,
+        r.y + 74.0,
+        ty::CAPTION,
+        vd::TEXT_SECONDARY,
+        false,
+    );
     p.pop_clip();
 }
 
@@ -586,7 +669,12 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
                 vd::RADIUS_M,
                 Some((faded(vd::ACCENT_CYAN, 0.3 * flash), 10.0)),
             );
-        } else if i + 1 < n && !focused && !hovered && !(ring && i + 1 == v.focus) && v.hover != Some(i + 1) {
+        } else if i + 1 < n
+            && !focused
+            && !hovered
+            && !(ring && i + 1 == v.focus)
+            && v.hover != Some(i + 1)
+        {
             p.rect(
                 Rect::new(x, row.bottom() + 2.0, inner, 1.0),
                 faded(vd::BORDER_HAIRLINE, 0.7),
@@ -594,14 +682,21 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
             );
         }
         let spec = id.spec();
-        let lw = p.text(spec.label, x, y + 27.0, ty::LABEL, vd::TEXT_PRIMARY, false);
+        let lw = p.text(
+            spec.display_label(),
+            x,
+            y + 27.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            false,
+        );
         if v.conflicts.involves(id) {
             octagon(p, x + lw + 10.0, y + 21.0, 18.0);
         }
         let locked = v.locked & 1 << id.index() != 0;
         let when = v.effective[id.index()];
         let (wc, badge) = if locked {
-            (vd::TEXT_TERTIARY, LOCKED)
+            (vd::TEXT_TERTIARY, tr(LOCKED))
         } else {
             (when_color(when), when.badge())
         };
@@ -618,14 +713,22 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
         p.hit(n, Part::Label, row);
         match spec.control {
             _ if locked => {
-                p.text_right(v.settings.label(id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
+                p.text_right(
+                    v.settings.display_label(id),
+                    right,
+                    cy + 6.0,
+                    ty::LABEL,
+                    vd::TEXT_TERTIARY,
+                    false,
+                );
             }
             Control::Toggle => {
                 let track = toggle(p, right, cy, v.settings.is_on(id));
                 p.hit(n, Part::Toggle, arrow_target(track, row));
             }
             Control::Choice => {
-                let (left, right_arrow) = stepper(p, right, cy, v.settings.label(id), value_color);
+                let (left, right_arrow) =
+                    stepper(p, right, cy, v.settings.display_label(id), value_color);
                 p.hit(n, Part::StepLeft, arrow_target(left, row));
                 p.hit(n, Part::StepRight, arrow_target(right_arrow, row));
             }
@@ -699,7 +802,7 @@ fn slider(
     id: SettingId,
     color: Rgba,
 ) -> (Rect, f32) {
-    let label = s.label(id);
+    let label = s.display_label(id);
     let tw = p.measure(label, ty::LABEL, true);
     let value_x = right - tw.max(84.0);
     p.text(label, value_x, cy + 6.0, ty::LABEL, color, true);
@@ -741,11 +844,12 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
     p.border(r, faded(vd::STATUS_DANGER, 0.55), 1.0, vd::RADIUS_M, None);
     octagon(p, r.x + 18.0, r.y + 30.0, 24.0);
     let more = v.conflicts.count().saturating_sub(1);
-    let title: Line<80> = if more > 0 {
-        Line::format(format_args!("{} · +{more} more", c.title()))
+    let mut title: Line<80> = Line::new();
+    if more > 0 {
+        let _ = write_tf(&mut title, "{0} · +{1} more", &[&c.title(), &more]);
     } else {
-        Line::format(format_args!("{}", c.title()))
-    };
+        let _ = write_tf(&mut title, "{0}", &[&c.title()]);
+    }
     p.text(
         title.as_str(),
         r.x + 54.0,
@@ -756,7 +860,7 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
     );
     let why_x = r.x + 54.0;
     let ww = p.text(
-        "Why?",
+        tr("Why?"),
         why_x,
         r.y + 72.0,
         ty::LABEL,
@@ -772,7 +876,7 @@ fn conflict_card(p: &mut Painter, v: &View, r: Rect) {
         false,
     );
 
-    let label = "Auto-Fix";
+    let label = tr("Auto-Fix");
     let lw = p.measure(label, ty::LABEL, false);
     let pill = Rect::new(r.right() - 16.0 - lw - 32.0, r.y + 12.0, lw + 32.0, 36.0);
     p.border(
@@ -821,7 +925,8 @@ fn restart_banner(p: &mut Painter, v: &View, r: Rect) {
         vd::TEXT_PRIMARY,
         false,
     );
-    let (lead, link) = tail.split_at(tail.len() - "Restart later".len());
+    let link_word = tr("Restart later");
+    let (lead, link) = tail.split_at(tail.len() - link_word.len());
     let lw = p.text(lead, x, r.y + 58.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
     let lx = x + lw;
     let kw = p.text(link, lx, r.y + 58.0, ty::CAPTION, vd::ACCENT_CYAN, false);
@@ -962,14 +1067,14 @@ fn face(p: &mut Painter, f: Face, x: f32, cy: f32) {
 }
 
 fn cue_label(v: &View, cue: Cue) -> &'static str {
-    match cue {
+    tr(match cue {
         Cue::Change => "Change",
         Cue::Back => "Close",
         Cue::Fix if v.conflicts.is_empty() && v.undo_live => "Undo",
         Cue::Fix => "Auto-Fix",
         Cue::Mode => "Simple / Advanced",
         Cue::Tabs => "Tabs",
-    }
+    })
 }
 
 fn glyph_bar(p: &mut Painter, v: &View, x: f32, cy: f32) {
@@ -1015,7 +1120,11 @@ struct Chips {
 }
 
 fn chips(s: &PerfStatus) -> Chips {
-    let name = if s.fg_name.is_empty() { "FG" } else { s.fg_name };
+    let name = if s.fg_name.is_empty() {
+        "FG"
+    } else {
+        s.fg_name
+    };
     let fg = if s.fg == FgHealth::Off {
         Line::new()
     } else {
@@ -1064,14 +1173,19 @@ fn draw_chips(p: &mut Painter, c: &Chips, x: f32, y: f32) {
 }
 
 fn rate_line(stats: &PerfStats) -> Line<40> {
+    let mut line = Line::new();
     if stats.samples == 0 {
-        Line::format(format_args!("-- FPS · -- ms"))
+        let _ = write_tf(&mut line, "-- FPS · -- ms", &[]);
     } else {
-        Line::format(format_args!(
-            "{:.0} FPS · {:.1} ms",
-            stats.fps, stats.frame_ms
-        ))
+        let fps = Line::<16>::format(format_args!("{:.0}", stats.fps));
+        let ms = Line::<16>::format(format_args!("{:.1}", stats.frame_ms));
+        let _ = write_tf(
+            &mut line,
+            "{0} FPS · {1} ms",
+            &[&fps.as_str(), &ms.as_str()],
+        );
     }
+    line
 }
 
 fn health_color(fps: f32) -> Rgba {
@@ -1090,12 +1204,7 @@ fn hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
     let rate_w = p.measure(rate.as_str(), ty::LABEL, true);
     let cw = chips_width(p, &chips(&v.status));
     let compact_w = 18.0 + 8.0 + 10.0 + rate_w + if cw > 0.0 { 16.0 + cw } else { 0.0 } + 12.0;
-    let compact = Rect::new(
-        HUD_MARGIN,
-        HUD_MARGIN + drop,
-        compact_w,
-        HUD_COMPACT_H,
-    );
+    let compact = Rect::new(HUD_MARGIN, HUD_MARGIN + drop, compact_w, HUD_COMPACT_H);
     let expanded = Rect::new(
         HUD_MARGIN,
         HUD_MARGIN + drop,
@@ -1188,7 +1297,7 @@ fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
         true,
     );
     p.text(
-        "FPS",
+        tr("FPS"),
         x + fw + 6.0,
         r.y + 44.0,
         ty::OVERLINE,
@@ -1217,7 +1326,7 @@ fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
     let cols = [
         ("GPU", frame_time(s.gpu_ms)),
         ("CPU", frame_time((s.cpu_ms > 0.0).then_some(s.cpu_ms))),
-        ("1% LOW", low),
+        (tr("1% LOW"), low),
     ];
     let col_w = inner / 3.0;
     for (i, (label, text)) in cols.iter().enumerate() {
@@ -1290,43 +1399,52 @@ fn expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
 }
 
 pub fn fg_line(st: &PerfStatus, s: &PerfStats) -> (Line<96>, bool) {
-    let name = if st.fg_name.is_empty() { "FG" } else { st.fg_name };
+    let name = if st.fg_name.is_empty() {
+        "FG"
+    } else {
+        st.fg_name
+    };
     let mut cap: Line<32> = Line::new();
     if st.reflex_cap_fps > 0 {
-        cap = Line::format(format_args!(" · Reflex {} fps cap", st.reflex_cap_fps));
+        let _ = write_tf(&mut cap, " · Reflex {0} fps cap", &[&st.reflex_cap_fps]);
     }
     let smooth = s.jitter_ms < 1.0;
+    let mut line: Line<96> = Line::new();
     match st.fg {
-        FgHealth::Off => (
-            Line::format(format_args!("Frame generation off{}", cap.as_str())),
-            false,
-        ),
-        FgHealth::Active => (
-            Line::format(format_args!(
-                "{name} {}×{} · {}",
-                st.fg_factor,
-                cap.as_str(),
-                if smooth { "Smooth" } else { "Uneven pacing" }
-            )),
-            !smooth,
-        ),
-        FgHealth::Paused => (
-            Line::format(format_args!(
-                "{name} {}× paused{}",
-                st.fg_factor,
-                cap.as_str()
-            )),
-            true,
-        ),
-        FgHealth::Fallback => (
-            Line::format(format_args!("{name} fell back to 1×{}", cap.as_str())),
-            true,
-        ),
+        FgHealth::Off => {
+            let _ = write_tf(&mut line, "Frame generation off{0}", &[&cap.as_str()]);
+            (line, false)
+        }
+        FgHealth::Active => {
+            let pacing = tr(if smooth { "Smooth" } else { "Uneven pacing" });
+            let _ = write_tf(
+                &mut line,
+                "{0} {1}×{2} · {3}",
+                &[&name, &st.fg_factor, &cap.as_str(), &pacing],
+            );
+            (line, !smooth)
+        }
+        FgHealth::Paused => {
+            let _ = write_tf(
+                &mut line,
+                "{0} {1}× paused{2}",
+                &[&name, &st.fg_factor, &cap.as_str()],
+            );
+            (line, true)
+        }
+        FgHealth::Fallback => {
+            let _ = write_tf(&mut line, "{0} fell back to 1×{1}", &[&name, &cap.as_str()]);
+            (line, true)
+        }
     }
 }
 
 fn spark_range(frame_ms: f32) -> f32 {
-    if frame_ms > 20.0 { SPARK_MS_RANGE.max((frame_ms * 1.4).ceil()) } else { SPARK_MS_RANGE }
+    if frame_ms > 20.0 {
+        SPARK_MS_RANGE.max((frame_ms * 1.4).ceil())
+    } else {
+        SPARK_MS_RANGE
+    }
 }
 
 fn sparkline(p: &mut Painter, v: &View, g: Rect) {
@@ -1436,39 +1554,64 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
 }
 
 fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
-    let msg: Line<96> = match (v.notice_kind, v.fixed.get(0), v.fixed.len()) {
-        (ToastKind::Undone, _, _) => Line::format(format_args!("Auto-Fix undone")),
-        (ToastKind::BundleCapturing, _, _) => Line::format(format_args!("Capturing bug bundle...")),
-        (ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
-            Line::format(format_args!("Saved {}/{}", bundle::FOLDER, n.name()))
+    let mut msg: Line<96> = Line::new();
+    match (v.notice_kind, v.fixed.get(0), v.fixed.len()) {
+        (ToastKind::Undone, _, _) => {
+            let _ = write_tf(&mut msg, "Auto-Fix undone", &[]);
         }
-        (ToastKind::Bundle(n), _, _) if n.is_saved() => Line::format(format_args!("Saved {}", n.name())),
-        (ToastKind::Bundle(_), _, _) => Line::format(format_args!("Couldn't save the bug bundle")),
-        (ToastKind::ApplyFailed(id), _, _) => Line::format(format_args!(
-            "Couldn't change {}, kept {}",
-            id.spec().label,
-            v.settings.label(id)
-        )),
-        (ToastKind::SaveFailed(id), _, _) => Line::format(format_args!(
-            "{} changed but couldn't be saved",
-            id.spec().label
-        )),
-        (_, Some((id, _, new)), 1) => Line::format(format_args!(
-            "Auto-Fix: {} turned {}",
-            id.spec().label,
-            id.spec().options.get(new as usize).copied().unwrap_or("")
-        )),
-        (_, _, n) => Line::format(format_args!("Auto-Fix changed {n} settings")),
-    };
+        (ToastKind::BundleCapturing, _, _) => {
+            let _ = write_tf(&mut msg, "Capturing bug bundle...", &[]);
+        }
+        (ToastKind::Bundle(n), _, _) if n.is_saved() && n.in_default_folder() => {
+            let _ = write_tf(&mut msg, "Saved {0}/{1}", &[&bundle::FOLDER, &n.name()]);
+        }
+        (ToastKind::Bundle(n), _, _) if n.is_saved() => {
+            let _ = write_tf(&mut msg, "Saved {0}", &[&n.name()]);
+        }
+        (ToastKind::Bundle(_), _, _) => {
+            let _ = write_tf(&mut msg, "Couldn't save the bug bundle", &[]);
+        }
+        (ToastKind::ApplyFailed(id), _, _) => {
+            let _ = write_tf(
+                &mut msg,
+                "Couldn't change {0}, kept {1}",
+                &[&id.spec().display_label(), &v.settings.display_label(id)],
+            );
+        }
+        (ToastKind::SaveFailed(id), _, _) => {
+            let _ = write_tf(
+                &mut msg,
+                "{0} changed but couldn't be saved",
+                &[&id.spec().display_label()],
+            );
+        }
+        (_, Some((id, _, new)), 1) => {
+            let _ = write_tf(
+                &mut msg,
+                "Auto-Fix: {0} turned {1}",
+                &[
+                    &id.spec().display_label(),
+                    &id.spec().display_option(new as usize),
+                ],
+            );
+        }
+        (_, _, n) => {
+            let _ = write_tf(&mut msg, "Auto-Fix changed {0} settings", &[&n]);
+        }
+    }
     let mw = p.measure(msg.as_str(), ty::LABEL, false);
     let undo = v.undo_live && v.notice_kind == ToastKind::AutoFixed;
     let gw = glyph_width(p, v.device, Cue::Fix);
-    let uw = p.measure("Undo", ty::LABEL, false);
+    let undo_label = tr("Undo");
+    let uw = p.measure(undo_label, ty::LABEL, false);
     let tail = if undo { 24.0 + gw + 8.0 + uw } else { 0.0 };
     let r = toast_rect(lane, 42.0 + mw + tail + 22.0, v.notice, v.motion());
     toast_shell(p, r, v.notice);
     let cy = r.y + r.h * 0.5;
-    if matches!(v.notice_kind, ToastKind::Undone | ToastKind::BundleCapturing) {
+    if matches!(
+        v.notice_kind,
+        ToastKind::Undone | ToastKind::BundleCapturing
+    ) {
         p.restart_icon(r.x + 26.0, cy, 7.0, vd::TEXT_SECONDARY);
     } else if matches!(
         v.notice_kind,
@@ -1496,7 +1639,7 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
         );
         glyph(p, v.device, Cue::Fix, ux, cy);
         p.text(
-            "Undo",
+            undo_label,
             ux + gw + 8.0,
             cy + 6.0,
             ty::LABEL,
@@ -1514,7 +1657,8 @@ fn notice_toast(p: &mut Painter, v: &View, lane: ToastLane) {
 
 fn pause_badge(p: &mut Painter, v: &View) {
     let (fw, fh) = (p.full_w(), p.full_h());
-    let lw = p.measure(BADGE_LABEL, ty::LABEL, false);
+    let badge = tr(BADGE_LABEL);
+    let lw = p.measure(badge, ty::LABEL, false);
     let keys = menu_keys(&v.settings);
     let kw = caps_width(p, keys);
     let w = 22.0 + lw + 12.0 + kw + 14.0;
@@ -1523,7 +1667,7 @@ fn pause_badge(p: &mut Painter, v: &View) {
     toast_shell(p, r, v.badge);
     let cy = r.y + r.h * 0.5;
     p.text(
-        BADGE_LABEL,
+        badge,
         r.x + 22.0,
         cy + 6.0,
         ty::LABEL,
@@ -1595,7 +1739,12 @@ mod tests {
         for fg in [FgHealth::Paused, FgHealth::Fallback] {
             assert!(fg_line(&PerfStatus { fg, ..st }, &smooth).1);
         }
-        for (fg_name, label) in [("DLSS", "DLSS"), ("XeSS", "XeSS"), ("Skodar", "Skodar"), ("", "FG")] {
+        for (fg_name, label) in [
+            ("DLSS", "DLSS"),
+            ("XeSS", "XeSS"),
+            ("Skodar", "Skodar"),
+            ("", "FG"),
+        ] {
             for fg in [FgHealth::Active, FgHealth::Paused, FgHealth::Fallback] {
                 let status = PerfStatus { fg_name, fg, ..st };
                 assert_eq!(chips(&status).fg.as_str(), format!("{label} 2×"));
@@ -1611,7 +1760,11 @@ mod tests {
 
     fn linear(c: u8) -> f64 {
         let c = f64::from(c) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
     }
 
     fn luminance(c: Rgba) -> f64 {
@@ -1621,7 +1774,12 @@ mod tests {
     fn over(top: Rgba, under: Rgba) -> Rgba {
         let a = f32::from(top.a) / 255.0;
         let mix = |t: u8, u: u8| (f32::from(t) * a + f32::from(u) * (1.0 - a)).round() as u8;
-        Rgba { r: mix(top.r, under.r), g: mix(top.g, under.g), b: mix(top.b, under.b), a: 255 }
+        Rgba {
+            r: mix(top.r, under.r),
+            g: mix(top.g, under.g),
+            b: mix(top.b, under.b),
+            a: 255,
+        }
     }
 
     #[test]
@@ -1732,7 +1890,10 @@ mod tests {
         let half = (SHEET_MIN_W - 2.0 * PAD + 24.0 - GAP) * 0.5;
         for label in [FULL_MENU_LABEL, bundle::BUTTON_LABEL] {
             let w = p.measure(label, FOOTER_TYPE, false);
-            assert!(w + 24.0 <= half, "{label} is {w:.0} wide in a {half:.0} button");
+            assert!(
+                w + 24.0 <= half,
+                "{label} is {w:.0} wide in a {half:.0} button"
+            );
         }
         assert!(bundle::BUTTON_LABEL.contains(bundle::HOTKEY));
     }
@@ -1747,7 +1908,10 @@ mod tests {
             let focus_y = i as f32 * ROW_H;
             let s = row_scroll(focus_y, 10, view);
             let top = focus_y - s;
-            assert!(top >= 0.0 && top + ROW_H - 6.0 <= view, "row {i}: scroll {s}");
+            assert!(
+                top >= 0.0 && top + ROW_H - 6.0 <= view,
+                "row {i}: scroll {s}"
+            );
             assert!(s <= 10.0 * ROW_H - 6.0 - view);
         }
         assert_eq!(row_scroll(9.0 * ROW_H, 10, view), 10.0 * ROW_H - 6.0 - view);

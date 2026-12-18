@@ -4,6 +4,7 @@ pub mod anim;
 pub mod bundle;
 pub mod conflict;
 pub mod host;
+pub mod i18n;
 pub mod input;
 pub mod line;
 pub mod paint;

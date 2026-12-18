@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use larp_game::settings::{Page, When};
+use larp_ingame_ui::i18n::tr;
 
 use crate::modules::gameinput::mouse;
 
@@ -591,9 +592,9 @@ fn view(s: &State) -> View {
                     pending: false,
                 },
                 Item::OverlayStyle => Line::Row {
-                    label: menu::OVERLAY_STYLE_LABEL.to_owned(),
-                    value: menu::OVERLAY_STYLE_WORDS[usize::from(super::overlay_style_classic(s))].to_owned(),
-                    values: menu::OVERLAY_STYLE_WORDS.iter().map(|w| (*w).to_owned()).collect(),
+                    label: tr(menu::OVERLAY_STYLE_LABEL).to_owned(),
+                    value: tr(menu::OVERLAY_STYLE_WORDS[usize::from(super::overlay_style_classic(s))]).to_owned(),
+                    values: menu::OVERLAY_STYLE_WORDS.iter().map(|w| tr(w).to_owned()).collect(),
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -666,8 +667,8 @@ fn view(s: &State) -> View {
                     let label_key = format!("look.start.{}.label", o.key);
                     let label = larp_core::i18n::lookup(&label_key)
                         .unwrap_or_else(|| match o.key {
-                            "depth_of_field" => "Depth of field",
-                            "mixed_input" => "Mixed input",
+                            "depth_of_field" => tr("Depth of field"),
+                            "mixed_input" => tr("Mixed input"),
                             _ => t(&label_key),
                         })
                         .to_owned();
@@ -744,11 +745,11 @@ fn view(s: &State) -> View {
         Some(Item::OverlayStyle) => {
             let classic = super::overlay_style_classic(s);
             (
-                menu::OVERLAY_STYLE_LABEL.to_owned(),
-                menu::OVERLAY_STYLE_ABOUT.to_owned(),
+                tr(menu::OVERLAY_STYLE_LABEL).to_owned(),
+                tr(menu::OVERLAY_STYLE_ABOUT).to_owned(),
                 vec![
-                    (menu::OVERLAY_STYLE_WORDS[0].to_owned(), !classic),
-                    (menu::OVERLAY_STYLE_WORDS[1].to_owned(), classic),
+                    (tr(menu::OVERLAY_STYLE_WORDS[0]).to_owned(), !classic),
+                    (tr(menu::OVERLAY_STYLE_WORDS[1]).to_owned(), classic),
                 ],
                 Vec::new(),
             )
@@ -820,15 +821,15 @@ fn view(s: &State) -> View {
             let about_key = format!("look.start.{}.about", o.key);
             let label = larp_core::i18n::lookup(&label_key)
                 .unwrap_or_else(|| match o.key {
-                    "depth_of_field" => "Depth of field",
-                    "mixed_input" => "Mixed input",
+                    "depth_of_field" => tr("Depth of field"),
+                    "mixed_input" => tr("Mixed input"),
                     _ => t(&label_key),
                 })
                 .to_owned();
             let about = larp_core::i18n::lookup(&about_key)
                 .unwrap_or_else(|| match o.key {
-                    "depth_of_field" => "Toggles depth of field blur passes live (LARP_DOF).",
-                    "mixed_input" => "Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT).",
+                    "depth_of_field" => tr("Toggles depth of field blur passes live (LARP_DOF)."),
+                    "mixed_input" => tr("Uses controller and keyboard/mouse together; off lets an active controller take over (LARP_MIXED_INPUT)."),
                     _ => t(&about_key),
                 })
                 .to_owned();
