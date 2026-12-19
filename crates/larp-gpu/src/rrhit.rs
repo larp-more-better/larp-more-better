@@ -541,8 +541,6 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         list.list.ResourceBarrier(&[crate::host::transition(&snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        // The title's barriers still buffered lead to `layout`: they come first.
-        crate::barriers::flush(list);
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
         list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
         crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));

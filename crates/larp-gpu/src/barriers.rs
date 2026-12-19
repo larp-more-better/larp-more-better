@@ -2284,7 +2284,13 @@ fn stages(sync: u32) -> u32 {
     }
     let mut all = sync;
     if sync & SYNC_DRAW != 0 {
-        all |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+        all |= SYNC_INDEX_INPUT
+            | SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_DEPTH_STENCIL
+            | SYNC_RENDER_TARGET
+            | SYNC_EXECUTE_INDIRECT
+            | SYNC_RESOLVE;
     }
     if sync & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
         all |= SYNC_SHADING | SYNC_CLEAR_UAV;
@@ -5631,6 +5637,8 @@ mod tests {
             (SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING),
             (SYNC_NON_PIXEL_SHADING, SYNC_VERTEX_SHADING),
             (SYNC_DRAW, SYNC_ALL_SHADING),
+            (SYNC_DRAW, SYNC_EXECUTE_INDIRECT),
+            (SYNC_DRAW, SYNC_RESOLVE),
             (SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING),
             (SYNC_BUILD_RTAS, SYNC_COPY_RTAS),
             (SYNC_BUILD_RTAS, SYNC_RAYTRACING),
