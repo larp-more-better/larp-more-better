@@ -809,11 +809,18 @@ struct BindCache {
     live_serial: u64,
     moved: u64,
     opened: u64,
+    /// `stage::bind_seq`.
     seq: u64,
+    /// `stage::seq`, for a pipeline with views moved through halves: their twins
+    /// ([`State::twin_entry`]) are no staged views, and only a whole bind makes them again.
+    twins_seq: Option<u64>,
     table_writes: u64,
     frame: u64,
     consts_gen: u64,
     stage_values: [Vec<u32>; 2],
+    /// How many whole binds it was made from.
+    #[cfg(test)]
+    made: u32,
 }
 
 fn fast_bind_enabled() -> bool {
@@ -5132,7 +5139,8 @@ impl State {
                 && c.live_serial == self.live.serial()
                 && c.moved == crate::descriptor::stage::moved()
                 && c.opened == crate::bufobj::opened()
-                && c.seq == crate::descriptor::stage::seq()
+                && c.seq == crate::descriptor::stage::bind_seq()
+                && c.twins_seq.is_none_or(|seq| seq == crate::descriptor::stage::seq())
                 && c.table_writes == crate::tablefill::any_writes()
                 && c.frame == crate::frame::current()
             {
@@ -5181,7 +5189,7 @@ impl State {
                 list.texture_writes(),
                 crate::descriptor::stage::moved(),
                 crate::bufobj::opened(),
-                crate::descriptor::stage::seq(),
+                (crate::descriptor::stage::bind_seq(), crate::descriptor::stage::seq()),
                 crate::tablefill::any_writes(),
                 crate::frame::current(),
             ))
@@ -5264,7 +5272,7 @@ impl State {
             crate::formatviews::both_ways(&p.name);
         }
         #[cfg(not(feature = "diagnostics"))]
-        if let Some((list_id, refresh_key, texture_writes, moved, opened, seq, table_writes, frame)) = snap {
+        if let Some((list_id, refresh_key, texture_writes, moved, opened, (bind_seq, seq), table_writes, frame)) = snap {
             // Only populate cache if none of the snapshots drifted during this bind
             // (e.g. a newly created copy bumped `seq` or `list.refresh_key()`).
             if list_id == list.id()
@@ -5287,11 +5295,17 @@ impl State {
                 c.live_serial = self.live.serial();
                 c.moved = moved;
                 c.opened = opened;
-                c.seq = seq;
+                c.seq = bind_seq;
+                c.twins_seq =
+                    p.stages.iter().any(|stage| !stage.translated().host.half_views.is_empty()).then_some(seq);
                 c.table_writes = table_writes;
                 c.frame = frame;
                 c.consts_gen = self.consts_gen[ci];
                 c.valid = true;
+                #[cfg(test)]
+                {
+                    c.made += 1;
+                }
             }
         }
         if larp_core::phase::parity_active() {
@@ -6100,7 +6114,7 @@ impl State {
         // buffer descriptors and queueing shadow refreshes under `HostHeap::picks`,
         // so concurrent recording threads cannot record `BatchCullMeshlets`
         // against stale descriptors while another thread is mid-pass.
-        // With `LARP_HEAP_PASS_CLAIM` (default ON), the winning
+        // With `LARP_HEAP_PASS_CLAIM` (default off), the winning
         // recorder atomically claims `stamp = frame.saturating_add(1)` before
         // acquiring `HostHeap::picks`, so the other 7 subrender workers return
         // immediately instead of stalling behind the mutex.
