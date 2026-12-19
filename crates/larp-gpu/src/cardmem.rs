@@ -539,13 +539,33 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     res
 }
 
-/// Extra VRAM headroom reserved under the 80% placement cap on tight-budget
+/// Extra VRAM headroom reserved under the placement cap on tight-budget
 /// GPUs (`< SHARE_UNDER`) while frame generation is active (input copies &
 /// runtime working memory not tracked by a named pool; PR #150).
 const UPSCALER_ROOM: u64 = 512 << 20;
 
-fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
+/// The share of the budget copies of title memory may fill ([`may_place`]), in percent.
+const PLACE_PERCENT: u64 = 80;
+
+/// `LARP_CARD_PLACE_PERCENT=<50..90>` in place of [`PLACE_PERCENT`]. More keeps more copies
+/// in the card's memory once its textures are there, and leaves less for those still to come.
+fn place_percent() -> u64 {
+    static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let percent = place_percent_from(std::env::var("LARP_CARD_PLACE_PERCENT").ok().as_deref());
+        if percent != PLACE_PERCENT {
+            tracing::info!(percent, "card memory: share of the budget for copies of title memory (LARP_CARD_PLACE_PERCENT)");
+        }
+        percent
+    })
+}
+
+fn place_percent_from(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(PLACE_PERCENT, |p| p.clamp(50, 90))
+}
+
+fn placement_cap(budget: u64, percent: u64, upscaler: bool) -> u64 {
+    let cap = budget / 100 * percent;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
@@ -555,7 +575,8 @@ fn fg_active() -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget ([`placement_cap`]). Copies are made as
+/// under four fifths of the budget, or the share asked for
+/// ([`placement_cap`], [`place_percent`]). Copies are made as
 /// the world loads, before its textures and targets are on the card: the
 /// fifth is theirs. With no figures, it may. What was allowed since the
 /// frame's look is counted with the use: a load makes many copies between
@@ -565,7 +586,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let res = match l.figures {
         None => true,
         Some(f) => {
-            let headroom = placement_cap(f.budget, fg_active()).saturating_sub(f.used);
+            let headroom = placement_cap(f.budget, place_percent(), fg_active()).saturating_sub(f.used);
             if bytes > headroom.saturating_sub(l.placed) {
                 false
             } else {
@@ -914,6 +935,25 @@ mod share_tests {
         ] {
             assert!(spill_guard_eligible(dedicated), "{dedicated} bytes");
         }
+    }
+
+    #[test]
+    fn copies_fill_four_fifths_of_the_budget_unless_another_share_is_asked_for() {
+        use super::{Figures, PLACE_PERCENT, UPSCALER_ROOM, place_percent_from, placement_cap};
+        for (value, percent) in [
+            (None, PLACE_PERCENT), (Some("much"), PLACE_PERCENT), (Some(" 88 "), 88), (Some("0"), 50), (Some("100"), 90),
+        ] {
+            assert_eq!(place_percent_from(value), percent, "{value:?}");
+        }
+        // The 8 GB card of a report: 5606 MB of 7035 in use is at the default's edge.
+        const MIB: u64 = 1 << 20;
+        let budget = 7035 * MIB;
+        let room = |percent| (placement_cap(budget, percent, false) - 5606 * MIB) / MIB;
+        assert_eq!((room(80), room(88)), (21, 584));
+        assert_eq!(placement_cap(budget, 80, false) - placement_cap(budget, 80, true), UPSCALER_ROOM);
+        // The most that can be asked for stays under what the layer aims for.
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        assert!(placement_cap(budget, 90, false) < target);
     }
 
     #[test]
