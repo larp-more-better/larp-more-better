@@ -812,6 +812,8 @@ enum Found {
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
+    /// An entry that another process keeps from being read now (a virus scan): it may be whole.
+    Locked,
 }
 
 /// The entry named `name`: still in the writer's queue, or on disk.
@@ -847,10 +849,19 @@ fn read(store: &Store, name: &str) -> Found {
 fn validate_disk_read(bytes: std::io::Result<Vec<u8>>) -> Found {
     match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(e) if is_locked(&e) => Found::Locked,
         Err(_) => Found::Damaged,
         Ok(bytes) if validated_payload(&bytes).is_some() => Found::Blob(CachedBlob::Disk(bytes)),
         Ok(_) => Found::Damaged,
     }
+}
+
+fn is_locked(e: &std::io::Error) -> bool {
+    use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    let code = e.raw_os_error().map(|code| code as u32);
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || code == Some(ERROR_SHARING_VIOLATION.0)
+        || code == Some(ERROR_LOCK_VIOLATION.0)
 }
 
 /// Only look at persisted entries, leaving repairs and cold creation to demand.
@@ -945,6 +956,8 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
+    /// Those made anew because their entry could not be read then ([`Found::Locked`]).
+    locked: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
     /// failed; `GetCachedBlob` calls that failed.
     written: AtomicU64,
@@ -973,6 +986,7 @@ struct Counts {
 static COUNTS: Counts = Counts {
     absent: AtomicU64::new(0),
     damaged: AtomicU64::new(0),
+    locked: AtomicU64::new(0),
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
@@ -1310,6 +1324,10 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
             }
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
+        }
+        Found::Locked => {
+            COUNTS.locked.fetch_add(1, Relaxed);
+            ("its blob locked".to_owned(), false)
         }
     };
     let created = Instant::now();
@@ -1761,6 +1779,7 @@ fn say(at: &str) {
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
+        locked = COUNTS.locked.load(Relaxed),
         refused = %refused,
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
@@ -1777,7 +1796,7 @@ fn say(at: &str) {
         create_without = %by_kind(&COUNTS.without),
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
-         on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
+         on disk, a damaged or locked entry, or a blob the host refused, by result code), entries written by the writer \
          thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
          with a blob and without by kind, and the MB of the blobs created with by kind"
     );

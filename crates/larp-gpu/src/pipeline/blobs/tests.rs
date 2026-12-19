@@ -464,6 +464,60 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
 }
 
 #[test]
+fn only_a_read_another_process_blocks_counts_as_locked() {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_CRC, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    let read = |code: u32| validate_disk_read(Err(std::io::Error::from_raw_os_error(code as i32)));
+    for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_ACCESS_DENIED] {
+        assert!(matches!(read(code.0), Found::Locked), "{code:?}");
+    }
+    assert!(matches!(read(ERROR_FILE_NOT_FOUND.0), Found::Absent));
+    assert!(matches!(read(ERROR_CRC.0), Found::Damaged));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_blob_another_process_locks_is_neither_replaced_nor_forgotten() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+    assert!(store.on_disk(PSO));
+    let path = entry(&store);
+    let whole = fs::read(&path).unwrap();
+
+    let lock = RefCell::new(Some(fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap()));
+    let made = pipeline_in(
+        Some(&store),
+        PSO,
+        "graphics",
+        |cached| {
+            assert_eq!(cached, None);
+            // Let go before the new blob is offered: only the choice not to replace keeps the entry.
+            lock.take();
+            Ok(Arc::<[u8]>::from(BLOB_B))
+        },
+        |pso| Ok(pso.clone()),
+    );
+    assert_eq!(&*made.unwrap(), BLOB_B);
+    assert!(lock.borrow().is_none());
+    let began = Instant::now();
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(5), "the writer did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(&path).unwrap(), whole);
+    assert!(store.on_disk(PSO));
+
+    let driver = Driver::default();
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
+#[test]
 fn wine_preserves_existing_blob_paths_and_reads() {
     let scratch = Scratch::new();
     let driver = Driver::default();
