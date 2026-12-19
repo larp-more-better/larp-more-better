@@ -259,6 +259,16 @@ pub(crate) fn deep_barriers() -> bool {
 }
 
 #[inline]
+pub(crate) fn merge_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "LARP_MERGE_BARRIERS",
+        "independent title barrier calls merged, scopes unchanged",
+    )
+}
+
+#[inline]
 pub(crate) fn copy_batch_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool_default_off(
@@ -505,6 +515,7 @@ mod tests {
             ("LARP_STORE_PROVENANCE", super::store_provenance),
             ("LARP_HEAP_PASS_CLAIM", super::heap_pass_claim),
             ("LARP_DEEP_BARRIERS", super::deep_barriers),
+            ("LARP_MERGE_BARRIERS", super::merge_barriers),
             ("LARP_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
         ] {
             let raw = std::env::var_os(var);

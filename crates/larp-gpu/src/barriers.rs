@@ -2248,6 +2248,19 @@ impl PendingBarriers {
             && incoming.iter().any(|t| self.textures.iter().any(|p| p.resource == t.resource))
     }
 
+    /// Whether a barrier of `globals` or `textures` waits for a stage that a buffered one
+    /// makes wait ([`stages`]). Recorded after each other the two make a chain (A before B,
+    /// B before C, so A before C); in one call they do not.
+    /// The layer's own waits still held back count as such.
+    fn chains_into(&self, globals: &[Global], textures: &[Texture]) -> bool {
+        if self.deferred_rt || self.deferred_copy_after.is_some() {
+            return true;
+        }
+        let after = syncs(&self.globals, &self.textures, 1);
+        let before = syncs(globals, textures, 0);
+        after & before != 0
+    }
+
     /// Appends `globals` (deduplicating and dropping subsumed entries) and `textures`.
     fn push(&mut self, globals: &[Global], textures: &[Texture]) {
         for &g in globals {
@@ -2260,6 +2273,46 @@ impl PendingBarriers {
         self.textures.extend_from_slice(textures);
         self.calls += 1;
     }
+}
+
+/// Every stage `sync` may mean, umbrella scopes opened up; all of them for none, all or a
+/// split barrier. Errs to more stages.
+fn stages(sync: u32) -> u32 {
+    const RTAS: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_EMIT_RTAS_POSTBUILD_INFO;
+    if sync == SYNC_NONE || sync & (SYNC_ALL | SYNC_SPLIT) != 0 {
+        return u32::MAX;
+    }
+    let mut all = sync;
+    if sync & SYNC_DRAW != 0 {
+        all |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if sync & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
+        all |= SYNC_SHADING | SYNC_CLEAR_UAV;
+    }
+    if sync & SYNC_CLEAR_UAV != 0 {
+        all |= SYNC_COMPUTE_SHADING;
+    }
+    // Shaders read acceleration structures, and may wait for their builds as such.
+    if all & (RTAS | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING) != 0 {
+        all |= RTAS | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    all
+}
+
+/// The stages on side `side` (0 before, 1 after) of the barriers.
+fn syncs(globals: &[Global], textures: &[Texture], side: usize) -> u32 {
+    globals.iter().map(|g| g.sync[side]).chain(textures.iter().map(|t| t.sync[side])).fold(0, |all, s| all | stages(s))
+}
+
+/// Whether the barriers may wait in the list's buffer for later ones (`LARP_MERGE_BARRIERS`).
+/// One that gives a texture its memory, or takes it, may not: another texture may lie in the
+/// same memory, and barriers of one call have no order among them.
+fn may_wait(textures: &[Texture]) -> bool {
+    textures.iter().all(|t| {
+        t.flags & BARRIER_FLAG_DISCARD == 0
+            && !t.layout.contains(&LAYOUT_UNDEFINED)
+            && !t.access.contains(&ACCESS_NO_ACCESS)
+    })
 }
 
 /// Outcome of [`prepare_blas_batch`] for telemetry and barrier elision (Loom C50A/C67A).
@@ -2845,9 +2898,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                         t.flags & BARRIER_FLAG_DISCARD == 0 && !t.layout.contains(&LAYOUT_UNDEFINED)
                     })
             });
-            if refine && read.twins.is_empty() {
+            // `LARP_MERGE_BARRIERS`: the call waits as it is for the next ones, up to the
+            // command that needs it, where its order against those buffered says nothing.
+            let merge = !refine && !has_zeros && crate::perf_flags::merge_barriers() && may_wait(&read.textures);
+            if (refine || merge) && read.twins.is_empty() {
                 let mut p = list.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
-                if p.conflicts_texture(&read.textures) {
+                if p.conflicts_texture(&read.textures) || (merge && p.chains_into(&read.kept, &read.textures)) {
                     if p.deferred_rt || p.deferred_copy_after.is_some() {
                         drop(p);
                         flush(list);
@@ -5542,6 +5598,91 @@ mod tests {
         assert_eq!(kept_once_retry(&cell, &failed, 1, || { calls.fetch_add(1, Relaxed); Some(42) }), Some(&42));
         assert_eq!(kept_once_retry(&cell, &failed, 2, || { calls.fetch_add(1, Relaxed); Some(99) }), Some(&42));
         assert_eq!(calls.load(Relaxed), 2);
+    }
+
+    fn texture(resource: usize, sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {
+        Texture { sync, access, layout, resource: resource as *mut _, sub: WHOLE, flags: 0 }
+    }
+
+    /// A render target read by `after`.
+    fn target_read(resource: usize, after: u32) -> Texture {
+        texture(
+            resource,
+            [SYNC_RENDER_TARGET, after],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+        )
+    }
+
+    #[test]
+    fn calls_that_make_a_chain_are_not_merged() {
+        let global = |before, after| Global { sync: [before, after], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut p = PendingBarriers::default();
+        assert!(!p.chains_into(&[FULL], &[]), "nothing is buffered");
+        p.push(&[], &[target_read(8, SYNC_PIXEL_SHADING)]);
+        // Two targets given to the pixel shader: neither waits for the other's readers.
+        assert!(!p.chains_into(&[], &[target_read(16, SYNC_PIXEL_SHADING)]));
+        assert!(!p.chains_into(&[global(SYNC_COMPUTE_SHADING, SYNC_ALL)], &[]));
+        // Targets before pixels, pixels before compute: the targets come before compute.
+        for before in [SYNC_PIXEL_SHADING, SYNC_DRAW, SYNC_ALL_SHADING, SYNC_ALL, SYNC_NONE, SYNC_COPY | SYNC_SPLIT] {
+            assert!(p.chains_into(&[global(before, SYNC_COMPUTE_SHADING)], &[]), "{before:#x}");
+        }
+        for (a, b) in [
+            (SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING),
+            (SYNC_NON_PIXEL_SHADING, SYNC_VERTEX_SHADING),
+            (SYNC_DRAW, SYNC_ALL_SHADING),
+            (SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING),
+            (SYNC_BUILD_RTAS, SYNC_COPY_RTAS),
+            (SYNC_BUILD_RTAS, SYNC_RAYTRACING),
+            (SYNC_COPY_RTAS, SYNC_COMPUTE_SHADING),
+            (SYNC_BUILD_RTAS, SYNC_ALL_SHADING),
+        ] {
+            assert!(stages(a) & stages(b) != 0 && stages(b) & stages(a) != 0, "{a:#x} {b:#x}");
+        }
+        assert_eq!(stages(SYNC_COPY) & stages(SYNC_DRAW), 0);
+        let held = PendingBarriers { deferred_rt: true, ..Default::default() };
+        assert!(held.chains_into(&[global(SYNC_COPY, SYNC_COPY)], &[]));
+    }
+
+    #[test]
+    fn a_barrier_of_a_textures_memory_does_not_wait() {
+        let read = target_read(8, SYNC_PIXEL_SHADING);
+        assert!(may_wait(&[]) && may_wait(&[read]));
+        assert!(!may_wait(&[read, Texture { flags: BARRIER_FLAG_DISCARD, ..read }]));
+        assert!(!may_wait(&[Texture { layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], ..read }]));
+        assert!(!may_wait(&[Texture { access: [ACCESS_RENDER_TARGET, ACCESS_NO_ACCESS], ..read }]));
+    }
+
+    #[test]
+    fn merged_title_calls_keep_their_scopes_until_the_flush() {
+        use crate::perf_flags::with_forced;
+        let host = crate::host::host().expect("D3D12 host");
+        let list = host.new_list().expect("host command list");
+        let call = |sync: [u32; 2]| {
+            // SAFETY: plain values, for which zero is one.
+            let record = BufferRecord { sync, access: [ACCESS_COMMON, ACCESS_COMMON], ..unsafe { std::mem::zeroed() } };
+            let group = Group { kind: GROUP_BUFFER, count: 1, records: std::ptr::from_ref(&record).cast() };
+            title_groups(&list, 1, std::ptr::from_ref(&group).cast());
+        };
+        let buffered = || list.pending_barriers.lock().unwrap().globals.iter().map(|g| g.sync).collect::<Vec<_>>();
+        let (compute, copy) = ([SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], [SYNC_COPY, SYNC_PIXEL_SHADING]);
+        with_forced("LARP_DEEP_BARRIERS", false, || {
+            with_forced("LARP_MERGE_BARRIERS", false, || call(compute));
+            assert!(buffered().is_empty(), "off: recorded at once");
+            with_forced("LARP_MERGE_BARRIERS", true, || {
+                call(compute);
+                call(copy);
+                assert_eq!(buffered(), [compute, copy]);
+                // It waits for the pixels those two let go on: they are recorded first.
+                let chained = [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING];
+                call(chained);
+                assert_eq!(buffered(), [chained]);
+                flush_for_dispatch(&list);
+                assert!(buffered().is_empty());
+                assert!(!list.has_pending_barriers.load(Ordering::Relaxed));
+            });
+        });
+        list.close();
     }
 
     #[test]
