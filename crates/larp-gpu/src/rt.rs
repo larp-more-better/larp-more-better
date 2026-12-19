@@ -6912,11 +6912,9 @@ fn refit_plan(prev: Option<Refit>, mapped: Option<(bool, bool, u64)>, count: u32
 /// top levels are built with `ALLOW_UPDATE` and updated in place while their description holds,
 /// with a full build every `LARP_RT_TL_REFIT_EVERY` builds (default 8).
 ///
-/// Off on Windows because a full build is cheap there, and the description does not tell
-/// whether the array still holds the same instances in the same order ([`refit_plan`]; so
-/// under Wine too). On an RTX 5070 Ti, 40,000 instances and one
-/// primary ray a pixel at 1080p: a full build takes 177 us, an update 30, and the rays 143 us
-/// behind either. With the array moved on by one instance the rays behind an update take 63 ms.
+/// [`refit_plan`] does not see whether the array still holds the same instances in the same
+/// order. Where it does not, the update keeps a tree made for the old order, and the rays
+/// behind it can take hundreds of times as long.
 fn tl_refit_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
     *EVERY.get_or_init(|| {
