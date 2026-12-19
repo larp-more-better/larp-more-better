@@ -162,3 +162,4 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |
 | `LARP_XESS_FG` | `off`, `2`, `3`, `4` | `off` | Requests Intel XeSS Frame Generation when the required libraries and hardware are available. |
 | `LARP_VIGNETTE` / `LARP_DOF` | `0`, `1` | on | `0` disables the corresponding vignette or depth-of-field effect. |
+| `LARP_TITLE_VIGNETTE` | `off` (or `0`, `false`, `no`) | unset (the title's vignette) | `off` leaves the vignette out in the title's own post-processing settings each frame: its intensity 0, the screen gradient (dark edges) white, and the aim and speed vignettes it asks for dropped, so every pass that reads them agrees. No shader is changed, so no cache is rebuilt. Keep `LARP_VIGNETTE` on with it. Build 1.0.2.1 only. |

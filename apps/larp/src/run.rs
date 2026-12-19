@@ -303,6 +303,13 @@ pub fn run(
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
+    // The vignette left out in the title's own post-processing settings (larp-hle screenfx.rs;
+    // opt-in, LARP_TITLE_VIGNETTE=off). No shader is touched, so no shader cache changes.
+    if std::env::var("LARP_TITLE_VIGNETTE").is_ok_and(|v| larp_hle::screenfx::off_value(&v)) {
+        larp_hle::screenfx::set(larp_hle::screenfx::Effect::Vignette, true);
+        // SAFETY: mapped title image; no title thread runs yet.
+        unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

@@ -39,6 +39,7 @@ mod registry;
 pub mod rainrange;
 pub mod recguard;
 pub mod runtime;
+pub mod screenfx;
 pub mod mapmouse;
 pub mod settings;
 pub mod spin_floor;
