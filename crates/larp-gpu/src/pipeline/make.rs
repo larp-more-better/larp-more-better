@@ -799,8 +799,8 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting graphics
+/// pipelines. Unset: `crate::viking_drop`'s default. 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -2404,14 +2404,19 @@ pub(crate) fn busy() -> bool {
 /// `LARP_IN_PLAY_WORKERS`: caps active background pipeline compiler workers once
 /// gameplay is running (`!holding_input()` and `presented >= 120`) so
 /// `nvgpucomp64.dll` does not spawn 8–12 threads mid-play and starve render
-/// workers (`#3740`). Default `2`; set `0` to keep all steady workers.
-fn in_play_worker_cap(steady: usize, configured: Option<&str>) -> usize {
+/// workers (`#3740`). By default one for every eight logical processors, from 2
+/// to [`MOST_IN_PLAY`]; set `0` to keep all steady workers.
+fn in_play_worker_cap(steady: usize, logical: usize, configured: Option<&str>) -> usize {
     match configured.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(0) => steady,
         Some(n) => steady.min(n),
-        None => steady.min(2),
+        None => steady.min((logical / 8).clamp(2, MOST_IN_PLAY)),
     }
 }
+
+/// The most workers the default in-play cap leaves, well under the 8-12 that starved
+/// the render workers.
+const MOST_IN_PLAY: usize = 4;
 
 const IN_PLAY_AFTER_PRESENTS: u64 = 120;
 
@@ -2747,13 +2752,17 @@ pub(super) fn can_wait_for_blob_writer(responsive: bool) -> bool {
     BLOB_BACKGROUND.with(|slot| {
         slot.borrow().as_ref().is_some_and(|(worker, p, requested)| {
             let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
-            blob_writer_wait_allowed(responsive, *worker, *requested, asked)
+            blob_writer_wait_allowed(responsive, *worker, IN_PLAY.load(Ordering::Relaxed), *requested, asked)
         })
     })
 }
 
-fn blob_writer_wait_allowed(responsive: bool, worker: usize, requested: bool, asked: bool) -> bool {
-    !requested && !asked && (!responsive || worker >= 2)
+/// The first workers, which compile in play and so do not wait for the blob writer on a
+/// responsive PC: the in-play cap, between 2 and [`MOST_IN_PLAY`].
+static IN_PLAY: AtomicUsize = AtomicUsize::new(2);
+
+fn blob_writer_wait_allowed(responsive: bool, worker: usize, in_play: usize, requested: bool, asked: bool) -> bool {
+    !requested && !asked && (!responsive || worker >= in_play)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -2761,7 +2770,9 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let (steady, while_held) = worker_count();
-        let play_cap = in_play_worker_cap(steady, std::env::var("LARP_IN_PLAY_WORKERS").ok().as_deref());
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let play_cap = in_play_worker_cap(steady, logical, std::env::var("LARP_IN_PLAY_WORKERS").ok().as_deref());
+        IN_PLAY.store(play_cap.clamp(2, MOST_IN_PLAY), Ordering::Relaxed);
         let mut launched = 0;
         for _ in 0..while_held {
             let i = launched;
@@ -3423,14 +3434,16 @@ mod tests {
         assert!(!can_wait_for_blob_writer(true));
         for responsive in [false, true] {
             for worker in 0..4 {
-                assert!(!blob_writer_wait_allowed(responsive, worker, true, false));
-                assert!(!blob_writer_wait_allowed(responsive, worker, false, true));
-                assert!(!blob_writer_wait_allowed(responsive, worker, true, true));
+                assert!(!blob_writer_wait_allowed(responsive, worker, 2, true, false));
+                assert!(!blob_writer_wait_allowed(responsive, worker, 2, false, true));
+                assert!(!blob_writer_wait_allowed(responsive, worker, 2, true, true));
             }
         }
         for worker in 0..4 {
-            assert!(blob_writer_wait_allowed(false, worker, false, false));
-            assert_eq!(blob_writer_wait_allowed(true, worker, false, false), worker >= 2);
+            for in_play in 2..=MOST_IN_PLAY {
+                assert!(blob_writer_wait_allowed(false, worker, in_play, false, false));
+                assert_eq!(blob_writer_wait_allowed(true, worker, in_play, false, false), worker >= in_play);
+            }
         }
     }
 
@@ -4515,14 +4528,25 @@ mod tests {
 
     #[test]
     fn only_menu_hold_uses_extra_workers_and_phases_restore_steady_workers() {
-        let cap = in_play_worker_cap(9, None);
+        let cap = in_play_worker_cap(9, 12, None);
         assert_eq!(cap, 2);
         assert_eq!(active_workers(12, 9, cap, 119, false, false), 9);
         assert_eq!(active_workers(12, 9, cap, 120, false, false), 2);
         assert_eq!(active_workers(12, 9, cap, 120, true, false), 12);
         assert_eq!(active_workers(12, 9, cap, 120, false, true), 9);
-        assert_eq!(active_workers(12, 9, in_play_worker_cap(9, Some(" 0 ")), 120, false, false), 9);
+        assert_eq!(active_workers(12, 9, in_play_worker_cap(9, 12, Some(" 0 ")), 120, false, false), 9);
         assert_eq!(active_workers(1, 9, cap, 120, false, false), 1);
+    }
+
+    #[test]
+    fn the_in_play_cap_grows_with_the_processors_and_stays_small() {
+        for (logical, cap) in [(4, 2), (12, 2), (16, 2), (24, 3), (32, 4), (64, 4)] {
+            assert_eq!(in_play_worker_cap(24, logical, None), cap, "{logical} logical processors");
+        }
+        // Never more than the steady workers; an explicit count stands whatever the processors.
+        assert_eq!(in_play_worker_cap(3, 32, None), 3);
+        assert_eq!(in_play_worker_cap(24, 32, Some("2")), 2);
+        assert_eq!(in_play_worker_cap(24, 8, Some("6")), 6);
     }
 
     #[test]
