@@ -4041,6 +4041,16 @@ pub(super) fn wide_joins_switch() -> u8 {
     })
 }
 
+/// Whether [`wide_joins_switch`] at `mode` takes the program `h`: asked by the lowering and by the
+/// shader cache's key.
+pub(super) fn wide_joins_in(mode: u8, h: u64) -> bool {
+    match mode {
+        2 => true,
+        1 => WIDE_JOIN_PROGRAMS.contains(&h),
+        _ => false,
+    }
+}
+
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
@@ -12267,11 +12277,7 @@ impl<'a> Lower<'a> {
         // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes on what
         // wave-wide widening makes of such a program, whereas the
         // per-lane `NonUniformResourceIndex` form compiles and runs cleanly on RDNA 2/3/4.
-        let any_group = match wide_joins_switch() {
-            2 => true,
-            1 => WIDE_JOIN_PROGRAMS.contains(&super::by_hash::current_hash()),
-            _ => false,
-        };
+        let any_group = wide_joins_in(wide_joins_switch(), super::by_hash::current_hash());
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if any_group || cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()

@@ -435,6 +435,14 @@ fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
     any
 }
 
+fn feed_wide_joins(mode: u8, h: u64, f: &mut Feed) -> bool {
+    let on = super::lower::wide_joins_in(mode, h);
+    if on {
+        f.u64(WIDE_JOINS_TAG);
+    }
+    on
+}
+
 /// The programs whose legacy multiplies are translated soundly ([`super::with_sound_legacy_muls`]):
 /// the ray traced reflection and lighting denoisers and the bloom and corona passes.
 const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
@@ -936,7 +944,7 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
-    rules_for_in(container, SOUND_LEGACY_MULS)
+    rules_for_in(container, SOUND_LEGACY_MULS, super::lower::wide_joins_switch())
 }
 
 const WIDE_JOINS_TAG: u64 = 40;
@@ -1039,7 +1047,7 @@ fn feed_override(tv: Option<tune_table::ShaderTuneVec>, f: &mut Feed) -> bool {
     true
 }
 
-fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
+fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64], wide_joins: u8) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -1203,10 +1211,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         any = true;
     }
     any |= feed_rr_rt_blend(h, rr_rt_blend(), &mut f);
-    if super::lower::wide_joins_switch() == 1 && super::lower::WIDE_JOIN_PROGRAMS.contains(&h) {
-        f.u64(WIDE_JOINS_TAG);
-        any = true;
-    }
+    any |= feed_wide_joins(wide_joins, h, &mut f);
     let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
         let (code, patched) = (crate::gfx10::scan_features(&p.code), crate::gfx10::scan_features(&p.patched_code()));
         crate::gfx10::Features {
@@ -1812,6 +1817,32 @@ mod tests {
 }
 
 #[cfg(test)]
+mod wide_joins_cache_tests {
+    use super::*;
+
+    #[test]
+    fn wide_joins_key_every_program_they_change() {
+        let digest = |mode, h| {
+            let mut f = Feed(blake3::Hasher::new());
+            if feed_wide_joins(mode, h, &mut f) { *f.0.finalize().as_bytes() } else { NO_RULES }
+        };
+        let listed = super::super::lower::WIDE_JOIN_PROGRAMS[0];
+        let other = !listed;
+        assert!(!super::super::lower::WIDE_JOIN_PROGRAMS.contains(&other));
+        for h in [listed, other] {
+            assert_eq!(digest(0, h), NO_RULES);
+            assert_ne!(digest(2, h), NO_RULES, "`all` changes every program");
+        }
+        assert_eq!(digest(1, other), NO_RULES);
+        // The listed programs are translated alike under both.
+        assert_eq!(digest(1, listed), digest(2, listed));
+        let mut tag = Feed(blake3::Hasher::new());
+        tag.u64(WIDE_JOINS_TAG);
+        assert_eq!(digest(2, other), *tag.0.finalize().as_bytes());
+    }
+}
+
+#[cfg(test)]
 mod rr_blend_cache_tests {
     use super::*;
 
@@ -1945,10 +1976,22 @@ mod scoped_cache_tests {
         let h = hash(&Container::parse(target).unwrap());
         assert!(!SOUND_LEGACY_MULS.contains(&h));
         let grown: Vec<u64> = SOUND_LEGACY_MULS.iter().copied().chain([h]).collect();
-        assert_eq!(rules_for(target), rules_for_in(target, SOUND_LEGACY_MULS));
-        assert_ne!(rules_for_in(target, SOUND_LEGACY_MULS), rules_for_in(target, &grown));
+        let wide = super::super::lower::wide_joins_switch();
+        assert_eq!(rules_for(target), rules_for_in(target, SOUND_LEGACY_MULS, wide));
+        assert_ne!(rules_for_in(target, SOUND_LEGACY_MULS, wide), rules_for_in(target, &grown, wide));
         for other in &containers[1..] {
-            assert_eq!(rules_for_in(other, SOUND_LEGACY_MULS), rules_for_in(other, &grown));
+            assert_eq!(rules_for_in(other, SOUND_LEGACY_MULS, wide), rules_for_in(other, &grown, wide));
+        }
+    }
+
+    #[test]
+    fn wide_joins_for_every_program_rekeys_each_container() {
+        for c in (4..9).map(container) {
+            let h = hash(&Container::parse(&c).unwrap());
+            assert!(!super::super::lower::WIDE_JOIN_PROGRAMS.contains(&h));
+            let key = |mode| rules_for_in(&c, SOUND_LEGACY_MULS, mode);
+            assert_eq!(key(0), key(1), "`1` takes the listed programs alone");
+            assert_ne!(key(0), key(2), "`all` changes every program");
         }
     }
 
