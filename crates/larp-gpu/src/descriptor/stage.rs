@@ -690,26 +690,39 @@ fn mark_met(kept: &Kept) {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    invalidate(start, end, true);
+    invalidate(start, end, Change::Buffer);
+}
+
+/// What [`invalidate`] is told of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Buffer,
+    Texture,
+    /// More or fewer levels of a texture that stays where it is.
+    Levels,
 }
 
 /// A texture registry or object change cannot change the buffer backing,
 /// even at the same address. Keep the full history and all range checks:
 /// staged views can watch that address through either kind of entry.
 pub(crate) fn placed_texture_changed(address: u64) {
-    invalidate(address, address.saturating_add(1), false);
+    invalidate(address, address.saturating_add(1), Change::Texture);
 }
 
+/// The levels a placed texture shows changed, as streaming fills them: only the views of it
+/// are made again. The history has the change, for the views being made meanwhile, and a view
+/// given out moves [`MOVED`]; [`bind_seq`] stays, so that the binds of all other draws stand.
 #[inline(never)]
 pub(crate) fn placed_mip_changed(address: u64) {
-    placed_texture_changed(address);
+    invalidate(address, address.saturating_add(1), Change::Levels);
     left(address, address.saturating_add(1));
 }
 
-fn invalidate(start: u64, end: u64, buffer: bool) {
+fn invalidate(start: u64, end: u64, change: Change) {
     if end <= start {
         return;
     }
+    let buffer = change == Change::Buffer;
     if super::v2_fast::env_enabled() {
         if buffer {
             // The ring cursor is independent of the optional draw memo sequence.
@@ -731,6 +744,10 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
             log.pop_front();
         }
         log.push_back((seq, start, end));
+    }
+    // After [`SEQ`]: a bind that reads the new count here resolves what the change left.
+    if change != Change::Levels {
+        BIND_SEQ.fetch_add(1, SeqCst);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -826,6 +843,15 @@ pub(crate) fn buffer_seq() -> u64 {
 /// Sequence for mixed bindings and the shared range history.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// [`SEQ`]'s changes but for those of a placed texture's levels ([`placed_mip_changed`]).
+static BIND_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// For a finished bind used again as a whole (`crate::draw`'s `BindCache`), beside [`moved`].
+/// Not a history cursor, and no guard for a bind under way: that takes [`seq`].
+pub(crate) fn bind_seq() -> u64 {
+    BIND_SEQ.load(SeqCst)
 }
 
 fn buffer_met_since(stamp: u64, range: (u64, u64)) -> bool {
