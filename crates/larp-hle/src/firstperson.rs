@@ -28,8 +28,9 @@ pub fn on() -> bool {
 }
 
 /// At the entry of the title's camera selector: the view mode at `mode`
-/// is made first person while the option is on, and the title's own again
-/// once it is off.
+/// is made first person while the option is on. Switched off, nothing
+/// changes here: the selector still picks the first-person camera this
+/// frame, and [`selected`] gives the title its mode back once it returns.
 ///
 /// # Safety
 /// `mode` is the title's view mode, readable and writable, on the thread
@@ -37,16 +38,29 @@ pub fn on() -> bool {
 pub unsafe fn selecting(mode: *mut u32) {
     // SAFETY: the caller's view mode.
     let now = unsafe { mode.read_unaligned() };
-    if on() {
-        if now != FIRST_PERSON {
-            if !HELD.swap(true, Ordering::Relaxed) {
-                SAVED.store(now, Ordering::Relaxed);
-            }
-            // SAFETY: as above.
-            unsafe { mode.write_unaligned(FIRST_PERSON) };
+    if on() && now != FIRST_PERSON {
+        if !HELD.swap(true, Ordering::Relaxed) {
+            SAVED.store(now, Ordering::Relaxed);
         }
-    } else if HELD.swap(false, Ordering::Relaxed) {
         // SAFETY: as above.
+        unsafe { mode.write_unaligned(FIRST_PERSON) };
+    }
+}
+
+/// When the title's camera selector returns: switched off, the title's own
+/// view mode is put back. Written here, between two frames, the title's
+/// camera update sees the change at the start of the next frame, as with a
+/// view change of its own, and readies its third-person camera before the
+/// selector picks it. Written at the selector's entry (as before), the
+/// selector picked a third-person camera not yet updated, which stood at
+/// the map's origin, in the sea, for two frames: the underwater sound and
+/// splash on leaving first person.
+///
+/// # Safety
+/// As [`selecting`].
+pub unsafe fn selected(mode: *mut u32) {
+    if !on() && HELD.swap(false, Ordering::Relaxed) {
+        // SAFETY: the caller's view mode.
         unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
     }
 }
@@ -56,20 +70,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn holds_first_person_and_gives_the_titles_mode_back() {
+    fn holds_first_person_and_gives_the_titles_mode_back_after_the_selector() {
         let mut mode = 1u32;
         // SAFETY: a u32 of the test's own.
-        let mut select = || unsafe {
+        let mut frame = |at_entry: &mut u32| unsafe {
             selecting(&mut mode);
+            *at_entry = mode;
+            selected(&mut mode);
             mode
         };
-        assert_eq!(select(), 1);
+        let mut seen = 0;
+        assert_eq!((frame(&mut seen), seen), (1, 1));
         set(true);
-        assert_eq!(select(), FIRST_PERSON);
+        assert_eq!((frame(&mut seen), seen), (FIRST_PERSON, FIRST_PERSON));
         // Held: a second look does not take 2 for the title's mode.
-        assert_eq!(select(), FIRST_PERSON);
+        assert_eq!((frame(&mut seen), seen), (FIRST_PERSON, FIRST_PERSON));
         set(false);
-        assert_eq!(select(), 1);
-        assert_eq!(select(), 1);
+        // The selector still sees first person in the frame it is switched off,
+        // and the title's mode is back once it returns.
+        assert_eq!((frame(&mut seen), seen), (1, FIRST_PERSON));
+        assert_eq!((frame(&mut seen), seen), (1, 1));
     }
 }
