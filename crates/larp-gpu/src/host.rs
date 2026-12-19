@@ -13155,11 +13155,20 @@ impl Host {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
+            if crate::descriptor::stage::purge_placed_in(&heaps) != 0 {
+                self.settle(submitted, WHY_POOL);
+            }
             vec![0; heaps.len()]
         } else {
             self.settle(submitted, WHY_POOL);
-            crate::descriptor::remake_placed_in(&slots, &heaps)
+            let let_go = crate::descriptor::remake_placed_in(&slots, &heaps);
+            let _ = crate::descriptor::stage::purge_placed_in(&heaps);
+            let_go
         };
+        // Flush already-completed retired resources (including view slots just
+        // cleared by `remake_placed_in` and purged staged views) before
+        // `replaced_looked` checks heap refcounts.
+        bury(finished());
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
     }
 

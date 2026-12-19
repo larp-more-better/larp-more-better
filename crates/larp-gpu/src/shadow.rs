@@ -4922,12 +4922,32 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
+/// A `taken` buffer whose memory is still GPU-owned in `crate::regions` stays
+/// registered until `crate::wcheap::released` (`let_go_taken`) releases its
+/// backing memory, so placed views between `Resource::drop` and
+/// `gbuf_release_parts` never fall back to a stale CPU-mirrored window.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    let retired = {
+        let mut map = buffers_mut();
+        let keep_taken = map.get(&(start, resource)).is_some_and(|entry| {
+            entry.taken
+                && usize::try_from(start)
+                    .ok()
+                    .zip(usize::try_from(entry.end.saturating_sub(start)).ok())
+                    .is_some_and(|(s, len)| crate::regions::in_taken(s, len))
+        });
+        if keep_taken {
+            return;
+        }
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            crate::descriptor::stage::changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = retired {
+        crate::host::retire(shadow);
     }
 }
 
@@ -6141,6 +6161,27 @@ mod window_reach_tests {
         assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
         assert!(!reaches_taken(view, view + 1, window_end, true));
         assert!(untake(taken as usize));
+    }
+
+    #[test]
+    fn unregister_preserves_live_taken_entry_until_untake() {
+        const START_USIZE: usize = 0x7e00_4000_0000;
+        const LEN_USIZE: usize = 0x2000;
+        let start = u64::try_from(START_USIZE).expect("address fits u64");
+        let len = u64::try_from(LEN_USIZE).expect("length fits u64");
+        let res_key = 0xdead_beefusize;
+
+        assert!(take(START_USIZE, LEN_USIZE));
+        super::insert(res_key, start, len, super::Registered::Taken(false));
+
+        // Resource::drop arriving before gbuf_release_parts must NOT evict the live taken entry.
+        super::unregister(res_key, start);
+        assert!(super::buffers().contains_key(&(start, res_key)));
+
+        // Once regions::untake + let_go_taken run, the entry is removed cleanly.
+        assert!(untake(START_USIZE));
+        assert!(super::let_go_taken(start));
+        assert!(!super::buffers().contains_key(&(start, res_key)));
     }
 
     /// A sized ask through a window made before a buffer in it was taken,

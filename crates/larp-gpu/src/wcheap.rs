@@ -218,6 +218,13 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    // Fresh memory allocated from the title's heap cannot belong to a live
+    // buffer: clear any missed-release taken ranges before attempting `take`
+    // so a new GPU-written buffer never fails with `Left::Overlap` and a new
+    // non-taken buffer never leaves a ghost take behind.
+    if c.allocates && len > 0 {
+        clear_stale_takes(start, len, c.bind, None);
+    }
     // A readback object (`crate::copyback::readbacks`), in either heap: the
     // readback mark and a GPU-write bind, memory the creation allocated.
     // The GPU's from now on; title memory gets what the lists declare
@@ -921,19 +928,21 @@ pub fn released(memory: usize, cpu_kind: u8) {
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
-        crate::shadow::let_go_taken(memory as u64);
+        crate::shadow::let_go_taken(u64::try_from(memory).unwrap_or(u64::MAX));
         if registry_on() {
             registry().remove(&memory);
         }
         return;
     }
-    if cpu_kind > 1 {
-        return;
-    }
+    // Always untake a taken address regardless of `cpu_kind` so a release path
+    // with an unexpected `cpu_kind` byte can never leak a ghost `Owner::Taken`.
     if crate::regions::untake(memory) {
-        crate::shadow::let_go_taken(memory as u64);
+        crate::shadow::let_go_taken(u64::try_from(memory).unwrap_or(u64::MAX));
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
+    }
+    if cpu_kind > 1 {
+        return;
     }
     if registry_on() {
         registry().remove(&memory);
@@ -962,30 +971,34 @@ pub fn released(memory: usize, cpu_kind: u8) {
 /// the title has handed its memory out again, and it is given back
 /// (counted; must not happen). A creation that did not allocate may lie
 /// over a take rightly (its memory is the caller's), and is left alone.
-fn stale_takes(resource: &Resource) -> Option<usize> {
-    let mine = CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0);
-    if resource.memory == 0 || resource.len == 0 || resource.mem_flags & 4 == 0 {
-        return mine;
-    }
-    for start in crate::regions::taken_meeting(resource.memory, resource.len) {
+fn clear_stale_takes(memory: usize, len: usize, bind: u16, mine: Option<usize>) {
+    for start in crate::regions::taken_meeting(memory, len) {
         if Some(start) == mine {
             continue;
         }
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
         crate::regions::untake(start);
-        crate::shadow::let_go_taken(start as u64);
+        crate::shadow::let_go_taken(u64::try_from(start).unwrap_or(u64::MAX));
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 taken = format_args!("{start:#x}"),
-                memory = format_args!("{:#x}", resource.memory),
-                len = resource.len,
-                bind = format_args!("{:#x}", resource.bind),
+                memory = format_args!("{memory:#x}"),
+                len,
+                bind = format_args!("{bind:#x}"),
                 "a buffer was created over a buffer the GPU owns whose release was not seen: the old one is given \
                  back (said once; counted)"
             );
         }
     }
+}
+
+fn stale_takes(resource: &Resource) -> Option<usize> {
+    let mine = CREATING.with(Cell::get).and_then(|c| c.registered).filter(|r| r.2).map(|r| r.0);
+    if resource.memory == 0 || resource.len == 0 || resource.mem_flags & 4 == 0 {
+        return mine;
+    }
+    clear_stale_takes(resource.memory, resource.len, resource.bind, mine);
     mine
 }
 
@@ -1561,5 +1574,31 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod taken_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn registering_clears_stale_overlapping_take_and_released_untakes_any_cpu_kind() {
+        const BASE: usize = 0x7e00_3000_0000;
+        const LEN: usize = 0x4000;
+        // Register a fake WC heap reservation at a high isolated address.
+        crate::regions::reserved(BASE, 0x10_0000, 0x2000_3000, 0x283, 0x2404, false);
+        assert!(crate::regions::take(BASE, 0x2000));
+        assert!(crate::regions::take(BASE + 0x2000, 0x2000));
+
+        // Fresh allocating creation over both stale takes must clear them and succeed as Taken.
+        creating(0x80, 0x4, true, false);
+        let reg = registering(BASE, LEN);
+        assert!(matches!(reg, crate::shadow::Registered::Taken(false)));
+        create_ended(true);
+        assert!(crate::regions::in_taken(BASE, LEN));
+
+        // Release with an unexpected cpu_kind (> 1) must still untake the taken range.
+        released(BASE, 2);
+        assert!(!crate::regions::touches_taken(BASE, LEN));
     }
 }
