@@ -2883,6 +2883,65 @@ extern "C" fn first_person_selecting() {
     }
 }
 
+/// When the camera selector returns, on its camera thread: the view mode is
+/// given back between two frames (`larp_hle::firstperson::selected`).
+extern "C" fn first_person_selected() {
+    // SAFETY: as in [`first_person_selecting`].
+    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
+    if state != 0 {
+        // SAFETY: as in [`first_person_selecting`].
+        unsafe { larp_hle::firstperson::selected((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+    }
+}
+
+/// The selector's caller's return address, while the selector runs (the
+/// camera thread only; the selector does not call itself).
+static FIRST_PERSON_RETURN: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the selector returns to: [`first_person_selected`] runs with the
+/// selector's return registers kept, then back to its caller. The stack is
+/// as at the selector's entry once the caller's return address is back on it.
+#[unsafe(naked)]
+extern "C" fn first_person_after() {
+    core::arch::naked_asm!(
+        "push qword ptr [rip + {ret}]",
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selected}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "ret",
+        ret = sym FIRST_PERSON_RETURN,
+        selected = sym first_person_selected,
+    )
+}
+
 /// In place of the camera selector, whose arguments are not known: the
 /// flags and every register a caller may pass something in are kept over
 /// [`first_person_selecting`] (called with its shadow space, the stack on
@@ -2921,9 +2980,20 @@ extern "C" fn first_person_select() {
         "pop rcx",
         "pop rax",
         "popfq",
+        // The selector returns to [`first_person_after`]; its caller's
+        // address waits in FIRST_PERSON_RETURN. Arguments on the stack stay
+        // where they were.
+        "push rax",
+        "mov rax, [rsp + 8]",
+        "mov [rip + {ret}], rax",
+        "lea rax, [rip + {after}]",
+        "mov [rsp + 8], rax",
+        "pop rax",
         "jmp qword ptr [rip + {original}]",
         selecting = sym first_person_selecting,
         original = sym FIRST_PERSON_SELECT,
+        ret = sym FIRST_PERSON_RETURN,
+        after = sym first_person_after,
     )
 }
 
