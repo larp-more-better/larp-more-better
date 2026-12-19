@@ -1,5 +1,5 @@
 //! Host-only streamed texture utility. This shader does not enter guest translation or the PSO catalog.
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_formats::texture::{Layout, Sw4KbAddress};
@@ -11,10 +11,15 @@ use crate::host::{PooledUpload, transition};
 
 const MIN_BYTES: u64 = 256 << 10;
 const GROUP_WIDTH: u32 = 64;
+const POOL_MIN_BYTES: u64 = 256 << 10;
+const POOL_MAX_BUFFER_BYTES: u64 = 32 << 20;
+const POOL_MAX_TOTAL_BYTES: u64 = 64 << 20;
 
 static GPU_MIPS: AtomicU64 = AtomicU64::new(0);
 static GPU_BYTES: AtomicU64 = AtomicU64::new(0);
 static CPU_MIPS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_HITS: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_MISSES: AtomicU64 = AtomicU64::new(0);
 
 #[inline(never)]
 pub(crate) fn enabled() -> bool {
@@ -31,11 +36,15 @@ pub(crate) fn log_counts() {
     let gpu_untiled_mips = GPU_MIPS.load(Relaxed);
     let gpu_untiled_bytes = GPU_BYTES.load(Relaxed);
     let cpu_fallback_mips = CPU_MIPS.load(Relaxed);
+    let scratch_pool_hits = SCRATCH_HITS.load(Relaxed);
+    let scratch_pool_misses = SCRATCH_MISSES.load(Relaxed);
     if gpu_untiled_mips != 0 || cpu_fallback_mips != 0 {
         tracing::info!(
             gpu_untiled_mips,
             gpu_untiled_bytes,
             cpu_fallback_mips,
+            scratch_pool_hits,
+            scratch_pool_misses,
             "streamed mip untile"
         );
     }
@@ -248,6 +257,11 @@ impl Pipeline {
     }
 
     /// Records the same dispatch and barriers for the runtime and readback test.
+    /// Expects `staged` in `COPY_DEST` (implicitly promoted from `COMMON` by the
+    /// preceding `CopyBufferRegion`) and `output` in `COMMON` (decayed from
+    /// `COPY_SOURCE` after any prior submission). Leaves `staged` in
+    /// `NON_PIXEL_SHADER_RESOURCE` and `output` in `COPY_SOURCE`, both of which
+    /// decay back to `COMMON` at `ExecuteCommandLists` end for safe pool reuse.
     unsafe fn record(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -258,11 +272,18 @@ impl Pipeline {
         // SAFETY: buffers are live, their initial states match the transitions,
         // and all mip plans refer to disjoint output footprints.
         unsafe {
-            list.ResourceBarrier(&[transition(
-                staged,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
+            list.ResourceBarrier(&[
+                transition(
+                    staged,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+                transition(
+                    output,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             let source_address = staged.GetGPUVirtualAddress();
@@ -346,12 +367,192 @@ impl PackedMips {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchKind {
+    Staged,
+    Output,
+}
+
+impl ScratchKind {
+    fn flags(self) -> D3D12_RESOURCE_FLAGS {
+        match self {
+            Self::Staged => D3D12_RESOURCE_FLAG_NONE,
+            Self::Output => D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        }
+    }
+
+    fn pool(self) -> &'static Mutex<ScratchPool<ID3D12Resource>> {
+        match self {
+            Self::Staged => &STAGED_POOL,
+            Self::Output => &OUTPUT_POOL,
+        }
+    }
+}
+
+struct ScratchPool<T> {
+    buckets: Vec<(u64, Vec<T>)>,
+    pooled_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl<T> ScratchPool<T> {
+    const fn new(max_total_bytes: u64) -> Self {
+        Self {
+            buckets: Vec::new(),
+            pooled_bytes: 0,
+            max_total_bytes,
+        }
+    }
+
+    fn bucket_size(requested: u64) -> Option<u64> {
+        requested
+            .max(POOL_MIN_BYTES)
+            .checked_next_power_of_two()
+            .filter(|&size| size <= POOL_MAX_BUFFER_BYTES)
+    }
+
+    fn take(&mut self, requested: u64) -> Option<(u64, T)> {
+        let min_size = requested.max(POOL_MIN_BYTES);
+        let max_size = min_size.saturating_mul(2);
+        let idx = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, (size, items))| *size >= min_size && *size <= max_size && !items.is_empty())
+            .min_by_key(|(_, (size, _))| *size)
+            .map(|(i, _)| i)?;
+        let (size, items) = &mut self.buckets[idx];
+        let cap = *size;
+        let item = items.pop()?;
+        self.pooled_bytes = self.pooled_bytes.saturating_sub(cap);
+        Some((cap, item))
+    }
+
+    fn put(&mut self, capacity: u64, item: T) {
+        if capacity == 0 || capacity > POOL_MAX_BUFFER_BYTES || capacity > self.max_total_bytes {
+            return;
+        }
+        while self.pooled_bytes.saturating_add(capacity) > self.max_total_bytes {
+            // Evict the largest idle buffer first to make room under the VRAM cap.
+            let Some(evict_idx) = self
+                .buckets
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, items))| !items.is_empty())
+                .max_by_key(|(_, (size, _))| *size)
+                .map(|(i, _)| i)
+            else {
+                return;
+            };
+            let (evict_size, items) = &mut self.buckets[evict_idx];
+            let freed = *evict_size;
+            let _ = items.pop();
+            self.pooled_bytes = self.pooled_bytes.saturating_sub(freed);
+        }
+        if let Some((_, items)) = self.buckets.iter_mut().find(|(size, _)| *size == capacity) {
+            items.push(item);
+        } else {
+            self.buckets.push((capacity, vec![item]));
+        }
+        self.pooled_bytes = self.pooled_bytes.saturating_add(capacity);
+    }
+
+    fn trim(&mut self) -> u64 {
+        let freed = self.pooled_bytes;
+        self.buckets.clear();
+        self.pooled_bytes = 0;
+        freed
+    }
+}
+
+static STAGED_POOL: Mutex<ScratchPool<ID3D12Resource>> =
+    Mutex::new(ScratchPool::new(POOL_MAX_TOTAL_BYTES / 2));
+static OUTPUT_POOL: Mutex<ScratchPool<ID3D12Resource>> =
+    Mutex::new(ScratchPool::new(POOL_MAX_TOTAL_BYTES / 2));
+
+/// Fence-safe pooled GPU scratch buffer: returned to its pool on `Drop` only
+/// after `crate::host::retire` guarantees the GPU submission has completed and
+/// the buffer has decayed back to `D3D12_RESOURCE_STATE_COMMON`.
+pub(crate) struct PooledScratch {
+    resource: Option<ID3D12Resource>,
+    capacity: u64,
+    kind: ScratchKind,
+}
+
+// SAFETY: D3D12 resources are free-threaded COM interfaces.
+unsafe impl Send for PooledScratch {}
+// SAFETY: D3D12 resources are free-threaded COM interfaces.
+unsafe impl Sync for PooledScratch {}
+
+impl PooledScratch {
+    fn acquire(host: &crate::host::Host, size: u64, kind: ScratchKind) -> Option<Arc<Self>> {
+        if let Some(bucket) = ScratchPool::<ID3D12Resource>::bucket_size(size) {
+            if let Some((capacity, resource)) = kind
+                .pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(bucket)
+            {
+                SCRATCH_HITS.fetch_add(1, Relaxed);
+                return Some(Arc::new(Self {
+                    resource: Some(resource),
+                    capacity,
+                    kind,
+                }));
+            }
+            SCRATCH_MISSES.fetch_add(1, Relaxed);
+            let resource = scratch(host, bucket, D3D12_RESOURCE_STATE_COMMON, kind.flags())?;
+            return Some(Arc::new(Self {
+                resource: Some(resource),
+                capacity: bucket,
+                kind,
+            }));
+        }
+        // Oversized (> POOL_MAX_BUFFER_BYTES): allocate exact size and drop after fence.
+        SCRATCH_MISSES.fetch_add(1, Relaxed);
+        let resource = scratch(host, size, D3D12_RESOURCE_STATE_COMMON, kind.flags())?;
+        Some(Arc::new(Self {
+            resource: Some(resource),
+            capacity: 0,
+            kind,
+        }))
+    }
+
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("PooledScratch resource alive until Drop")
+    }
+}
+
+impl Drop for PooledScratch {
+    fn drop(&mut self) {
+        if self.capacity != 0
+            && let Some(resource) = self.resource.take()
+        {
+            self.kind
+                .pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(self.capacity, resource);
+        }
+    }
+}
+
+/// Releases all idle pooled Sw4KB GPU scratch buffers back to the driver/allocator.
+pub(crate) fn trim_scratch_pool() {
+    let freed_staged = STAGED_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim();
+    let freed_output = OUTPUT_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim();
+    let total = freed_staged.saturating_add(freed_output);
+    if total != 0 {
+        tracing::debug!(freed_mb = total >> 20, "streamed mip GPU untile: trimmed scratch pool");
+    }
+}
+
 pub(crate) struct Batch {
     pipeline: &'static Pipeline,
-    pub(crate) upload: std::sync::Arc<PooledUpload>,
+    pub(crate) upload: Arc<PooledUpload>,
     upload_offset: u64,
-    pub(crate) staged: ID3D12Resource,
-    pub(crate) output: ID3D12Resource,
+    pub(crate) staged: Arc<PooledScratch>,
+    pub(crate) output: Arc<PooledScratch>,
     packed: PackedMips,
 }
 
@@ -371,18 +572,8 @@ impl Batch {
             })
             .as_ref()?;
 
-        let staged = scratch(
-            host,
-            packed.upload_len,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_FLAG_NONE,
-        )?;
-        let output = scratch(
-            host,
-            packed.output_len,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )?;
+        let staged = PooledScratch::acquire(host, packed.upload_len, ScratchKind::Staged)?;
+        let output = PooledScratch::acquire(host, packed.output_len, ScratchKind::Output)?;
         let (upload, upload_offset, at) = crate::texevents::upload_memory(packed.upload_len)?;
         // SAFETY: upload_memory reserved upload_len writable bytes for us.
         unsafe { packed.fill_upload(at, bytes) };
@@ -414,10 +605,11 @@ impl Batch {
                 self.pipeline,
                 list,
                 (self.upload.resource(), self.upload_offset),
-                (&self.staged, &self.output),
+                (self.staged.resource(), self.output.resource()),
             );
         }
-        GPU_MIPS.fetch_add(self.packed.mips.len() as u64, Relaxed);
+        let mip_count = u64::try_from(self.packed.mips.len()).unwrap_or(u64::MAX);
+        GPU_MIPS.fetch_add(mip_count, Relaxed);
         GPU_BYTES.fetch_add(self.packed.mips.iter().map(Mip::texel_bytes).sum(), Relaxed);
     }
 }

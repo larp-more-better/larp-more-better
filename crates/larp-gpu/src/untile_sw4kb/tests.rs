@@ -168,13 +168,13 @@ fn gb202_sw4kb_bit_exact() {
                 let staged = buffer(
                     packed.upload_len,
                     D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_FLAG_NONE,
                 );
                 let output = buffer(
                     packed.output_len,
                     D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 );
                 let readback = buffer(
@@ -299,4 +299,42 @@ fn partial_streamed_mip_requires_a_whole_tile_range_and_meets_threshold() {
         "the read starts after the first tile"
     );
     assert!(plan(2, 0, 0).is_none(), "64 KiB stays on the CPU");
+}
+
+#[test]
+fn scratch_pool_reuses_buckets_enforces_cap_and_trims() {
+    assert_eq!(ScratchPool::<u32>::bucket_size(1), Some(POOL_MIN_BYTES));
+    assert_eq!(ScratchPool::<u32>::bucket_size(POOL_MIN_BYTES), Some(POOL_MIN_BYTES));
+    assert_eq!(ScratchPool::<u32>::bucket_size(POOL_MIN_BYTES + 1), Some(POOL_MIN_BYTES * 2));
+    assert_eq!(ScratchPool::<u32>::bucket_size(POOL_MAX_BUFFER_BYTES), Some(POOL_MAX_BUFFER_BYTES));
+    assert_eq!(ScratchPool::<u32>::bucket_size(POOL_MAX_BUFFER_BYTES + 1), None);
+
+    let mut pool: ScratchPool<u32> = ScratchPool::new(4 << 20);
+    pool.put(1 << 20, 10);
+    pool.put(2 << 20, 20);
+    assert_eq!(pool.pooled_bytes, 3 << 20);
+
+    // Exact match wins over larger bucket.
+    assert_eq!(pool.take(1 << 20), Some((1 << 20, 10)));
+    assert_eq!(pool.pooled_bytes, 2 << 20);
+
+    // Within 2x slack reuses the 2 MiB buffer for a 1 MiB request.
+    assert_eq!(pool.take(1 << 20), Some((2 << 20, 20)));
+    assert_eq!(pool.pooled_bytes, 0);
+
+    // Exceeding pool cap evicts the largest idle buffer first.
+    pool.put(2 << 20, 1);
+    pool.put(1 << 20, 2);
+    pool.put(2 << 20, 3);
+    assert!(pool.pooled_bytes <= 4 << 20);
+    assert_eq!(pool.pooled_bytes, 3 << 20);
+
+    // Oversized buffers are never retained.
+    pool.put(POOL_MAX_BUFFER_BYTES + 1, 99);
+    assert_eq!(pool.pooled_bytes, 3 << 20);
+
+    // Trim reclaims all pooled bytes.
+    assert_eq!(pool.trim(), 3 << 20);
+    assert_eq!(pool.pooled_bytes, 0);
+    assert_eq!(pool.take(1 << 20), None);
 }

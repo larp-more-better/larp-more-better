@@ -1572,6 +1572,20 @@ impl RunOutcome {
     }
 }
 
+/// One slot in [`Presenting`]'s double-buffered picture ring: the picture set
+/// plus the last `PresentQueue` fence value that read from it (`0` if never).
+struct PictureSlot {
+    pictures: Arc<Pictures>,
+    read_fence: u64,
+}
+
+/// Returns the fence value `GRAPHICS` must wait on before overwriting a picture
+/// slot, or `0` when the slot's last `PresentQueue` read has already completed.
+#[inline]
+const fn slot_wait_fence(read_fence: u64, completed: u64) -> u64 {
+    if read_fence > completed { read_fence } else { 0 }
+}
+
 struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// Swap-chain-bound dedicated `PresentQueue` (`None` when swap chain is owned by `GRAPHICS`).
@@ -1588,8 +1602,6 @@ struct Presenting {
     graphics_drain_sent: u64,
     /// Value of `fence` signalled behind the latest FG evaluation / warp prepare on `GRAPHICS`.
     eval_sent: u64,
-    /// Value of `fence` signalled behind the latest `PresentQueue` show list reading `pictures`/`warp`.
-    present_read: u64,
     /// Set if `ExecuteCommandLists` ran on `GRAPHICS` and `Signal()` failed.
     quarantined_graphics: bool,
     /// Set if `ExecuteCommandLists` ran on `PresentQueue` and `Signal()` failed.
@@ -1601,7 +1613,11 @@ struct Presenting {
     /// Resources (Warp input leases, title textures, panels, old Warp contexts)
     /// held alive until the executing queue is proven drained.
     quarantined_objects: Vec<Box<dyn std::any::Any + Send>>,
-    pictures: Option<Arc<Pictures>>,
+    /// Ping-pong ring of 2 picture sets so `GRAPHICS` can record/evaluate frame N
+    /// while `PresentQueue` is still presenting frame N-1 without cross-queue stalls.
+    pictures: [Option<PictureSlot>; 2],
+    /// Slot currently presented by `show()` / `pacer()` / `catch_up()`.
+    active_slot: usize,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1675,46 +1691,120 @@ fn fg_spin_margin() -> Duration {
     })
 }
 
-struct PacerTimer(windows_sys::Win32::Foundation::HANDLE);
+/// Computes `(sleep_duration, should_spin_tail)` for [`PacerTimer::wait`].
+/// When `allow_spin` is `false`, never subtracts `spin_margin` and never spins,
+/// preventing `THREAD_PRIORITY_HIGHEST` busy-loops on short sleeps.
+#[inline]
+fn pacer_wait_plan(duration: Duration, spin_margin: Duration, allow_spin: bool) -> (Duration, bool) {
+    if !allow_spin {
+        return (duration, false);
+    }
+    (duration.saturating_sub(spin_margin), true)
+}
+
+/// Converts a positive sleep duration into negative 100 ns relative ticks for
+/// Win32 `SetWaitableTimer`, saturating safely without lossy casts.
+#[inline]
+fn waitable_timer_ticks(sleep: Duration) -> i64 {
+    let ticks = i64::try_from(sleep.as_nanos() / 100).unwrap_or(i64::MAX).max(1);
+    -ticks
+}
+
+struct PacerTimer {
+    timer: windows_sys::Win32::Foundation::HANDLE,
+    /// Auto-reset Win32 event armed with `ID3D12Fence::SetEventOnCompletion` for
+    /// zero-CPU GPU anchor waits.
+    fence_event: windows_sys::Win32::Foundation::HANDLE,
+}
 
 impl PacerTimer {
     fn new() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::*;
-        // SAFETY: unnamed, auto-reset timer without custom security attributes.
-        let handle = unsafe {
-            CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
-        };
-        (!handle.is_null()).then_some(Self(handle))
+        // SAFETY: unnamed, auto-reset high-resolution timer and fence event.
+        unsafe {
+            let timer = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if timer.is_null() {
+                return None;
+            }
+            let fence_event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if fence_event.is_null() {
+                let _ = CloseHandle(timer);
+                return None;
+            }
+            Some(Self { timer, fence_event })
+        }
     }
 
-    fn wait(&self, deadline: Instant, wake: usize) {
+    fn wait(&self, deadline: Instant, wake: usize, allow_spin: bool) {
         use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
         let duration = deadline.saturating_duration_since(Instant::now());
-        let spin = fg_spin_margin();
-        let sleep = duration.saturating_sub(spin);
+        let (sleep, spin_tail) = pacer_wait_plan(duration, fg_spin_margin(), allow_spin);
         if !sleep.is_zero() {
-            let ticks = -((sleep.as_nanos() / 100).max(1) as i64);
+            let ticks = waitable_timer_ticks(sleep);
             // SAFETY: the relative due time and both handles remain valid for the wait.
             unsafe {
-                if SetWaitableTimer(self.0, &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                if SetWaitableTimer(self.timer, &ticks, 0, None, std::ptr::null(), 0) == 0 {
                     std::thread::sleep(sleep);
-                } else if WaitForMultipleObjects(2, [self.0, wake as HANDLE].as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 {
+                } else if WaitForMultipleObjects(2, [self.timer, wake as HANDLE].as_ptr(), 0, INFINITE) != WAIT_OBJECT_0
+                {
                     return;
                 }
             }
         }
-        // Instant is backed by QPC on Windows.
-        while Instant::now() < deadline {
-            std::hint::spin_loop();
+        if spin_tail {
+            // Instant is backed by QPC on Windows.
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
         }
+    }
+
+    /// Blocks with zero CPU usage until `fence` reaches `target`, `deadline`
+    /// elapses, or `wake` is signalled by a new title present.
+    fn wait_fence(&self, fence: &ID3D12Fence, target: u64, deadline: Instant, wake: usize) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::{INFINITE, ResetEvent, SetWaitableTimer, WaitForMultipleObjects};
+        // SAFETY: live D3D12 fence.
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX || completed >= target {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        let ticks = waitable_timer_ticks(rem);
+        // SAFETY: clear any stale completion from an earlier timed-out anchor wait
+        // before arming `SetEventOnCompletion` (which immediately signals if `target`
+        // already passed), then sleep until fence completion, timeout, or `wake`.
+        unsafe {
+            let _ = ResetEvent(self.fence_event);
+            let armed = fence.SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event)).is_ok();
+            if armed && SetWaitableTimer(self.timer, &ticks, 0, None, std::ptr::null(), 0) != 0 {
+                let handles = [self.fence_event, self.timer, wake as HANDLE];
+                let _ = WaitForMultipleObjects(3, handles.as_ptr(), 0, INFINITE);
+                return;
+            }
+        }
+        // Fallback if SetEventOnCompletion or SetWaitableTimer fails: bounded sleep without spin.
+        self.wait(Instant::now() + rem.min(Duration::from_micros(500)), wake, false);
     }
 }
 
 impl Drop for PacerTimer {
     fn drop(&mut self) {
-        // SAFETY: this is the timer's only owner.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        // SAFETY: this is the sole owner of both handles.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.fence_event);
+            windows_sys::Win32::Foundation::CloseHandle(self.timer);
+        }
     }
 }
 
@@ -1866,13 +1956,13 @@ impl Presenting {
             graphics_drain_fence,
             graphics_drain_sent: 0,
             eval_sent: 0,
-            present_read: 0,
             quarantined_graphics: false,
             quarantined_present_queue: false,
             lists: Vec::new(),
             quarantined_lists: Vec::new(),
             quarantined_objects: Vec::new(),
-            pictures: None,
+            pictures: [None, None],
+            active_slot: 0,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1897,14 +1987,28 @@ impl Presenting {
         self.quarantined_graphics || self.quarantined_present_queue
     }
 
+    #[inline]
+    fn active_read_fence(&self) -> u64 {
+        self.pictures[self.active_slot].as_ref().map_or(0, |s| s.read_fence)
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
-    /// signals our fence behind it. A rejected recording is closed without
-    /// being submitted. If `Signal()` fails after `ExecuteCommandLists`, the
-    /// submitted allocator/list is quarantined instead of reused and
-    /// [`RunOutcome::SignalFailed`] is returned so callers quarantine input leases.
-    #[inline(never)]
+    /// signals our fence behind it.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> RunOutcome {
+        self.run_with_wait(host, 0, record)
+    }
+
+    /// Like [`run`], additionally ordering `GRAPHICS` after `wait_read` on
+    /// `self.fence` only when `PresentQueue` is active and `wait_read` has not
+    /// yet completed on the GPU.
+    #[inline(never)]
+    fn run_with_wait(
+        &mut self,
+        host: &Host,
+        wait_read: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool,
+    ) -> RunOutcome {
         if self.is_quarantined() {
             return RunOutcome::NotSubmitted;
         }
@@ -1939,7 +2043,7 @@ impl Presenting {
                 }
             }
         };
-        let wait_read = self.present_read;
+        let wait_read = slot_wait_fence(wait_read, finished);
         let has_pq = self.present_queue.is_some();
         let next = self.sent + 1;
         // SAFETY: the list's last run has finished; `record` records into
@@ -2084,7 +2188,9 @@ impl Presenting {
                     Ok(()) => {
                         self.sent = next;
                         self.lists[index].sent = next;
-                        self.present_read = next;
+                        if let Some(slot) = self.pictures[self.active_slot].as_mut() {
+                            slot.read_fence = next;
+                        }
                         RunOutcome::Submitted
                     }
                     Err(e) => {
@@ -2126,7 +2232,9 @@ impl Presenting {
         if self.is_quarantined() {
             return;
         }
-        let Some(pictures) = self.pictures.clone() else { return };
+        let Some(pictures) = self.pictures[self.active_slot].as_ref().map(|s| s.pictures.clone()) else {
+            return;
+        };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -2142,18 +2250,18 @@ impl Presenting {
         let on_present_queue = has_pq && !crate::present_queue::fallback_forced();
         // When the swap chain lives on PresentQueue and `fallback` routes FG lists
         // onto GRAPHICS, render strictly into `staging` (NEVER the DXGI back buffer!)
-        // and verify `before_copy` + `staging` BEFORE recording any GPU work.
+        // and acquire + wait on the double-buffered staging slot BEFORE recording.
         let staged = if let Some(own) = own_pq.as_deref()
             && !on_present_queue
         {
-            if !host.with_queue(crate::queues::GRAPHICS, |g| own.before_copy(g)) {
-                crate::pacing::unpaced!(warn, "frame generation: skipping show (PresentQueue before_copy failed or quarantined)");
-                return;
-            }
-            let Some(staging) = own.staging(&host.device, &buffer) else {
-                crate::pacing::unpaced!(warn, "frame generation: skipping show (staging allocation failed for PresentQueue fallback)");
+            let Some((staging, wait_fence)) = own.next_staging(&host.device, &buffer) else {
+                crate::pacing::unpaced!(warn, "frame generation: skipping show (staging allocation failed or quarantined for PresentQueue fallback)");
                 return;
             };
+            if wait_fence != 0 && !host.with_queue(crate::queues::GRAPHICS, |g| own.wait_staging(g, wait_fence)) {
+                crate::pacing::unpaced!(warn, "frame generation: skipping show (PresentQueue wait_staging failed or quarantined)");
+                return;
+            }
             Some(staging)
         } else {
             None
@@ -2415,16 +2523,25 @@ impl Presenting {
         outcome
     }
 
-    /// Our pictures for a frame of this size and format, with `count`
-    /// generated ones, and our copies for the planes `over` it.
+    /// Selects the next ping-pong picture slot (`active_slot ^ 1`) for a frame
+    /// of this size and format, with `count` generated ones, and our copies for
+    /// the planes `over` it. Returns `(slot_index, pictures, prior_read_fence)`.
     #[inline(never)]
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+    ) -> Option<(usize, Arc<Pictures>, u64)> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+        let slot_idx = self.active_slot ^ 1;
+        if let Some(slot) = self.pictures[slot_idx]
+            .as_ref()
+            .filter(|s| s.pictures.made_for == key && s.pictures.generated.len() == count && s.pictures.over_for == over_for)
         {
-            return Some(p.clone());
+            return Some((slot_idx, slot.pictures.clone(), slot.read_fence));
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -2451,10 +2568,10 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
+        if let Some(old) = self.pictures[slot_idx].replace(PictureSlot { pictures: made.clone(), read_fence: 0 }) {
+            self.retire(Box::new(old.pictures));
         }
-        Some(made)
+        Some((slot_idx, made, 0))
     }
 }
 
@@ -3179,7 +3296,7 @@ pub(crate) fn present(
     if each > 0 && p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some((write_slot, pictures, slot_read_fence)) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -3249,7 +3366,16 @@ pub(crate) fn present(
     let mut bare_used = false;
     let mut prepared = false;
     let mut reset = base_reset;
-    let run_outcome = p.run(host, |list| {
+    // Wait only on the target ping-pong slot's prior PresentQueue read (normally
+    // frame N-2, already completed). When experimental Frame Warp is active,
+    // keep the conservative wait on the previous slot's read as well because
+    // `warp.prepare` and `warp.record` share context state.
+    let wait_read = if warp.is_some() {
+        slot_read_fence.max(p.active_read_fence())
+    } else {
+        slot_read_fence
+    };
+    let run_outcome = p.run_with_wait(host, wait_read, |list| {
         if each != 0 && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -3441,6 +3567,7 @@ pub(crate) fn present(
         None => {}
     }
     if ran {
+        p.active_slot = write_slot;
         p.eval_sent = p.sent;
     } else {
         // Nothing of ours ran: the caller's copy shows the frame.
@@ -4079,7 +4206,7 @@ fn pacer() {
     let wait = |guard: std::sync::MutexGuard<'static, Option<Presenting>>, deadline: Instant, allow_spin: bool| {
         if let Some(timer) = &timer {
             drop(guard);
-            timer.wait(deadline, wake);
+            timer.wait(deadline, wake, allow_spin);
             held(&PRESENTING)
         } else {
             wait_without_timer(
@@ -4097,10 +4224,11 @@ fn pacer() {
     loop {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; waited for and shifted by at most `anchor_wait_cap`
-        // (`interval / (each + 1) - margin`). A reserved first slot can
-        // place Kept at the next title present, where catch_up shows it.
+        // each follows the one before by a whole step. Driven by a zero-CPU
+        // D3D12 fence completion event (`SetEventOnCompletion`) capped at
+        // `anchor_wait_cap` (`interval / (each + 1) - margin`) so the pacer
+        // wakes immediately on GPU completion without busy-spinning at
+        // THREAD_PRIORITY_HIGHEST.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -4117,6 +4245,13 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let Some(timer) = &timer {
+                let fence = p.fence.clone();
+                let anchor_deadline = since + most;
+                drop(presenting);
+                timer.wait_fence(&fence, value, anchor_deadline, wake);
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = wait(presenting, Instant::now() + Duration::from_micros(500), false);
                 continue;
@@ -4566,6 +4701,29 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn pacer_wait_plan_never_spins_when_disallowed_and_slot_wait_skips_completed() {
+        use super::{pacer_wait_plan, slot_wait_fence, waitable_timer_ticks};
+        // Disallowed spin (anchor polling / fallback sleep) must sleep the full
+        // duration even when shorter than spin_margin (500 us < 750 us).
+        assert_eq!(
+            pacer_wait_plan(Duration::from_micros(500), Duration::from_micros(750), false),
+            (Duration::from_micros(500), false)
+        );
+        // Allowed spin (final present deadline) subtracts spin_margin and spins tail.
+        assert_eq!(
+            pacer_wait_plan(Duration::from_micros(2000), Duration::from_micros(750), true),
+            (Duration::from_micros(1250), true)
+        );
+        assert_eq!(waitable_timer_ticks(Duration::from_micros(500)), -5_000);
+        assert_eq!(waitable_timer_ticks(Duration::from_nanos(1)), -1);
+        // Ping-pong picture slot skips GPU queue wait whenever prior read finished.
+        assert_eq!(slot_wait_fence(0, 0), 0);
+        assert_eq!(slot_wait_fence(5, 5), 0);
+        assert_eq!(slot_wait_fence(5, 8), 0);
+        assert_eq!(slot_wait_fence(6, 5), 6);
     }
 
     #[test]

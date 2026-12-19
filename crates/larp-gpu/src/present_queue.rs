@@ -125,16 +125,27 @@ impl Drop for PresentQueue {
     }
 }
 
+#[derive(Clone)]
+struct StagingSlot {
+    resource: ID3D12Resource,
+    made_for: (u64, u32, i32),
+    /// Last `after` fence value signalled behind a `PresentQueue` copy that read this slot.
+    after_fence: u64,
+}
+
 /// On Windows a list that writes a swap chain's buffer may run only on the
 /// swap chain's own queue: one on the graphics queue has the device removed
 /// at the present (`DXGI_ERROR_ACCESS_DENIED`). So the title's plain present
-/// draws into `staging` on the graphics queue, and a list here copies that
-/// into the buffer ([`Present::copy_to_back`]).
+/// draws into a double-buffered `staging` ring on the graphics queue, and a
+/// list here copies that into the buffer ([`Present::copy_to_back`]) without
+/// serializing `GRAPHICS` behind the immediately preceding `PresentQueue` copy.
 #[derive(Default)]
 struct Plain {
-    /// The picture of the next plain present, matching the swap chain's buffers
-    /// `(width, height, format)`.
-    staging: Option<(ID3D12Resource, (u64, u32, i32))>,
+    /// Ping-pong ring of 2 plain-present staging textures so `GRAPHICS` can
+    /// render frame N while `PresentQueue` copies/presents frame N-1.
+    staging: [Option<StagingSlot>; 2],
+    /// Next slot index preferred when both slots are idle.
+    next_staging: usize,
     /// Stagings of an earlier size, until a proven [`PresentQueue::idle`].
     old: Vec<ID3D12Resource>,
     /// Copy lists on this queue, each with the value of `after` behind its present.
@@ -145,6 +156,23 @@ struct Plain {
     /// Staging surfaces associated with a failed post-present `Signal(&after)`;
     /// held alive and never overwritten until a proven [`PresentQueue::idle`] drain.
     quarantined_staging: Vec<ID3D12Resource>,
+}
+
+/// Picks the best staging slot index (`0` or `1`) given per-slot `after_fence`
+/// values, the GPU's completed `after` fence `done`, and the rotating cursor
+/// `next`: prefers an idle slot (`fence <= done`), else the oldest in-flight slot.
+fn pick_staging_slot(fences: [u64; 2], done: u64, next: usize) -> (usize, u64) {
+    let first = next & 1;
+    let second = first ^ 1;
+    if fences[first] <= done {
+        (first, 0)
+    } else if fences[second] <= done {
+        (second, 0)
+    } else if fences[first] <= fences[second] {
+        (first, fences[first])
+    } else {
+        (second, fences[second])
+    }
 }
 
 /// Values of a fence signalled on one queue and waited for on the other.
@@ -340,44 +368,61 @@ impl PresentQueue {
         }
     }
 
-    /// Orders `graphics` after the last completed staging read on `PresentQueue`.
-    /// Returns `false` if quarantined (unproven prior copy) or if `Wait` fails;
-    /// callers MUST NOT overwrite `staging` when this returns `false`.
-    pub(crate) fn before_copy(&self, graphics: &ID3D12CommandQueue) -> bool {
+    /// Orders `graphics` after `wait_fence` on `self.after` (no-op if `0`).
+    /// Returns `false` if quarantined or if `Wait` fails.
+    pub(crate) fn wait_staging(&self, graphics: &ID3D12CommandQueue, wait_fence: u64) -> bool {
         if self.is_quarantined() {
             return false;
         }
+        if wait_fence == 0 {
+            return true;
+        }
         // SAFETY: our fence.
-        if unsafe { self.after.GetCompletedValue() } == u64::MAX {
+        let done = unsafe { self.after.GetCompletedValue() };
+        if done == u64::MAX {
             return false;
         }
-        let value = self.after_sent.sent();
-        if value != 0 {
+        if wait_fence > done {
             // SAFETY: live queue and our fence; signal was sent.
-            if let Err(e) = unsafe { graphics.Wait(&self.after, value) } {
-                crate::pacing::unpaced!(warn, error = %e, "presents: graphics queue wait for prior present failed");
+            if let Err(e) = unsafe { graphics.Wait(&self.after, wait_fence) } {
+                crate::pacing::unpaced!(warn, error = %e, "presents: graphics queue wait for prior staging slot failed");
                 return false;
             }
         }
         true
     }
 
-    pub(crate) fn staging(
+    /// Selects the next double-buffered plain-present staging surface matching
+    /// `buffer` (allocating on demand outside any graphics queue lock) and
+    /// returns `(staging, wait_fence)` where `wait_fence == 0` when the chosen
+    /// slot is already idle on `PresentQueue`.
+    pub(crate) fn next_staging(
         &self,
         device: &ID3D12Device,
         buffer: &ID3D12Resource,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<(ID3D12Resource, u64)> {
         if self.is_quarantined() {
+            return None;
+        }
+        // SAFETY: our fence.
+        let done = unsafe { self.after.GetCompletedValue() };
+        if done == u64::MAX {
             return None;
         }
         // SAFETY: live swap chain back buffer.
         let desc = unsafe { buffer.GetDesc() };
         let key = (desc.Width, desc.Height, desc.Format.0);
         let mut plain = self.plain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((staging, made_for)) = &plain.staging
-            && *made_for == key
+        let fences = [
+            plain.staging[0].as_ref().map_or(0, |s| s.after_fence),
+            plain.staging[1].as_ref().map_or(0, |s| s.after_fence),
+        ];
+        let (slot_idx, wait_fence) = pick_staging_slot(fences, done, plain.next_staging);
+        plain.next_staging = slot_idx ^ 1;
+        if let Some(slot) = &plain.staging[slot_idx]
+            && slot.made_for == key
         {
-            return Some(staging.clone());
+            return Some((slot.resource.clone(), wait_fence));
         }
         let desc = D3D12_RESOURCE_DESC {
             Alignment: 0,
@@ -403,10 +448,16 @@ impl PresentQueue {
         match (created, made) {
             (Ok(()), Some(made)) => {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &made);
-                if let Some((earlier, _)) = plain.staging.replace((made.clone(), key)) {
-                    plain.old.push(earlier);
+                let new_slot = StagingSlot {
+                    resource: made.clone(),
+                    made_for: key,
+                    after_fence: 0,
+                };
+                if let Some(earlier) = plain.staging[slot_idx].replace(new_slot) {
+                    plain.old.push(earlier.resource);
                 }
-                Some(made)
+                // Fresh resource has never been read by PresentQueue: no wait needed.
+                Some((made, 0))
             }
             (created, _) => {
                 crate::pacing::unpaced!(
@@ -417,6 +468,24 @@ impl PresentQueue {
                 None
             }
         }
+    }
+
+    /// Orders `graphics` after the last completed staging read on `PresentQueue`.
+    /// Returns `false` if quarantined (unproven prior copy) or if `Wait` fails;
+    /// callers MUST NOT overwrite `staging` when this returns `false`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn before_copy(&self, graphics: &ID3D12CommandQueue) -> bool {
+        let value = self.after_sent.sent();
+        self.wait_staging(graphics, value)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staging(
+        &self,
+        device: &ID3D12Device,
+        buffer: &ID3D12Resource,
+    ) -> Option<ID3D12Resource> {
+        self.next_staging(device, buffer).map(|(res, _)| res)
     }
 
     /// Drains all prior submissions on `PresentQueue` and returns an explicit
@@ -484,8 +553,11 @@ impl PresentQueue {
                 i += 1;
             }
         }
-        if let Some((staging, _)) = plain.staging.take() {
-            plain.quarantined_staging.push(staging);
+        let plain = &mut *plain;
+        for slot in &mut plain.staging {
+            if let Some(earlier) = slot.take() {
+                plain.quarantined_staging.push(earlier.resource);
+            }
         }
     }
 }
@@ -592,7 +664,18 @@ impl Present<'_> {
             }
         };
         settle(&mut plain.lists, index, tried, |l| &mut l.2);
-        tried == Tried::Sent(value)
+        if tried == Tried::Sent(value) {
+            let raw = staging.as_raw();
+            for slot in plain.staging.iter_mut().flatten() {
+                if slot.resource.as_raw() == raw {
+                    slot.after_fence = value;
+                    break;
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn presented(self) {
@@ -672,6 +755,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn staging_ring_ping_pongs_without_waiting_on_previous_frame() {
+        // Both idle: alternates slots 0 -> 1 -> 0 with zero wait.
+        assert_eq!(pick_staging_slot([0, 0], 0, 0), (0, 0));
+        assert_eq!(pick_staging_slot([1, 0], 0, 1), (1, 0));
+        // Slot 0 finished (1 <= 1), slot 1 still in flight (2 > 1): picks slot 0 with zero wait.
+        assert_eq!(pick_staging_slot([1, 2], 1, 0), (0, 0));
+        assert_eq!(pick_staging_slot([1, 2], 1, 1), (0, 0));
+        // Both in flight (done=0, fences=[1, 2]): waits ONLY on the older slot (1), never the newest (2).
+        assert_eq!(pick_staging_slot([1, 2], 0, 1), (0, 1));
+        assert_eq!(pick_staging_slot([3, 2], 0, 0), (1, 2));
     }
 
     #[test]
