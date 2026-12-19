@@ -19,18 +19,7 @@ pub(super) struct Presenting {
     pub cap_pacing: bool,
 }
 
-/// Whether presents may tear: the system can (`capable`) and no vsync was asked for. A vsynced
-/// present never carries the tearing flag, whatever the system can do.
-pub(super) fn tears(vsync: bool, capable: bool) -> bool {
-    capable && !vsync
-}
-
 impl Presenting {
-    /// `capable`: the system can tear, which a vsynced present does not ([`tears`]).
-    pub(super) fn new(vsync: bool, capable: bool, generating: bool, warping: bool, cap_pacing: bool) -> Self {
-        Presenting { vsync, tearing: tears(vsync, capable), generating, warping, cap_pacing }
-    }
-
     fn engaged(self) -> bool {
         self.vsync && !self.tearing && !self.generating && !self.warping && self.cap_pacing
     }
@@ -200,14 +189,6 @@ mod tests {
             );
             assert_eq!(read, None, "{presenting:?}");
         }
-    }
-
-    #[test]
-    fn vsync_holds_a_cap_on_a_system_that_can_tear() {
-        let presenting = |vsync| Presenting::new(vsync, true, false, false, true);
-        assert_eq!(vblanks(presenting(true), Some(Refresh::hz(60)), fps(30)), 2);
-        assert_eq!(vblanks(presenting(false), Some(Refresh::hz(60)), fps(30)), 1);
-        assert!(!tears(false, false) && !tears(true, false));
     }
 
     #[test]
