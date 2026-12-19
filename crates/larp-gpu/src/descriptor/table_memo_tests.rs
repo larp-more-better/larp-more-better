@@ -1097,6 +1097,23 @@ fn placed_texture_changes_preserve_only_pure_buffer_answers() {
         stage::placed_mip_changed(at);
         assert!(stage::moved() > moved);
         assert_eq!(bind(), made + 1, "a fill of a given view ends the bind");
+        // Twins of views moved through halves are no staged views: any fill ends their binds.
+        let (mut plan, mut translated) = stage_reading(vec![], vec![]);
+        plan.lists = false;
+        plan.needs_t252 = false;
+        plan.tables.clear();
+        translated.host.stage = larp_shader::HwStage::Cs;
+        translated.host.half_views = vec![(0, 0)];
+        translated.threads = Some([1, 1, 1]);
+        let halves = crate::pipeline::test_indirect_split_compute_pipeline("fedcba9876543210", plan, translated);
+        let mut bind = || {
+            assert!(state.bind(&list, crate::pipeline::host_pipeline(halves.as_this()).unwrap(), true));
+            state.bind_cache[1].made
+        };
+        let (made, moved) = (bind(), stage::moved());
+        assert_eq!(bind(), made);
+        stage::placed_mip_changed(at);
+        assert_eq!((stage::moved(), bind()), (moved, made + 1));
     }
     assert!(std::sync::Arc::ptr_eq(&old, state.memo.find(at, 64, Asker::Vertex).unwrap()));
     assert_eq!(state.memo.seq == before, isolated);
