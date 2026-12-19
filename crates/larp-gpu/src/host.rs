@@ -18579,7 +18579,7 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 }
 
 pub(crate) fn tearing_allowed() -> bool {
-    TEARING.load(Ordering::Relaxed) && !vsync_on()
+    vblanks::tears(vsync_on(), TEARING.load(Ordering::Relaxed))
 }
 
 /// Whether explicit VSync is requested (`LARP_VSYNC=1`).
@@ -18600,13 +18600,13 @@ pub(crate) fn present_sync_and_flags(streamline: bool) -> (u32, DXGI_PRESENT) {
 }
 
 fn present_vblanks(hwnd: HWND, generating: bool) -> u32 {
-    let presenting = vblanks::Presenting {
-        vsync: vsync_on(),
-        tearing: TEARING.load(Ordering::Relaxed),
-        generating: generating || !frame_generation_off(),
-        warping: crate::framewarp::wanted(),
-        cap_pacing: crate::frame::pacing_mode() == crate::frame::PacingMode::Cap,
-    };
+    let presenting = vblanks::Presenting::new(
+        vsync_on(),
+        TEARING.load(Ordering::Relaxed),
+        generating || !frame_generation_off(),
+        crate::framewarp::wanted(),
+        crate::frame::pacing_mode() == crate::frame::PacingMode::Cap,
+    );
     let mut interval = std::time::Duration::ZERO;
     let held = vblanks::held(
         presenting,
