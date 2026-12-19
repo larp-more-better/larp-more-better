@@ -20578,7 +20578,6 @@ mod meter_tests {
             let first: Vec<String> = std::mem::take(&mut *lines.lock().unwrap());
             for (prefix, want) in [
                 ("command allocators a frame:", "held nothing 10.0"),
-                ("host objects made a frame: 10.0", "probe at host.rs"),
                 (
                     "small title buffers' copies",
                     "per frame: 10 asked for in the card's memory, 20 in the PC's",
@@ -20611,6 +20610,12 @@ mod meter_tests {
                 let l = line(&first, prefix);
                 assert!(l.contains(want), "{want:?} not in {l}");
             }
+            // The probe's own entry: the total also counts what other tests of this process made.
+            let made = line(&first, "host objects made a frame:");
+            assert!(
+                made.split(", ").any(|s| s.contains("probe at host.rs:") && s.contains(" 10.00 (")),
+                "{made}"
+            );
             // The next line counts the frames since this one, not all.
             for _ in 0..50 {
                 crate::allocators::skipped();
