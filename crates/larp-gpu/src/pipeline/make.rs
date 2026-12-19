@@ -819,8 +819,8 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting graphics
+/// pipelines. Unset: `crate::viking_drop`'s default. 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {

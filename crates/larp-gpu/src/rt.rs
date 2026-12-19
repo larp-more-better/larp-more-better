@@ -7561,6 +7561,10 @@ fn refit_plan(prev: Option<Refit>, mapped: Option<(bool, bool, u64)>, count: u32
 /// `LARP_RT_TL_REFIT` (on by default under Wine, off on Windows; `0` turns it off, `1` on):
 /// top levels are built with `ALLOW_UPDATE` and updated in place while their description holds,
 /// with a full build every `LARP_RT_TL_REFIT_EVERY` builds (default 8).
+///
+/// [`refit_plan`] does not see whether the array still holds the same instances in the same
+/// order. Where it does not, the update keeps a tree made for the old order, and the rays
+/// behind it can take hundreds of times as long.
 fn tl_refit_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
     *EVERY.get_or_init(|| {

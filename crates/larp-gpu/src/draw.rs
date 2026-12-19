@@ -7602,7 +7602,7 @@ impl State {
         // buffer descriptors and queueing shadow refreshes under `HostHeap::picks`,
         // so concurrent recording threads cannot record `BatchCullMeshlets`
         // against stale descriptors while another thread is mid-pass.
-        // With `LARP_HEAP_PASS_CLAIM` (default ON), the winning
+        // With `LARP_HEAP_PASS_CLAIM` (default off), the winning
         // recorder atomically claims `stamp = frame.saturating_add(1)` before
         // acquiring `HostHeap::picks`, so the other 7 subrender workers return
         // immediately instead of stalling behind the mutex.
