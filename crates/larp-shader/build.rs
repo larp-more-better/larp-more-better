@@ -177,6 +177,7 @@ const DATA_SOURCES: &[&str] = &[
 ];
 
 const AUX_SOURCES: &[&str] = &[
+    "emit/by_hash/wide_tiles_tests.rs",
     "emit/buffer_tests.rs",
     "emit/execz_tests.rs",
     "emit/host.rs",
