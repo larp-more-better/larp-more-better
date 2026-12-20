@@ -384,6 +384,9 @@ fn take(
     taken: bool,
     home: Option<&Arc<Home<Arc<Pooled>>>>,
 ) -> windows::core::Result<Arc<Pooled>> {
+    // Read, and logged, before any allocator is freed: the first may be freed as its thread ends
+    // ([`Taken`]'s drop), when a log line can find the thread's log buffer gone and abort.
+    allocator_recycle_on();
     let kept = if let Some(h) = home {
         h.pop(kind, &HOME_FREE_COUNT)
     } else if !allocator_affine_on() {
@@ -528,6 +531,39 @@ mod tests {
         let late = recycle_threshold(RECYCLE_SPREAD - 1);
         assert!(!recycle_due(MAX_RESETS, late));
         assert!(recycle_due(late, late));
+    }
+
+    #[test]
+    fn a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort() {
+        // The switch is read once a process, and the failure is an abort.
+        const CHILD: &str = "LARP_TEST_ALLOCATOR_THREAD_END_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "allocators::tests::a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort"])
+                .env(CHILD, "1")
+                .env_remove("LARP_LOG")
+                .env_remove("RUST_LOG")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        larp_core::logging::init();
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        std::thread::spawn(|| {
+            let (lease, list) = super::create(DIRECT, &host.device).expect("a list");
+            // The log's buffer is made after the thread's allocators, so it goes first.
+            tracing::info!("a line of the thread's own");
+            // SAFETY: an open list.
+            unsafe { list.Close() }.expect("the list closes");
+            lease.closed();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
