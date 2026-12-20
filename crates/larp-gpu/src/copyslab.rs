@@ -568,6 +568,8 @@ pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn 
     if keys.contains_key(&key) {
         let began = Instant::now();
         let most = Duration::from_millis(200);
+        #[cfg(test)]
+        tests::WAITING.lock().unwrap().push(key);
         while keys.contains_key(&key) {
             let left = most.saturating_sub(began.elapsed());
             if left.is_zero() {
@@ -588,6 +590,9 @@ pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys a [`turn`] has begun to wait for, pushed with the makers' keys locked.
+    pub(super) static WAITING: Mutex<Vec<MakeKey>> = Mutex::new(Vec::new());
 
     #[test]
     fn slab_release_requires_full_idle_hold_and_headroom() {
@@ -652,7 +657,11 @@ mod tests {
         assert!(nested.is_none());
         // Another thread waits until `guard` drops, then gets `Turn::Waited`.
         let handle = std::thread::spawn(|| matches!(turn(0x1000, 0x2000, 0, false), Turn::Waited));
-        std::thread::sleep(Duration::from_millis(15));
+        let began = Instant::now();
+        while !WAITING.lock().unwrap().contains(&(0x1000, 0x2000, 0, false)) {
+            assert!(began.elapsed() < Duration::from_secs(10), "the second thread did not wait");
+            std::thread::yield_now();
+        }
         drop(guard);
         assert!(handle.join().unwrap(), "second thread should observe Turn::Waited");
     }
