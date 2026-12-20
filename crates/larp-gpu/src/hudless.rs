@@ -370,7 +370,69 @@ fn hudless_needed(
 
 #[cfg(test)]
 mod tests {
-    use super::hudless_needed;
+    use super::*;
+
+    #[test]
+    fn the_copy_records_the_barriers_still_buffered_on_its_list() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 host with enhanced barriers here");
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut target: This = std::ptr::null();
+        let made = crate::resource::create_committed(
+            std::ptr::null(),
+            std::ptr::from_ref(&heap).cast(),
+            0,
+            std::ptr::from_ref(&desc).cast(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            std::ptr::null(),
+            &crate::resource::PAGEABLE_IIDS[0],
+            &mut target,
+        );
+        assert_eq!(made, crate::object::S_OK);
+        // SAFETY: the title's interface just made, with its one reference.
+        let _owner = unsafe { windows::core::IUnknown::from_raw(target.cast_mut().cast()) };
+        let shown = crate::resource::host_resource(target).expect("host texture").as_raw() as usize;
+        SHOWN[0].store(shown, Ordering::Relaxed);
+
+        let composite = crate::pipeline::test_pipeline_of_hashes(&INTERFACE_COMPOSITE);
+        let list = host.new_list().expect("a host list");
+        let buffered = || list.has_pending_barriers.load(Ordering::Relaxed);
+        crate::barriers::defer_rt_post_barrier(&list, &[], false);
+        before_target_draw(&list, target, &composite, false);
+        assert!(buffered() && list.hudless() == 0, "no copy for another draw");
+        before_target_draw(&list, target, &composite, true);
+        assert_ne!(list.hudless(), 0, "the copy was recorded");
+        assert!(!buffered(), "the copy left a barrier buffered, to land behind it");
+        // SAFETY: an open list: what was recorded is valid.
+        unsafe { list.list.Close() }.expect("the list closes");
+
+        discarded(list.take_hudless());
+        SHOWN[0].store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn hudless_needed_enables_capture_for_skodar_first_frame_and_respects_off() {

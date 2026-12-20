@@ -1727,6 +1727,41 @@ impl TestPipeline {
     }
 }
 
+/// A host pipeline whose stages have the content hashes `hashes`: for what reads those alone.
+#[cfg(test)]
+pub(crate) fn test_pipeline_of_hashes(hashes: &[&str]) -> host::HostPipeline {
+    let one = |hash: &str| {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            hash: hash.to_owned(),
+            cull: false,
+            shadow: false,
+            container: catalog::ContainerBytes::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let plan = host::Plan {
+            lists: false,
+            needs_t252: false,
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+            memory: false,
+            structures: false,
+            biased: [0; 4],
+            structure_user: Default::default(),
+            table_used: Vec::new(),
+            tables: Vec::new(),
+        };
+        host::HostPipeline::test_indirect_split_compute(shader, plan, (0, 0))
+    };
+    let mut made = one(hashes[0]);
+    for hash in &hashes[1..] {
+        made.stages.append(&mut one(hash).stages);
+    }
+    made
+}
+
 #[cfg(test)]
 pub(crate) fn test_indirect_split_compute_pipeline(
     hash: &str,
