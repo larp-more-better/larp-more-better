@@ -5398,6 +5398,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
     Some((kept, shift))
 }
 
+/// The host's sampler description in a [`View::Sampler`]'s words.
+fn sampler_desc(words: &[u32; 13]) -> D3D12_SAMPLER_DESC {
+    const { assert!(size_of::<D3D12_SAMPLER_DESC>() == size_of::<[u32; 13]>()) };
+    // SAFETY: 13 words in the host's layout, as many as it has bytes (checked above).
+    unsafe { std::ptr::from_ref(words).cast::<D3D12_SAMPLER_DESC>().read_unaligned() }
+}
+
 fn make_into(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -5550,12 +5557,7 @@ fn make_into(
             Some(0)
         }
         View::Sampler(words) => {
-            // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
-                std::ptr::from_ref(words)
-                    .cast::<D3D12_SAMPLER_DESC>()
-                    .read_unaligned()
-            };
+            let desc = sampler_desc(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             crate::sampler::written(at.ptr, None);
@@ -6898,6 +6900,30 @@ mod tests {
         assert!(old.keeps(1));
         assert_eq!(old.made[1].load(Relaxed), new_generation);
         assert_eq!(new.last_readers(), [4, 0]);
+    }
+
+    /// The words are the title's, not those of the `Arc` that holds them.
+    #[test]
+    fn a_sampler_is_made_from_the_titles_words() {
+        let words = std::sync::Arc::new([
+            0x55,
+            1,
+            2,
+            3,
+            0.5f32.to_bits(),
+            16,
+            4,
+            0.1f32.to_bits(),
+            0.2f32.to_bits(),
+            0.3f32.to_bits(),
+            0.4f32.to_bits(),
+            1.0f32.to_bits(),
+            8.0f32.to_bits(),
+        ]);
+        let d = sampler_desc(&words);
+        assert_eq!((d.Filter.0, d.AddressU.0, d.AddressV.0, d.AddressW.0), (0x55, 1, 2, 3));
+        assert_eq!((d.MipLODBias, d.MaxAnisotropy, d.ComparisonFunc.0), (0.5, 16, 4));
+        assert_eq!((d.BorderColor, d.MinLOD, d.MaxLOD), ([0.1, 0.2, 0.3, 0.4], 1.0, 8.0));
     }
 
     #[test]
