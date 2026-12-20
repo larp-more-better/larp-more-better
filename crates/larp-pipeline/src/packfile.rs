@@ -54,6 +54,9 @@ const WRITER_BATCH_BYTES: usize = 4 << 20;
 /// Compaction incomplete sentinel filename inside a staging generation dir.
 const COMPACT_INCOMPLETE: &str = ".compact.incomplete";
 const ROOM_POLL: Duration = Duration::from_millis(10);
+/// The waits before a blocked removal of a merged shard is tried again ([`remove_shard`]).
+const REMOVE_RETRIES: [Duration; 4] =
+    [Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)];
 
 static WAITING_PUTS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
@@ -2027,7 +2030,27 @@ fn list_shards(root: &Path, name: &str, shards: &mut Vec<PathBuf>) -> io::Result
     Ok(())
 }
 
+/// Removes a merged shard. Another process may have it open for a moment (a virus scan, an
+/// indexer), and a shard left behind makes the store read-only, so a blocked removal is tried again.
 fn remove_shard(path: &Path) -> io::Result<()> {
+    for wait in REMOVE_RETRIES {
+        match try_remove_shard(path) {
+            Err(err) if is_blocked(&err) => thread::sleep(wait),
+            done => return done,
+        }
+    }
+    try_remove_shard(path)
+}
+
+/// Whether another process may be what keeps a file from being removed.
+fn is_blocked(err: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    err.kind() == io::ErrorKind::PermissionDenied
+        || cfg!(windows) && matches!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+}
+
+fn try_remove_shard(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     faults::check_remove(path)?;
     match std::fs::remove_file(path) {
@@ -2436,7 +2459,7 @@ mod faults {
         static MERGE_PEAK: Cell<usize> = const { Cell::new(0) };
         static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
         static LISTING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static REMOVE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static REMOVE: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
         static UNPUBLISHED: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
     }
 
@@ -2445,7 +2468,11 @@ mod faults {
     }
 
     pub(super) fn fail_removes_of(path: &Path) {
-        REMOVE.with(|r| *r.borrow_mut() = Some(path.to_path_buf()));
+        fail_next_removes_of(path, usize::MAX);
+    }
+
+    pub(super) fn fail_next_removes_of(path: &Path, times: usize) {
+        REMOVE.with(|r| *r.borrow_mut() = Some((path.to_path_buf(), times)));
     }
 
     pub(super) fn on_shard_unpublished(look: impl FnMut(&Path) + 'static) {
@@ -2460,7 +2487,14 @@ mod faults {
     }
 
     pub(super) fn check_remove(path: &Path) -> io::Result<()> {
-        if REMOVE.with(|r| r.borrow().as_deref() == Some(path)) {
+        let fails = REMOVE.with(|r| match r.borrow_mut().as_mut() {
+            Some((of, left)) if of == path && *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        });
+        if fails {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected remove failure"));
         }
         Ok(())
@@ -3871,6 +3905,50 @@ mod tests {
         drop(store);
         assert!(!first.exists() && !second.exists());
         assert!(PackfileStore::open(&dir.0, "blobs", sc).unwrap().get(&key(7)).is_none());
+    }
+
+    #[test]
+    fn a_shard_whose_removal_is_blocked_for_a_moment_is_merged_and_its_store_writes() {
+        faults::clear();
+        let dir = TempDir::new("shard-unlink-retry");
+        let sc = scope("shard-unlink-retry");
+        let shard = {
+            let mut shard = PackfileShardWriter::create_tagged(&dir.0, "blobs", sc, "a").unwrap();
+            shard.append(key(7), b"put-in-a").unwrap();
+            shard.finish().unwrap()
+        };
+
+        faults::fail_next_removes_of(&shard, REMOVE_RETRIES.len());
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        faults::clear();
+        assert!(!store.is_read_only());
+        assert!(!store.open_stats().unlink_failed);
+        assert_eq!(store.open_stats().merged_shards, 1);
+        assert!(!shard.exists());
+        assert_eq!(store.get(&key(7)).unwrap(), b"put-in-a");
+        store.put(key(8), b"after".to_vec()).unwrap();
+        store.flush().unwrap();
+        drop(store);
+        assert_eq!(PackfileStore::open(&dir.0, "blobs", sc).unwrap().get(&key(8)).unwrap(), b"after");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_another_process_holds_counts_as_blocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+
+        let dir = TempDir::new("shard-blocked");
+        let path = dir.0.join("held.bin");
+        std::fs::write(&path, b"held").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(SHARE_READ).open(&path).unwrap();
+        assert!(is_blocked(&std::fs::remove_file(&path).unwrap_err()));
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_blocked(&std::fs::remove_file(&path).unwrap_err()));
+        for (code, blocked) in [(5, true), (32, true), (33, true), (23, false), (112, false)] {
+            assert_eq!(is_blocked(&io::Error::from_raw_os_error(code)), blocked, "{code}");
+        }
     }
 
     #[test]
