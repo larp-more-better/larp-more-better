@@ -218,6 +218,9 @@ fn yield_mode_yields_before_sleeping_and_still_falls_back_to_sleep() {
                 break;
             }
         }
+        // The reader reads again if another test writes a slot of the same stripe meanwhile:
+        // with nobody left to answer, its steps must not wait.
+        drop(events);
         assert_eq!(reader.join().unwrap(), expected);
     });
 
