@@ -171,9 +171,11 @@ fn allocator_trim_on() -> bool {
     })
 }
 
+/// `LARP_V2_ALLOC_RECYCLE`, read once ([`allocator_recycle_on`]).
+static RECYCLE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn allocator_recycle_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    *RECYCLE_ON.get_or_init(|| {
         let enabled = !matches!(
             std::env::var("LARP_V2_ALLOC_RECYCLE").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
@@ -533,20 +535,47 @@ mod tests {
         assert!(recycle_due(late, late));
     }
 
+    /// Runs `test` again alone in a new process, with `child` set there: for what a process
+    /// reads once. Whether this is that run.
+    fn in_own_process(test: &str, child: &str) -> bool {
+        if std::env::var_os(child).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(child, "1")
+            .env_remove("LARP_LOG")
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    #[test]
+    fn the_first_take_reads_the_recycle_switch_with_or_without_an_adapter() {
+        // What frees an allocator may run as its thread ends, when logging can abort: the
+        // switch, which logs when it is read, must have been read by then. Needs no adapter:
+        // without one the take fails, but after the read.
+        if !in_own_process(
+            "allocators::tests::the_first_take_reads_the_recycle_switch_with_or_without_an_adapter",
+            "LARP_TEST_ALLOCATOR_FIRST_TAKE_CHILD",
+        ) {
+            return;
+        }
+        assert!(super::RECYCLE_ON.get().is_none());
+        drop(super::take(DIRECT, false, None));
+        assert!(super::RECYCLE_ON.get().is_some());
+    }
+
     #[test]
     fn a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort() {
         // The switch is read once a process, and the failure is an abort.
-        const CHILD: &str = "LARP_TEST_ALLOCATOR_THREAD_END_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "allocators::tests::a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort"])
-                .env(CHILD, "1")
-                .env_remove("LARP_LOG")
-                .env_remove("RUST_LOG")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        if !in_own_process(
+            "allocators::tests::a_thread_that_frees_the_first_allocator_as_it_ends_does_not_abort",
+            "LARP_TEST_ALLOCATOR_THREAD_END_CHILD",
+        ) {
             return;
         }
         larp_core::logging::init();
