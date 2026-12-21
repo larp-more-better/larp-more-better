@@ -594,6 +594,12 @@ mod tests {
     /// The keys a [`turn`] has begun to wait for, pushed with the makers' keys locked.
     pub(super) static WAITING: Mutex<Vec<MakeKey>> = Mutex::new(Vec::new());
 
+    /// How many waits for `key` began so far: a test waits for one more than it saw before,
+    /// so that an earlier wait for the same key does not count.
+    fn waits_for(key: MakeKey) -> usize {
+        WAITING.lock().unwrap().iter().filter(|&&k| k == key).count()
+    }
+
     #[test]
     fn slab_release_requires_full_idle_hold_and_headroom() {
         let start = Instant::now();
@@ -656,9 +662,11 @@ mod tests {
         };
         assert!(nested.is_none());
         // Another thread waits until `guard` drops, then gets `Turn::Waited`.
+        let key = (0x1000, 0x2000, 0, false);
+        let before = waits_for(key);
         let handle = std::thread::spawn(|| matches!(turn(0x1000, 0x2000, 0, false), Turn::Waited));
         let began = Instant::now();
-        while !WAITING.lock().unwrap().contains(&(0x1000, 0x2000, 0, false)) {
+        while waits_for(key) == before {
             assert!(began.elapsed() < Duration::from_secs(10), "the second thread did not wait");
             std::thread::yield_now();
         }
