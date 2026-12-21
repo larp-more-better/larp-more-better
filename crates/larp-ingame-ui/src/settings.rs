@@ -244,9 +244,17 @@ pub enum SettingId {
     RawManualMipBias,
     MotionBlurScale,
     RrRaw,
+    GyroMode,
+    GyroSpace,
+    GyroSensitivityX,
+    GyroSensitivityY,
+    GyroDeadzone,
+    GyroTightening,
+    GyroTouchPause,
+    GyroCalibrate,
 }
 
-pub const SETTING_COUNT: usize = 174;
+pub const SETTING_COUNT: usize = 182;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -424,6 +432,14 @@ impl SettingId {
         SettingId::RawManualMipBias,
         SettingId::MotionBlurScale,
         SettingId::RrRaw,
+        SettingId::GyroMode,
+        SettingId::GyroSpace,
+        SettingId::GyroSensitivityX,
+        SettingId::GyroSensitivityY,
+        SettingId::GyroDeadzone,
+        SettingId::GyroTightening,
+        SettingId::GyroTouchPause,
+        SettingId::GyroCalibrate,
     ];
 
     pub const fn index(self) -> usize {
@@ -456,6 +472,7 @@ pub enum Control {
     Toggle,
     Choice,
     Slider,
+    Action,
 }
 
 /// Where a row lives in `lmb.toml` and the token each option index stands for.
@@ -2581,6 +2598,94 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Experimental; takes effect the next time the game starts.",
         ],
     },
+    SettingSpec {
+        id: SettingId::GyroMode,
+        label: "Gyro activation",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Off", "Always", "Only while aiming", "Only on foot"],
+        default: 0,
+        blurb: ["Choose when controller motion turns the camera.", "Restart once when enabling gyro from an Off launch."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSpace,
+        label: "Gyro space",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Player space", "World space", "Local yaw", "Local roll", "Local yaw + roll", "Laser pointer"],
+        default: 0,
+        blurb: ["Select which controller axes steer the camera.", "Laser follows pointing direction and ignores the filters."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSensitivityX,
+        label: "Gyro horizontal sensitivity",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0×", "0.25×", "0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×", "2.5×", "3×", "4×", "5×", "6×", "8×", "10×"],
+        default: 8,
+        blurb: ["Horizontal camera turn per degree of controller rotation.", "2× turns the camera twice as far as the controller."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSensitivityY,
+        label: "Gyro vertical sensitivity",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0×", "0.25×", "0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×", "2.5×", "3×", "4×", "5×", "6×", "8×", "10×"],
+        default: 8,
+        blurb: ["Vertical camera turn per degree of controller rotation.", "Does not change mouse or right-stick sensitivity."],
+    },
+    SettingSpec {
+        id: SettingId::GyroDeadzone,
+        label: "Gyro deadzone",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0°/s", "0.1°/s", "0.2°/s", "0.3°/s", "0.4°/s", "0.5°/s", "0.75°/s", "1°/s", "1.25°/s", "1.5°/s", "2°/s", "2.5°/s", "3°/s", "4°/s", "5°/s", "7.5°/s", "10°/s"],
+        default: 0,
+        blurb: ["Subtracts this much angular speed to suppress small drift.", "Leave at zero unless the calibrated controller drifts."],
+    },
+    SettingSpec {
+        id: SettingId::GyroTightening,
+        label: "Gyro tightening",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0°/s", "0.1°/s", "0.2°/s", "0.3°/s", "0.4°/s", "0.5°/s", "0.75°/s", "1°/s", "1.25°/s", "1.5°/s", "2°/s", "2.5°/s", "3°/s", "4°/s", "5°/s", "7.5°/s", "10°/s"],
+        default: 9,
+        blurb: ["Softens slow movements below this angular speed.", "Fast deliberate turns keep their full speed."],
+    },
+    SettingSpec {
+        id: SettingId::GyroTouchPause,
+        label: "Touchpad pauses gyro",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Rest a finger on the touchpad to pause gyro movement.", "Lift to resume. This does not change the touchpad click."],
+    },
+    SettingSpec {
+        id: SettingId::GyroCalibrate,
+        label: "Recalibrate gyro",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Action,
+        options: &["Calibrate"],
+        default: 0,
+        blurb: ["Lay the controller still on a stable surface.", "Press confirm to measure the current controller."],
+    },
 ];
 
 /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
@@ -2603,6 +2708,9 @@ pub fn rr_controls(settings: &Settings, id: SettingId) -> bool {
 pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'static str> {
     let upscaler = settings.known(SettingId::Upscaler);
     match id {
+        SettingId::GyroCalibrate if !settings.is_on(SettingId::GyroMode) => Some("Enable gyro first"),
+        SettingId::GyroDeadzone | SettingId::GyroTightening
+            if settings.known(SettingId::GyroSpace) == Some(5) => Some("Not used by Laser"),
         SettingId::RrMode if !rr_active(settings) => Some("Needs DLSS RR"),
         SettingId::DlssPreset if rr_controls(settings, id)
             || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),

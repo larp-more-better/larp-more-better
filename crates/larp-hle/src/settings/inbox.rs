@@ -1527,6 +1527,25 @@ fn apply_live_or_reset_setting(
     expect: &mut ResetExpectations,
 ) -> SettingResult {
     let lower = norm.to_ascii_lowercase();
+    if let Some(&(id, _)) = larp_ingame_ui::gyro::VARS.iter().find(|(id, _)| {
+        id.canon().is_some_and(|c| c.section == def.section && c.key == def.key)
+    }) {
+        if let Err(err) = check_ui_lock(s, id, def) {
+            return SettingResult::bad(key, raw, err);
+        }
+        let Some(index) = larp_ingame_ui::gyro::choice_index(id, norm) else {
+            return SettingResult::bad(key, raw, "invalid gyro setting");
+        };
+        if persist && let Err(err) = persist_canonical_entry(Some(s), def.section, def.key, typed_registry_value(def, norm)) {
+            return SettingResult::bad(key, raw, err);
+        }
+        larp_ingame_ui::gyro::set_choice(id, index);
+        s.store.canon_edits.insert(id.index(), index);
+        if id == UiSettingId::GyroMode && index != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
+            return SettingResult::start(key, raw, Some(norm.to_owned()));
+        }
+        return SettingResult::ok(key, raw, ApplyStatus::Now, Some(norm.to_owned()));
+    }
     match def.id {
         // ---- 10 FrameReset settings ----
         CoreId::Upscaler => {

@@ -2395,6 +2395,15 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
     if let Some(enabled) = doc.get_bool("controls", "ds_touchpad_map") {
         push("LARP_DS_TOUCHPAD_MAP", if enabled { "1" } else { "0" }.to_owned());
     }
+    // Same canonical tokens used by F10 and the launcher's Controls tab.
+    for &(id, var) in &larp_ingame_ui::gyro::VARS {
+        let canon = id.canon().expect("gyro field");
+        if let Some(raw) = doc.get_str(canon.section, canon.key)
+            && let Some(index) = larp_ingame_ui::gyro::choice_index(id, &raw)
+        {
+            push(var, canon.tokens[index as usize].to_owned());
+        }
+    }
     if let Some(choice) = doc.get_str("controls", "pad_first_person") {
         push("LARP_PAD_FIRST_PERSON", choice.trim().to_ascii_lowercase());
     }
@@ -3790,6 +3799,39 @@ vignette = true
         assert_eq!(vals.get("perf_overlay_style").map(String::as_str), Some("classic"));
         assert_eq!(vals.get("panel_corner").map(String::as_str), Some("top-center"));
         assert_eq!(vals.get("shader_toast").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn gyro_choices_roundtrip_through_user_config_and_seed_only_explicit_values() {
+        let gyro_vars = |doc: &LmbDocument| -> BTreeMap<&'static str, String> {
+            build_startup_plan(doc, false).menu_vars.into_iter()
+                .filter(|(k, _)| k.starts_with("LARP_GYRO_")).collect()
+        };
+        assert!(gyro_vars(&LmbDocument::parse("[controls]\npreset = \"classic\"\n")).is_empty());
+        let doc = LmbDocument::parse(r#"[controls]
+preset = "classic"
+gyro_mode = "on_foot"
+gyro_space = "local_yaw_roll"
+gyro_sensitivity_x = 2.5
+gyro_sensitivity_y = 3
+gyro_deadzone = 0.3
+gyro_tightening = 1.50
+gyro_touch_pause = false
+"#);
+        let saved = LmbDocument::parse(&doc.serialize());
+        let actual = gyro_vars(&saved);
+        assert_eq!(actual.len(), 7);
+        for (key, expected) in [
+            ("LARP_GYRO_MODE", "on_foot"), ("LARP_GYRO_SPACE", "local_yaw_roll"),
+            ("LARP_GYRO_SENSITIVITY_X", "2.5"), ("LARP_GYRO_SENSITIVITY_Y", "3"),
+            ("LARP_GYRO_DEADZONE", "0.3"), ("LARP_GYRO_TIGHTENING", "1.5"),
+            ("LARP_GYRO_TOUCH_PAUSE", "off"),
+        ] {
+            assert_eq!(actual.get(key).map(String::as_str), Some(expected), "{key}");
+        }
+        let invalid = LmbDocument::parse("[controls]\ngyro_mode = \"invalid\"\ngyro_sensitivity_x = 999\n");
+        assert!(gyro_vars(&invalid).is_empty());
+        assert_eq!(saved.get_str("controls", "preset").as_deref(), Some("classic"));
     }
 
     #[test]

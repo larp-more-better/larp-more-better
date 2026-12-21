@@ -236,7 +236,9 @@ fn link(id: SettingId) -> Link {
         | SettingId::FrameWarpWithFg
         | SettingId::WaterDisturberOrder => Link::Canon,
         SettingId::GraphicsPreset => Link::Template,
-        SettingId::RawTweaks => Link::Session,
+        SettingId::GyroMode | SettingId::GyroSpace | SettingId::GyroSensitivityX | SettingId::GyroSensitivityY
+        | SettingId::GyroDeadzone | SettingId::GyroTightening | SettingId::GyroTouchPause => Link::Canon,
+        SettingId::GyroCalibrate | SettingId::RawTweaks => Link::Session,
         SettingId::RawAmbientLightingQuality
         | SettingId::RawDesiredFps
         | SettingId::RawGlobalIlluminationQuality
@@ -764,8 +766,14 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostEr
                 return Err(HostError::Unavailable);
             }
             s.store.canon_edits.insert(id.index(), v);
+            if larp_ingame_ui::gyro::set_choice(id, v) {
+                return Ok(if id == SettingId::GyroMode && v != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
+                    Takes::Start
+                } else { Takes::Now });
+            }
             Ok(Takes::Start)
         }
+        Link::Session if id == SettingId::GyroCalibrate => Err(HostError::Rejected),
         Link::Session => {
             s.store.raw_tweaks = v == value::ON;
             Ok(Takes::Now)
@@ -872,6 +880,7 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u8> {
         Link::KeyboardDriving => Some(u8::from(crate::modules::gameinput::mouse::keyboard_driving_wanted())),
         Link::Achievements => Some(u8::from(crate::achievements::config().enabled)),
         Link::Canon => shown_canon(s, id),
+        Link::Session if id == SettingId::GyroCalibrate => Some(0),
         Link::Session => Some(u8::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { key, var, values, .. } => {
@@ -1086,6 +1095,9 @@ fn kept_timing(id: SettingId, takes: Takes) -> Takes {
 }
 
 fn timing(s: &State, id: SettingId) -> Takes {
+    if id == SettingId::GyroMode && !larp_ingame_ui::gyro::enabled_at_boot() {
+        return Takes::Start;
+    }
     if id == SettingId::FrameGen
         && (super::frame_generation_needs_streamline_restart() || super::frame_generator_awaits_restart())
     {

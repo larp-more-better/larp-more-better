@@ -23,6 +23,9 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 
+#[cfg(any(windows, test))]
+mod motion_report;
+
 const SONY: u16 = 0x054C;
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
@@ -1134,7 +1137,12 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) use host::{BluetoothHaptics, fingers, hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{BluetoothHaptics, fingers, hid_paths, motion, pads, rumble, stop_rumble};
+
+#[cfg(not(windows))]
+pub(super) fn motion(_id: u64) -> Option<(std::time::Instant, [f32; 3], [f32; 3], bool)> {
+    None // Native HID is Windows-only; other platforms use SDL.
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1267,6 +1275,8 @@ mod host {
         should_send_audio_path, sync_active_hooks, touchpad, triggers, with_audio_path,
     };
 
+    use super::motion_report::{Calibration, Latest, Raw};
+
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
 
@@ -1292,6 +1302,8 @@ mod host {
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
         fingers: super::super::touchpad::Fingers,
+        imu: Latest,
+        imu_cal: Calibration,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
@@ -1337,6 +1349,14 @@ mod host {
     pub(in super::super) fn fingers(id: u64) -> super::super::touchpad::Fingers {
         lock().iter().find(|pad| pad.id == id && pad.state.is_some())
             .map_or([None; 2], |pad| pad.fingers)
+    }
+
+    /// Motion for this exact connection, with the time of the last new sensor
+    /// packet, not the time of the caller's poll. Never searches another slot.
+    pub(in super::super) fn motion(id: u64) -> Option<(Instant, [f32; 3], [f32; 3], bool)> {
+        let pads = lock();
+        let pad = pads.iter().find(|p| p.id == id && p.state.is_some() && !p.releasing)?;
+        pad.imu.sample(Instant::now(), &pad.imu_cal)
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
@@ -1420,6 +1440,8 @@ mod host {
             mac: None,
             state: None,
             fingers: [None; 2],
+            imu: Latest::default(),
+            imu_cal: Calibration::default(),
             rumble: (0x8000, 0x4000),
             releasing,
             bluetooth_dualsense: false,
@@ -1659,6 +1681,13 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            // full_reports just retrieved this pad's 0x05 feature. Preserve
+            // it before address() reuses the feature buffer (no extra HID I/O).
+            let imu_cal = if pad == Sony::DualSense {
+                Calibration::from_feature(&reports.feature)
+            } else {
+                Calibration::default()
+            };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
@@ -1678,6 +1707,8 @@ mod host {
                             state: None,
                             fingers: [None; 2],
                             rumble: (0, 0),
+                            imu: Latest::default(),
+                            imu_cal,
                             releasing: false,
                             bluetooth_dualsense: pad == Sony::DualSense
                                 && bluetooth
@@ -1749,11 +1780,16 @@ mod host {
             bluetooth,
         } = link;
         // Sets the state, and tells the motor speeds the title wants.
-        let set = |state: Option<PadState>, fingers| {
+        let set = |state: Option<PadState>, fingers, motion: Option<(Instant, Raw)>| {
             super::super::host::late_hid(id, state.as_ref());
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
                 pad.fingers = fingers;
+                if let Some((when, sample)) = motion {
+                    pad.imu.update(when, Some(sample));
+                } else {
+                    pad.imu = Latest::default();
+                }
                 pad.rumble
             })
         };
@@ -1905,7 +1941,7 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                set(None, [None; 2]);
+                set(None, [None; 2], None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -1926,10 +1962,17 @@ mod host {
             } else {
                 parse(kind, report, bluetooth).map(Some)
             };
-            if let Some(state) = state
-                && let Some(asked) = set(state, touchpad(kind, report, bluetooth))
-            {
-                wanted = asked;
+            if let Some(state) = state {
+                let fingers = touchpad(kind, report, bluetooth);
+                let motion = if kind == Sony::DualSense && super::super::gyro::sensor_wanted() {
+                    Raw::read(report, bluetooth, fingers.iter().any(Option::is_some))
+                        .map(|raw| (Instant::now(), raw))
+                } else {
+                    None
+                };
+                if let Some(asked) = set(state, fingers, motion) {
+                    wanted = asked;
+                }
             }
         };
         if sent_haptics_mode == Some(true) {

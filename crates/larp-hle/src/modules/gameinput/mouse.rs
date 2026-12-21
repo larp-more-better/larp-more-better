@@ -3701,6 +3701,11 @@ fn window_message(
     let refresh = *CURSOR_REFRESH_MESSAGE.get_or_init(|| unsafe {
         wm::RegisterWindowMessageW(windows_sys::w!("Larp.GameInput.RefreshCursor"))
     });
+    if matches!(message, wm::WM_KILLFOCUS | wm::WM_NCDESTROY)
+        || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0) {
+        // This boundary may begin and end between sensor or camera ticks.
+        super::gyro::focus_lost();
+    }
     if message == wm::WM_NCDESTROY {
         let _ = CURSOR_HWND.compare_exchange(hwnd as usize, 0, Ordering::Relaxed, Ordering::Relaxed);
     } else if message == wm::WM_SETFOCUS || CURSOR_HWND.load(Ordering::Relaxed) == 0 {

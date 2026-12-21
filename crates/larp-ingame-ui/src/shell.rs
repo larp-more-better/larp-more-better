@@ -39,12 +39,12 @@ pub mod node {
     pub const MODE_ADVANCED: u32 = 4;
     pub const TAB_BASE: u32 = 10;
     pub const ROW_BASE: u32 = 20;
-    pub const FIX: u32 = 200;
-    pub const LATER: u32 = 201;
-    pub const UNDO: u32 = 202;
-    pub const EXPORT: u32 = 203;
-    pub const BUG_BUNDLE: u32 = 204;
-    pub const EXIT_GAME: u32 = 205;
+    pub const FIX: u32 = 208;
+    pub const LATER: u32 = 209;
+    pub const UNDO: u32 = 210;
+    pub const EXPORT: u32 = 211;
+    pub const BUG_BUNDLE: u32 = 212;
+    pub const EXIT_GAME: u32 = 213;
     pub const ACH_FILTER_ALL: u32 = 220;
     pub const ACH_FILTER_UNLOCKED: u32 = 221;
     pub const ACH_FILTER_LOCKED: u32 = 222;
@@ -1219,6 +1219,12 @@ impl OverlayShell {
         self.edit(id, v, t, host);
     }
 
+    fn calibrate_gyro(&self) {
+        if row_disabled_reason(&self.settings, SettingId::GyroCalibrate).is_none() {
+            crate::gyro::request_calibration();
+        }
+    }
+
     fn auto_fix(&mut self, t: f64, host: &mut dyn OverlayHost) {
         let mut record = UndoRecord::default();
         for _ in 0..UNDO_MAX {
@@ -1332,6 +1338,7 @@ impl OverlayShell {
                     }
                 } else {
                     match self.focused() {
+                        Some(SettingId::GyroCalibrate) => self.calibrate_gyro(),
                         Some(id) => self.step(id, 1, true, t, host),
                         None if self.exit_game_focused() => self.exit_game(t, host),
                         None if self.bundle_focused() => {
@@ -1516,6 +1523,7 @@ impl OverlayShell {
                 };
                 self.set_focus(i, t, false);
                 match hit.part {
+                    Part::Button if id == SettingId::GyroCalibrate => self.calibrate_gyro(),
                     Part::StepLeft => self.step(id, -1, false, t, host),
                     Part::StepRight => self.step(id, 1, false, t, host),
                     Part::Toggle => self.step(id, 1, true, t, host),
@@ -2024,6 +2032,32 @@ mod tests {
         assert_eq!(r.shell.focus, r.shell.focus_slots() - 1);
         r.pad(PadButton::DpadDown);
         assert_eq!(r.shell.focus, 0);
+    }
+
+    #[test]
+    fn gyro_settings_are_reachable_from_controls_by_pad_and_calibrate_is_not_a_saved_toggle() {
+        let mut r = Rig::quiet();
+        r.open_settled();
+        r.focus(SettingId::GyroMode);
+        assert_eq!(r.shell.settings.label(SettingId::GyroMode), "Off");
+        for expected in ["Always", "Only while aiming", "Only on foot", "Off"] {
+            r.pad(PadButton::DpadRight);
+            assert_eq!(r.shell.settings.label(SettingId::GyroMode), expected);
+        }
+        r.pad(PadButton::A);
+        r.pad(PadButton::DpadDown);
+        assert_eq!(r.shell.focused(), Some(SettingId::GyroSpace));
+        for idx in 1..6 {
+            r.pad(PadButton::DpadRight);
+            assert_eq!(r.shell.settings.get(SettingId::GyroSpace), idx);
+        }
+        assert!(row_disabled_reason(&r.shell.settings, SettingId::GyroDeadzone).is_some());
+        r.focus(SettingId::GyroCalibrate);
+        r.build();
+        assert!(r.row_hit(SettingId::GyroCalibrate, Part::Button).w > 0.);
+        let before = r.host.calls();
+        r.pad(PadButton::A);
+        assert_eq!(r.host.calls(), before, "calibration must not write any saved setting");
     }
 
     #[test]

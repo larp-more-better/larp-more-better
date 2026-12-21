@@ -41,6 +41,8 @@ mod sdl;
 mod stats;
 mod touchpad;
 mod pad_camera;
+pub(crate) mod gyro;
+mod gyro_math;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -581,6 +583,7 @@ trait Source: Send {
     fn connection(&self, _: usize) -> PadConnection {
         PadConnection::Synthetic
     }
+    fn motion(&self, _:usize) -> Option<gyro::Sample> {None}
     fn fingers(&self, _: usize) -> touchpad::Fingers {
         [None; 2]
     }
@@ -1049,7 +1052,8 @@ impl Hub {
         stats::poll_begins();
         let touch_enabled = touchpad::enabled();
         let camera_bind = pad_camera::binding();
-        let (mut pads, connections, keys, fingers, grips) = {
+        let gs=larp_ingame_ui::gyro_settings();
+        let (mut pads, connections, keys, fingers, grips, gyro_owner, gyro_sample) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1083,7 +1087,16 @@ impl Hub {
             let grips = std::array::from_fn(|slot| {
                 if camera_bind == pad_camera::Bind::SteamGrip { source.grips(slot) } else { 0 }
             });
-            (pads, connections, keys, fingers, grips)
+            // Single-player camera: take only the first occupied physical slot,
+            // never borrow a second controller's gyro for an Xbox/virtual pad.
+            let slot=connections.iter().position(Option::is_some);
+            let owner=slot.and_then(|i|connections[i]);
+            let motion=if gs.mode==0 {None} else {slot.and_then(|i|match connections[i] {
+                Some(PadConnection::Hid(id))=>playstation::motion(id),
+                Some(PadConnection::Sdl(_))=>source.motion(i),
+                _=>None
+            })};
+            (pads, connections, keys, fingers, grips, owner,motion)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1092,6 +1105,8 @@ impl Hub {
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        gyro::poll(&gs,gyro_owner,gyro_sample, gs.mode != 0 && !blocked && !script::host_input_isolated()
+            && mouse::game_window_focused());
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {

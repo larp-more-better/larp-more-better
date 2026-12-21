@@ -4,6 +4,7 @@ pub mod achievements;
 pub mod anim;
 pub mod bundle;
 mod canon;
+pub mod gyro;
 pub mod host;
 pub mod input;
 pub mod line;
@@ -21,6 +22,7 @@ pub use achievements::{
     AchievementTier, AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
 };
 pub use bundle::BundleNotice;
+pub use gyro::{GyroSettings, gyro_settings, set_gyro_calibration_status};
 pub use host::{DisplayInfo, GamePauseState, HostError, OverlayHost, ToastKind};
 pub use input::{
     Device, InputController, InputEvent, InputKind, Key, Owner, PadButton, PadFamily, Replay,

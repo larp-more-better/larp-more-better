@@ -270,6 +270,13 @@ registry! {
         ControlPreset, "controls", "preset", "Keyboard and mouse preset", Live, UserPersonal, choices!("default", "classic", "vodka", "custom"), "default", Engine("control_preset");
         FirstPerson, "controls", "first_person", "First person", Live, UserPersonal, Kind::Bool, "off", Engine("first_person");
         PadFirstPerson, "controls", "pad_first_person", "First-person shortcut", Live, UserPersonal, choices!("square_dpad_down", "off", "stick_clicks", "steam_grip"), "square_dpad_down", Engine("LARP_PAD_FIRST_PERSON");
+        GyroMode, "controls", "gyro_mode", "Gyro activation", Live, UserPersonal, choices!("off", "always", "aiming", "on_foot"), "off", Engine("LARP_GYRO_MODE");
+        GyroSpace, "controls", "gyro_space", "Gyro space", Live, UserPersonal, choices!("player", "world", "local_yaw", "local_roll", "local_yaw_roll", "laser"), "player", Engine("LARP_GYRO_SPACE");
+        GyroSensitivityX, "controls", "gyro_sensitivity_x", "Gyro horizontal sensitivity", Live, UserPersonal, floats(&[0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]), "2", Engine("LARP_GYRO_SENSITIVITY_X");
+        GyroSensitivityY, "controls", "gyro_sensitivity_y", "Gyro vertical sensitivity", Live, UserPersonal, floats(&[0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]), "2", Engine("LARP_GYRO_SENSITIVITY_Y");
+        GyroDeadzone, "controls", "gyro_deadzone", "Gyro deadzone", Live, UserPersonal, floats(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.5, 10.0]), "0", Engine("LARP_GYRO_DEADZONE");
+        GyroTightening, "controls", "gyro_tightening", "Gyro tightening", Live, UserPersonal, floats(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.5, 10.0]), "1.5", Engine("LARP_GYRO_TIGHTENING");
+        GyroTouchPause, "controls", "gyro_touch_pause", "Touchpad pauses gyro", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_GYRO_TOUCH_PAUSE");
         DsHaptics, "controls", "ds_haptics", "DualSense haptics", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_HAPTICS");
         DsHapticsGain, "controls", "ds_haptics_gain", "DualSense haptics gain", Restart, UserPersonal, int(-12, 12, 1, "dB"), "0", Engine("LARP_HAPTICS_GAIN_DB");
         DsTriggers, "controls", "ds_triggers", "DualSense adaptive triggers", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_TRIGGERS");
