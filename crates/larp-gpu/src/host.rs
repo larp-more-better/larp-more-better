@@ -23903,12 +23903,35 @@ impl Host {
                     None,
                 );
             }
+            self.rrraw_present(p);
             crate::mini_pix::poll_auto_dump();
             present_vblanks(p.hwnd, true, explicit_sync_interval());
             p.meter.frame(p.hwnd);
             return Some(false);
         }
         self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg))
+    }
+
+    /// The raw reflections' work at a present that frame generation showed itself: [`Host::present_plain`], whose
+    /// list carries it otherwise, does not run then. Without it their stamp slots are never given back, Ray
+    /// Reconstruction falls back to Super Resolution after eight frames, and every frame after resets the history.
+    fn rrraw_present(&self, p: &mut Presenter) {
+        if !crate::rrraw::state::armed() {
+            return;
+        }
+        let finished = FINISHED.load(Ordering::Acquire);
+        let free = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+            let list = self.new_list().ok()?;
+            list.close();
+            p.ahead.push((list, 0));
+            Some(p.ahead.len() - 1)
+        });
+        let Some((list, flown)) = free.map(|i| &mut p.ahead[i]) else { return };
+        list.reset();
+        list.mark_work();
+        crate::rrraw::present(list);
+        list.close();
+        *flown = self.execute_own(list);
     }
 
     #[inline(never)]
