@@ -349,6 +349,10 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("ui", "perf_overlay", "1" | "true") => "medium",
         (_, _, value) => value,
     };
+    if def.section == "controls" && matches!(def.key, "gyro_sensitivity_x" | "gyro_sensitivity_y") {
+        let i = crate::registry::gyro_sensitivity_index(token)?;
+        return Some(LmbValue::Float(crate::registry::GYRO_SENSITIVITY_STOPS[usize::from(i)]));
+    }
     if !def.accepts(token) {
         return None;
     }

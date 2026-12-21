@@ -548,10 +548,9 @@ impl OverlayShell {
     }
 
     pub fn rows(&self) -> Rows {
-        match self.found {
-            Some(rows) => rows,
-            None => Rows::for_view(self.tab, self.view_mode == ViewMode::Advanced, self.settings.is_on(SettingId::RawTweaks)),
-        }
+        self.found
+            .unwrap_or_else(|| Rows::for_view(self.tab, self.view_mode == ViewMode::Advanced, self.settings.is_on(SettingId::RawTweaks)))
+            .for_settings(&self.settings)
     }
 
     pub fn focused(&self) -> Option<SettingId> {
@@ -966,7 +965,14 @@ impl OverlayShell {
                 return Err(e);
             }
         };
+        let gyro_rows_changed = id == SettingId::GyroMode
+            && self.settings.is_on(id) != next.is_on(id);
         self.settings = next;
+        if gyro_rows_changed {
+            // Reject stale hit rectangles until the new list has been painted.
+            // The activation row precedes its dependents, so focus stays on it.
+            self.relayout();
+        }
         self.effective[id.index()] = when;
         let live = when != When::Start;
         if live {
@@ -2040,10 +2046,22 @@ mod tests {
         r.open_settled();
         r.focus(SettingId::GyroMode);
         assert_eq!(r.shell.settings.label(SettingId::GyroMode), "Off");
+        let dependent = [
+            SettingId::GyroSpace, SettingId::GyroSensitivityX, SettingId::GyroSensitivityY,
+            SettingId::GyroDeadzone, SettingId::GyroTightening, SettingId::GyroTouchPause,
+            SettingId::GyroCalibrate,
+        ];
         for expected in ["Always", "Only while aiming", "Only on foot", "Off"] {
             r.pad(PadButton::DpadRight);
+            assert_eq!(r.shell.focused(), Some(SettingId::GyroMode));
             assert_eq!(r.shell.settings.label(SettingId::GyroMode), expected);
+            for id in dependent {
+                assert_eq!(r.shell.rows().as_slice().contains(&id), expected != "Off", "{id:?}");
+            }
         }
+        r.pad(PadButton::DpadDown);
+        assert_ne!(r.shell.focused(), Some(SettingId::GyroSpace));
+        r.focus(SettingId::GyroMode);
         r.pad(PadButton::A);
         r.pad(PadButton::DpadDown);
         assert_eq!(r.shell.focused(), Some(SettingId::GyroSpace));
@@ -2052,6 +2070,21 @@ mod tests {
             assert_eq!(r.shell.settings.get(SettingId::GyroSpace), idx);
         }
         assert!(row_disabled_reason(&r.shell.settings, SettingId::GyroDeadzone).is_some());
+        for id in [SettingId::GyroSensitivityX, SettingId::GyroSensitivityY] {
+            r.focus(id);
+            assert_eq!(r.shell.settings.label(id), "2.0×");
+            r.pad(PadButton::DpadRight);
+            assert_eq!(r.shell.settings.label(id), "2.1×");
+        }
+        r.focus(SettingId::GyroMode);
+        r.pad(PadButton::DpadLeft);
+        for id in dependent {
+            assert!(!r.shell.rows().as_slice().contains(&id), "{id:?}");
+        }
+        r.pad(PadButton::DpadRight);
+        assert_eq!(r.shell.settings.label(SettingId::GyroSensitivityX), "2.1×");
+        assert_eq!(r.shell.settings.label(SettingId::GyroSensitivityY), "2.1×");
+        assert_eq!(r.shell.settings.label(SettingId::GyroSpace), "Laser pointer");
         r.focus(SettingId::GyroCalibrate);
         r.build();
         assert!(r.row_hit(SettingId::GyroCalibrate, Part::Button).w > 0.);

@@ -142,6 +142,7 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
     let default = LmbDoc::new();
     assert!(ROW + ROWS.len() as u32 <= TITLE);
     assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
+    a.set_row(key("gyro_mode"), "always")?;
     for def in REGISTRY {
         let row = ROWS.iter().enumerate().find(|(_, row)| {
             matches!(row.source, SearchHit::Setting(candidate) if candidate.id == def.id)

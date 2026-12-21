@@ -1209,7 +1209,14 @@ impl AppState {
         }
     }
     fn visible(&self, i: usize) -> bool {
-        self.raw_tweaks || ROWS[i].section != Section::Raw
+        let row = ROWS[i];
+        if row.key.starts_with("gyro_") && row.key != "gyro_mode" {
+            return matches!(
+                self.settings.get("controls", "gyro_mode").and_then(|v| v.as_str()),
+                Some("always" | "aiming" | "on_foot")
+            );
+        }
+        self.raw_tweaks || row.section != Section::Raw
     }
     fn overridden(&self, i: usize) -> bool {
         match ROWS[i].source {
@@ -1361,6 +1368,7 @@ impl AppState {
                     .iter()
                     .position(|(v, _)| v.eq_ignore_ascii_case(&current))
                 {
+                    Some(at) if row.is_gyro_sensitivity() => (at as i32 + dir).clamp(0, count - 1),
                     Some(at) => (at as i32 + dir).rem_euclid(count),
                     None if dir > 0 => 0,
                     None => count - 1,

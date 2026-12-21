@@ -240,7 +240,16 @@ impl Row {
             .collect()
     }
 
+    pub(crate) fn is_gyro_sensitivity(self) -> bool {
+        matches!(self.key, "gyro_sensitivity_x" | "gyro_sensitivity_y")
+    }
+
     pub(crate) fn label(self, raw: &str) -> String {
+        if self.is_gyro_sensitivity()
+            && let Ok(value) = raw.parse::<f64>()
+        {
+            return format!("{value:.1}×");
+        }
         if let Kind::Slider { unit, .. } = self.kind {
             return match (self.key, raw, unit) {
                 ("first_person_fov", "0", _) => "Default".into(),

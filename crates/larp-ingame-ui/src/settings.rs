@@ -2627,8 +2627,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Slider,
-        options: &["0×", "0.25×", "0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×", "2.5×", "3×", "4×", "5×", "6×", "8×", "10×"],
-        default: 8,
+        options: crate::gyro::SENSITIVITY_LABELS,
+        default: 20,
         blurb: ["Horizontal camera turn per degree of controller rotation.", "2× turns the camera twice as far as the controller."],
     },
     SettingSpec {
@@ -2638,8 +2638,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Slider,
-        options: &["0×", "0.25×", "0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×", "2.5×", "3×", "4×", "5×", "6×", "8×", "10×"],
-        default: 8,
+        options: crate::gyro::SENSITIVITY_LABELS,
+        default: 20,
         blurb: ["Vertical camera turn per degree of controller rotation.", "Does not change mouse or right-stick sensitivity."],
     },
     SettingSpec {
@@ -2895,6 +2895,27 @@ impl Rows {
             }
         }
         Self { ids, len }
+    }
+
+    /// Controls and search results share the same gyro visibility rules.
+    pub(crate) fn for_settings(mut self, settings: &Settings) -> Self {
+        if !settings.is_on(SettingId::GyroMode) {
+            let mut len = 0;
+            for i in 0..self.len {
+                let id = self.ids[i];
+                if !matches!(
+                    id,
+                    SettingId::GyroSpace | SettingId::GyroSensitivityX | SettingId::GyroSensitivityY
+                    | SettingId::GyroDeadzone | SettingId::GyroTightening | SettingId::GyroTouchPause
+                    | SettingId::GyroCalibrate
+                ) {
+                    self.ids[len] = id;
+                    len += 1;
+                }
+            }
+            self.len = len;
+        }
+        self
     }
 
     pub fn as_slice(&self) -> &[SettingId] {

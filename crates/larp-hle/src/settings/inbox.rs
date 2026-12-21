@@ -2570,14 +2570,26 @@ bad_line_without_equals
     }
 
     #[test]
-    fn registry_counts_and_unambiguous_resolution_cover_all_105_plus_9_diag() {
+    fn registry_counts_and_unambiguous_resolution_cover_all_112_plus_9_diag() {
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 105);
-        assert_eq!(live_count, 36);
+        assert_eq!(REGISTRY.len(), 112);
+        assert_eq!(live_count, 43);
         assert_eq!(reset_count, 10);
         assert_eq!(restart_count, 59);
+
+        for (key, expected) in [
+            ("controls.gyro_mode", CoreId::GyroMode),
+            ("controls.gyro_space", CoreId::GyroSpace),
+            ("controls.gyro_sensitivity_x", CoreId::GyroSensitivityX),
+            ("controls.gyro_sensitivity_y", CoreId::GyroSensitivityY),
+            ("controls.gyro_deadzone", CoreId::GyroDeadzone),
+            ("controls.gyro_tightening", CoreId::GyroTightening),
+            ("controls.gyro_touch_pause", CoreId::GyroTouchPause),
+        ] {
+            assert!(matches!(resolve_key(key), ResolvedKey::Registry(d) if d.id == expected && d.when == CoreWhen::Live));
+        }
 
         for def in REGISTRY {
             let full = format!("{}.{}", def.section, def.key);

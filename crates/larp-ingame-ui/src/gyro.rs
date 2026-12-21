@@ -15,9 +15,29 @@ pub const VARS: [(SettingId, &str); 7] = [
     (SettingId::GyroTightening, "LARP_GYRO_TIGHTENING"),
     (SettingId::GyroTouchPause, "LARP_GYRO_TOUCH_PAUSE"),
 ];
-const SENSITIVITY: &[f32] = &[
-    0., 0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3., 4., 5., 6., 8., 10.,
-];
+macro_rules! sensitivity_stops {
+    ($($whole:literal: [$($tenth:literal),*];)+) => {
+        pub(crate) const SENSITIVITY_TOKENS: &[&str] = &[
+            $(stringify!($whole), $(stringify!($tenth),)*)+
+        ];
+        pub(crate) const SENSITIVITY_LABELS: &[&str] = &[
+            $(concat!(stringify!($whole), ".0×"), $(concat!(stringify!($tenth), "×"),)*)+
+        ];
+    };
+}
+sensitivity_stops!(
+    0: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+    1: [1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9];
+    2: [2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9];
+    3: [3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9];
+    4: [4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 4.9];
+    5: [5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8, 5.9];
+    6: [6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.9];
+    7: [7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7, 7.8, 7.9];
+    8: [8.1, 8.2, 8.3, 8.4, 8.5, 8.6, 8.7, 8.8, 8.9];
+    9: [9.1, 9.2, 9.3, 9.4, 9.5, 9.6, 9.7, 9.8, 9.9];
+    10: [];
+);
 const FILTER: &[f32] = &[
     0., 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1., 1.25, 1.5, 2., 2.5, 3., 4., 5., 7.5, 10.,
 ];
@@ -47,6 +67,9 @@ struct Runtime {
 
 pub fn choice_index(id: SettingId, text: &str) -> Option<u8> {
     let text = text.trim();
+    if matches!(id, SettingId::GyroSensitivityX | SettingId::GyroSensitivityY) {
+        return larp_settings_core::registry::gyro_sensitivity_index(text);
+    }
     let canon = id.canon()?;
     if id == SettingId::GyroTouchPause {
         return larp_settings_core::toml::parse_tolerant_bool(text).map(u8::from);
@@ -102,8 +125,8 @@ impl Runtime {
         GyroSettings {
             mode: index(0),
             space: index(1),
-            sensitivity: SENSITIVITY[usize::from(index(2))],
-            sensitivity_y: SENSITIVITY[usize::from(index(3))],
+            sensitivity: f32::from(index(2)) / 10.,
+            sensitivity_y: f32::from(index(3)) / 10.,
             deadzone: FILTER[usize::from(index(4))],
             tighten: FILTER[usize::from(index(5))],
             touch_pause: index(6) != 0,
@@ -206,6 +229,22 @@ mod tests {
                 }
             }
             assert_eq!(choice_index(id, "bogus"), None);
+        }
+    }
+
+    #[test]
+    fn both_axes_accept_all_tenths_and_round_legacy_quarters() {
+        for id in [SettingId::GyroSensitivityX, SettingId::GyroSensitivityY] {
+            for tenth in 0..=100 {
+                let token = (f64::from(tenth) / 10.).to_string();
+                assert_eq!(id.canon().unwrap().tokens[usize::from(tenth)], token);
+                assert_eq!(choice_index(id, &token), Some(tenth));
+            }
+            for (raw, wanted) in [("0.25", 3), ("0.75", 8), ("1.25", 13), ("1.75", 18)] {
+                assert_eq!(choice_index(id, raw), Some(wanted));
+            }
+            assert_eq!(choice_index(id, "-0.1"), None);
+            assert_eq!(choice_index(id, "10.1"), None);
         }
     }
 
