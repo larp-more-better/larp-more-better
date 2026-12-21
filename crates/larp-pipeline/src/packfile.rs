@@ -2032,6 +2032,11 @@ fn list_shards(root: &Path, name: &str, shards: &mut Vec<PathBuf>) -> io::Result
 
 /// Removes a merged shard. Another process may have it open for a moment (a virus scan, an
 /// indexer), and a shard left behind makes the store read-only, so a blocked removal is tried again.
+///
+/// The waits add up to 150 ms per blocked shard, and an open can meet several: one that clears
+/// in time is merged and the next is tried, while the first that stays blocked ends the merging
+/// (it and every later shard are kept). An open thus waits at most 150 ms per shard it merges,
+/// plus 150 ms for the shard that stays blocked.
 fn remove_shard(path: &Path) -> io::Result<()> {
     for wait in REMOVE_RETRIES {
         match try_remove_shard(path) {
@@ -2459,7 +2464,7 @@ mod faults {
         static MERGE_PEAK: Cell<usize> = const { Cell::new(0) };
         static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
         static LISTING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static REMOVE: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+        static REMOVE: RefCell<Vec<(PathBuf, usize)>> = const { RefCell::new(Vec::new()) };
         static UNPUBLISHED: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
     }
 
@@ -2472,7 +2477,11 @@ mod faults {
     }
 
     pub(super) fn fail_next_removes_of(path: &Path, times: usize) {
-        REMOVE.with(|r| *r.borrow_mut() = Some((path.to_path_buf(), times)));
+        REMOVE.with(|r| {
+            let mut r = r.borrow_mut();
+            r.retain(|(of, _)| of != path);
+            r.push((path.to_path_buf(), times));
+        });
     }
 
     pub(super) fn on_shard_unpublished(look: impl FnMut(&Path) + 'static) {
@@ -2487,8 +2496,8 @@ mod faults {
     }
 
     pub(super) fn check_remove(path: &Path) -> io::Result<()> {
-        let fails = REMOVE.with(|r| match r.borrow_mut().as_mut() {
-            Some((of, left)) if of == path && *left > 0 => {
+        let fails = REMOVE.with(|r| match r.borrow_mut().iter_mut().find(|(of, _)| of == path) {
+            Some((_, left)) if *left > 0 => {
                 *left -= 1;
                 true
             }
@@ -2542,7 +2551,7 @@ mod faults {
         MERGE_PEAK.with(|p| p.set(0));
         EVENTS.with(|e| *e.borrow_mut() = None);
         LISTING.with(|l| *l.borrow_mut() = None);
-        REMOVE.with(|r| *r.borrow_mut() = None);
+        REMOVE.with(|r| r.borrow_mut().clear());
         UNPUBLISHED.with(|u| *u.borrow_mut() = None);
     }
 
@@ -3930,6 +3939,45 @@ mod tests {
         store.flush().unwrap();
         drop(store);
         assert_eq!(PackfileStore::open(&dir.0, "blobs", sc).unwrap().get(&key(8)).unwrap(), b"after");
+    }
+
+    #[test]
+    fn a_shard_that_clears_in_time_is_merged_and_the_first_that_stays_blocked_keeps_the_rest() {
+        faults::clear();
+        let dir = TempDir::new("shard-unlink-mixed");
+        let sc = scope("shard-unlink-mixed");
+        let shards: Vec<PathBuf> = ["a", "b", "c"]
+            .into_iter()
+            .zip([7, 8, 9])
+            .map(|(tag, k)| {
+                let mut shard = PackfileShardWriter::create_tagged(&dir.0, "blobs", sc, tag).unwrap();
+                shard.append(key(k), tag.as_bytes()).unwrap();
+                shard.finish().unwrap()
+            })
+            .collect();
+
+        // The first clears on its last try, the second never: the third is not tried.
+        faults::fail_next_removes_of(&shards[0], REMOVE_RETRIES.len());
+        faults::fail_removes_of(&shards[1]);
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        faults::clear();
+        assert_eq!(store.open_stats().merged_shards, 1);
+        assert_eq!(store.open_stats().kept_shards, 2);
+        assert!(store.open_stats().unlink_failed);
+        assert!(store.is_read_only());
+        assert!(!shards[0].exists());
+        assert!(shards[1].exists() && shards[2].exists());
+        assert_eq!(store.get(&key(7)).unwrap(), b"a");
+        assert!(store.get(&key(8)).is_none());
+        assert!(store.get(&key(9)).is_none());
+        drop(store);
+
+        // Once nothing holds them, the next open merges the rest.
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        assert_eq!(store.open_stats().merged_shards, 2);
+        assert!(!store.is_read_only());
+        assert_eq!(store.get(&key(8)).unwrap(), b"b");
+        assert_eq!(store.get(&key(9)).unwrap(), b"c");
     }
 
     #[cfg(windows)]
