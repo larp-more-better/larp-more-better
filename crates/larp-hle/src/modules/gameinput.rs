@@ -36,6 +36,8 @@ pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 mod taps;
 mod playstation;
+#[cfg(windows)]
+mod ps5_drive;
 mod ps5_trigger;
 pub(super) mod script;
 mod sdl;

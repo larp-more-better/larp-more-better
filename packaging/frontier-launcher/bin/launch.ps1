@@ -1413,6 +1413,8 @@ function Set-ControllerAndMfgEnvironment($Options) {
     $env:LARP_HAPTICS_GAIN_DB = $Options['ds_haptics_gain']
     $env:LARP_DS_TRIGGER_STRENGTH = $Options['ds_trigger_strength']
     if ($Options['ds_trigger_rumble'] -eq 'wall') { $env:LARP_DS_TRIGGER_RUMBLE = 'wall' }
+    # The PS5's Adaptive Speed Limiter (crates\larp-hle\src\modules\gameinput\ps5_drive.rs), on by default.
+    if ($Options['ds_speed_limiter'] -eq 'off') { $env:LARP_DS_SPEED_LIMITER = '0' }
     if ($Options['ds_lightbar'] -ne 'game') { $env:LARP_DS_LIGHTBAR = $Options['ds_lightbar'] }
     if ($Options['ds_speaker'] -eq 'off') { $env:LARP_DS_SPEAKER = '0' }
     if ($Options['ds_speaker_gain'] -and $Options['ds_speaker_gain'] -ne '0') { $env:LARP_DS_SPEAKER_GAIN_DB = $Options['ds_speaker_gain'] }

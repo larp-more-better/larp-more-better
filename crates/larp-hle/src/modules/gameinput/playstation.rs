@@ -618,6 +618,7 @@ pub(super) fn install_hook() {
     unsafe {
         larp_loader::vehicle_notch::install(base, size, log, active);
         larp_loader::ps5_rumble::install(base, size, active);
+        super::ps5_drive::install(base, size);
     }
 }
 
