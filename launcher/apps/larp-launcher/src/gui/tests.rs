@@ -62,6 +62,9 @@ fn launcher_gyro_rows_hide_while_off_and_keep_both_tenth_step_axis_values() -> R
     assert_visible(&a, false);
     a.flush()?;
     let mut next = AppState::open(dir.path(), dir.path().join("art"), true)?;
+    next.release = a.release.take();
+    next.version = a.version.clone();
+    next.banner = None;
     next.goto(Page::Controls);
     assert_visible(&next, false);
     next.row_activate(activation, 1, None)?;
