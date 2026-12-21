@@ -24216,17 +24216,20 @@ impl Host {
                 }
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if let Some(prep) = sl_prepared {
-                    crate::slfg::before_present(prep, [width, height]);
-                } else if xefg {
-                    crate::xefg::before_present();
-                }
+                let sl_history = if let Some(prep) = sl_prepared {
+                    crate::slfg::before_present(prep, [width, height])
+                } else {
+                    if xefg {
+                        crate::xefg::before_present();
+                    }
+                    None
+                };
                 let generating = streamline_generates(streamline, crate::slfg::is_on());
                 let explicit_sync = explicit_sync_interval();
                 let (base_sync, base_flags) = present_sync_and_flags_with(generating, explicit_sync);
                 let held = present_vblanks(p.hwnd, generating || xefg, explicit_sync);
                 let (sync_interval, flags, held) = resolve_present_sync(base_sync, base_flags, held, explicit_sync);
-                if let (Some(own), Some(staging)) = (p.present_queue.as_deref(), staged.as_ref()) {
+                let hr = if let (Some(own), Some(staging)) = (p.present_queue.as_deref(), staged.as_ref()) {
                     let turn = own.present();
                     let copied = self.with_queue(crate::queues::GRAPHICS, |g| {
                         turn.copy_to_back(&self.device, g, &buffer, staging)
@@ -24236,6 +24239,7 @@ impl Host {
                         let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
                         presented(hr);
                         turn.presented();
+                        hr
                     } else {
                         crate::pacing::unpaced!(warn, "presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                         return held;
@@ -24244,6 +24248,10 @@ impl Host {
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
                     presented(hr);
+                    hr
+                };
+                if hr.0 == 0 && let Some(history) = sl_history {
+                    history.commit();
                 }
                 crate::overlay::ingame::plain_presented(streamline, xefg);
                 if flown != 0 {

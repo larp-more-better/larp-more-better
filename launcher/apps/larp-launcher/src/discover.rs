@@ -670,7 +670,8 @@ impl Hardware {
     }
 
     pub fn arch_name(&self) -> &'static str {
-        if let Some(a) = self.gpu_arch.as_deref() {
+        let gtx = self.gpu.as_deref().is_some_and(is_gtx);
+        if let Some(a) = self.gpu_arch.as_deref().filter(|_| !gtx) {
             match a {
                 "blackwell" => return "blackwell",
                 "ada" => return "ada",
@@ -706,10 +707,17 @@ pub fn gpu_vendor_name(vendor: Option<u32>, gpu_name: Option<&str>) -> &'static 
     }
 }
 
+fn is_gtx(gpu_name: &str) -> bool {
+    gpu_name.to_ascii_lowercase().contains("gtx")
+}
+
 pub fn detect_gpu_arch(vendor: Option<u32>, gpu_name: Option<&str>) -> Option<&'static str> {
     let name = gpu_name?.to_ascii_lowercase();
     let v = gpu_vendor_name(vendor, Some(&name));
     if v == "nvidia" {
+        if is_gtx(&name) {
+            return None;
+        }
         if name.contains("rtx 50")
             || name.contains("rtx50")
             || name.contains("blackwell")
@@ -726,11 +734,7 @@ pub fn detect_gpu_arch(vendor: Option<u32>, gpu_name: Option<&str>) -> Option<&'
         if name.contains("rtx 30") || name.contains("rtx30") || name.contains("ampere") {
             return Some("ampere");
         }
-        if name.contains("rtx 20")
-            || name.contains("rtx20")
-            || name.contains("gtx 16")
-            || name.contains("turing")
-        {
+        if name.contains("rtx 20") || name.contains("rtx20") || name.contains("turing") {
             return Some("turing");
         }
     } else if v == "amd" {
@@ -979,18 +983,42 @@ fn query_hvci_enabled() -> Option<bool> {
     .map(|value| value == 1)
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn hypervisor_present() -> bool {
+    const CPUID_1_ECX_HYPERVISOR_PRESENT: u32 = 1 << 31;
+    core::arch::x86_64::__cpuid(1).ecx & CPUID_1_ECX_HYPERVISOR_PRESENT != 0
+}
+
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+fn hypervisor_present() -> bool {
+    true
+}
+
+#[cfg(any(windows, test))]
+fn resolve_vbs_state(
+    hvci: Option<bool>,
+    reg_vbs: Option<bool>,
+    hypervisor_present: bool,
+) -> Option<bool> {
+    if hvci == Some(true) {
+        Some(true)
+    } else if !hypervisor_present {
+        Some(false)
+    } else {
+        reg_vbs
+    }
+}
+
 #[cfg(windows)]
 fn query_vbs_enabled(hvci_enabled: Option<bool>) -> Option<bool> {
     use windows::core::w;
 
-    if hvci_enabled == Some(true) {
-        return Some(true);
-    }
-    read_hklm_dword(
+    let reg_vbs = read_hklm_dword(
         w!(r"SYSTEM\CurrentControlSet\Control\DeviceGuard"),
         w!("EnableVirtualizationBasedSecurity"),
     )
-    .map(|value| value == 1)
+    .map(|value| value == 1);
+    resolve_vbs_state(hvci_enabled, reg_vbs, hypervisor_present())
 }
 
 #[cfg(any(windows, test))]
@@ -1735,11 +1763,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gtx_16_series_is_never_classified_as_an_rtx_architecture() {
+        for gpu in [
+            "NVIDIA GeForce GTX 1650",
+            "NVIDIA GeForce GTX 1650 Ti with Max-Q Design",
+            "NVIDIA GeForce GTX 1650 SUPER",
+            "NVIDIA GeForce GTX 1660",
+            "NVIDIA GeForce GTX 1660 Ti",
+            "NVIDIA GeForce GTX 1660 SUPER",
+            "NVIDIA GeForce GTX 1080 Ti",
+        ] {
+            assert_eq!(detect_gpu_arch(Some(0x10de), Some(gpu)), None, "{gpu}");
+            let hw = Hardware {
+                vendor: Some(0x10de),
+                gpu: Some(gpu.into()),
+                ..Default::default()
+            };
+            assert_eq!(hw.vendor_name(), "nvidia", "{gpu}");
+            assert_eq!(hw.arch_name(), "unknown", "{gpu}");
+            for stale in ["turing", "ampere", "ada", "blackwell"] {
+                let recorded = Hardware {
+                    gpu_arch: Some(stale.into()),
+                    ..hw.clone()
+                };
+                assert_eq!(recorded.arch_name(), "unknown", "{gpu} {stale}");
+            }
+        }
+        assert_eq!(
+            detect_gpu_arch(Some(0x10de), Some("NVIDIA GeForce GTX 1650 (Turing)")),
+            None
+        );
+        let nameless = Hardware {
+            vendor: Some(0x10de),
+            gpu_arch: Some("turing".into()),
+            ..Default::default()
+        };
+        assert_eq!(nameless.arch_name(), "turing");
+        for (gpu, arch) in [
+            ("NVIDIA GeForce RTX 2060", "turing"),
+            ("NVIDIA GeForce RTX 2080 Ti", "turing"),
+            ("NVIDIA GeForce RTX 3080", "ampere"),
+            ("NVIDIA GeForce RTX 4070", "ada"),
+            ("NVIDIA GeForce RTX 5090", "blackwell"),
+        ] {
+            assert_eq!(
+                detect_gpu_arch(Some(0x10de), Some(gpu)),
+                Some(arch),
+                "{gpu}"
+            );
+        }
+    }
+
+    #[test]
     fn hvci_code_integrity_options_require_the_kernel_enforcement_bit() {
         assert!(hvci_from_code_integrity_options(0x0400));
         assert!(hvci_from_code_integrity_options(0x0c01));
         assert!(!hvci_from_code_integrity_options(0));
         assert!(!hvci_from_code_integrity_options(0x0801));
+    }
+
+    #[test]
+    fn vbs_registry_policy_is_ignored_while_no_hypervisor_is_running() {
+        assert_eq!(
+            resolve_vbs_state(Some(false), Some(true), false),
+            Some(false)
+        );
+        assert_eq!(resolve_vbs_state(None, Some(true), false), Some(false));
+        assert_eq!(resolve_vbs_state(None, None, false), Some(false));
+    }
+
+    #[test]
+    fn vbs_follows_the_registry_policy_under_a_running_hypervisor() {
+        assert_eq!(resolve_vbs_state(Some(false), Some(true), true), Some(true));
+        assert_eq!(resolve_vbs_state(None, Some(true), true), Some(true));
+        assert_eq!(
+            resolve_vbs_state(Some(false), Some(false), true),
+            Some(false)
+        );
+        assert_eq!(resolve_vbs_state(Some(false), None, true), None);
+    }
+
+    #[test]
+    fn running_hvci_reports_vbs_whatever_the_registry_and_cpuid_say() {
+        for reg_vbs in [None, Some(false), Some(true)] {
+            for hypervisor_present in [false, true] {
+                assert_eq!(
+                    resolve_vbs_state(Some(true), reg_vbs, hypervisor_present),
+                    Some(true),
+                    "reg_vbs={reg_vbs:?} hypervisor_present={hypervisor_present}"
+                );
+            }
+        }
     }
 
     #[test]

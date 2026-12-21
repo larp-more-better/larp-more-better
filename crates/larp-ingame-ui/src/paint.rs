@@ -8,7 +8,6 @@ use crate::achievements::{
     AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
 };
 use crate::bundle;
-use crate::truth::{Status, Truth};
 use crate::host::{DisplayInfo, ScreenshotNotice, ToastKind};
 use crate::input::Device;
 use crate::line::Line;
@@ -16,13 +15,25 @@ use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
 use crate::settings::{Control, IdSet, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
 use crate::shell::{UndoRecord, ViewMode, node};
-use crate::telemetry::{FgHealth, PerfStats, PerfStatus, base_and_output_fps, base_and_output_low1_fps};
+use crate::telemetry::{
+    FgHealth, PerfStats, PerfStatus, SPARK_FRAMES, base_and_output_fps, base_and_output_low1_fps,
+};
+use crate::truth::{Status, Truth};
 
 pub const ROW_H: f32 = 64.0;
 pub const ACH_ROW_H: f32 = 64.0;
 pub const ROWS_TOP: f32 = 192.0;
 pub const HUD_MARGIN: f32 = 4.0;
 pub const HUD_COMPACT_H: f32 = 25.0;
+const CLASSIC_HUD_MARGIN: f32 = 28.0;
+const CLASSIC_HUD_COMPACT_H: f32 = 44.0;
+const CLASSIC_HUD_EXPANDED_W: f32 = 420.0;
+const CLASSIC_HUD_EXPANDED_H: f32 = 340.0;
+const CLASSIC_SPEC_H: f32 = 24.0;
+const CLASSIC_SPEC_GAP: f32 = 6.0;
+const SPARK_MS_RANGE: f32 = 25.0;
+const VRAM_AMBER: f32 = 0.85;
+const VRAM_CORAL: f32 = 0.93;
 const HUD_DETAIL_ROW_H: f32 = 19.0;
 const HUD_RADIUS: f32 = 3.0;
 const HUD_PLATE: Rgba = Rgba::hex(0x101318).with_alpha(252);
@@ -153,6 +164,8 @@ pub struct View {
     pub pending: PendingSet,
     pub banner: bool,
     pub hud_vis: f32,
+    pub spark: [f32; SPARK_FRAMES],
+    pub spark_n: usize,
     pub hud_morph: f32,
     pub stats: PerfStats,
     pub status: PerfStatus,
@@ -313,7 +326,10 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
             stack_top = card_y;
         }
         let explained = v.explained();
-        let blurb_y = stack_top - GAP - BLURB_H;
+        let blurb_h = explained.map_or(BLURB_H, |id| {
+            BLURB_H + 22.0 * v.settings.blurb(id).len().saturating_sub(2) as f32
+        });
+        let blurb_y = stack_top - GAP - blurb_h;
         if explained.is_some() {
             stack_top = blurb_y;
         }
@@ -329,7 +345,12 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
         p.pop_clip();
 
         if let Some(id) = explained {
-            blurb_card(p, id, Rect::new(x - 12.0, blurb_y, right - x + 24.0, BLURB_H));
+            blurb_card(
+                p,
+                &v.settings,
+                id,
+                Rect::new(x - 12.0, blurb_y, right - x + 24.0, blurb_h),
+            );
         }
         if !v.truth.is_empty() {
             conflict_card(p, v, Rect::new(x - 12.0, card_y, right - x + 24.0, CARD_H));
@@ -506,15 +527,16 @@ fn rate_badge(p: &mut Painter, v: &View, right: f32, baseline: f32) -> f32 {
     )
 }
 
-fn blurb_card(p: &mut Painter, id: SettingId, r: Rect) {
+fn blurb_card(p: &mut Painter, settings: &Settings, id: SettingId, r: Rect) {
     p.rect(r, faded(vd::SURFACE_BASE, 0.85), vd::RADIUS_M);
     p.border(r, vd::BORDER_HAIRLINE, 1.0, vd::RADIUS_M, None);
     p.push_clip(r);
     let spec = id.spec();
     let x = r.x + 16.0;
     p.text(spec.label, x, r.y + 28.0, ty::LABEL, vd::TEXT_PRIMARY, false);
-    p.text(spec.blurb[0], x, r.y + 52.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
-    p.text(spec.blurb[1], x, r.y + 74.0, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    for (line, text) in settings.blurb(id).iter().enumerate() {
+        p.text(text, x, r.y + 52.0 + 22.0 * line as f32, ty::CAPTION, vd::TEXT_SECONDARY, false);
+    }
     p.pop_clip();
 }
 
@@ -1210,9 +1232,439 @@ fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
     (rows, len)
 }
 
+fn chip(p: &mut Painter, x: f32, y: f32, label: &str, fill: Option<Rgba>) -> f32 {
+    let w = p.measure(label, ty::OVERLINE, false) + 20.0;
+    let r = Rect::new(x, y, w, 24.0);
+    match fill {
+        Some(c) => p.rect(r, c, vd::RADIUS_PILL),
+        None => p.gradient(r, vd::SUNSET_STOPS, vd::SUNSET_ANGLE_DEG, vd::RADIUS_PILL),
+    }
+    p.text(
+        label,
+        x + 10.0,
+        y + 17.0,
+        ty::OVERLINE,
+        vd::ON_ACCENT,
+        false,
+    );
+    w
+}
+
+struct Chips {
+    fg: Line<24>,
+    items: [(&'static str, Option<Rgba>); 3],
+    len: usize,
+}
+
+fn chips(s: &PerfStatus) -> Chips {
+    let name = if s.fg_name.is_empty() {
+        "FG"
+    } else {
+        s.fg_name
+    };
+    let fg = if s.fg == FgHealth::Off {
+        Line::new()
+    } else {
+        Line::format(format_args!("{name} {}×", s.fg_factor))
+    };
+    let mut out = Chips {
+        fg,
+        items: [("", None); 3],
+        len: 0,
+    };
+    let mut push = |label: &'static str, c: Rgba| {
+        out.items[out.len] = (label, Some(c));
+        out.len += 1;
+    };
+    if !s.upscaler.is_empty() {
+        push(s.upscaler, vd::ACCENT_CYAN);
+    }
+    if s.rt {
+        push("RT", vd::STATUS_EXPERIMENTAL);
+    }
+    if s.hdr {
+        push("HDR", vd::STATUS_INFO);
+    }
+    out
+}
+
+fn chips_width(p: &mut Painter, c: &Chips) -> f32 {
+    let mut w = 0.0;
+    if !c.fg.as_str().is_empty() {
+        w += p.measure(c.fg.as_str(), ty::OVERLINE, false) + 26.0;
+    }
+    for (label, _) in &c.items[..c.len] {
+        w += p.measure(label, ty::OVERLINE, false) + 26.0;
+    }
+    (w - 6.0).max(0.0)
+}
+
+fn draw_chips(p: &mut Painter, c: &Chips, x: f32, y: f32) {
+    let mut cx = x;
+    if !c.fg.as_str().is_empty() {
+        cx += chip(p, cx, y, c.fg.as_str(), None) + 6.0;
+    }
+    for (label, fill) in &c.items[..c.len] {
+        cx += chip(p, cx, y, label, *fill) + 6.0;
+    }
+}
+
+fn health_color(fps: f32) -> Rgba {
+    if fps >= 58.0 {
+        vd::STATUS_SUCCESS
+    } else if fps >= 40.0 {
+        vd::STATUS_WARNING
+    } else {
+        vd::ACCENT_CORAL
+    }
+}
+
+fn is_classic_hud(v: &View) -> bool {
+    v.settings.get(SettingId::PerfOverlayStyle) == value::PERF_STYLE_CLASSIC
+}
+
+fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+    Rect::new(
+        lerp(a.x, b.x, t),
+        lerp(a.y, b.y, t),
+        lerp(a.w, b.w, t),
+        lerp(a.h, b.h, t),
+    )
+}
+
+fn classic_rate_line(v: &View) -> Line<64> {
+    if let Some((raw, presented)) = base_and_output_fps(&v.stats, &v.status) {
+        Line::format(format_args!(
+            "{raw:.0}->{presented:.0} FPS · {:.1} ms",
+            v.stats.frame_ms
+        ))
+    } else {
+        Line::format(format_args!("{}", rate_line(&v.stats).as_str()))
+    }
+}
+
+fn classic_fps(v: &View) -> Line<32> {
+    if let Some((raw, presented)) = base_and_output_fps(&v.stats, &v.status) {
+        Line::format(format_args!("{raw:.0}->{presented:.0}"))
+    } else if v.stats.samples == 0 {
+        Line::format(format_args!("--"))
+    } else {
+        Line::format(format_args!("{:.0}", v.stats.fps))
+    }
+}
+
+fn classic_hud_frames(p: &mut Painter, v: &View) -> (Rect, Rect) {
+    let margin = CLASSIC_HUD_MARGIN;
+    let corner = v.status.hud_corner;
+    let available = p.full_w() - v.sheet_visible_w(p.full_w());
+    let width_limit = (available - 2.0 * margin).max(1.0);
+    let full_h = p.full_h();
+    let bottom = corner.is_bottom();
+    let drop = (1.0 - v.hud_vis) * if bottom { 14.0 } else { -14.0 } * v.motion();
+    let frame = |w: f32, h: f32| {
+        let w = w.min(width_limit);
+        let x = if corner.is_center() {
+            ((available - w) * 0.5).max(margin)
+        } else if corner.is_right() {
+            (available - margin - w).max(margin)
+        } else {
+            margin
+        };
+        let y = if bottom {
+            (full_h - margin - h).max(margin)
+        } else {
+            margin
+        };
+        Rect::new(x, y + drop, w, h)
+    };
+    let rate = classic_rate_line(v);
+    let rate_w = p.measure(rate.as_str(), ty::LABEL, true);
+    let cw = chips_width(p, &chips(&v.status));
+    let compact_w = 18.0 + 8.0 + 10.0 + rate_w + if cw > 0.0 { 16.0 + cw } else { 0.0 } + 12.0;
+    (
+        frame(compact_w, CLASSIC_HUD_COMPACT_H),
+        frame(CLASSIC_HUD_EXPANDED_W, CLASSIC_HUD_EXPANDED_H),
+    )
+}
+
+fn classic_specs_rect(v: &View, hud: Rect) -> Rect {
+    let y = if v.status.hud_corner.is_bottom() {
+        hud.y - CLASSIC_SPEC_GAP - CLASSIC_SPEC_H
+    } else {
+        hud.bottom() + CLASSIC_SPEC_GAP
+    };
+    Rect::new(hud.x, y, hud.w, CLASSIC_SPEC_H)
+}
+
+fn classic_hud_footprint(p: &mut Painter, v: &View) -> Rect {
+    let (compact, expanded) = classic_hud_frames(p, v);
+    let hud = lerp_rect(compact, expanded, v.hud_morph.clamp(0.0, 1.0));
+    if hud_specs_line(&v.status).is_some() {
+        let specs = classic_specs_rect(v, hud);
+        Rect::new(
+            hud.x,
+            hud.y.min(specs.y),
+            hud.w,
+            hud.h + CLASSIC_SPEC_GAP + CLASSIC_SPEC_H,
+        )
+    } else {
+        hud
+    }
+}
+
+fn classic_hud(p: &mut Painter, v: &View) {
+    let vis = v.hud_vis;
+    let morph = v.hud_morph.clamp(0.0, 1.0);
+    let c = chips(&v.status);
+    let rate = classic_rate_line(v);
+    let (compact, expanded) = classic_hud_frames(p, v);
+    let r = lerp_rect(compact, expanded, morph);
+    let radius = lerp(CLASSIC_HUD_COMPACT_H * 0.5, vd::RADIUS_L, morph);
+    p.set_opacity(vis);
+    p.glass(r, vd::GLASS_TINT_FULL, [radius; 4], vd::SHEEN_MAX);
+    sheen_line(
+        p,
+        Rect::new(r.x + radius, r.y, (r.w - radius * 2.0).max(0.0), 1.0),
+        0.35,
+    );
+    p.push_clip(r);
+    let compact_alpha = (1.0 - morph * 2.5).clamp(0.0, 1.0) * vis;
+    if compact_alpha > VISIBLE {
+        p.set_opacity(compact_alpha);
+        let cy = compact.y + CLASSIC_HUD_COMPACT_H * 0.5;
+        let x = compact.x + 18.0;
+        p.rect(
+            Rect::new(x, cy - 4.0, 8.0, 8.0),
+            health_color(v.stats.fps),
+            vd::RADIUS_PILL,
+        );
+        let rate_w = p.text(
+            rate.as_str(),
+            x + 18.0,
+            cy + 6.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+        draw_chips(p, &c, x + 18.0 + rate_w + 16.0, cy - 12.0);
+    }
+    let expanded_alpha = ((morph - 0.35) / 0.65).clamp(0.0, 1.0) * vis;
+    if expanded_alpha > VISIBLE {
+        p.set_opacity(expanded_alpha);
+        classic_expanded_hud(
+            p,
+            v,
+            Rect::new(r.x, r.y, expanded.w, CLASSIC_HUD_EXPANDED_H),
+            &c,
+        );
+    }
+    p.pop_clip();
+    if let Some(specs) = hud_specs_line(&v.status) {
+        let specs_rect = classic_specs_rect(v, r);
+        p.set_opacity(vis);
+        p.glass(specs_rect, vd::GLASS_TINT_FULL, [12.0; 4], vd::SHEEN_MAX);
+        p.push_clip(specs_rect);
+        p.text(
+            specs,
+            specs_rect.x + 12.0,
+            specs_rect.y + 17.0,
+            ty::CAPTION,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+        p.pop_clip();
+    }
+    p.set_opacity(1.0);
+}
+
+fn frame_time(ms: Option<f32>) -> Line<16> {
+    match ms {
+        Some(ms) => Line::format(format_args!("{ms:.1} ms")),
+        None => Line::format(format_args!("-")),
+    }
+}
+
+fn classic_expanded_hud(p: &mut Painter, v: &View, r: Rect, c: &Chips) {
+    let x = r.x + 20.0;
+    let inner = r.w - 40.0;
+    let s = &v.stats;
+    let fps = classic_fps(v);
+    let fw = p.text(
+        fps.as_str(),
+        x,
+        r.y + 44.0,
+        ty::TITLE_L,
+        vd::TEXT_PRIMARY,
+        true,
+    );
+    p.text(
+        "FPS",
+        x + fw + 6.0,
+        r.y + 44.0,
+        ty::OVERLINE,
+        vd::TEXT_SECONDARY,
+        false,
+    );
+    let ms: Line<16> = Line::format(format_args!("{:.1} ms", s.frame_ms));
+    p.text_right(
+        ms.as_str(),
+        x + inner,
+        r.y + 44.0,
+        ty::LABEL,
+        vd::TEXT_SECONDARY,
+        true,
+    );
+    draw_chips(p, c, x, r.y + 58.0);
+
+    let g = Rect::new(x, r.y + 94.0, inner, 96.0);
+    sparkline(p, v, g);
+
+    let low = if s.low1_fps > 0.0 {
+        Line::format(format_args!("{:.0} fps", s.low1_fps))
+    } else {
+        Line::format(format_args!("-"))
+    };
+    let cols = [
+        ("GPU", frame_time(s.gpu_ms)),
+        ("CPU", frame_time((s.cpu_ms > 0.0).then_some(s.cpu_ms))),
+        ("1% LOW", low),
+    ];
+    let col_w = inner / 3.0;
+    for (i, (label, text)) in cols.iter().enumerate() {
+        let cx = x + col_w * i as f32;
+        p.text(
+            label,
+            cx,
+            r.y + 216.0,
+            ty::OVERLINE,
+            vd::TEXT_SECONDARY,
+            false,
+        );
+        p.text(
+            text.as_str(),
+            cx,
+            r.y + 240.0,
+            ty::LABEL,
+            vd::TEXT_PRIMARY,
+            true,
+        );
+    }
+
+    let st = &v.status;
+    let vy = r.y + 272.0;
+    p.text("VRAM", x, vy, ty::OVERLINE, vd::TEXT_SECONDARY, false);
+    let vram: Line<32> = Line::format(format_args!(
+        "{:.1} / {:.1} GB",
+        st.vram_used_gb, st.vram_total_gb
+    ));
+    p.text_right(
+        vram.as_str(),
+        x + inner,
+        vy,
+        ty::CAPTION,
+        vd::TEXT_PRIMARY,
+        true,
+    );
+    let frac = st.vram_fraction();
+    let bar = Rect::new(x, vy + 9.0, inner, 6.0);
+    p.rect(bar, vd::SURFACE_HOVER, vd::RADIUS_PILL);
+    let fill = if frac > VRAM_CORAL {
+        vd::ACCENT_CORAL
+    } else if frac > VRAM_AMBER {
+        vd::STATUS_WARNING
+    } else {
+        vd::STATUS_INFO
+    };
+    p.rect(
+        Rect::new(bar.x, bar.y, bar.w * frac, bar.h),
+        fill,
+        vd::RADIUS_PILL,
+    );
+
+    let (line, warn) = fg_line(st);
+    let fy = r.y + 318.0;
+    let dot = if warn {
+        vd::STATUS_WARNING
+    } else if st.fg == FgHealth::Off {
+        vd::TEXT_TERTIARY
+    } else {
+        vd::STATUS_SUCCESS
+    };
+    p.rect(Rect::new(x, fy - 9.0, 8.0, 8.0), dot, vd::RADIUS_PILL);
+    let color = if warn {
+        vd::STATUS_WARNING
+    } else {
+        vd::TEXT_SECONDARY
+    };
+    p.text(line.as_str(), x + 16.0, fy, ty::CAPTION, color, false);
+}
+
+fn spark_range(frame_ms: f32) -> f32 {
+    if frame_ms > 20.0 {
+        SPARK_MS_RANGE.max((frame_ms * 1.4).ceil())
+    } else {
+        SPARK_MS_RANGE
+    }
+}
+
+fn sparkline(p: &mut Painter, v: &View, g: Rect) {
+    p.rect(g, faded(vd::SURFACE_VOID, 0.55), vd::RADIUS_S);
+    let plot = g.inset(8.0, 8.0);
+    let range = spark_range(v.stats.frame_ms);
+    let to_y = |ms: f32| plot.bottom() - (ms.clamp(0.0, range) / range) * plot.h;
+    for (ms, label) in [(16.6f32, "16.6"), (8.3, "8.3")] {
+        let y = to_y(ms);
+        p.rect(
+            Rect::new(plot.x + 34.0, y, plot.w - 34.0, 1.0),
+            faded(vd::BORDER_CONTROL, 0.55),
+            0.0,
+        );
+        p.text(
+            label,
+            plot.x,
+            y + 5.0,
+            ty::OVERLINE,
+            vd::TEXT_SECONDARY,
+            true,
+        );
+    }
+    let n = v.spark_n.min(SPARK_FRAMES);
+    if n < 2 {
+        return;
+    }
+    let data = &v.spark[..n];
+    let spike_ms = (v.stats.frame_ms * 1.35).max(16.6);
+    let x0 = plot.x + 38.0;
+    let step = (plot.right() - x0) / (SPARK_FRAMES - 1) as f32;
+    let start = SPARK_FRAMES - n;
+    let at = |i: usize| [x0 + (start + i) as f32 * step, to_y(data[i])];
+    for i in 0..n - 1 {
+        let spike = data[i].max(data[i + 1]) > spike_ms;
+        let color = if spike {
+            vd::ACCENT_CORAL
+        } else {
+            vd::ACCENT_CYAN
+        };
+        p.segment(at(i), at(i + 1), if spike { 2.5 } else { 2.0 }, color);
+    }
+    for (i, &ms) in data.iter().enumerate() {
+        if ms > spike_ms {
+            let [px, py] = at(i);
+            p.rect(
+                Rect::new(px - 4.0, py - 4.0, 8.0, 8.0),
+                vd::ACCENT_CORAL,
+                vd::RADIUS_PILL,
+            );
+        }
+    }
+}
+
 fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
     if v.hud_vis <= VISIBLE {
         return None;
+    }
+    if is_classic_hud(v) {
+        return Some(classic_hud_footprint(p, v));
     }
     let rate = rate_line_with_status(&v.stats, &v.status);
     let specs = hud_specs_line(&v.status);
@@ -1221,6 +1673,10 @@ fn hud_footprint(p: &mut Painter, v: &View) -> Option<Rect> {
 }
 
 fn hud(p: &mut Painter, v: &View) {
+    if is_classic_hud(v) {
+        classic_hud(p, v);
+        return;
+    }
     let rate = rate_line_with_status(&v.stats, &v.status);
     let specs = hud_specs_line(&v.status);
     let (details, len) = hud_details(v);
@@ -1336,12 +1792,29 @@ fn hint_toast(p: &mut Painter, v: &View, lane: ToastLane) {
     p.set_opacity(1.0);
 }
 
-fn notice_message(kind: ToastKind, first_fixed: Option<(SettingId, u8, u8)>, fixed_len: usize, settings: &Settings) -> Line<224> {
+fn notice_message(
+    kind: ToastKind,
+    first_fixed: Option<(SettingId, u16, u16)>,
+    fixed_len: usize,
+    settings: &Settings,
+) -> Line<224> {
     match (kind, first_fixed, fixed_len) {
         (ToastKind::Screenshot(ScreenshotNotice::Saved(path)), _, _) =>
             Line::format(format_args!("Screenshot saved to {}", path.as_str())),
         (ToastKind::Screenshot(ScreenshotNotice::Failed(error)), _, _) =>
             Line::format(format_args!("Couldn't save screenshot: {}", error.as_str())),
+        (ToastKind::BeerRrEnabled, _, _) => {
+            let quality = SettingId::RtQuality;
+            match settings.known(quality) {
+                Some(mode) if mode != value::RT_STOCK => Line::format(format_args!(
+                    "Beer RR on: DLSS + Ray Reconstruction + RT {} (restart to apply)",
+                    settings.label(quality)
+                )),
+                _ => Line::format(format_args!(
+                    "Beer RR on: DLSS + Ray Reconstruction (restart to apply)"
+                )),
+            }
+        }
         (ToastKind::SettingSaved(SettingId::FrameGen, When::Start), _, _) =>
             Line::format(format_args!("Saved — restart the game to start Streamline Frame Generation")),
         (ToastKind::SettingSaved(_, When::Start), _, _) => Line::format(format_args!("Saved — restart to apply")),
@@ -2469,6 +2942,20 @@ mod tests {
     }
 
     #[test]
+    fn the_beer_rr_toast_reports_the_rt_mode_that_was_saved() {
+        let crisp = Settings::defaults().with(SettingId::RtQuality, value::RT_CRISP);
+        assert_eq!(
+            notice_message(ToastKind::BeerRrEnabled, None, 0, &crisp).as_str(),
+            "Beer RR on: DLSS + Ray Reconstruction + RT Crisp (restart to apply)"
+        );
+        let max = crisp.with(SettingId::RtQuality, value::RT_MAX);
+        assert_eq!(
+            notice_message(ToastKind::BeerRrEnabled, None, 0, &max).as_str(),
+            "Beer RR on: DLSS + Ray Reconstruction + RT Max (restart to apply)"
+        );
+    }
+
+    #[test]
     fn every_blurb_is_plain_and_fits_its_card_in_the_narrowest_box() {
         use crate::settings::SettingId;
         use larp_ui::primitives::{FramePacket, OutputSpec};
@@ -2479,9 +2966,15 @@ mod tests {
         let mut p = Painter::new(&mut packet, &mut text);
         let inner = SHEET_MIN_W - 2.0 * PAD + 24.0 - 32.0;
         let mut wide = Vec::new();
-        for id in SettingId::ALL {
-            let spec = id.spec();
-            for line in spec.blurb {
+        let settings = Settings::defaults();
+        let standard = SettingId::ALL
+            .into_iter()
+            .map(|id| (id, settings.blurb(id)));
+        let backend = SettingId::StreamlineFg;
+        let backend_blurbs = (0..backend.spec().options.len())
+            .map(|i| (backend, settings.with(backend, i as u16).blurb(backend)));
+        for (id, lines) in standard.chain(backend_blurbs) {
+            for line in lines {
                 assert!(!line.is_empty(), "{id:?}");
                 assert!(!line.contains("LARP_"), "{id:?}: {line}");
                 let w = p.measure(line, ty::CAPTION, false);
@@ -2573,6 +3066,100 @@ mod tests {
         );
         assert!(msg.as_str().contains("bug-repro-20261216.zip"), "got: {}", msg.as_str());
         assert!(msg.as_str().contains("nothing is uploaded automatically"), "got: {}", msg.as_str());
+    }
+
+    #[test]
+    fn classic_hud_renders_the_glass_pill_and_card_with_both_fps_readings() {
+        use crate::shell::OverlayShell;
+        use crate::showcase::display_4k;
+        use crate::telemetry::HudCorner;
+        use larp_ui::primitives::{FramePacket, Kind, OutputSpec, pack_radius};
+        use larp_ui::text::TextSystem;
+
+        let settings =
+            Settings::defaults().with(SettingId::PerfOverlayStyle, value::PERF_STYLE_CLASSIC);
+        let mut v = OverlayShell::new(settings, display_4k(), 0.0).view();
+        v.hud_vis = 1.0;
+        v.hud_morph = 0.0;
+        v.stats = mini_stats(96.0, 10.4);
+        v.status = PerfStatus {
+            fg: FgHealth::Active,
+            fg_factor: 2,
+            fg_name: "DLSS",
+            upscaler: "DLSS RR",
+            rt: true,
+            hdr: true,
+            vram_used_gb: 15.0,
+            vram_total_gb: 16.0,
+            ..PerfStatus::default()
+        };
+        v.spark = [10.4; SPARK_FRAMES];
+        v.spark[SPARK_FRAMES - 3] = 21.0;
+        v.spark_n = SPARK_FRAMES;
+        assert_eq!(classic_rate_line(&v).as_str(), "48->96 FPS · 10.4 ms");
+        assert_eq!(classic_fps(&v).as_str(), "48->96");
+
+        let mut packet = FramePacket::with_capacity();
+        let mut text = TextSystem::new();
+        for corner in [
+            HudCorner::TopLeft,
+            HudCorner::TopCenter,
+            HudCorner::TopRight,
+            HudCorner::BottomLeft,
+            HudCorner::BottomRight,
+        ] {
+            v.status.hud_corner = corner;
+            v.sheet = 1.0;
+            packet.reset(OutputSpec::new(1920, 1080, 1), 1);
+            let mut p = Painter::new(&mut packet, &mut text);
+            let pill = hud_footprint(&mut p, &v).unwrap();
+            assert_eq!(pill.h, CLASSIC_HUD_COMPACT_H);
+            assert!(pill.right() <= p.full_w() - v.sheet_visible_w(p.full_w()));
+            let rate = classic_rate_line(&v);
+            let chip_w = chips_width(&mut p, &chips(&v.status));
+            assert!(pill.w >= p.measure(rate.as_str(), ty::LABEL, true) + chip_w + 63.0);
+            p.begin_slot(SLOT_CORNER);
+            hud(&mut p, &v);
+            assert_eq!(p.error(), None);
+            assert!(
+                packet
+                    .quads()
+                    .iter()
+                    .any(|q| q.kind() == Kind::Glass && q.radii == [pack_radius(22.0); 4])
+            );
+            for color in [
+                vd::STATUS_SUCCESS,
+                vd::ACCENT_CYAN,
+                vd::STATUS_EXPERIMENTAL,
+                vd::STATUS_INFO,
+            ] {
+                assert!(packet.quads().iter().any(|q| q.color[0] == color.pack()));
+            }
+        }
+        v.hud_morph = 1.0;
+        packet.reset(OutputSpec::new(1920, 1080, 1), 2);
+        let mut p = Painter::new(&mut packet, &mut text);
+        let card = hud_footprint(&mut p, &v).unwrap();
+        assert_eq!((card.w, card.h), (420.0, 340.0));
+        assert!(p.measure(classic_fps(&v).as_str(), ty::TITLE_L, true) < card.w - 150.0);
+        p.begin_slot(SLOT_CORNER);
+        hud(&mut p, &v);
+        assert_eq!(p.error(), None);
+        assert!(packet.quads().iter().any(|q| q.kind() == Kind::Glass));
+        for color in [vd::ACCENT_CYAN, vd::ACCENT_CORAL] {
+            assert!(
+                packet
+                    .quads()
+                    .iter()
+                    .any(|q| q.kind() == Kind::SparklineSeg && q.color[0] == color.pack())
+            );
+        }
+        assert!(spark_range(35.0) > 35.0);
+
+        v.status.fg = FgHealth::Off;
+        v.stats = mini_stats(60.0, 16.7);
+        assert_eq!(classic_rate_line(&v).as_str(), "60 FPS · 16.7 ms");
+        assert_eq!(classic_fps(&v).as_str(), "60");
     }
 
     fn mini_status(vram_used_gb: f32, vram_total_gb: f32, ram_used_gb: f32) -> PerfStatus {

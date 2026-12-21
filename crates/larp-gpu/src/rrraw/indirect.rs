@@ -33,14 +33,18 @@ pub(crate) fn condition() -> Option<Count> {
     CONDITION.with(|value| value.borrow().clone())
 }
 
-pub(crate) fn supported(program: u64) -> bool {
+fn role_supported(role: Option<state::Role>, on_wine: bool) -> bool {
     use state::Role::*;
-    state::boot_mode() && match state::role_of(program) {
+    match role {
         // vkd3d-proton predicates dispatches but can execute a predicated copy.
-        Some(Prepass) => !crate::host::on_wine(),
+        Some(Prepass | Cull) => !on_wine,
         Some(Resolve | Sibling | Water | Alpha) => true,
         _ => false,
     }
+}
+
+pub(crate) fn supported(program: u64) -> bool {
+    state::boot_mode() && role_supported(state::role_of(program), crate::host::on_wine())
 }
 
 pub(crate) struct Gate {
@@ -110,6 +114,16 @@ pub(crate) fn prepare(list: &HostList, source: &ID3D12Resource, offset: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rrraw_indirect_supports_cull_on_native_and_skips_on_wine() {
+        let cull_role = state::role_in(state::CULL, &[]);
+        assert_eq!(cull_role, Some(state::Role::Cull));
+        assert!(role_supported(cull_role, false));
+        assert!(!role_supported(cull_role, true));
+        assert!(role_supported(Some(state::Role::Resolve), true));
+        assert!(!role_supported(None, false));
+    }
 
     #[test]
     fn rrraw_indirect_predicate_skips_zero_gpu_counts_and_reports_nonzero() {

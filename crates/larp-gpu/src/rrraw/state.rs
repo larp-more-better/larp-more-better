@@ -50,6 +50,7 @@ pub const STOCK_ONLY: [u64; 6] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Prepass,
+    Cull,
     Resolve,
     Water,
     Alpha,
@@ -86,6 +87,7 @@ pub fn role_in(program: u64, stock_only: &[u64]) -> Option<Role> {
     }
     match program {
         OPAQUE => Some(Role::Prepass),
+        CULL => Some(Role::Cull),
         RESOLVE => Some(Role::Resolve),
         WATER_RESOLVE => Some(Role::Water),
         ALPHA_RESOLVE => Some(Role::Alpha),
@@ -747,6 +749,7 @@ struct BeerPasses {
     rays: bool,
     energy: u32,
     layers: u32,
+    layer_attempts: u32,
 }
 
 impl BeerPasses {
@@ -769,7 +772,10 @@ impl BeerPasses {
             BootNote::Producer(Producer::Energy) => {
                 return Some(Taint::Refused("opaque ray words did not submit before the energy resolve"));
             }
-            BootNote::Producer(Producer::Layer) => self.layers += 1,
+            BootNote::Producer(Producer::Layer { recorded }) => {
+                self.layer_attempts += 1;
+                self.layers += u32::from(recorded);
+            }
         }
         None
     }
@@ -783,7 +789,7 @@ struct BeerWork {
     hit: bool,
     reconstructed: bool,
     stamp: Option<bool>,
-    stamp_logged: Option<(bool, bool)>,
+    stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
     failure: Option<Taint>,
 }
@@ -827,15 +833,22 @@ impl BeerWork {
         }
     }
 
+    fn layer_counts(&self) -> (u32, u32) {
+        (self.completed.layers, self.completed.layer_attempts)
+    }
+
     fn log_stamp_verdict(&mut self) {
         if let Some(matched) = self.stamp && self.pending_reports == 0 {
             let raw = self.raw();
-            if self.stamp_logged.replace((matched, raw)) == Some((matched, raw)) {
+            let (layers_ok, layers_attempted) = self.layer_counts();
+            let verdict = (matched, raw, layers_ok, layers_attempted);
+            if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
             tracing::info!(
                 frame = self.frame.sequence, generation = self.frame.generation,
                 serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                layers_ok, layers_attempted,
                 hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
                 "LARP_RR_RAW_STAMP_VERDICT"
             );
@@ -976,7 +989,7 @@ fn submitted_boot_frame(beer: &mut Beer, frame: BootFrame) -> BootFrame {
 pub(crate) enum Producer {
     Rays,
     Energy,
-    Layer,
+    Layer { recorded: bool },
 }
 
 /// Credit native work in submission order. A GPU-driven count contributes only
@@ -2053,8 +2066,8 @@ fn arm_when(asked: bool, report: ArmReport) -> bool {
     if armed {
         say_readiness(&chain());
     }
-    if armed && crate::pipeline::rr_rt_blend() != larp_shader::emit::RrRtBlend::Off {
-        tracing::warn!("LARP_RR_RT_BLEND is set on a boot armed for raw reflections; its strip programs are not bound on raw frames");
+    if armed && larp_shader::emit::rr_rt_blend() != larp_shader::emit::RrRtBlend::Off {
+        tracing::info!("Beer RR overrides LARP_RR_RT_BLEND while raw reflections are enabled");
     }
     armed
 }
@@ -2586,7 +2599,10 @@ pub fn present_row() -> Option<Row> {
         let beer = beer();
         let sequence = crate::queue::presented();
         let work = beer.frames.iter().rev().find(|work| work.frame.sequence == sequence);
-        return Some(work.copied().map_or(Row::UNARMED, BeerWork::present_row));
+        return Some(Row {
+            words: WORDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(),
+            ..work.copied().map_or(Row::UNARMED, BeerWork::present_row)
+        });
     }
     let take = |counter: &AtomicU32| counter.swap(0, Relaxed);
     let row = chain().row();
@@ -2609,6 +2625,50 @@ pub fn present_row() -> Option<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cull_has_its_own_role_but_keeps_the_sibling_bit() {
+        assert_eq!(role_in(CULL, &STOCK_ONLY), Some(Role::Cull));
+        assert_eq!(role_in(CULL, &[]), Some(Role::Cull));
+        assert_eq!(role_in(CULL, &[CULL]), Some(Role::StockOnly));
+        assert_eq!(program_bit(CULL), 1 << 3);
+    }
+
+    #[test]
+    fn beer_present_row_takes_word_counts_when_enabled() {
+        const CASE: &str = "LARP_TEST_RR_RAW_BOOT_WORDS";
+        if std::env::var_os(CASE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CASE, "1")
+                .env("LARP_RR_RAW", "1")
+                .env("LARP_RR_RAW_TITLE", "beer")
+                .env("LARP_RR_RAW_WORDS", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        assert!(arm(ArmReport {
+            sites: ArmReport::ALL_SITES,
+            hooks: 0,
+            title: TitleMode::Beer,
+            reason: "ok",
+        }));
+        assert!(boot_mode());
+        assert!(words_asked());
+        let frame = beer().frame(crate::queue::presented(), Knobs::BOOT);
+        let words = Words { serial: frame.token.serial, sentinel: 12, canon_nan: 0 };
+        note_words(words);
+        let row = present_row().unwrap();
+        assert!(row.token);
+        assert_eq!(row.words, Some(words));
+        assert!(row.to_string().contains("raw_sentinel_words=12 raw_canon_nan_words=0"));
+        assert_eq!(present_row().unwrap().words, None);
+    }
 
     const STEADY: Inputs = Inputs { presents: 0, rr_denoising: true, rr_broken: false };
 
@@ -2671,6 +2731,140 @@ mod tests {
         let resized = beer.frame(70_002, Knobs::BOOT);
         assert_eq!(resized.generation, first.generation + 1);
         assert!(resized.token.raw);
+    }
+
+    #[test]
+    fn a_pooled_binding_refuses_the_opaque_pass_and_taints_the_frame() {
+        use super::super::{Bound, ConstantSlice, Opaque, SHARED_BINDING, boot_opaque, energy, output_view, trace_grid};
+        use crate::descriptor::View;
+        use crate::resource::HostTexture;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let host = crate::host::host().unwrap();
+        let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
+        let extent = [4, 4];
+        let read_layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+        let uav_layout = crate::barriers::LAYOUT_UNORDERED_ACCESS;
+        let bind = |texture, layout, pooled| Bound {
+            copy: Arc::new(if pooled {
+                HostTexture::new_pooled_for_test(texture, layout)
+            } else {
+                HostTexture::new_for_test(texture, layout)
+            }),
+            words: None,
+            title: std::ptr::null(),
+        };
+        let samples = fixture.texture(extent, DXGI_FORMAT_R11G11B10_FLOAT, 4, &[0; 64], energy::GUIDES_READ, false);
+        let exposure = fixture.texture([1, 1], DXGI_FORMAT_R32_FLOAT, 4, &[0; 4], energy::GUIDES_READ, false);
+        let material = fixture.texture(extent, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &[0; 64], energy::GUIDES_READ, false);
+        let ray_grid = trace_grid(extent);
+        let ray_bytes = vec![0; (ray_grid[0] * ray_grid[1] * 4) as usize];
+        let rays = fixture.texture(ray_grid, DXGI_FORMAT_R32_UINT, 4, &ray_bytes, energy::GUIDES_READ, false);
+        let output = fixture.texture(extent, DXGI_FORMAT_R32_UINT, 4, &[0; 64], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+
+        for (i, (input, pooled_output)) in [(true, false), (false, true), (false, false)].into_iter().enumerate() {
+            let frame = {
+                let mut beer = beer();
+                let frame = beer.frame(u64::MAX - i as u64, Knobs::BOOT);
+                let work = beer.work(frame).unwrap();
+                work.completed.energy = 1;
+                work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
+                work.stamp = Some(true);
+                work.hit = true;
+                work.reconstructed = true;
+                assert!(work.raw());
+                frame
+            };
+            let list = host.new_list().unwrap();
+            let pooled = input || pooled_output;
+            let result = boot_opaque(&list, frame, || {
+                let samples = bind(samples.clone(), read_layout, input).into_input(crate::resource::host_copy)?;
+                let output = |pooled| {
+                    output_view(&list, View::Unordered(1, 0, None),
+                        |_| Some(bind(output.clone(), uav_layout, pooled)), false).map(|(output, _)| output)
+                };
+                Ok(Opaque {
+                    samples, rays: rays.clone(), title_rays: None,
+                    material: bind(material.clone(), read_layout, false),
+                    exposure: bind(exposure.clone(), read_layout, false),
+                    outputs: [output(pooled_output)?, output(false)?],
+                    scales: ConstantSlice::Cpu([0; 8]),
+                    frame: ConstantSlice::Cpu([0; super::super::FRAME_BYTES]),
+                    extent,
+                })
+            });
+            assert_eq!(result, if pooled { Err(SHARED_BINDING) } else { Ok(()) });
+            assert_eq!(list.untouched(), pooled);
+            assert_eq!(beer().work(frame).unwrap().raw(), !pooled);
+            list.close();
+        }
+    }
+
+    #[test]
+    fn own_layer_outputs_record_water_and_alpha_successes() {
+        use super::super::{Bound, LAYER_OUTPUTS, Layered, boot_layer, energy, layer_outputs, layers, output_view};
+        use crate::descriptor::View;
+        use crate::resource::HostTexture;
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut fixture = energy::tests::Fixture::on_device(host.device.clone());
+        let extent = [4, 4];
+        let mut bind = |format, write| {
+            let (state, layout) = if write {
+                (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS)
+            } else {
+                (energy::GUIDES_READ, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE)
+            };
+            let texture = fixture.texture(extent, format, 4, &[0; 64], state, write);
+            Bound {
+                copy: Arc::new(HostTexture::new_for_test(texture, layout.0 as u32)),
+                words: None, title: std::ptr::null(),
+            }
+        };
+        let samples = bind(DXGI_FORMAT_R11G11B10_FLOAT, false);
+        let owners = bind(DXGI_FORMAT_R32_UINT, false);
+        let outputs = layer_outputs(LAYER_OUTPUTS.map(|(_, slot)| {
+            output_view(&list, View::Unordered(slot as usize, 0, None),
+                |_| Some(bind(DXGI_FORMAT_R32_UINT, true)), true)
+        })).unwrap();
+        fixture.run();
+
+        let frame = beer().frame(u64::MAX - 10, Knobs::BOOT);
+        for layer in [layers::Layer::Water, layers::Layer::Alpha] {
+            boot_layer(&list, frame, layer, Ok(Layered {
+                samples: samples.clone(), owners: owners.clone(), outputs: outputs.clone(), extent,
+            })).unwrap();
+        }
+        assert!(!list.untouched());
+        list.close();
+        host.wait_for_t4_test(&[&list]);
+        let mut beer = beer();
+        let submitted = submitted_boot_frame(&mut beer, frame);
+        let work = beer.work(submitted).unwrap();
+        assert_eq!(work.layer_counts(), (2, 2));
+    }
+
+    #[test]
+    fn the_verdict_reports_blocked_layers() {
+        let mut beer = Beer::new();
+        let frame = beer.frame(123, Knobs::BOOT);
+        let work = beer.work(frame).unwrap();
+        work.hit = true;
+        work.reconstructed = true;
+        work.stamp = Some(true);
+        work.completed.energy = 1;
+        work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
+        for recorded in [true, false] {
+            assert_eq!(work.completed.note(BootNote::Producer(Producer::Layer { recorded })), None);
+        }
+        work.log_stamp_verdict();
+        assert_eq!(work.stamp_logged, Some((true, true, 1, 2)));
     }
 
     #[test]
@@ -3371,7 +3565,7 @@ mod tests {
         assert_eq!(role_in(RESOLVE, &STOCK_ONLY), Some(Role::Resolve));
         assert_eq!(role_in(WATER_RESOLVE, &STOCK_ONLY), Some(Role::Water));
         assert_eq!(role_in(ALPHA_RESOLVE, &STOCK_ONLY), Some(Role::Alpha));
-        assert_eq!(role_in(CULL, &STOCK_ONLY), Some(Role::Sibling));
+        assert_eq!(role_in(WATER, &STOCK_ONLY), Some(Role::Sibling));
         assert_eq!(role_in(0x5701_473f_4641_b30f, &STOCK_ONLY), None);
         let amended = amend_stock_only(&STOCK_ONLY, "+63381c3250b287fa, ff6fdf23ce0b9048,-71883e40620a567a").unwrap();
         assert_eq!(role_in(COMPUTE_TRACE, &amended), Some(Role::StockOnly));

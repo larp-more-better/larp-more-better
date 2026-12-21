@@ -55,17 +55,68 @@ pub fn nv_profile_query_args(leaves: &[String]) -> Vec<String> {
     }
     args
 }
-pub fn nv_profile_install_args(target_mb: u32, leaves: &[String]) -> Vec<String> {
+pub const NV_PROFILE_HELP_ARGS: [&str; 2] = ["nv-profile", "--help"];
+pub const HEAP_PROBE_FAILED: &str = "Could not confirm which NVIDIA profile options this engine build supports, so the driver profile was left unchanged. Try again; if it keeps failing, verify or reinstall the engine files.";
+const LEGACY_OPTIONS: [&str; 4] = ["--mb <MB>", "--remove", "--exe <EXE>", "-h, --help"];
+fn nv_profile_usage(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().collect::<Vec<_>>()[..],
+        ["Usage:", leaf, "nv-profile", "[OPTIONS]"]
+            if VALID_LEAVES.iter().any(|valid| valid.eq_ignore_ascii_case(leaf))
+    )
+}
+fn declared_options(help: &str) -> Option<Vec<&str>> {
+    let mut lines = help.lines().map(str::trim);
+    lines.by_ref().find(|line| nv_profile_usage(line))?;
+    lines.by_ref().find(|line| *line == "Options:")?;
+    let options: Vec<&str> = lines
+        .filter(|line| line.starts_with('-'))
+        .map(|line| line.split("  ").next().unwrap_or(line))
+        .collect();
+    (options.last() == Some(&"-h, --help")).then_some(options)
+}
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+pub enum HeapOnlySupport {
+    Supported,
+    Legacy,
+    ProbeFailed,
+}
+pub fn heap_only_support(help: Option<(bool, &str)>) -> HeapOnlySupport {
+    let Some(options) = help
+        .filter(|(succeeded, _)| *succeeded)
+        .and_then(|(_, text)| declared_options(text))
+    else {
+        return HeapOnlySupport::ProbeFailed;
+    };
+    let declares = |option: &str| options.contains(&option);
+    match (
+        LEGACY_OPTIONS.into_iter().all(declares),
+        declares("--heap-only"),
+    ) {
+        (true, true) => HeapOnlySupport::Supported,
+        (true, false) => HeapOnlySupport::Legacy,
+        (false, _) => HeapOnlySupport::ProbeFailed,
+    }
+}
+pub fn nv_profile_install_args(
+    target_mb: u32,
+    leaves: &[String],
+    support: HeapOnlySupport,
+) -> Result<Vec<String>> {
+    ensure!(support != HeapOnlySupport::ProbeFailed, HEAP_PROBE_FAILED);
     let mut args = vec![
         "nv-profile".to_owned(),
         "--mb".to_owned(),
         target_mb.to_string(),
     ];
+    if support == HeapOnlySupport::Supported {
+        args.push("--heap-only".to_owned());
+    }
     for leaf in leaves {
         args.push("--exe".to_owned());
         args.push(leaf.clone());
     }
-    args
+    Ok(args)
 }
 pub fn parse_heap(output: &str, leaf: &str) -> Option<u32> {
     let mut hits = output.lines().filter_map(|line| {
@@ -319,8 +370,9 @@ impl Record {
         let t = self.target;
         let leaf = self.leaf.clone();
         let (tool, leaves, _guard) = verified_tool(root, &leaf)?;
+        let install = nv_profile_install_args(t, &leaves, probe_heap_only(root, &tool))?;
         let file = HSTRING::from(tool.as_path());
-        let args = HSTRING::from(nv_profile_install_args(t, &leaves).join(" "));
+        let args = HSTRING::from(install.join(" "));
         let cwd = HSTRING::from(root);
         self.request(dir, retry, || {
             let mut op = SHELLEXECUTEINFOW {
@@ -422,13 +474,22 @@ fn run_query(
     root: &Path,
     (tool, leaves, _guard): (PathBuf, Vec<String>, fs::File),
 ) -> Result<Option<u32>> {
+    let (status, text) = captured_stdout(root, &tool, &nv_profile_query_args(&leaves))?;
+    ensure!(status.success(), "NVIDIA profile check failed ({status})");
+    Ok(parse_all_heaps(&text, &leaves))
+}
+#[cfg(windows)]
+fn captured_stdout<S: AsRef<std::ffi::OsStr>>(
+    root: &Path,
+    tool: &Path,
+    cli: &[S],
+) -> Result<(std::process::ExitStatus, String)> {
     use std::io::Seek;
     use std::os::windows::process::CommandExt;
     let mut capture = tempfile::tempfile()?;
-    let cli = nv_profile_query_args(&leaves);
     let mut child = std::process::Command::new(tool)
         .current_dir(root)
-        .args(&cli)
+        .args(cli)
         .creation_flags(0x08000000)
         .stdout(capture.try_clone()?)
         .stderr(std::process::Stdio::null())
@@ -437,8 +498,16 @@ fn run_query(
     capture.rewind()?;
     let mut text = String::new();
     capture.take(1 << 20).read_to_string(&mut text)?;
-    ensure!(status.success(), "NVIDIA profile check failed ({status})");
-    Ok(parse_all_heaps(&text, &leaves))
+    Ok((status, text))
+}
+#[cfg(windows)]
+fn probe_heap_only(root: &Path, tool: &Path) -> HeapOnlySupport {
+    let probe = captured_stdout(root, tool, &NV_PROFILE_HELP_ARGS).ok();
+    heap_only_support(
+        probe
+            .as_ref()
+            .map(|(status, help)| (status.success(), help.as_str())),
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -582,6 +651,199 @@ mod tests {
         stale2.request(dir, true, || Ok(Some(1024))).unwrap();
         assert_eq!(stale2.state, State::Verified);
     }
+    const HOTFIX_HELP: &str = "Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes\n\nUsage: larp.exe nv-profile [OPTIONS]\n\nOptions:\n      --mb <MB>         Set the shader heap to 1024 or 2048 MiB (requires Administrator)\n      --heap-only       Set only the shader heap, leaving the driver's disk cache unchanged\n      --remove          Remove the \"Larp (shader heap)\" profile (requires Administrator)\n      --force           Remove the profile even while `LARP_CACHE_DIR` names a preset cache\n      --exe <EXE>       Extra executable names to include alongside `larp.exe`\n      --set <ID=VALUE>  Additional driver profile settings offered by the launcher (ID=VALUE)\n  -h, --help            Print help\n";
+    const V080_HELP: &str = "Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes\n\nUsage: larp.exe nv-profile [OPTIONS]\n\nOptions:\n      --mb <MB>    Set the shader heap to 1024 or 2048 MiB (requires Administrator)\n      --remove     Remove the \"Larp (shader heap)\" profile (requires Administrator)\n      --exe <EXE>  Extra executable names to include alongside `larp.exe`\n  -h, --help       Print help\n";
+    const ENGINE_HELP: &str = "Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes\n\nUsage: larp-znver5.exe nv-profile [OPTIONS]\n\nOptions:\n      --mb <MB>\n          Set the shader heap to 1024 or 2048 MiB (requires Administrator)\n\n      --heap-only\n          Set only the shader heap, leaving what --mb used to write alone\n\n      --remove\n          Remove the \"Larp (shader heap)\" profile (requires Administrator)\n\n      --exe <EXE>\n          Extra executable names to include alongside `larp.exe`\n\n  -h, --help\n          Print help\n";
+    const CAPTURED_LEGACY_HELP: &str = "Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes\n\nUsage: larp.exe nv-profile [OPTIONS]\n\nOptions:\n      --lang <TAG>      Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto)\n      --mb <MB>         Set the shader heap to 1024 or 2048 MiB (requires Administrator)\n      --remove          Remove the \"Larp (shader heap)\" profile (requires Administrator)\n      --force           Remove the profile even while `LARP_CACHE_DIR` names a preset cache\n      --exe <EXE>       Extra executable names to include alongside `larp.exe`\n      --set <ID=VALUE>  Additional driver profile settings offered by the launcher (ID=VALUE)\n  -h, --help            Print help\n";
+    const TRUNCATED_HELP: &str = "Usage: larp.exe nv-profile --mb <MB>\nOptions:\n--mb\n--help";
+    #[test]
+    fn help_probe_distinguishes_supported_legacy_and_failed() {
+        for supported in [HOTFIX_HELP, ENGINE_HELP] {
+            assert_eq!(
+                heap_only_support(Some((true, supported))),
+                HeapOnlySupport::Supported,
+                "{supported}"
+            );
+        }
+        for legacy in [
+            V080_HELP.to_owned(),
+            ENGINE_HELP.replace("      --heap-only\n", ""),
+            V080_HELP.replace(
+                "Remove the \"Larp (shader heap)\" profile",
+                "Remove what --heap-only wrote",
+            ),
+        ] {
+            assert_eq!(
+                heap_only_support(Some((true, &legacy))),
+                HeapOnlySupport::Legacy,
+                "{legacy}"
+            );
+        }
+        let cut_after = |help: &str, line: &str| {
+            let end = help.find(line).expect("fixture line") + line.len();
+            help[..end].to_owned()
+        };
+        for failed in [
+            (false, HOTFIX_HELP.to_owned()),
+            (false, V080_HELP.to_owned()),
+            (false, String::new()),
+            (true, String::new()),
+            (true, "error: unexpected argument '--help'".to_owned()),
+            (true, "larp.exe: profile, shader heap 1024 MiB".to_owned()),
+            (true, "--heap-only-ish --mbx".to_owned()),
+            (true, "  --mb <MB>, --heap-only, --remove".to_owned()),
+            (
+                true,
+                "nv-profile: pass --mb 1024 or --mb 2048 to change the shader heap".to_owned(),
+            ),
+            (
+                true,
+                "Usage: larp.exe nv-profile --mb <MB>\n\nFor more information, try '--help'."
+                    .to_owned(),
+            ),
+            (
+                true,
+                "Options:\n      --mb <MB>      Set the shader heap\n  -h, --help         Print help\n"
+                    .to_owned(),
+            ),
+            (true, V080_HELP.replace("nv-profile", "precompile")),
+            (true, V080_HELP.replace("Options:", "Notes:")),
+            (
+                true,
+                V080_HELP.replace("      --mb <MB>    Set", "      --megabytes <MB>    --mb sets"),
+            ),
+            (true, cut_after(HOTFIX_HELP, "(requires Administrator)\n")),
+            (true, cut_after(V080_HELP, "(requires Administrator)\n")),
+            (true, cut_after(HOTFIX_HELP, "disk cache unchanged\n")),
+            (true, cut_after(V080_HELP, "alongside `larp.exe`\n")),
+            (true, TRUNCATED_HELP.to_owned()),
+            (true, V080_HELP.replace("--exe <EXE>  Extra", "--exe  Extra")),
+            (true, V080_HELP.replace("--mb <MB>    Set", "--mb    Set")),
+            (true, V080_HELP.replace("larp.exe nv-profile", "nv-profile")),
+            (true, V080_HELP.replace("larp.exe nv-profile", "other.exe nv-profile")),
+            (true, V080_HELP.replace("  -h, --help       Print help\n", "")),
+        ] {
+            assert_eq!(
+                heap_only_support(Some((failed.0, &failed.1))),
+                HeapOnlySupport::ProbeFailed,
+                "{failed:?}"
+            );
+        }
+        assert_eq!(heap_only_support(None), HeapOnlySupport::ProbeFailed);
+    }
+    #[test]
+    fn a_four_line_help_never_authorizes_bare_mb() {
+        assert_eq!(TRUNCATED_HELP.lines().count(), 4);
+        assert_eq!(
+            heap_only_support(Some((true, TRUNCATED_HELP))),
+            HeapOnlySupport::ProbeFailed
+        );
+        assert_eq!(
+            nv_profile_install_args(
+                2048,
+                &["larp.exe".to_owned()],
+                heap_only_support(Some((true, TRUNCATED_HELP)))
+            )
+            .unwrap_err()
+            .to_string(),
+            HEAP_PROBE_FAILED
+        );
+        for legacy in [V080_HELP, CAPTURED_LEGACY_HELP] {
+            assert_eq!(
+                heap_only_support(Some((true, legacy))),
+                HeapOnlySupport::Legacy
+            );
+        }
+        for supported in [HOTFIX_HELP, ENGINE_HELP] {
+            assert_eq!(
+                heap_only_support(Some((true, supported))),
+                HeapOnlySupport::Supported
+            );
+        }
+    }
+    #[test]
+    fn failed_help_probe_refuses_the_install_instead_of_sending_bare_mb() {
+        let leaves = vec!["larp.exe".to_owned(), "larp-znver5.exe".to_owned()];
+        for target_mb in [1024, 2048] {
+            let refused = nv_profile_install_args(target_mb, &leaves, HeapOnlySupport::ProbeFailed)
+                .unwrap_err();
+            assert_eq!(refused.to_string(), HEAP_PROBE_FAILED);
+        }
+        assert_eq!(
+            nv_profile_install_args(2048, &leaves, heap_only_support(Some((true, V080_HELP))))
+                .unwrap(),
+            [
+                "nv-profile",
+                "--mb",
+                "2048",
+                "--exe",
+                "larp.exe",
+                "--exe",
+                "larp-znver5.exe"
+            ]
+        );
+        assert_eq!(
+            nv_profile_install_args(2048, &leaves, heap_only_support(Some((true, HOTFIX_HELP))))
+                .unwrap()[..4],
+            ["nv-profile", "--mb", "2048", "--heap-only"]
+        );
+        assert!(
+            nv_profile_install_args(2048, &leaves, heap_only_support(Some((false, V080_HELP))))
+                .is_err()
+        );
+    }
+    #[test]
+    fn install_asks_for_heap_only_exactly_when_the_engine_offers_it() {
+        let single = vec!["larp.exe".to_owned()];
+        let dual = vec!["larp.exe".to_owned(), "larp-znver5.exe".to_owned()];
+        for (target_mb, leaves) in [(1024, &single), (2048, &single), (2048, &dual)] {
+            let install =
+                nv_profile_install_args(target_mb, leaves, HeapOnlySupport::Supported).unwrap();
+            assert_eq!(
+                install[..4],
+                ["nv-profile", "--mb", &target_mb.to_string(), "--heap-only"],
+                "{install:?}"
+            );
+            assert_eq!(
+                install.iter().filter(|arg| *arg == "--heap-only").count(),
+                1,
+                "{install:?}"
+            );
+            assert!(!install.iter().any(|arg| arg == "--set"), "{install:?}");
+
+            let older_engine =
+                nv_profile_install_args(target_mb, leaves, HeapOnlySupport::Legacy).unwrap();
+            assert_eq!(
+                older_engine[..3],
+                ["nv-profile", "--mb", &target_mb.to_string()]
+            );
+            assert!(
+                !older_engine.iter().any(|arg| arg == "--heap-only"),
+                "{older_engine:?}"
+            );
+            assert_eq!(older_engine.len() + 1, install.len());
+
+            let query = nv_profile_query_args(leaves);
+            assert!(!query.iter().any(|arg| arg == "--heap-only"), "{query:?}");
+        }
+    }
+    #[test]
+    fn an_unconfirmed_probe_never_authorizes_a_profile_write() {
+        let leaves = vec!["larp.exe".to_owned()];
+        for inconclusive in [
+            "nv-profile: pass --mb 1024 or --mb 2048 to change the shader heap",
+            "Usage: larp.exe nv-profile [OPTIONS]\n\nOptions:\n      --mb <MB>      Set the shader heap\n",
+        ] {
+            let refused = nv_profile_install_args(
+                2048,
+                &leaves,
+                heap_only_support(Some((true, inconclusive))),
+            )
+            .unwrap_err();
+            assert_eq!(refused.to_string(), HEAP_PROBE_FAILED, "{inconclusive}");
+        }
+        assert_eq!(NV_PROFILE_HELP_ARGS, ["nv-profile", "--help"]);
+    }
     #[test]
     fn dual_binary_install_applies_and_verifies_both_larp_and_znver5() {
         let d = tempfile::tempdir().unwrap();
@@ -593,11 +855,12 @@ mod tests {
         let leaves = installed_engine_leaves(root, "larp-znver5.exe");
         assert_eq!(leaves, vec!["larp.exe", "larp-znver5.exe"]);
         assert_eq!(
-            nv_profile_install_args(2048, &leaves),
+            nv_profile_install_args(2048, &leaves, HeapOnlySupport::Supported).unwrap(),
             vec![
                 "nv-profile",
                 "--mb",
                 "2048",
+                "--heap-only",
                 "--exe",
                 "larp.exe",
                 "--exe",

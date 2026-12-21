@@ -206,7 +206,9 @@ fn add_engine_keys(base: &LmbDoc, view: &mut LmbDocument) {
             view.set(GRAPHICS, "frame_generator", str("skodar"));
             view.set(GRAPHICS, "streamline", str("skodar"));
         }
-        Some(backend @ ("fsr" | "xess" | "off")) => view.set(GRAPHICS, "frame_generator", str(backend)),
+        Some(backend @ ("fsr" | "xess" | "mvfg" | "off")) => {
+            view.set(GRAPHICS, "frame_generator", str(backend))
+        }
         _ => {}
     }
     view.remove(GRAPHICS, "fg_multiplier");
@@ -372,6 +374,26 @@ jump = { key = "space", hold = false }
         let saved = LmbDoc::parse(&save(&view));
         assert_eq!(text(&saved, GRAPHICS, "fg_backend").as_deref(), Some("dlss_ngx"));
         assert_eq!(text(&saved, GRAPHICS, "fg_multiplier").as_deref(), Some("3x"));
+    }
+
+    #[test]
+    fn mvfg_round_trips_as_a_native_generator() {
+        let view = load("[graphics]\nframe_generator = \"mvfg\"\nframe_generation = \"5x\"\n");
+        assert_eq!(
+            view.get_str(GRAPHICS, "frame_generator").as_deref(),
+            Some("mvfg")
+        );
+        assert!(view.get_str(GRAPHICS, "streamline").is_none());
+        let saved = LmbDoc::parse(&save(&view));
+        assert_eq!(
+            text(&saved, GRAPHICS, "fg_backend").as_deref(),
+            Some("mvfg")
+        );
+        assert_eq!(
+            text(&saved, GRAPHICS, "fg_multiplier").as_deref(),
+            Some("5x")
+        );
+        assert!(saved.get(GRAPHICS, "frame_generator").is_none());
     }
 
     #[test]

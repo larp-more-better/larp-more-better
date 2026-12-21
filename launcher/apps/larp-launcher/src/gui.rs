@@ -1,10 +1,14 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{
-    self as core, achievements, discover, frontier, large_pages, launch, migrate, mods, nv_heap,
-    preflight, preset_library, report, saves, steam_shortcut as steam, store, updater,
+    self as core, achievements, discover, frontier, large_pages, launch, mfg_unlocker, migrate,
+    mods, nv_heap, pagefile, preflight, preset_library, report, saves, steam_shortcut as steam,
+    store, updater,
 };
-use larp_settings::{legacy, lmb_config::LmbConfig};
+use larp_settings::{
+    legacy,
+    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig},
+};
 use larp_settings_core::{
     pipeline::EffectivePipeline,
     presets::{self, BUILTIN_PRESETS, Preset},
@@ -30,6 +34,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 mod achievements_view;
+mod beer_rr;
 #[cfg(windows)]
 mod desktop;
 mod launching;
@@ -164,8 +169,14 @@ const CACHE_PORTABLE: u32 = 2049;
 const HOME_DLC_ULTIMATE: u32 = 2050;
 const HOME_DLC_VICE_CITY: u32 = 2051;
 const LARGE_PAGES: u32 = 2052;
-const CORE_ISOLATION: u32 = 2053;
 const POWER_SETTINGS: u32 = 2054;
+const BEER_RR: u32 = 2055;
+const PAGEFILE: u32 = 2056;
+const PAGEFILE_SETTINGS: u32 = 2057;
+const MFG_INSTALL: u32 = 2058;
+const MFG_REMOVE: u32 = 2059;
+const HEALTH_ROW: u32 = 2060;
+const MFG_DOWNLOAD: u32 = 2080;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
@@ -220,6 +231,7 @@ pub(crate) enum Item {
     Preset(usize),
     Choice(usize, usize),
     Guard(usize),
+    MfgUnlocker,
 }
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -231,11 +243,12 @@ pub enum Action {
     PickModFiles,
     PickViseZip,
     PickPresetImport,
+    PickMfgUnlocker,
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
     DeveloperMode,
-    CoreIsolation,
+    PagefileSettings,
     PowerSettings,
     Hide,
     Restore,
@@ -274,6 +287,7 @@ enum Job {
     Report(PathBuf),
     Heap(nv_heap::Record, Option<String>),
     LargePages(Result<large_pages::EnableOutcome, String>),
+    Pagefile(Result<pagefile::FixOutcome, String>),
     Updated(updater::UpdateApplyReport),
     Cache(u64),
     CacheMoved { dst: PathBuf, bytes: u64 },
@@ -284,6 +298,7 @@ enum Job {
     ViseChecked(mods::ViseReleaseInfo),
     ViseRolledBack(String),
     ModsImported(mods::ImportSummary),
+    MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
     AchievementsImported(achievements::ImportResult),
 }
 struct Task {
@@ -362,6 +377,7 @@ pub struct AppState {
     update_notice: Option<String>,
     health: Option<preflight::HealthReport>,
     health_job: Option<std::thread::JoinHandle<Result<preflight::HealthReport>>>,
+    carry_job: Option<frontier::CarryJob>,
     update: Option<updater::ReleaseInfo>,
     update_job: Option<std::thread::JoinHandle<Result<updater::UpdateStatus>>>,
     update_check_state: UpdateCheckState,
@@ -590,6 +606,7 @@ impl AppState {
             update_notice: None,
             health: None,
             health_job: None,
+            carry_job: None,
             update: None,
             update_job: None,
             update_check_state: UpdateCheckState::Idle,
@@ -788,9 +805,68 @@ impl AppState {
             self.local_app_data.as_deref(),
         );
         self.update_notice = outcome.notice;
+        if let Some(carry) = outcome.carry {
+            self.start_catalog_carry(carry);
+        }
         if outcome.changed {
             self.save_quietly("Shader cache version recorded");
         }
+    }
+
+    fn start_catalog_carry(&mut self, carry: frontier::CatalogCarry) {
+        if self.carry_job.is_some() {
+            return;
+        }
+        match carry.start() {
+            Ok(job) => self.carry_job = Some(job),
+            Err(e) => self.log(&format!("Pipeline catalog not carried: {e:#}")),
+        }
+    }
+
+    fn stop_catalog_carry(&mut self) {
+        if let Some(job) = self.carry_job.take() {
+            let outcome = job.stop();
+            self.settle_catalog_carry(outcome);
+        }
+    }
+
+    fn poll_catalog_carry(&mut self) {
+        if let Some(job) = self.carry_job.take() {
+            let outcome = job.poll();
+            self.settle_catalog_carry(outcome);
+        }
+    }
+
+    fn settle_catalog_carry(
+        &mut self,
+        outcome: std::result::Result<Result<frontier::LaunchClaim>, frontier::CarryJob>,
+    ) {
+        match outcome {
+            Err(running) => self.carry_job = Some(running),
+            Ok(claim) => {
+                if let Err(e) = claim.and_then(|claim| claim.carried) {
+                    self.log(&format!("Pipeline catalog not carried: {e:#}"));
+                }
+            }
+        }
+    }
+
+    fn carry_settled(&self) -> Result<()> {
+        ensure!(
+            self.carry_job.is_none(),
+            "Wait for the shader cache carry-over to finish"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn carry_status(&self) -> Option<String> {
+        let job = self.carry_job.as_ref()?;
+        Some(match job.percent() {
+            Some(percent) => {
+                format!("Carrying compiled pipelines into the new shader cache… {percent}%")
+            }
+            None => "Carrying compiled pipelines into the new shader cache…".into(),
+        })
     }
 
     fn save_quietly(&mut self, summary: &str) {
@@ -1002,6 +1078,9 @@ impl AppState {
         Ok(())
     }
     fn commit(&mut self) -> Result<()> {
+        self.commit_with(|| Ok(()))
+    }
+    fn commit_with(&mut self, before_save: impl FnOnce() -> Result<()>) -> Result<()> {
         let result = (|| -> Result<Option<String>> {
             self.require_settings_writer()?;
             let summary = self.cfg.diff_summary(&self.saved);
@@ -1015,7 +1094,7 @@ impl AppState {
                     file_stamp(&self.root) == self.stamp,
                     "lmb.toml changed outside the launcher"
                 );
-                Ok(())
+                before_save()
             })
         })();
         match result {
@@ -1210,6 +1289,9 @@ impl AppState {
     }
     fn visible(&self, i: usize) -> bool {
         let row = ROWS[i];
+        if !row.listed() {
+            return false;
+        }
         if row.key.starts_with("gyro_") && row.key != "gyro_mode" {
             return matches!(
                 self.settings.get("controls", "gyro_mode").and_then(|v| v.as_str()),
@@ -1226,6 +1308,97 @@ impl AppState {
     }
     fn enabled(&self, i: usize) -> bool {
         self.writable() && !self.overridden(i)
+    }
+    fn row_badge(&self, i: usize) -> Option<&'static str> {
+        if self.overridden(i) {
+            Some("Overridden by [overrides]")
+        } else if ROWS[i].key == "rr_raw" && self.beer_rr_inactive() {
+            Some(beer_rr::INACTIVE)
+        } else {
+            None
+        }
+    }
+    fn pagefile_done(&mut self, outcome: Result<pagefile::FixOutcome, String>) -> Result<()> {
+        match outcome.map_err(|reason| anyhow::anyhow!(reason))? {
+            pagefile::FixOutcome::Applied(done) => {
+                if let (Some(report), Some(commit_mib)) = (&mut self.health, self.hw.pagefile_mib) {
+                    let pending =
+                        preflight::pagefile_check(commit_mib, self.hw.ram_mib, Some(done));
+                    for check in &mut report.checks {
+                        if check.id == pending.id {
+                            *check = pending.clone();
+                        }
+                    }
+                }
+                self.toast(done.summary(), None);
+                self.start_health();
+            }
+            pagefile::FixOutcome::LowDisk(low_disk) => bail!("{}", low_disk.summary()),
+            pagefile::FixOutcome::Canceled => {
+                self.toast("Canceled — no system changes made.".into(), None)
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn home_dlc_owned(&self, chip: u32) -> bool {
+        let addon = if chip == HOME_DLC_ULTIMATE {
+            ADDON_ULTIMATE_EDITION
+        } else {
+            ADDON_VICE_CITY_PACK
+        };
+        frontier::addon_owned(&self.cfg, addon)
+    }
+    fn toggle_home_dlc(&mut self, chip: u32) -> Result<()> {
+        let next = !self.home_dlc_owned(chip);
+        let name = if chip == HOME_DLC_ULTIMATE {
+            "Ultimate Edition"
+        } else {
+            "Vice City Pack"
+        };
+        let state = if next { "enabled" } else { "disabled" };
+        let overridden = frontier::owned_override(&self.cfg).is_some();
+        let note = if overridden {
+            format!(
+                "{name} DLC {state} · removed the {} override that was blocking your DLC choices",
+                frontier::OWNED_OVERRIDE
+            )
+        } else {
+            format!("{name} DLC {state}")
+        };
+        self.save_now(&note, |c| {
+            frontier::reconcile_addons(c);
+            if chip == HOME_DLC_ULTIMATE {
+                c.addons.ultimate_edition = next;
+            } else {
+                c.addons.vice_city_pack = next;
+            }
+            Ok(())
+        })
+    }
+    fn beer_rr_inactive(&self) -> bool {
+        frontier::beer_rr_requested(&self.settings)
+            && !frontier::beer_rr_active(&self.settings, &self.pipeline)
+    }
+    fn beer_rr_offered(&self) -> bool {
+        frontier::rtx_capable(&self.hw)
+    }
+    fn enable_beer_rr(&mut self) -> Result<()> {
+        ensure!(self.enabled(rows::index("rr_raw")), "Setting unavailable");
+        ensure!(
+            self.hw.vendor.is_none() || self.beer_rr_offered(),
+            beer_rr::NEEDS_RTX
+        );
+        let mut note = String::new();
+        self.edit(beer_rr::PILL, |cfg| note = beer_rr::enable(cfg))?;
+        self.note = note;
+        Ok(())
+    }
+    fn toggle_beer_rr(&mut self) -> Result<()> {
+        if beer_rr::is_on(&self.settings) {
+            self.set_row(rows::index("rr_raw"), "off")
+        } else {
+            self.enable_beer_rr()
+        }
     }
     pub(crate) fn items(&self) -> Vec<Item> {
         let Some(current) = self.page.section() else {
@@ -1264,6 +1437,12 @@ impl AppState {
                 out.push(Item::Head(section));
             }
             for i in matched {
+                if self.page == Page::Graphics
+                    && ROWS[i].key == "fg_backend"
+                    && self.mfg_controls_visible()
+                {
+                    out.push(Item::MfgUnlocker);
+                }
                 out.push(Item::Row(i));
                 if self.preset_open && matches!(ROWS[i].kind, Kind::Preset) {
                     out.extend((0..self.presets.len()).map(Item::Preset));
@@ -1315,8 +1494,16 @@ impl AppState {
     fn set_row(&mut self, i: usize, v: &str) -> Result<()> {
         let row = ROWS[i];
         ensure!(self.enabled(i) && row.accepts(v), "Setting unavailable");
+        if row.key == "rr_raw" && v == "on" {
+            return self.enable_beer_rr();
+        }
         let note = format!("{} · {}", row.title, row.label(v));
-        self.edit(&note, |cfg| row.set(cfg, v))
+        self.edit(&note, |cfg| {
+            if row.grants_addon() {
+                frontier::canonicalize_addons(cfg);
+            }
+            row.set(cfg, v)
+        })
     }
     fn row_activate(&mut self, i: usize, dir: i32, fraction: Option<f32>) -> Result<()> {
         ensure!(
@@ -1548,6 +1735,7 @@ impl AppState {
             }
             self.start_health();
         }
+        self.poll_catalog_carry();
         if self.health_job.as_ref().is_some_and(|j| j.is_finished()) {
             match self.health_job.take().unwrap().join() {
                 Ok(Ok(report)) => self.health = Some(report),
@@ -1700,6 +1888,7 @@ impl AppState {
                     return Err(anyhow::anyhow!(reason));
                 }
             },
+            Job::Pagefile(outcome) => self.pagefile_done(outcome)?,
             Job::Updated(r) => {
                 self.update = None;
                 self.update_dismissed = false;
@@ -1739,6 +1928,12 @@ impl AppState {
                 }
             }
             Job::Cache(bytes) => {
+                if self.old_cache().is_none() && !self.cfg.meta.old_cache_dir.is_empty() {
+                    let _ = self.save_now("Shader cache cleared", |c| {
+                        c.meta.old_cache_dir.clear();
+                        Ok(())
+                    });
+                }
                 self.refresh_cache_size();
                 self.toast(
                     format!("Shader cache cleared · {}", legacy_cache::readable(bytes)),
@@ -1824,6 +2019,7 @@ impl AppState {
                 self.recheck();
                 self.toast(format!("Rolled back VISE to v{ver}"), None);
             }
+            Job::MfgDownloaded(dll) => self.finish_mfg_install(|root| dll.install(root))?,
             Job::ModsImported(sum) => {
                 self.refresh_mods();
                 self.recheck();
@@ -1918,6 +2114,7 @@ impl AppState {
         self.toast(format!("Play now · Retry in Tools · {e:#}"), None);
     }
     pub fn closing(&mut self) {
+        self.stop_catalog_carry();
         self.cleanup.cancel();
         self.after = None;
     }
@@ -1975,6 +2172,7 @@ impl AppState {
     }
     pub fn use_portable_cache(&mut self) -> Result<()> {
         ensure!(self.writable(), "Read only");
+        self.carry_settled()?;
         let src = self.cache_dir();
         let dst = frontier::portable_cache_dir(&self.root, &self.cfg);
         if src == dst {
@@ -2008,6 +2206,138 @@ impl AppState {
             Ok(())
         }
     }
+    fn mfg_controls_visible(&self) -> bool {
+        self.live()
+            && self.hw.vendor == Some(0x10de)
+            && match self.hw.arch_name() {
+                "turing" | "ampere" => true,
+                "ada" => {
+                    self.page == Page::Tools
+                        || mfg_unlocker::installed_mfg_unlockers(&self.root)
+                            .next()
+                            .is_some()
+                }
+                _ => false,
+            }
+    }
+
+    fn update_mfg_unlocker<T>(
+        &mut self,
+        note: &str,
+        configure: impl FnOnce(&mut LmbConfig),
+        update: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        self.require_settings_writer()?;
+        self.sync_external_if_clean();
+        let prior_cfg = self.cfg.clone();
+        let prior_note = std::mem::replace(&mut self.note, note.into());
+        let prior_pending = self.pending.take();
+        configure(&mut self.cfg);
+        let root = self.root.clone();
+        let mut updated = None;
+        let previous_error = self.save_error.clone();
+        let mut update_error = None;
+        let saved = self.commit_with(|| match update(&root) {
+            Ok(result) => {
+                updated = Some(result);
+                Ok(())
+            }
+            Err(e) => {
+                update_error = Some(e);
+                bail!("Could not update the MFG Unlocker")
+            }
+        });
+        if updated.is_none() {
+            self.cfg = prior_cfg;
+            self.note = prior_note;
+            self.pending = prior_pending;
+        }
+        self.recheck();
+        if let Some(e) = update_error {
+            self.save_error = previous_error;
+            return Err(e);
+        }
+        saved?;
+        updated.context("Could not update the MFG Unlocker")
+    }
+
+    pub fn install_mfg_unlocker_file(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(
+            self.mfg_controls_visible(),
+            "MFG Unlocker setup is unavailable"
+        );
+        ensure!(!self.busy(), "Wait for the current operation");
+        self.finish_mfg_install(|root| mfg_unlocker::install_mfg_unlocker(root, &path))
+    }
+
+    fn download_mfg_unlocker(
+        &mut self,
+        download: impl FnOnce() -> Result<mfg_unlocker::DownloadedUnlocker> + Send + 'static,
+    ) -> Result<()> {
+        ensure!(
+            self.mfg_controls_visible(),
+            "MFG Unlocker setup is unavailable"
+        );
+        self.require_settings_writer()?;
+        self.start("Downloading MFG-Unlocker 1.7.3", move |_| {
+            Ok(Job::MfgDownloaded(download()?))
+        })
+    }
+
+    fn finish_mfg_install(
+        &mut self,
+        install: impl FnOnce(&Path) -> Result<&'static str>,
+    ) -> Result<()> {
+        let name = self.update_mfg_unlocker(
+            "Configured Streamline frame generation",
+            |cfg| {
+                cfg.edit_document(|doc| {
+                    use larp_settings_core::toml::LmbValue;
+                    doc.set("graphics", "fg_backend", "dlss_streamline");
+                    if doc
+                        .get("graphics", "fg_multiplier")
+                        .is_none_or(|value| value.as_str() == Some("off"))
+                    {
+                        doc.set("graphics", "fg_multiplier", "2x");
+                    }
+                    if doc
+                        .get("graphics", "mfg_unlocker")
+                        .and_then(LmbValue::as_str)
+                        == Some("off")
+                    {
+                        doc.set("graphics", "mfg_unlocker", "auto");
+                    }
+                });
+            },
+            install,
+        )?;
+        self.toast(format!("Installed MFG Unlocker · bin\\mfg\\{name}"), None);
+        Ok(())
+    }
+
+    fn remove_mfg_unlocker_file(&mut self) -> Result<()> {
+        ensure!(
+            self.mfg_controls_visible(),
+            "MFG Unlocker setup is unavailable"
+        );
+        let removed = self.update_mfg_unlocker(
+            "Reset MFG Unlocker to Auto",
+            |cfg| {
+                if cfg.graphics.mfg_unlocker == "on" {
+                    cfg.edit_document(|doc| doc.set("graphics", "mfg_unlocker", "auto"));
+                }
+            },
+            mfg_unlocker::remove_mfg_unlocker,
+        )?;
+        let message = if removed.is_empty() {
+            "No MFG Unlocker DLL found in bin\\mfg".into()
+        } else {
+            format!("Removed {}", removed.join(" and "))
+        };
+        self.toast(message, None);
+        Ok(())
+    }
+
     pub fn import_preset_file(&mut self, path: PathBuf) -> Result<()> {
         self.require_settings_writer()?;
         let (imported, target) = preset_library::stage_import(&self.root, &path, &self.presets)?;
@@ -2267,6 +2597,13 @@ impl AppState {
                 alert: false,
             });
         }
+        if let Some(text) = self.carry_status() {
+            out.push(Banner {
+                text,
+                buttons: vec![],
+                alert: false,
+            });
+        }
         if let Some(m) = &self.migration {
             if m.tree_tess_carryover && self.cfg.graphics.tree_tessellation_enabled {
                 out.push(Banner {
@@ -2479,6 +2816,7 @@ impl AppState {
                     self.ach_selected = idx;
                 }
             }
+            BEER_RR => self.toggle_beer_rr()?,
             HOME_MODS_PILL => {
                 if self.cfg.mods.clean_launch || self.mod_inv.mods_active(false) {
                     let next = !self.cfg.mods.clean_launch;
@@ -2693,7 +3031,7 @@ impl AppState {
             GAME if !self.writable() => bail!("Read only"),
             GAME => self.goto(Setup(1)),
             DEVELOPER => return Ok(Action::DeveloperMode),
-            CORE_ISOLATION => return Ok(Action::CoreIsolation),
+            PAGEFILE_SETTINGS => return Ok(Action::PagefileSettings),
             POWER_SETTINGS => return Ok(Action::PowerSettings),
             CLEAN | CONFIRM_CLEAN => self.clean_old(id == CONFIRM_CLEAN)?,
             BROWSE => return Ok(Action::Pick),
@@ -2825,6 +3163,7 @@ impl AppState {
             UPDATE_DISMISS => self.acknowledge_update()?,
             OLD_CACHE => {
                 ensure!(self.writable(), "Read only");
+                self.carry_settled()?;
                 let old = self.old_cache().context("No old shader cache found")?;
                 self.start("Deleting old shader cache", move |_| {
                     launch::ensure_idle(&root)?;
@@ -2929,33 +3268,24 @@ impl AppState {
                 self.goto(Snapshots)
             }
             OVERLAY_PAGE => self.goto(Overlay),
-            HOME_DLC_ULTIMATE if self.writable() => {
-                let next = !self.cfg.addons.ultimate_edition;
-                self.save_now(
-                    if next {
-                        "Ultimate Edition DLC enabled"
-                    } else {
-                        "Ultimate Edition DLC disabled"
-                    },
-                    |c| {
-                        c.addons.ultimate_edition = next;
-                        Ok(())
-                    },
-                )?;
+            HOME_DLC_ULTIMATE | HOME_DLC_VICE_CITY if self.writable() => {
+                self.toggle_home_dlc(id)?
             }
-            HOME_DLC_VICE_CITY if self.writable() => {
-                let next = !self.cfg.addons.vice_city_pack;
-                self.save_now(
-                    if next {
-                        "Vice City Pack DLC enabled"
-                    } else {
-                        "Vice City Pack DLC disabled"
-                    },
-                    |c| {
-                        c.addons.vice_city_pack = next;
-                        Ok(())
-                    },
-                )?;
+            MFG_DOWNLOAD => self.download_mfg_unlocker(|| {
+                mfg_unlocker::RELEASE.download(&updater::WinHttpClient)
+            })?,
+            MFG_INSTALL => {
+                ensure!(!self.busy(), "Wait for the current operation");
+                ensure!(
+                    self.mfg_controls_visible(),
+                    "MFG Unlocker setup is unavailable"
+                );
+                self.require_settings_writer()?;
+                return Ok(Action::PickMfgUnlocker);
+            }
+            MFG_REMOVE => {
+                ensure!(!self.busy(), "Wait for the current operation");
+                self.remove_mfg_unlocker_file()?;
             }
             PRESET_IMPORT if self.writable() => return Ok(Action::PickPresetImport),
             PRESET_EXPORT => {
@@ -2980,6 +3310,7 @@ impl AppState {
             }
             CACHE_CLEAR => {
                 ensure!(self.writable(), "Read only");
+                self.carry_settled()?;
                 let dir = self.cache_dir();
                 self.start("Clearing shader cache", move |_| {
                     launch::ensure_idle(&root)?;
@@ -3159,6 +3490,14 @@ impl AppState {
             }
             #[cfg(not(windows))]
             LARGE_PAGES => bail!("2 MB Large Pages setup requires Windows"),
+            #[cfg(windows)]
+            PAGEFILE => self.start("Setting the Windows pagefile", move |_| {
+                Ok(Job::Pagefile(
+                    pagefile::fix_for_this_pc().map_err(|e| format!("{e:#}")),
+                ))
+            })?,
+            #[cfg(not(windows))]
+            PAGEFILE => bail!("The pagefile fix requires Windows"),
             _ => {}
         }
         Ok(Action::None)
@@ -3208,8 +3547,12 @@ impl AppState {
     pub fn busy(&self) -> bool {
         self.task.is_some()
     }
+    pub fn finishing(&self) -> bool {
+        self.busy() || self.carry_job.is_some()
+    }
     pub fn polling(&self) -> bool {
         self.busy()
+            || self.carry_job.is_some()
             || self.probe.is_some()
             || self.pending.is_some()
             || self.health_job.is_some()
@@ -3330,8 +3673,17 @@ impl AppState {
                 Item::Guard(i) if self.writable() && !self.guardrails[*i].fixes.is_empty() => {
                     Some(GUARD + *i as u32 * 4)
                 }
-                Item::Guard(_) => None,
-                Item::Head(_) => None,
+                Item::MfgUnlocker if self.writable() && !self.busy() => Some(
+                    if mfg_unlocker::installed_mfg_unlockers(&self.root)
+                        .next()
+                        .is_some()
+                    {
+                        MFG_INSTALL
+                    } else {
+                        MFG_DOWNLOAD
+                    },
+                ),
+                Item::Guard(_) | Item::Head(_) | Item::MfgUnlocker => None,
             })
             .collect();
         let Some(at) = ids.iter().position(|id| *id == self.focus) else {
@@ -3636,6 +3988,50 @@ impl AppState {
             self.reveal = true;
         }
         Ok(Action::None)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CloseGate {
+    closing: bool,
+    relaunch: Option<PathBuf>,
+}
+
+impl CloseGate {
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    pub fn request(
+        &mut self,
+        a: &mut AppState,
+        act: Action,
+        relaunch: impl FnOnce(&Path) -> Result<()>,
+    ) -> bool {
+        a.prepare_close();
+        if let Action::Restart(exe) = act {
+            self.relaunch = Some(exe);
+        }
+        self.closing = true;
+        if a.finishing() {
+            a.toast("Finishing operation…".into(), None);
+        }
+        self.settle(a, relaunch)
+    }
+
+    pub fn settle(&mut self, a: &mut AppState, relaunch: impl FnOnce(&Path) -> Result<()>) -> bool {
+        if !self.closing || a.finishing() {
+            return false;
+        }
+        match self.relaunch.take().map_or(Ok(()), |exe| relaunch(&exe)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.closing = false;
+                a.log(&format!("Action failed: {e:#}"));
+                a.toast(format!("{e:#}"), None);
+                false
+            }
+        }
     }
 }
 

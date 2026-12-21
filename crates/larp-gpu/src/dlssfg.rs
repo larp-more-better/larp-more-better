@@ -219,7 +219,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
-fn chosen() -> Generator {
+pub fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
@@ -1070,6 +1070,7 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    pub synced_view: Option<View>,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -1096,6 +1097,7 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    synced_view: Option<View>,
     late_input: Option<framewarp::Input>,
 }
 
@@ -1165,6 +1167,7 @@ pub(crate) fn invalidate_inputs(boundary: bool) {
     let old = std::mem::take(&mut *pending);
     PENDING_ANY.store(false, Relaxed);
     let submitted = held(&SUBMITTED).take();
+    held(&SL_EARLIER).take();
     WATCHDOG_RESET_PENDING.store(true, Release);
     TRIM.store(true, Release);
     drop(pending);
@@ -1519,6 +1522,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
+        synced_view: d.synced_view,
         camera: TITLE_FRAME_INPUTS.get().map_or_else(|| CAMERA_SOURCE.get().and_then(|read| read()), |inputs| inputs.camera),
         late_input: TITLE_FRAME_INPUTS.get().map_or_else(framewarp::sample, |inputs| inputs.late_input),
     };
@@ -1748,6 +1752,7 @@ pub(crate) struct View {
     /// Radians.
     pub(crate) fov: f32,
     pub(crate) aspect: f32,
+    pub(crate) synced: bool,
 }
 
 impl View {
@@ -1814,11 +1819,159 @@ impl View {
             far: far_clamped,
             fov: fov as f32,
             aspect: aspect as f32,
+            synced: false,
+        })
+    }
+
+    /// Validate the CBV lens against the actual upscale, then retain its
+    /// verified unjittered projection and world eye without a rounded view
+    /// translation. H negates view Z for both the pose and the projection.
+    pub(crate) fn synced(
+        camera: &crate::rrraw::hit::Camera,
+        planes: [f32; 2],
+        fov: f32,
+        render: [u32; 2],
+        depth_inverted: bool,
+        title_jitter: [f32; 2],
+    ) -> Option<Self> {
+        fn reject(check: &'static str, detail: std::fmt::Arguments<'_>) -> Option<View> {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(check, detail = %detail, "LARP_FG_CAMERA=synced rejected CBV camera (said once)");
+            }
+            None
+        }
+
+        if render.contains(&0)
+            || planes.iter().any(|p| p.is_nan())
+            || !fov.is_finite()
+            || !camera.view_to_world.iter().flatten().all(|x| x.is_finite())
+            || !camera.world_to_view.iter().flatten().all(|x| x.is_finite())
+            || !camera.position.iter().all(|x| x.is_finite())
+            || !camera.projection.iter().flatten().all(|x| x.is_finite())
+            || !camera.jitter.iter().all(|x| x.is_finite())
+        {
+            return reject(
+                "nonfinite",
+                format_args!("render={render:?} planes={planes:?} fov={fov}"),
+            );
+        }
+        let cam_jitter = camera.jitter_pixels(render);
+        if !crate::rrraw::hit::jitter_matches(cam_jitter, title_jitter) {
+            return reject(
+                "jitter",
+                format_args!("actual={cam_jitter:?} expected={title_jitter:?} render={render:?}"),
+            );
+        }
+        let mut projection = camera.projection.map(|row| row.map(f64::from));
+        projection[2] = projection[2].map(|p| -p);
+        let (sx, sy, a, b) = (projection[0][0], projection[1][1], projection[2][2], projection[3][2]);
+        let render_aspect = f64::from(render[0]) / f64::from(render[1]);
+        let cam_aspect = if sx > 0.0 && sy > 0.0 { sy / sx } else { f64::NAN };
+        if !(cam_aspect.is_finite() && cam_aspect > 0.1 && cam_aspect < 10.0)
+            || (cam_aspect - render_aspect).abs() > 0.03 * render_aspect
+        {
+            return reject(
+                "aspect",
+                format_args!(
+                    "actual={cam_aspect:.6} expected={render_aspect:.6} sx={sx:.6} sy={sy:.6} render={render:?}"
+                ),
+            );
+        }
+        let near = f64::from(planes[0].min(planes[1]));
+        let far = f64::from(planes[0].max(planes[1]));
+        let Some((expected, _, far_clamped)) = perspective_lh(near, far, f64::from(fov), cam_aspect, depth_inverted)
+        else {
+            return reject(
+                "nonfinite",
+                format_args!("perspective_lh rejected near={near} far={far} fov={fov} aspect={cam_aspect:.6}"),
+            );
+        };
+        let (expected_sx, expected_sy) = (expected[0][0], expected[1][1]);
+        if (sx - expected_sx).abs() > 1e-3 * expected_sx.abs()
+            || (sy - expected_sy).abs() > 1e-3 * expected_sy.abs()
+        {
+            return reject(
+                "sy",
+                format_args!(
+                    "actual=({sx:.6}, {sy:.6}) expected=({expected_sx:.6}, {expected_sy:.6}) fov={fov:.6} aspect={cam_aspect:.6}"
+                ),
+            );
+        }
+        if (projection[2][3] - 1.0).abs() > 1e-5 || projection[3][3].abs() > 1e-5 {
+            return reject(
+                "offdiag",
+                format_args!(
+                    "p[2][3]={} (expected 1.0) p[3][3]={} (expected 0.0)",
+                    projection[2][3], projection[3][3]
+                ),
+            );
+        }
+        for (r, row) in projection.iter().enumerate() {
+            for (c, &actual) in row.iter().enumerate() {
+                if matches!((r, c), (0, 0) | (1, 1) | (2, 2) | (2, 3) | (3, 2) | (3, 3)) {
+                    continue;
+                }
+                if actual.abs() > 1e-4 {
+                    return reject("offdiag", format_args!("p[{r}][{c}]={actual} expected=0.0"));
+                }
+            }
+        }
+        let (expected_a, expected_b) = (expected[2][2], expected[3][2]);
+        let b_ok = b.abs() > 1e-12 && (b - expected_b).abs() <= 1e-3 * expected_b.abs();
+        let a_matches_expected = (a - expected_a).abs() <= 1e-3 * expected_a.abs().max(1e-3);
+        let a_matches_infinite_rz = depth_inverted && a.abs() <= 1e-4 && (b - near).abs() <= 1e-3 * near;
+        if !b_ok || !(a_matches_expected || a_matches_infinite_rz) {
+            return reject(
+                "depth",
+                format_args!(
+                    "actual=(a={a:.6e}, b={b:.6e}) expected=(a={expected_a:.6e}, b={expected_b:.6e}) near={near:.6e} far={far:.6e} inv={depth_inverted}"
+                ),
+            );
+        }
+        let from_clip = [
+            [1.0 / sx, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / sy, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / b],
+            [0.0, 0.0, 1.0, -a / b],
+        ];
+        if !from_clip.iter().flatten().all(|v| v.is_finite()) {
+            return reject("nonfinite", format_args!("from_clip nonfinite sx={sx} sy={sy} a={a} b={b}"));
+        }
+        let mut to_world = camera.view_to_world.map(|row| row.map(f64::from));
+        to_world[2] = to_world[2].map(|x| -x);
+        to_world[3][..3].copy_from_slice(&camera.position.map(f64::from));
+        let mut from_world = camera.world_to_view.map(|row| row.map(f64::from));
+        for row in &mut from_world[..3] {
+            row[2] = -row[2];
+        }
+        for c in 0..3 {
+            from_world[3][c] = -(0..3).map(|r| to_world[3][r] * from_world[r][c]).sum::<f64>();
+        }
+        Some(View {
+            to_world,
+            from_world,
+            to_clip: projection,
+            from_clip,
+            near: near as f32,
+            far: far_clamped,
+            fov,
+            aspect: cam_aspect as f32,
+            synced: true,
         })
     }
 
     /// This camera's clip space to `other`'s.
     pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
+        if self.synced && other.synced {
+            let mut to_world = self.to_world;
+            let mut from_world = other.from_world;
+            for axis in 0..3 {
+                to_world[3][axis] -= other.to_world[3][axis];
+                from_world[3][axis] = 0.0;
+            }
+            return mul(&mul(&self.from_clip, &mul(&to_world, &from_world)), &other.to_clip);
+        }
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
@@ -4040,8 +4193,9 @@ fn present_frame(
     let title_view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let Some(PresentViews { fg_view: view, has_real_camera, warp_view }) = select_present_views(
         title_view,
+        inputs.synced_view,
         || View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted),
-        streamline_use_camera(),
+        fg_camera_mode(),
     ) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -4207,7 +4361,7 @@ fn present_frame(
         }
     }
     let base_reset = p.anew || inputs.reset || p.earlier.is_none() || gap;
-    let earlier = p.earlier.unwrap_or(view);
+    let earlier = p.earlier.filter(|_| has_real_camera);
     let mut feature = p.feature.clone().filter(|f| each != 0 && f.made_for == wanted);
     // Drain and release any superseded `NgxFeature` BEFORE creating the replacement
     // so two ~800 MB NGX heaps never overlap in VRAM (`FreeMemOnReleaseFeature = 1`).
@@ -4251,7 +4405,6 @@ fn present_frame(
     let mut prepared = false;
     let mut reset = base_reset;
     let generated_slice = &pictures.generated[..each as usize];
-    let identity_m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let mut burst_copy: Option<crate::bug_bundle::BurstCopy> = None;
     let mut mvf_ticket: Option<crate::mv_flicker::PresentTicket> = None;
     let mvf_submit_gen = SUBMITTED_GEN.load(Acquire);
@@ -4262,6 +4415,7 @@ fn present_frame(
         if each != 0 && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().and_then(Result::ok);
+            reset |= feature.is_some();
         }
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
@@ -4334,14 +4488,7 @@ fn present_frame(
                 }
                 match &feature.of {
                     Of::Ngx(ngx) => {
-                        let (clip_to_earlier, earlier_to_clip) = if has_real_camera {
-                            (
-                                single(&view.clip_to_clip_of(&earlier)),
-                                single(&earlier.clip_to_clip_of(&view)),
-                            )
-                        } else {
-                            (identity_m, identity_m)
-                        };
+                        let [clip_to_earlier, earlier_to_clip] = fg_reprojection(&view, earlier.as_ref(), reset);
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
@@ -5003,8 +5150,8 @@ pub(crate) struct ForStreamline {
     /// projection of the dispatch's planes and field of view, the camera's
     /// motion left to the motion vectors).
     pub camera: bool,
-    view: View,
-    earlier: View,
+    pub history: StreamlineHistory,
+    earlier: Option<View>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -5066,29 +5213,67 @@ struct PresentViews {
 
 fn select_present_views(
     title_view: Option<View>,
+    synced_view: Option<View>,
     projection_only: impl FnOnce() -> Option<View>,
-    use_camera: bool,
+    mode: FgCameraMode,
 ) -> Option<PresentViews> {
-    let recorded_view = use_camera.then_some(title_view).flatten();
-    let has_real_camera = recorded_view.is_some();
-    let fg_view = recorded_view.or_else(projection_only)?;
+    let recorded = mode.view(synced_view, || title_view);
+    let has_real_camera = recorded.is_some();
+    if let (FgCameraMode::Synced, Some(fg_view)) = (mode, recorded) {
+        let warp_view = title_view.or_else(projection_only)?;
+        return Some(PresentViews { fg_view, has_real_camera, warp_view });
+    }
+    let fg_view = recorded.or_else(projection_only)?;
     let warp_view = title_view.unwrap_or(fg_view);
     Some(PresentViews { fg_view, has_real_camera, warp_view })
 }
 
-fn parse_fg_use_camera(raw: Option<&str>) -> bool {
-    raw.map(|v| v.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "real" | "camera" | "1" | "on" | "true"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgCameraMode {
+    Projection,
+    Synced,
+    Real,
 }
 
-/// `LARP_FG_CAMERA=projection` (default) passes projection-only constants and
-/// identity clip-to-clip reprojection to FG, leaving camera motion solely to
-/// motion vectors (which already include full camera motion) so CPU viewport
-/// camera timing skew cannot cause pan ghosting. Opt in with
-/// `LARP_FG_CAMERA=real` to pass per-frame title camera transforms to FG.
-fn streamline_use_camera() -> bool {
-    static REAL: OnceLock<bool> = OnceLock::new();
-    *REAL.get_or_init(|| parse_fg_use_camera(std::env::var("LARP_FG_CAMERA").ok().as_deref()))
+impl FgCameraMode {
+    fn view(self, gpu: Option<View>, cpu: impl FnOnce() -> Option<View>) -> Option<View> {
+        match self {
+            Self::Projection => None,
+            Self::Synced => gpu,
+            Self::Real => cpu(),
+        }
+    }
+}
+
+fn parse_fg_camera_mode(raw: Option<&str>) -> FgCameraMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("synced" | "gpu") => FgCameraMode::Synced,
+        Some("real" | "camera" | "1" | "on" | "true") => FgCameraMode::Real,
+        _ => FgCameraMode::Projection,
+    }
+}
+
+fn fg_camera_mode() -> FgCameraMode {
+    static MODE: OnceLock<FgCameraMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_fg_camera_mode(std::env::var("LARP_FG_CAMERA").ok().as_deref()))
+}
+
+pub(crate) fn wants_synced_camera() -> bool {
+    fg_camera_mode() == FgCameraMode::Synced && wants_inputs()
+}
+
+pub(crate) fn note_synced_camera(hit: bool) {
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    let (hits, fallback) = if hit {
+        (HITS.fetch_add(1, Relaxed) + 1, MISSES.load(Relaxed))
+    } else {
+        (HITS.load(Relaxed), MISSES.fetch_add(1, Relaxed) + 1)
+    };
+    let total = hits + fallback;
+    if total == 1 || total.is_multiple_of(600) {
+        tracing::info!(hits, fallback, "LARP_FG_CAMERA=synced");
+    }
 }
 
 impl View {
@@ -5113,70 +5298,79 @@ impl View {
             far: far_clamped,
             fov,
             aspect: aspect as f32,
+            synced: false,
         })
     }
 }
 
-fn take_streamline_submitted<T>(
-    submitted: &Mutex<Option<Option<T>>>,
-    earlier: &Mutex<Option<(View, bool)>>,
-) -> Option<T> {
-    let inputs = held(submitted).take().flatten();
-    if inputs.is_none() {
-        *held(earlier) = None;
-    }
-    inputs
-}
-
-fn step_streamline_earlier(
-    earlier_slot: &mut Option<(View, bool)>,
+#[derive(Clone, Copy)]
+pub(crate) struct StreamlineHistory {
     view: View,
     camera: bool,
-    reset: bool,
-) -> Option<View> {
-    // A change between the title's camera and projection-only, or an explicit
-    // or carried reset (such as a missed upscale), starts anew.
-    let earlier = (!reset)
-        .then_some(*earlier_slot)
-        .flatten()
-        .filter(|(_, was)| *was == camera)
-        .map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
-    earlier
+    epoch: u64,
+}
+
+impl StreamlineHistory {
+    pub(crate) fn commit(self) {
+        if let Some(mut slot) = current_inputs(&SL_EARLIER, &INPUT_EPOCH, self.epoch) {
+            *slot = Some((self.view, self.camera));
+        }
+    }
+}
+
+fn take_streamline_frame<T>(
+    submitted: &Mutex<Option<Option<T>>>,
+    earlier: &Mutex<Option<(View, bool)>>,
+) -> (Option<T>, Option<(View, bool)>) {
+    let inputs = held(submitted).take().flatten();
+    let previous = held(earlier).take();
+    (inputs, previous)
+}
+
+fn eligible_streamline_earlier(previous: Option<(View, bool)>, camera: bool, reset: bool) -> Option<View> {
+    previous.filter(|&(_, was)| !reset && was == camera).map(|(view, _)| view)
+}
+
+const FG_IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn fg_reprojection(view: &View, earlier: Option<&View>, reset: bool) -> [[[f32; 4]; 4]; 2] {
+    match earlier.filter(|_| !reset) {
+        Some(earlier) => [single(&view.clip_to_clip_of(earlier)), single(&earlier.clip_to_clip_of(view))],
+        None => [FG_IDENTITY; 2],
+    }
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Always consumes the submitted frame even
 /// while generation is off so stale inputs do not leak across toggles.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
-    let inputs = take_streamline_submitted(&SUBMITTED, &SL_EARLIER)?;
-    if !enabled {
-        *held(&SL_EARLIER) = None;
-        return None;
-    }
+    let epoch = INPUT_EPOCH.load(Acquire);
+    // Taking the old view makes a dropped candidate equivalent to a gap.
+    let (inputs, previous) = take_streamline_frame(&SUBMITTED, &SL_EARLIER);
+    let inputs = inputs.filter(|_| enabled && INPUT_EPOCH.load(Acquire) == epoch)?;
     let gap = inputs_gap();
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
         if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            *held(&SL_EARLIER) = None;
             return None;
         }
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
-        *held(&SL_EARLIER) = None;
         return None;
     }
-    let recorded = streamline_use_camera()
-        .then(|| inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)))
-        .flatten();
+    let recorded = fg_camera_mode().view(inputs.synced_view, || {
+        inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs))
+    });
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        *held(&SL_EARLIER) = None;
         return None;
     };
-    let mut earlier_slot = held(&SL_EARLIER);
-    let earlier = step_streamline_earlier(&mut earlier_slot, view, camera, inputs.reset || gap);
-    drop(earlier_slot);
+    let earlier = eligible_streamline_earlier(previous, camera, inputs.reset || gap);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -5186,8 +5380,8 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         camera,
-        view,
-        earlier: earlier.unwrap_or(view),
+        history: StreamlineHistory { view, camera, epoch },
+        earlier,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
         reset: inputs.reset || gap || earlier.is_none(),
@@ -5207,21 +5401,16 @@ impl ForStreamline {
     /// mode changes.
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
-        let [right, up, forward, at] = self.view.axes();
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (clip_to_prev, prev_to_clip) = if self.camera {
-            (
-                single(&self.view.clip_to_clip_of(&self.earlier)),
-                single(&self.earlier.clip_to_clip_of(&self.view)),
-            )
-        } else {
-            (identity, identity)
-        };
+        let view = &self.history.view;
+        let [right, up, forward, at] = view.axes();
+        let reset = self.reset || reset_history;
+        let earlier = self.earlier.as_ref().filter(|_| self.camera);
+        let [clip_to_prev, prev_to_clip] = fg_reprojection(view, earlier, reset);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: single(&self.view.to_clip),
-            clip_to_camera_view: single(&self.view.from_clip),
-            clip_to_lens_clip: identity,
+            camera_view_to_clip: single(&view.to_clip),
+            clip_to_camera_view: single(&view.from_clip),
+            clip_to_lens_clip: FG_IDENTITY,
             clip_to_prev_clip: clip_to_prev,
             prev_clip_to_clip: prev_to_clip,
             jitter_offset: self.jitter,
@@ -5231,15 +5420,15 @@ impl ForStreamline {
             camera_up: up,
             camera_right: right,
             camera_fwd: forward,
-            camera_near: self.view.near,
-            camera_far: self.view.far,
-            camera_fov: self.view.fov,
-            camera_aspect_ratio: self.view.aspect,
+            camera_near: view.near,
+            camera_far: view.far,
+            camera_fov: view.fov,
+            camera_aspect_ratio: view.aspect,
             motion_vectors_invalid_value: f32::MAX, // Streamline's INVALID_FLOAT.
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
@@ -5251,6 +5440,153 @@ impl ForStreamline {
 #[cfg(test)]
 mod camera_math_tests {
     use super::{M4, View, mul, ngx_motion_params, perspective_lh};
+
+    use super::{FgCameraMode, FG_IDENTITY, fg_reprojection, select_present_views, single};
+
+    #[test]
+    fn synced_uses_the_gpu_view_and_reprojects_a_relative_eye_at_5000_metres() {
+        let planes = [0.15, 5000.0];
+        let render = [2560, 1440];
+        let projection = View::projection_only(planes, 1.0, render, true).unwrap();
+        let mut rh_projection = single(&projection.to_clip);
+        rh_projection[2] = rh_projection[2].map(|x| -x);
+        let (s, c) = 0.37_f32.sin_cos();
+        let rh_inverse = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let rh_rotation = std::array::from_fn(|r| std::array::from_fn(|c| rh_inverse[c][r]));
+        let mut camera = crate::rrraw::hit::Camera {
+            world_to_view: rh_rotation,
+            view_to_world: rh_inverse,
+            position: [5000.0, 0.0, 0.0],
+            projection: rh_projection,
+            jitter: [0.0; 2],
+        };
+        let previous = View::synced(&camera, planes, 1.0, render, true, [0.0; 2]).unwrap();
+        camera.position[0] = f32::from_bits(5000.0f32.to_bits() + 1);
+        let current = View::synced(&camera, planes, 1.0, render, true, [0.0; 2]).unwrap();
+        let picked = select_present_views(None, Some(current), || Some(projection), FgCameraMode::Synced).unwrap();
+        assert_eq!(picked.fg_view.axes()[3], camera.position);
+        assert_eq!(picked.fg_view.axes()[2], [-s, 0.0, -c]);
+        assert_eq!(picked.warp_view.axes(), projection.axes());
+
+        let relative = f64::from(camera.position[0]) - 5000.0;
+        let expected = current.to_clip[0][0] * relative * f64::from(c) / current.to_clip[3][2];
+        let to_previous = current.clip_to_clip_of(&previous);
+        let from_previous = previous.clip_to_clip_of(&current);
+        assert!((to_previous[2][0] - expected).abs() < 1e-12);
+        assert!((from_previous[2][0] + expected).abs() < 1e-12);
+        for (r, row) in mul(&to_previous, &from_previous).iter().enumerate() {
+            for (col, &value) in row.iter().enumerate() {
+                assert!((value - f64::from(FG_IDENTITY[r][col])).abs() < 1e-6);
+            }
+        }
+        assert!(View::synced(&camera, planes, 1.0, render, true, [0.25, 0.0]).is_none());
+
+        let missing = select_present_views(Some(previous), None, || Some(projection), FgCameraMode::Synced).unwrap();
+        assert!(!missing.has_real_camera);
+        assert_eq!(missing.fg_view.axes(), projection.axes());
+        let earlier = super::eligible_streamline_earlier(Some((current, true)), missing.has_real_camera, false);
+        assert!(earlier.is_none());
+        assert_eq!(fg_reprojection(&missing.fg_view, earlier.as_ref(), true), [FG_IDENTITY; 2]);
+        let steady = super::eligible_streamline_earlier(Some((missing.fg_view, false)), false, false);
+        assert!(steady.is_some(), "continuous fallback does not reset again");
+    }
+
+    fn test_rh_camera_with_projection(lh_projection: M4) -> crate::rrraw::hit::Camera {
+        let mut rh_projection = single(&lh_projection);
+        rh_projection[2] = rh_projection[2].map(|x| -x);
+        let (s, c) = 0.25_f32.sin_cos();
+        let rh_inverse = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let rh_rotation = std::array::from_fn(|r| std::array::from_fn(|col| rh_inverse[col][r]));
+        crate::rrraw::hit::Camera {
+            world_to_view: rh_rotation,
+            view_to_world: rh_inverse,
+            position: [123.0, 45.0, -67.0],
+            projection: rh_projection,
+            jitter: [0.0; 2],
+        }
+    }
+
+    #[test]
+    fn synced_accepts_4k_balanced_rounded_render_size_with_16_9_cbv() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), true_aspect, true).unwrap();
+        let camera = test_rh_camera_with_projection(lh_proj);
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2]).expect("2224x1248 16:9 CBV must pass");
+        assert!(view.synced);
+        assert!((view.aspect - (16.0_f32 / 9.0)).abs() < 1e-5);
+        for (r, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                assert!((val - f64::from(FG_IDENTITY[r][c])).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn synced_accepts_1440p_balanced_with_small_offdiagonal_noise() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [1488, 832];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), true_aspect, true).unwrap();
+        let mut camera = test_rh_camera_with_projection(lh_proj);
+        camera.projection[0][1] = 1e-7;
+        camera.projection[1][0] = -1e-7;
+        camera.projection[2][0] = 1e-7;
+        camera.projection[3][1] = -1e-7;
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2])
+            .expect("1488x832 16:9 CBV with 1e-7 off-diagonal noise must pass");
+        assert!(view.synced);
+        assert!((view.aspect - (16.0_f32 / 9.0)).abs() < 1e-5);
+
+        camera.projection[0][1] = 1e-2;
+        assert!(View::synced(&camera, planes, fov, render, true, [0.0; 2]).is_none());
+    }
+
+    #[test]
+    fn synced_accepts_infinite_reversed_z_cbv_with_finite_dlss_planes() {
+        let planes = [0.15, 10000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        let true_aspect = 16.0 / 9.0;
+        let (lh_inf_proj, _, _) = perspective_lh(0.15, f64::INFINITY, f64::from(fov), true_aspect, true).unwrap();
+        assert_eq!(lh_inf_proj[2][2], 0.0);
+        assert_eq!(lh_inf_proj[3][2], 0.15);
+        let camera = test_rh_camera_with_projection(lh_inf_proj);
+        let view = View::synced(&camera, planes, fov, render, true, [0.0; 2])
+            .expect("infinite reversed-Z CBV with finite planes must pass");
+        assert!(view.synced);
+        assert_eq!(view.to_clip[2][2], 0.0);
+        assert!((view.to_clip[3][2] - 0.15).abs() < 1e-6);
+        for (r, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (c, &val) in row.iter().enumerate() {
+                assert!((val - f64::from(FG_IDENTITY[r][c])).abs() < 1e-6);
+            }
+        }
+        // Standard-Z dispatch must still reject a reversed-Z CBV.
+        assert!(View::synced(&camera, planes, fov, render, false, [0.0; 2]).is_none());
+    }
+
+    #[test]
+    fn synced_rejects_wrong_aspect_and_mismatched_jitter() {
+        let planes = [0.15, 5000.0];
+        let fov = 1.0;
+        let render = [2224, 1248];
+        // 1:1 shadow/reflection cube camera vs 16:9 render size.
+        let (cube_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), 1.0, true).unwrap();
+        let cube_camera = test_rh_camera_with_projection(cube_proj);
+        assert!(View::synced(&cube_camera, planes, fov, render, true, [0.0; 2]).is_none());
+
+        // Valid 16:9 camera with mismatched jitter.
+        let (main_proj, _, _) = perspective_lh(0.15, 5000.0, f64::from(fov), 16.0 / 9.0, true).unwrap();
+        let main_camera = test_rh_camera_with_projection(main_proj);
+        assert!(View::synced(&main_camera, planes, fov, render, true, [0.25, 0.0]).is_none());
+
+        // Valid 16:9 camera with mismatched FOV.
+        assert!(View::synced(&main_camera, planes, 1.2, render, true, [0.0; 2]).is_none());
+    }
 
     #[test]
     fn ngx_motion_params_normalize_scale_and_keep_pixel_jitter() {
@@ -5326,7 +5662,7 @@ mod camera_math_tests {
                 [-dot(pos, right), -dot(pos, up), -dot(pos, forward), 1.0],
             ];
             let (to_clip, from_clip, far) = perspective_lh(0.15, 5000.0, 1.0, 16.0 / 9.0, true).unwrap();
-            View { to_world, from_world, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0 }
+            View { to_world, from_world, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0, synced: false }
         };
         let prev = make_view(0.0, [0.0, 2.0, 0.0]);
         let curr = make_view(0.12, [0.5, 2.1, 0.8]);
@@ -5751,31 +6087,55 @@ fn streamline_mvec_scale_returns_one_when_vectors_scale_is_zero() {
 
 #[cfg(test)]
 #[test]
-fn streamline_clears_earlier_view_on_missed_present_and_resets_across_gap() {
-    let view_a = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
-    let view_b = View::projection_only([0.1, 200.0], 1.1, [1920, 1080], false).unwrap();
-    let submitted: Mutex<Option<Option<bool>>> = Mutex::new(Some(None));
-    let earlier: Mutex<Option<(View, bool)>> = Mutex::new(Some((view_a, true)));
+fn streamline_clears_earlier_view_on_rejection_and_drop() {
+    let view = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    let earlier = Mutex::new(Some((view, true)));
+    let submitted = Mutex::new(Some(Some(())));
 
-    // Consuming an explicit missed-upscale marker clears SL_EARLIER so the next
-    // frame cannot interpolate across the two-frame gap with reset = false.
-    assert_eq!(take_streamline_submitted(&submitted, &earlier), None);
+    // Valid capture, rejected token or tags: the candidate never commits.
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_some() && previous.is_some());
     assert!(earlier.lock().unwrap().is_none());
 
-    *submitted.lock().unwrap() = Some(Some(false));
-    let reset_in = take_streamline_submitted(&submitted, &earlier).unwrap();
-    let prev = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, reset_in);
-    assert!(prev.is_none());
-    assert!(reset_in || prev.is_none());
+    // Next frame carries an explicit missed-upscale marker.
+    *submitted.lock().unwrap() = Some(None);
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_none() && previous.is_none());
 
-    // A carried reset (e.g. miss + recovery before present) also suppresses
-    // pairing against the pre-gap view even while SL_EARLIER is populated.
-    let prev_after_reset = step_streamline_earlier(&mut earlier.lock().unwrap(), view_a, true, true);
-    assert!(prev_after_reset.is_none());
+    *submitted.lock().unwrap() = Some(Some(()));
+    let (input, previous) = take_streamline_frame(&submitted, &earlier);
+    assert!(input.is_some());
+    assert!(eligible_streamline_earlier(previous, true, false).is_none());
+}
 
-    // Normal consecutive frame preserves the prior view.
-    let prev_normal = step_streamline_earlier(&mut earlier.lock().unwrap(), view_b, true, false);
-    assert!(prev_normal.is_some());
+#[cfg(test)]
+#[test]
+fn fg_reprojection_is_exact_identity_on_reset_and_reciprocal_in_steady_history() {
+    let previous = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    let current = View::projection_only([0.2, 200.0], 1.1, [1920, 1080], false).unwrap();
+    for (base_reset, force_reset, recreated) in [(true, false, false), (false, true, false), (false, false, true)] {
+        assert_eq!(
+            fg_reprojection(&current, Some(&previous), base_reset || force_reset || recreated),
+            [FG_IDENTITY; 2],
+        );
+    }
+    let [forward, reverse] = fg_reprojection(&current, Some(&previous), false);
+    assert_eq!(forward, single(&current.clip_to_clip_of(&previous)));
+    assert_eq!(reverse, single(&previous.clip_to_clip_of(&current)));
+    assert_ne!(forward, reverse);
+    assert_ne!(forward, FG_IDENTITY);
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_resets_once_on_camera_kind_change_during_continuous_projection_fallback() {
+    let view = View::projection_only([0.1, 100.0], 1.0, [1920, 1080], false).unwrap();
+    assert!(eligible_streamline_earlier(Some((view, true)), false, false).is_none());
+    assert!(eligible_streamline_earlier(Some((view, false)), false, false).is_some());
+    assert_eq!(fg_reprojection(&view, None, false), [FG_IDENTITY; 2]);
+    assert!(eligible_streamline_earlier(Some((view, false)), true, false).is_none());
+    assert!(eligible_streamline_earlier(Some((view, true)), true, false).is_some());
+    assert!(eligible_streamline_earlier(Some((view, true)), true, true).is_none());
 }
 
 #[cfg(test)]
@@ -5818,7 +6178,9 @@ fn streamline_history_survives_steady_frames_and_restarts_once_on_a_hitch_or_cam
     let mut slot: Option<(View, bool)> = None;
     let step = |slot: &mut Option<(View, bool)>, view: View, camera: bool, now: u64| {
         let gap = history_gap(&last, &usual, now).is_some();
-        step_streamline_earlier(slot, view, camera, gap)
+        let earlier = eligible_streamline_earlier(slot.take(), camera, gap);
+        *slot = Some((view, camera)); // This fixture accepts every frame.
+        earlier
     };
     assert!(step(&mut slot, view_a, false, 16_001).is_none());
     assert!(step(&mut slot, view_b, false, 32_001).is_some_and(|v| v.fov == view_a.fov));
@@ -5880,6 +6242,7 @@ mod xefg_keep_tests {
             vectors_jittered: false,
             vectors_at_output: false,
             camera: None,
+            synced_view: None,
             late_input: None,
         }
     }
@@ -5899,7 +6262,7 @@ mod xefg_keep_tests {
     }
 
     #[test]
-    fn parse_fg_use_camera_defaults_to_projection_and_accepts_explicit_opt_in() {
+    fn parse_fg_camera_mode_defaults_to_projection_and_supports_gpu_and_cpu() {
         for off in [
             None,
             Some(""),
@@ -5913,7 +6276,7 @@ mod xefg_keep_tests {
             Some("false"),
             Some("unknown"),
         ] {
-            assert!(!parse_fg_use_camera(off), "expected false for {off:?}");
+            assert_eq!(parse_fg_camera_mode(off), FgCameraMode::Projection, "{off:?}");
         }
         for on in [
             Some("real"),
@@ -5924,7 +6287,10 @@ mod xefg_keep_tests {
             Some("true"),
             Some(" True "),
         ] {
-            assert!(parse_fg_use_camera(on), "expected true for {on:?}");
+            assert_eq!(parse_fg_camera_mode(on), FgCameraMode::Real, "{on:?}");
+        }
+        for gpu in ["synced", " GPU "] {
+            assert_eq!(parse_fg_camera_mode(Some(gpu)), FgCameraMode::Synced);
         }
     }
 
@@ -5946,8 +6312,8 @@ mod xefg_keep_tests {
             render: [2560, 1440],
             vectors_size: [2560, 1440],
             camera: false,
-            view,
-            earlier,
+            history: StreamlineHistory { view, camera: false, epoch: 0 },
+            earlier: Some(earlier),
             jitter: [0.25, -0.5],
             vectors_scale: [2560.0, 1440.0],
             reset: false,
@@ -5978,6 +6344,17 @@ mod xefg_keep_tests {
         assert!((c.camera_fov - 1.0).abs() < 1e-6);
         assert!((c.camera_aspect_ratio - (2560.0 / 1440.0)).abs() < 1e-5);
         assert_eq!(c.camera_motion_included, abi::TRUE);
+
+        let mut real = frame;
+        real.camera = true;
+        assert_ne!(real.constants(false).clip_to_prev_clip, FG_IDENTITY);
+        let forced = real.constants(true);
+        assert_eq!(forced.reset, abi::TRUE);
+        assert_eq!([forced.clip_to_prev_clip, forced.prev_clip_to_clip], [FG_IDENTITY; 2]);
+        real.reset = true;
+        let base = real.constants(false);
+        assert_eq!(base.reset, abi::TRUE);
+        assert_eq!([base.clip_to_prev_clip, base.prev_clip_to_clip], [FG_IDENTITY; 2]);
     }
 
     #[test]
@@ -5998,21 +6375,21 @@ mod xefg_keep_tests {
         let real = View::of_parts(&camera, [0.15, 5000.0], 1.0, true).expect("real camera view");
 
         // Default mode (use_camera == false): FG gets projection-only while Frame Warp keeps real title camera.
-        let split = select_present_views(Some(real), || Some(proj), false).expect("split views");
+        let split = select_present_views(Some(real), None, || Some(proj), FgCameraMode::Projection).expect("split views");
         assert!(!split.has_real_camera);
         assert_eq!(split.fg_view.axes(), [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
         assert_eq!(split.warp_view.axes(), real.axes());
         assert_eq!(split.warp_view.axes()[3], [12.5, 3.25, -44.0]);
 
         // Opt-in mode (use_camera == true): both FG and Frame Warp get real title camera.
-        let opted_in = select_present_views(Some(real), || unreachable!("projection fallback unused"), true)
+        let opted_in = select_present_views(Some(real), None, || unreachable!("projection fallback unused"), FgCameraMode::Real)
             .expect("opt-in views");
         assert!(opted_in.has_real_camera);
         assert_eq!(opted_in.fg_view.axes(), real.axes());
         assert_eq!(opted_in.warp_view.axes(), real.axes());
 
         // Missing title camera: both fall back to projection-only.
-        let fallback = select_present_views(None, || Some(proj), false).expect("fallback views");
+        let fallback = select_present_views(None, None, || Some(proj), FgCameraMode::Projection).expect("fallback views");
         assert!(!fallback.has_real_camera);
         assert_eq!(fallback.fg_view.axes(), proj.axes());
         assert_eq!(fallback.warp_view.axes(), proj.axes());

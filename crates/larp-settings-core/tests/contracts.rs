@@ -158,6 +158,7 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
         FgBackend::DlssNgx,
         FgBackend::Fsr,
         FgBackend::Xess,
+        FgBackend::Mvfg,
     ];
     let multipliers = [
         FgMultiplier::Off,
@@ -282,8 +283,12 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                                     }
                                     if pipeline.mfg_unlocker.effective == "on" {
                                         assert_eq!(pipeline.fg_backend, FgBackend::DlssStreamline);
-                                        assert!(pipeline.fg_multiplier.factor() >= 3);
-                                        assert_ne!(caps.nvidia_arch, NvidiaArch::Blackwell50);
+                                        let minimum = match caps.nvidia_arch {
+                                            NvidiaArch::Ada40 => 3,
+                                            NvidiaArch::Ampere30 | NvidiaArch::Turing20 => 2,
+                                            arch => panic!("unexpected unlocker architecture: {arch:?}"),
+                                        };
+                                        assert!(pipeline.fg_multiplier.factor() >= minimum);
                                         assert_ne!(mode, LatencyMode::FrameWarp);
                                         assert!(caps.has_mfg_unlocker_dll);
                                     }
@@ -296,7 +301,7 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
             }
         }
     }
-    assert_eq!(states, 51_840);
+    assert_eq!(states, 60_480);
     assert!(fixes > 10_000);
 }
 
@@ -459,7 +464,7 @@ fn frame_generation_without_an_active_upscaler_is_blocked_with_a_working_fix() {
 
 #[test]
 fn mfg_and_warp_exclusions_and_refresh_limit_are_explicit() {
-    let mut caps = hardware()[2];
+    let mut caps = hardware()[1];
     let mut intent = PipelineIntent {
         fg_backend: FgBackend::DlssStreamline,
         fg_multiplier: FgMultiplier::X3,
@@ -811,6 +816,16 @@ fn all_legacy_frame_gen_routes_keep_their_identity() {
         ),
         ("frame_generator = xess", "xess", "2x"),
         (
+            "frame_generator = mvfg\nframe_generation = 6x",
+            "mvfg",
+            "6x",
+        ),
+        (
+            "frame_generator = mvfg\nstreamline = on\nxess_fg = 2x\nframe_generation = 3x",
+            "mvfg",
+            "3x",
+        ),
+        (
             "frame_generator = xess\nxess_fg = off\nframe_generation = 2x",
             "off",
             "off",
@@ -851,14 +866,14 @@ fn all_legacy_frame_gen_routes_keep_their_identity() {
         assert_eq!(migrate_in_place(&mut doc), MigrationReport::default());
     }
     let mut unsupported =
-        LmbDoc::parse("[graphics]\nframe_generator = mvfg\nframe_generation = 3x\n");
+        LmbDoc::parse("[graphics]\nframe_generator = ditto\nframe_generation = 3x\n");
     let report = migrate_in_place(&mut unsupported);
     assert_eq!(report.unmapped_keys, ["graphics.frame_generator"]);
     assert_eq!(
         unsupported
             .get("graphics", "frame_generator")
             .and_then(LmbValue::as_str),
-        Some("mvfg")
+        Some("ditto")
     );
 }
 
@@ -922,7 +937,7 @@ fn each_builtin_applies_detects_and_validates_on_its_target_gpu() {
     );
     assert_eq!(
         doc.get("graphics", "ui_half"),
-        Some(&LmbValue::from("half"))
+        Some(&LmbValue::from("default"))
     );
 }
 
@@ -1080,6 +1095,7 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
             SettingId::RtUltra => LmbValue::from("max"),
             SettingId::RtGiUltra => LmbValue::Bool(true),
             SettingId::RrRaw => LmbValue::Bool(true),
+            SettingId::RrRtBlend => LmbValue::from("on"),
             SettingId::DlssNr => LmbValue::Bool(true),
             SettingId::DlssNrIntensity => LmbValue::Int(77),
             SettingId::DlssNrStructure => LmbValue::Int(81),
@@ -1221,10 +1237,36 @@ fn toxic_dirty_config_preset_reset_wipes_all_quality_and_raw_keeps_user_personal
         .iter()
         .find(|p| p.name == "high_end_pc")
         .unwrap();
-    let mut ps5_doc = LmbDoc::new();
+    let mut ps5_doc = LmbDoc::parse("[graphics]\nrr_raw = true\nrt_ultra = 'max'\n");
     apply_preset(&mut ps5_doc, ps5);
+    for (key, value) in [
+        ("texture_streaming_quality", "high"),
+        ("texture_quality", "high"),
+        ("ped_max_texture_quality", "ultra"),
+        ("ped_prop_max_texture_quality", "ultra"),
+        ("weapon_max_texture_quality", "high"),
+        ("max_tex_upgrades_per_frame", "20"),
+        ("volumetrics_lighting_quality", "medium"),
+        ("rt_directional_shadows", "low"),
+    ] {
+        assert_eq!(ps5_doc.get("raw_block", key), Some(&LmbValue::from(value)), "{key}");
+    }
+    for (key, value) in [
+        ("upscaler_mode", "balanced"),
+        ("directional_shadow_quality", "high"),
+        ("local_shadow_quality", "medium"),
+        ("reflection_quality", "high"),
+    ] {
+        assert_eq!(ps5_doc.get("graphics", key), Some(&LmbValue::from(value)), "{key}");
+    }
     let mut high_doc = ps5_doc.clone();
+    high_doc.set("graphics", "rr_raw", LmbValue::Bool(true));
+    high_doc.set("graphics", "rt_ultra", "max");
     apply_preset(&mut high_doc, high);
+    for doc in [&ps5_doc, &high_doc] {
+        assert_eq!(doc.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+        assert_eq!(doc.get("graphics", "rt_ultra"), Some(&LmbValue::from("crisp")));
+    }
 
     let rank = |section: &str, key: &str, doc: &LmbDoc| -> f64 {
         let val = doc
@@ -1335,6 +1377,9 @@ water_reflection_ssr = "false"
         Some(FgBackend::DlssStreamline)
     );
     assert_eq!(FgBackend::parse("Skodar"), Some(FgBackend::DlssStreamline));
+    assert_eq!(FgBackend::DlssStreamline.label(), "Streamline (Skodar)");
+    assert_eq!(FgBackend::parse("mvfg"), Some(FgBackend::Mvfg));
+    assert_eq!(FgBackend::Mvfg.label(), "MVFG");
 
     // Every BlockKind::Bool in [raw_block] must be normalized to native LmbValue::Bool.
     for raw in RAW_BLOCK_REGISTRY
@@ -1645,11 +1690,20 @@ fn resolve_pipeline_intent_covers_all_10_env_override_divergences() {
 }
 
 #[test]
+fn quality_presets_keep_the_manual_card_budget() {
+    let mut doc = LmbDoc::parse("[graphics]\ncard_budget = 6144\n");
+    for preset in BUILTIN_PRESETS.iter() {
+        apply_preset(&mut doc, preset);
+        assert_eq!(doc.get("graphics", "card_budget"), Some(&LmbValue::Int(6144)), "{}", preset.name);
+    }
+}
+
+#[test]
 fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     let rr_raw = setting(SettingId::RrRaw);
     assert_eq!(rr_raw.section, "graphics");
     assert_eq!(rr_raw.key, "rr_raw");
-    assert_eq!(rr_raw.label, "Raw reflections");
+    assert_eq!(rr_raw.label, "Beer RR (Raw Reflections)");
     assert_eq!(rr_raw.when, When::Restart);
     assert_eq!(rr_raw.surface, Surface::Both);
     assert_eq!(rr_raw.preset_scope, PresetScope::Quality);
@@ -1666,8 +1720,10 @@ fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     assert!(!setting(SettingId::HdrPaperWhite).accepts("501"));
     assert!(setting(SettingId::HdrPeakNits).accepts("10000"));
     assert!(setting(SettingId::VramLimit).accepts("95"));
+    assert_eq!(setting(SettingId::VramLimit).backend, Backend::Engine("LARP_CARD_BUDGET_PERCENT"));
+    assert_eq!(setting(SettingId::CardBudget).preset_scope, PresetScope::UserPersonal);
 
-    // low_spec_8gb + rr_raw export -> import roundtrip preserves LauncherOnly quality/memory keys
+    // The low-spec preset round-trips its memory settings and the explicit Beer RR choice.
     let low = BUILTIN_PRESETS
         .iter()
         .find(|p| p.name == "low_spec_8gb")
@@ -1693,7 +1749,7 @@ fn rr_raw_registry_bounds_and_low_spec_export_import_roundtrip() {
     );
     assert_eq!(
         imported.preset.settings.get("graphics", "ui_half"),
-        Some(&LmbValue::from("half"))
+        Some(&LmbValue::from("default"))
     );
     assert_eq!(
         imported.preset.settings.get("graphics", "stream_budget"),

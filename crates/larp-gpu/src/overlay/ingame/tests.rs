@@ -191,7 +191,7 @@ fn f9_edges_and_classic_pin_are_independent_of_f10_and_disabled_in_bench() {
     assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
     update_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM);
     for value in [value::HUD_COMPACT, value::HUD_EXPANDED, value::HUD_OFF] {
-        super::set_hud_mode(value);
+        super::set_hud_mode(value as u8);
         super::tick();
         assert_eq!(mode(), value);
     }
@@ -1108,18 +1108,18 @@ fn perf_set_style_while_holding_ingame_state_never_deadlocks_and_updates_hud_hid
         fn apply_live_setting(
             &mut self,
             id: SettingId,
-            value: u8,
+            value: u16,
             _when: When,
         ) -> Result<When, HostError> {
             if id == SettingId::PerfOverlayStyle {
-                perf::set_style(Style::from_choice(value));
+                perf::set_style(Style::from_choice(value as u8));
             }
             Ok(When::Now)
         }
-        fn persist_setting(&mut self, _id: SettingId, _value: u8) -> Result<(), HostError> {
+        fn persist_setting(&mut self, _id: SettingId, _value: u16) -> Result<(), HostError> {
             Ok(())
         }
-        fn undo_last(&mut self, _restored: &[(SettingId, u8)]) {}
+        fn undo_last(&mut self, _restored: &[(SettingId, u16)]) {}
         fn trigger_toast(&mut self, _kind: ToastKind) {}
     }
 
@@ -1131,19 +1131,46 @@ fn perf_set_style_while_holding_ingame_state_never_deadlocks_and_updates_hud_hid
     {
         let mut guard = lock();
         perf::set_style(Style::Classic);
-        assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), 1);
+        assert!(!perf::classic_owns_corner());
+        assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), 0);
+        assert_eq!(super::REQUESTED_HUD_STYLE.load(Acquire), 1);
         let o = guard.as_mut().expect("installed");
         assert!(super::drain_requested_hud_hidden(o));
-        assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
-        assert!(o.shell.is_idle(), "classic style must hide the modern HUD pill");
+        assert!(super::drain_requested_hud_style(o));
+        assert_eq!(
+            o.shell.settings().get(SettingId::PerfOverlayStyle),
+            value::PERF_STYLE_CLASSIC
+        );
+        assert!(!o.shell.is_idle());
     }
 
-    // 2. External toggle (e.g. Native Settings / Shift+F9) drains cleanly on tick().
+    for expected in [value::HUD_OFF, value::HUD_COMPACT, value::HUD_EXPANDED] {
+        perf::key(true, false);
+        perf::key(false, false);
+        assert_eq!(
+            lock()
+                .as_ref()
+                .unwrap()
+                .shell
+                .settings()
+                .get(SettingId::PerfHud),
+            expected
+        );
+    }
+
+    perf::toggle_classic_pinned();
+    assert!(perf::classic_owns_corner());
+    let _ = tick();
+    assert_eq!(lock().as_ref().unwrap().shell.view().hud_vis, 0.0);
+
+    // An external style change restores the in-game HUD on tick.
     perf::set_style(Style::Modern);
     assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), 0);
     let _ = tick();
     assert_eq!(super::REQUESTED_HUD_HIDDEN.load(Acquire), u8::MAX);
     assert!(WANTED.load(Acquire), "restoring Modern style must unhide the modern HUD pill");
+    assert!(!perf::classic_owns_corner());
+    assert_eq!(super::REQUESTED_HUD_STYLE.load(Acquire), u8::MAX);
 
     // 3. Full route() path invoking StyleApplyingHost::apply_live_setting while STATE is locked.
     let mut now_t = 1.0;

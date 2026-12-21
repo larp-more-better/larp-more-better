@@ -412,7 +412,7 @@ try {
             & $clear
             $options['mfg_unlocker'] = $setting
             [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", "frame_generator = $generator"))
-            Set-ControllerAndMfgEnvironment $options $binDir $gpuName (Get-MenuMfgUnlocker $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $overrides
         }
         try {
@@ -442,7 +442,7 @@ try {
             $env:LARP_MFG_UNLOCKER = '0'
             $options['mfg_unlocker'] = 'auto'
             [IO.File]::WriteAllLines($fgIni, @('frame_generation = 4x', 'frame_generator = default'))
-            Set-ControllerAndMfgEnvironment $options $binDir 'NVIDIA GeForce RTX 4090'
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 4090' $false $emptyOverrides
             Assert-Equal '0' $env:LARP_MFG_UNLOCKER
 
@@ -501,11 +501,7 @@ try {
             Assert-Equal '1' $env:LARP_MFG_UNLOCKER
             foreach ($gpuName in 'NVIDIA GeForce RTX 3080', 'NVIDIA GeForce RTX 4070') {
                 & $launchWith 'auto' '2x' 'default' $gpuName $emptyOverrides
-                Assert-Equal '1' $env:LARP_MFG_UNLOCKER
-                & $clear
-                $options['mfg_unlocker'] = 'auto'
-                Set-ControllerAndMfgEnvironment $options $binDir $gpuName '0'
-                Assert-Equal $null $env:LARP_MFG_UNLOCKER
+                Assert-Equal $null $env:LARP_MFG_UNLOCKER   # No Streamline runtime.
             }
 
             $null = New-Item -ItemType Directory -Force -Path $streamlineDir
@@ -529,6 +525,52 @@ try {
         }
     }
 
+    Test-Case 'External MFG auto requires saved 2x or higher Streamline DLSS' {
+        $binDir = Join-Path $temp 'mfg-streamline-gate'
+        $runtime = Join-Path $binDir 'streamline'
+        $null = New-Item -ItemType Directory -Force -Path $runtime
+        [IO.File]::WriteAllText((Join-Path $binDir 'winmm.dll'), '')
+        foreach ($file in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') {
+            [IO.File]::WriteAllText((Join-Path $runtime $file), '')
+        }
+        $settings = Join-Path $temp 'mfg-streamline-gate.ini'
+        $options = (Read-TestOptions $bundled).Values
+        $overrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $names = 'LARP_FRAME_GENERATION', 'LARP_FRAME_GENERATOR', 'LARP_FG_BACKEND', 'LARP_MFG_UNLOCKER',
+            'LARP_MFG_UNLOCKER_DLL', 'LARP_STREAMLINE_DIR', 'LARP_DLSS_PATH', 'LARP_FRAME_WARP', 'LARP_XESS_FG'
+        $before = @{}
+        try {
+            foreach ($name in $names) {
+                $before[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $null)
+            }
+            foreach ($case in @(
+                @('off', 'dlss', 'streamline', $null),
+                @('1x', 'dlss', 'streamline', $null),
+                @('2x', 'fsr', 'streamline', $null),
+                @('2x', 'xess', 'streamline', $null),
+                @('2x', 'mvfg', 'streamline', $null),
+                @('2x', 'dlss', 'dlss_ngx', $null),
+                @('2x', 'dlss', 'streamline', '1'),
+                @('4x', 'default', '', '1')
+            )) {
+                $env:LARP_MFG_UNLOCKER = $null
+                $env:LARP_FRAME_GENERATOR = $null
+                $env:LARP_FG_BACKEND = $case[2]
+                [IO.File]::WriteAllLines($settings, @("frame_generation = $($case[0])", "frame_generator = $($case[1])"))
+                Set-FrameGenerationEnvironment $options $settings $binDir 'NVIDIA GeForce RTX 3080' $false $overrides
+                Assert-Equal $case[3] $env:LARP_MFG_UNLOCKER
+                Assert-Equal $null $env:LARP_FRAME_GENERATOR
+            }
+            $env:LARP_MFG_UNLOCKER = $null
+            $env:LARP_FRAME_GENERATION = 'off'
+            Set-FrameGenerationEnvironment $options $settings $binDir 'NVIDIA GeForce RTX 3080' $false $overrides
+            Assert-Equal $null $env:LARP_MFG_UNLOCKER
+        } finally {
+            foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+        }
+    }
+
     Test-Case 'MFG Unlocker auto leaves the unlocker off when Skodar is the frame generator, and on still turns it on' {
         $binDir = Join-Path $temp 'mfg-skodar-auto\bin'
         $fgIni = Join-Path $temp 'mfg-skodar-auto.ini'
@@ -542,7 +584,7 @@ try {
             & $clear
             $options['mfg_unlocker'] = $setting
             [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", "frame_generator = $generator"))
-            Set-ControllerAndMfgEnvironment $options $binDir $gpuName (Get-MenuMfgUnlocker $fgIni) (Get-ChosenFrameGenerator $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $emptyOverrides
         }
         try {
@@ -556,8 +598,6 @@ try {
                     Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                     & $launchWith 'off' $multiplier 'skodar' $gpuName
                     Assert-Equal '0' $env:LARP_MFG_UNLOCKER
-                    & $launchWith 'auto' $multiplier 'default' $gpuName
-                    Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                 }
             }
             & $clear
@@ -565,12 +605,11 @@ try {
             $options['mfg_unlocker'] = 'auto'
             [IO.File]::WriteAllLines($fgIni, @('frame_generation = 4x', 'frame_generator = default'))
             Assert-Equal 'skodar' (Get-ChosenFrameGenerator $fgIni)
-            Set-ControllerAndMfgEnvironment $options $binDir 'NVIDIA GeForce RTX 4070' '' (Get-ChosenFrameGenerator $fgIni)
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 4070' $false $emptyOverrides
             Assert-Equal $null $env:LARP_MFG_UNLOCKER
             & $clear
             Assert-Equal 'default' (Get-ChosenFrameGenerator $fgIni)
-            Assert-Equal $true ($launch.Extent.Text.Contains('(Get-MenuMfgUnlocker $gameIniPath) (Get-ChosenFrameGenerator $gameIniPath)'))
         } finally {
             & $clear
             Remove-Item -LiteralPath (Split-Path -Parent $binDir) -Recurse -Force -ErrorAction SilentlyContinue
@@ -825,9 +864,10 @@ try {
         $highEnd = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/High End PC.ini')
         foreach ($expected in @(
             'launcher.dlss_preset = default',
-            'launcher.rt_ultra = off',
+            'launcher.rr_raw = on',
+            'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = auto',
+            'launcher.rr_rt_blend = off',
             'rr_mode = default',
             'rr_preset = default',
             'world_height_shadow_quality = default',
@@ -844,25 +884,31 @@ try {
             'launcher.resolution = monitor',
             'launcher.streamline = on',
             'launcher.dlss_preset = default',
-            'launcher.rt_ultra = off',
+            'launcher.rr_raw = on',
+            'launcher.rt_ultra = crisp',
             'launcher.rt_experimental = off',
-            'launcher.rr_rt_blend = auto',
+            'launcher.rr_rt_blend = off',
             'launcher.weather_fix = on',
             'launcher.hair_tile_shadows = on',
             'launcher.aniso_16 = on',
+            'texture_streaming_quality = high',
             'resolution = default',
             'frame_rate = unlimited',
             'desired_fps = 30',
             'sync_interval = default',
             'upscaler = dlss-rr',
-            'upscaler_mode = quality',
+            'upscaler_mode = balanced',
             'rr_mode = default',
             'rr_preset = default',
             'bvh_quality = ultra',
             'global_illumination_quality = high',
             'reflection_quality = high',
             'directional_shadow_quality = high',
-            'local_shadow_quality = high',
+            'local_shadow_quality = medium',
+            'ped_max_texture_quality = ultra',
+            'ped_prop_max_texture_quality = ultra',
+            'weapon_max_texture_quality = high',
+            'max_tex_upgrades_per_frame = 20',
             'shadow_soft_shadows = high',
             'rt_directional_shadows = low',
             'vrs_enabled = off',
@@ -1073,7 +1119,7 @@ try {
         }
     }
 
-    Test-Case 'bundled presets start unlimited except Low-End and High End PC + PS5 Pro restore full shadow draw range while keeping RT sun shadows and VRS safe (#116)' {
+    Test-Case 'bundled presets start unlimited except Low-End and keep the configured shadow tiers, RT sun shadows and VRS (#116)' {
         foreach ($name in 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Default') {
             $rows = [IO.File]::ReadAllLines((Join-Path (Join-Path $Bin 'presets/launcher') "$name.ini"))
             Assert-Equal $true ($rows -ccontains 'frame_rate = unlimited')
@@ -1087,7 +1133,7 @@ try {
                 Assert-Equal $true ($rows -ccontains 'async_compute_enabled = off')
             } elseif ($name -eq 'PS5 Pro') {
                 Assert-Equal $true ($rows -ccontains 'directional_shadow_quality = high')
-                Assert-Equal $true ($rows -ccontains 'local_shadow_quality = high')
+                Assert-Equal $true ($rows -ccontains 'local_shadow_quality = medium')
                 Assert-Equal $true ($rows -ccontains 'shadow_soft_shadows = high')
                 Assert-Equal $true ($rows -ccontains 'rt_directional_shadows = low')
                 Assert-Equal $true ($rows -ccontains 'vrs_enabled = off')
@@ -1291,7 +1337,7 @@ try {
         }
     }
 
-    Test-Case 'PS5 Pro applies stock RT tuning alongside its explicit ray-tracing rows' {
+    Test-Case 'PS5 Pro enables Beer RR and Crisp with its explicit ray-tracing rows' {
         foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
             . (Get-TestFunction $launch $name)
         }
@@ -1305,8 +1351,28 @@ try {
         Write-GameSettings $gameIniPath ([ordered]@{ rt_dynamic_shadows = 'off'; rt_lod_light_shadows = 'off' })
         . (Get-TestStatement $launch '^if \(\$Profile\)')
         $rows = Read-GameSettings $gameIniPath
-        foreach ($key in 'rt_ultra', 'rt_experimental') { Assert-Equal 'off' $opt[$key] }
-        Assert-Equal 'auto' $opt['rr_rt_blend']
+        Assert-Equal 'crisp' $opt['rt_ultra']
+        Assert-Equal 'on' $opt['rr_raw']
+        Assert-Equal 'off' $opt['rt_experimental']
+        Assert-Equal 'off' $opt['rr_rt_blend']
+        $setBeerRr = Get-TestStatement $launch '^if \(\$opt\[''rr_raw''\] -eq ''on''\)'
+        $priorRaw = $env:LARP_RR_RAW
+        $priorTitle = $env:LARP_RR_RAW_TITLE
+        try {
+            $env:LARP_RR_RAW = $null
+            $env:LARP_RR_RAW_TITLE = $null
+            $curUpscaler = Get-GameSettingValue $rows 'upscaler'
+            Assert-Equal 'dlss-rr' $curUpscaler
+            . $setBeerRr
+            Assert-Equal '1' $env:LARP_RR_RAW
+            Assert-Equal 'beer' $env:LARP_RR_RAW_TITLE
+            $env:LARP_RR_RAW_TITLE = 'hooks'
+            . $setBeerRr
+            Assert-Equal 'hooks' $env:LARP_RR_RAW_TITLE
+        } finally {
+            [Environment]::SetEnvironmentVariable('LARP_RR_RAW', $priorRaw)
+            [Environment]::SetEnvironmentVariable('LARP_RR_RAW_TITLE', $priorTitle)
+        }
         Assert-Equal 'ultra' (Get-GameSettingValue $rows 'bvh_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'global_illumination_quality')
         Assert-Equal 'high' (Get-GameSettingValue $rows 'reflection_quality')
@@ -1822,15 +1888,24 @@ try {
         Assert-Equal '1' $ini.LARP_XMEM_LAZY_COMMIT
     }
 
-    Test-Case 'half-resolution UI remains opt-in and describes the measured VRAM savings' {
+    Test-Case 'Half-resolution UI only exposes default and off' {
         Assert-Equal 'default' (Read-TestOptions $bundled).Values.ui_half
-        $uiHalf = $launcher.Find({
-            param($node)
-            $node -is [CommandAst] -and $node.Extent.Text -like "Add-Choice 'ui_half' *"
-        }, $true)
-        Assert-Equal 'default' $uiHalf.CommandElements[4].Value
-        Assert-Equal $false $uiHalf.Extent.Text.Contains('6 GB VRAM savings')
-        Assert-Equal $true $uiHalf.CommandElements[5].Value.Contains('~50 MB VRAM on 6 GB GPUs')
+        $uiHalf = Get-TestStatement $launcher "^Add-Choice 'ui_half'"
+        Assert-Equal $false ($uiHalf.ToString().Contains("'on'"))
+        $export = Get-TestStatement $launch '^if \(\$opt\[''ui_half''\]'
+        try {
+            foreach ($choice in 'default', 'half', 'on', 'off') {
+                [IO.File]::WriteAllText($optsIni, "ui_half = $choice")
+                $opt = (Read-TestOptions $optsIni).Values
+                Assert-Equal $(if ($choice -eq 'off') { 'off' } else { 'default' }) $opt['ui_half']
+                $env:LARP_UI_HALF = $null
+                . $export
+                Assert-Equal $(if ($choice -eq 'off') { '0' } else { $null }) $env:LARP_UI_HALF
+            }
+        } finally {
+            $env:LARP_UI_HALF = $null
+            [IO.File]::WriteAllText($optsIni, '')
+        }
     }
 
     Test-Case 'shipping runtime defaults keep the bench-proven GPU and CPU picks on and no bundled file overrides them' {
@@ -2291,30 +2366,24 @@ try {
         [pscustomobject]@{ Text = $text; Block = [scriptblock]::Create($text) }
     }
 
-    Test-Case 'rr_rt_blend: auto leaves LARP_RR_RT_BLEND unset, every explicit choice exports under an RR or SR startup upscaler' {
+    Test-Case 'RR startup exports only off from launcher options' {
         $rrStartup = (Get-RrBlendStartup).Block
         $gameIniPath = Join-Path $temp 'rr-rt-blend-settings.ini'
-        $startup = {
-            param([string]$Upscaler, [string]$Blend)
-            [IO.File]::WriteAllLines($gameIniPath, @("upscaler = $Upscaler"))
-            $opt = @{ rr_rt_blend = $Blend }
-            . $rrStartup
-        }
         try {
             foreach ($upscaler in 'dlss-rr', 'dlss') {
-                $hit = if ($upscaler -eq 'dlss-rr') { '1' } else { $null }
-                foreach ($blend in 'auto', 'off', '0', '0.5') {
-                    foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
-                    & $startup $upscaler $blend
-                    Assert-Equal $hit $env:LARP_RR_HIT_DISTANCE
-                    Assert-Equal $(if ($blend -eq 'auto') { $null } else { $blend }) $env:LARP_RR_RT_BLEND
+                [IO.File]::WriteAllText($gameIniPath, "upscaler = $upscaler")
+                foreach ($blend in 'auto', 'off', '0', '0.5', 'raw', 'bypass') {
+                    $env:LARP_RR_RT_BLEND = $null
+                    $env:LARP_RR_HIT_DISTANCE = $null
+                    $opt = @{ rr_rt_blend = $blend }
+                    . $rrStartup
+                    Assert-Equal $(if ($upscaler -eq 'dlss-rr') { '1' } else { $null }) $env:LARP_RR_HIT_DISTANCE
+                    Assert-Equal $(if ($blend -eq 'off') { 'off' } else { $null }) $env:LARP_RR_RT_BLEND
                 }
             }
-            $env:LARP_RR_RT_BLEND = 'raw'
-            & $startup 'dlss' 'off'
-            Assert-Equal 'raw' $env:LARP_RR_RT_BLEND
         } finally {
-            foreach ($name in 'LARP_RR_RT_BLEND', 'LARP_RR_HIT_DISTANCE') { [Environment]::SetEnvironmentVariable($name, $null) }
+            $env:LARP_RR_RT_BLEND = $null
+            $env:LARP_RR_HIT_DISTANCE = $null
         }
     }
 
@@ -2344,14 +2413,14 @@ try {
         }
     }
 
-    Test-Case 'rr_rt_blend: every bundled preset adopts auto, and a saved Off survives a restored automatic profile' {
+    Test-Case 'RR blend is off in bundled presets and hidden in the launcher' {
         foreach ($name in 'Apply-LaunchProfileOptions', 'Read-PresetSnapshot', 'Resolve-PresetFile') {
             . (Get-TestFunction $launch $name)
         }
         foreach ($presetName in 'Default', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)') {
             $preset = Read-PresetSnapshot (Resolve-PresetFile $Bin $LauncherRoot $presetName)
-            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
-            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
+            Assert-Equal $true ($preset.Lines -ccontains 'launcher.rr_rt_blend = off')
+            Assert-Equal $false ($preset.Lines -ccontains 'launcher.rr_rt_blend = auto')
         }
         foreach ($define in $script:schema) { . $define }
         $optsIni = Join-Path $temp 'rr-rt-blend-options.ini'
@@ -2359,9 +2428,7 @@ try {
         $options = Read-TestOptions $optsIni
         $null = Apply-LaunchProfileOptions 'Series S' $Bin $LauncherRoot $false 'persisted-auto' $options.Values $spec $options.Explicit $false
         Assert-Equal 'off' $options.Values['rr_rt_blend']
-        $rrChoice = Get-TestStatement $launcher "^Add-Choice 'rr_rt_blend'"
-        Assert-Equal $true ($rrChoice.ToString().Contains("'Auto (strip temporal reflection blur under RR)', 'auto'"))
-        Assert-Equal $true ($rrChoice.ToString().Contains("'Off (keep game denoiser)', 'off'"))
+        Assert-Equal $false ($launcher.Extent.Text.Contains("Add-Choice 'rr_rt_blend'"))
     }
 
     Test-Case 'Shader cache: the shared cache-v06 folder under LOCALAPPDATA, else this install''s cache-v06; a preset LARP_CACHE_DIR is kept' {
@@ -3479,7 +3546,7 @@ try {
         }
         [IO.File]::WriteAllLines($optsIni, @('ui_half = on'))
         $o = Read-TestOptions $optsIni
-        Assert-Equal 'on' $o.Values['ui_half']
+        Assert-Equal 'default' $o.Values['ui_half']
     }
 
     Test-Case 'T-LAUNCH: full VRAM x RAM x cores grid preserves >16 GB high-end defaults and engine-owned preload caps' {
@@ -3620,7 +3687,7 @@ try {
         Assert-Equal $true ($guiText.Contains("`$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
         Assert-Equal $true ($guiText.Contains("`$hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
         Assert-Equal $true ($guiText.Contains("Add-Choice 'ui_half'"))
-        Assert-Equal $true ($guiText.Contains('~50 MB VRAM'))
+        Assert-Equal $true ($guiText.Contains('Off explicitly uses full-resolution UI.'))
         Assert-Equal $false ($guiText.Contains('~200 MB VRAM'))
 
         . (Get-TestFunction $launch 'Resolve-PresetFile')
@@ -3852,7 +3919,7 @@ try {
             kept_textures   = 'default'
             ui_half         = 'default'
             rt_experimental = 'off'
-            rr_rt_blend     = 'auto'
+            rr_rt_blend     = 'off'
             stream_pool_12g = 'default'
         }
         $gameChoices = [ordered]@{ borderless = 'default' }
@@ -3945,7 +4012,7 @@ try {
         Assert-Equal $false $cug.SeriesS
 
         # --- Scenario D: Migrated-only Low-End (6 GB) in presets\ + persisted auto + options.ini overrides ---
-        # Must NOT throw null-array indexing error under ErrorActionPreference = 'Stop' and MUST preserve opt-in ui_half = on & kept_textures = 512!
+        # Must NOT throw null-array indexing error under ErrorActionPreference = 'Stop' and keeps valid explicit texture overrides.
         $migPkg = New-UntouchedPackageCopy 'pkg-migrated-lowend-6gb'
         $migUserDir = Join-Path $migPkg 'presets'
         New-Item -ItemType Directory -Force $migUserDir | Out-Null
@@ -3957,15 +4024,14 @@ try {
         Assert-Equal 'Low-End (6 GB)' $mig1.Profile
         Assert-Equal $true $mig1.SeriesS
         Assert-Equal 'off' $mig1.UiHalf
-        # User manually opts into ui_half = on and kept_textures = 512 in options.ini after persisted auto-pick.
+        # Restore options.ini with a legacy UI choice and an explicit texture budget.
         [IO.File]::WriteAllLines((Join-Path $migPkg 'options.ini'), @('ui_half = on', 'kept_textures = 512'))
         $mig2 = Invoke-SimulatedLaunch $migPkg 6144 $false
         Assert-Equal 'persisted-auto' $mig2.Source
         Assert-Equal 'Low-End (6 GB)' $mig2.Profile
         Assert-Equal $true $mig2.SeriesS
-        Assert-Equal 'on' $mig2.UiHalf
+        Assert-Equal 'off' $mig2.UiHalf
         Assert-Equal '512' $mig2.KeptTextures
-        Assert-Equal $true (@($mig2.KeptMessages | Where-Object { $_ -like '*ui_half = on*' }).Count -ge 1)
         Assert-Equal $true (@($mig2.KeptMessages | Where-Object { $_ -like '*kept_textures = 512*' }).Count -ge 1)
         # Even if the migrated preset itself omits launcher.ui_half (absent from all presets), guard never indexes null!
         $migIniPath = Join-Path $migUserDir 'Low-End (6 GB).ini'
@@ -3973,8 +4039,7 @@ try {
         [IO.File]::WriteAllLines($migIniPath, $strippedLines)
         $mig3 = Invoke-SimulatedLaunch $migPkg 6144 $false
         Assert-Equal 'persisted-auto' $mig3.Source
-        Assert-Equal 'on' $mig3.UiHalf
-        Assert-Equal $true (@($mig3.KeptMessages | Where-Object { $_ -like '*ui_half = on*default*' }).Count -ge 1)
+        Assert-Equal 'default' $mig3.UiHalf
     }
 
     Test-Case 'RTX 20/30 FG guard reads individual rows from real Read-GameSettings collection' {
@@ -4827,6 +4892,11 @@ try {
             foreach ($name in 'winmm.dll', 'MFGUnlocker.dll') { $dlls += Join-Path (Join-Path $parent 'mfg') $name }
         }
         try {
+            $runtime = Join-Path $binDir 'streamline'
+            $null = New-Item -ItemType Directory -Force -Path $runtime
+            foreach ($file in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll') {
+                [IO.File]::WriteAllText((Join-Path $runtime $file), '')
+            }
             foreach ($dll in $dlls) {
                 $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dll)
                 [IO.File]::WriteAllText($dll, '')
@@ -4835,9 +4905,9 @@ try {
                         Remove-Item Env:LARP_MFG_UNLOCKER, Env:LARP_FRAME_GENERATOR, Env:LARP_FG_BACKEND -ErrorAction SilentlyContinue
                         [IO.File]::WriteAllLines($fgIni, @("frame_generation = $multiplier", 'frame_generator = dlss'))
                         Assert-Equal $true (Test-MfgUnlockerAvailable $gpuName $binDir)
-                        Set-ControllerAndMfgEnvironment $options $binDir
-                        Assert-Equal '1' $env:LARP_MFG_UNLOCKER
+                        Set-ControllerAndMfgEnvironment $options
                         Set-FrameGenerationEnvironment $options $fgIni $binDir $gpuName $false $emptyOverrides
+                        Assert-Equal '1' $env:LARP_MFG_UNLOCKER
                         Assert-Equal $null $env:LARP_FRAME_GENERATOR
                         Assert-Equal 'dlss' (Get-GameFrameGenSettings $fgIni).FrameGenerator
                         Assert-Equal $multiplier (Get-GameFrameGenSettings $fgIni).FrameGeneration
@@ -4853,13 +4923,13 @@ try {
 
             $options['mfg_unlocker'] = 'off'
             [IO.File]::WriteAllText((Join-Path $binDir 'winmm.dll'), '')
-            Set-ControllerAndMfgEnvironment $options $binDir
+            Set-ControllerAndMfgEnvironment $options
             Assert-Equal '0' $env:LARP_MFG_UNLOCKER
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 3090' $false $emptyOverrides
             Assert-Equal 'mvfg' $env:LARP_FRAME_GENERATOR
             Remove-Item Env:LARP_FRAME_GENERATOR
             $options['mfg_unlocker'] = 'on'
-            Set-ControllerAndMfgEnvironment $options $binDir
+            Set-ControllerAndMfgEnvironment $options
             Set-FrameGenerationEnvironment $options $fgIni $binDir 'NVIDIA GeForce RTX 3090' $false $emptyOverrides
             Assert-Equal $null $env:LARP_FRAME_GENERATOR
         } finally {

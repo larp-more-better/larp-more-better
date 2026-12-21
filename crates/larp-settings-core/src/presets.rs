@@ -93,6 +93,7 @@ fn builtin(
 ) -> Preset {
     let mut doc = LmbDoc::new();
     let low_spec = name == "low_spec_8gb";
+    let beer_rr = matches!(name, "ps5_pro" | "high_end_pc");
     doc.set("meta", "console", console);
     for (key, value) in [
         ("upscaler", "dlss"),
@@ -105,10 +106,10 @@ fn builtin(
             if boost { "reflex_boost" } else { "reflex" },
         ),
         ("low_memory", if low_spec { "on" } else { "auto" }),
-        ("ui_half", if low_spec { "half" } else { "default" }),
+        ("ui_half", "default"),
         ("vram_limit", if low_spec { "85" } else { "off" }),
         ("rr_rt_blend", "off"),
-        ("rt_ultra", "off"),
+        ("rt_ultra", if beer_rr { "crisp" } else { "off" }),
         ("dlss_preset", "default"),
     ] {
         doc.set("graphics", key, value);
@@ -130,7 +131,9 @@ fn builtin(
         "stream_budget",
         LmbValue::Int(if low_spec { 3600 } else { 0 }),
     );
-    doc.set("graphics", "card_budget", LmbValue::Int(0));
+    if beer_rr {
+        doc.set("graphics", "rr_raw", LmbValue::Bool(true));
+    }
 
     // Built-in presets own and reset EVERY PresetScope::Quality row and EVERY
     // RAW_BLOCK_REGISTRY key not explicitly stamped by this preset.
@@ -430,9 +433,10 @@ const PS5_PRO_GAME: &[(&str, &str)] = &[
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
-    ("texture_streaming_quality", "medium"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
+    ("max_tex_upgrades_per_frame", "20"),
+    ("texture_streaming_quality", "high"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
@@ -446,7 +450,7 @@ const PS5_PRO_GAME: &[(&str, &str)] = &[
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
-    ("weapon_max_texture_quality", "medium"),
+    ("weapon_max_texture_quality", "high"),
     ("map_msaa", "on"),
     ("vrs_enabled", "off"),
     ("timecycle_quality", "medium"),
@@ -457,8 +461,8 @@ const PS5_PRO_GAME: &[(&str, &str)] = &[
     ("global_illumination_quality", "high"),
     ("reflection_quality", "high"),
     ("mirror_quality", "high"),
-    ("directional_shadow_quality", "low"),
-    ("local_shadow_quality", "low"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "medium"),
     ("shadow_soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "2"),
 ];

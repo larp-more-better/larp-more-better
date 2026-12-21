@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use larp_settings_core::pipeline::{
-    EffectivePipeline, FeatureStatus, FeatureTruth, FgBackend, GpuVendor, NvidiaArch, PipelineIntent, RawHardwareProbe,
-    SystemCaps, normalize_caps, probe_install_dlls_with_overrides, resolve_pipeline, resolve_pipeline_intent,
+    EffectivePipeline, FeatureStatus, FeatureTruth, PipelineIntent, RawHardwareProbe, normalize_caps,
+    probe_install_dlls_with_overrides, resolve_pipeline, resolve_pipeline_intent,
 };
 pub use larp_settings_core::lock::lock_path;
+pub use larp_settings_core::pipeline::{FgBackend, GpuVendor, NvidiaArch, SystemCaps};
 use larp_settings_core::lock::{LockMarker, LockProbe, classify_marker, format_marker, parse_marker};
 use larp_settings_core::registry::{BlockKind, RAW_BLOCK_REGISTRY, RawBlockDef};
-use larp_settings_core::toml::{LmbDoc, MigrationReport, migrate_in_place, parse_tolerant_bool};
+use larp_settings_core::toml::{
+    LmbDoc, LmbValue, MigrationReport, migrate_in_place, parse_tolerant_bool,
+};
 
 use super::lmb_config;
 
@@ -385,6 +388,7 @@ pub fn pipeline_env(
         FgBackend::DlssNgx => Some(("dlss", Some("ngx"))),
         FgBackend::Fsr => Some(("fsr", None)),
         FgBackend::Xess => Some(("xess", None)),
+        FgBackend::Mvfg => Some(("mvfg", Some("mvfg"))),
         FgBackend::Auto | FgBackend::Off => None,
     };
     if let Some((generator, backend)) = generator.filter(|_| generating) {
@@ -396,7 +400,10 @@ pub fn pipeline_env(
     env.push(("LARP_FRAME_GENERATION", effective.fg_multiplier.as_str().to_owned()));
     let xess = if generating && effective.fg_backend == FgBackend::Xess { effective.fg_multiplier.factor().min(4) } else { 0 };
     env.push(("LARP_XESS_FG", xess.to_string()));
-    if changed(&effective.mfg_unlocker) {
+    if changed(&effective.mfg_unlocker)
+        || (effective.mfg_unlocker.effective == "on"
+            && effective.mfg_unlocker.status == FeatureStatus::Active)
+    {
         env.push(("LARP_MFG_UNLOCKER", if effective.mfg_unlocker.effective == "on" { "1" } else { "0" }.to_owned()));
     }
     let reflex = match effective.latency.effective.as_str() {
@@ -420,6 +427,21 @@ pub fn pipeline_env(
         }
     }
     env
+}
+
+/// Returns the Beer RR startup variables only when DLSS Ray Reconstruction resolved on.
+pub fn beer_rr_env(
+    doc: &LmbDoc,
+    effective: &EffectivePipeline,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let enabled = matches!(doc.get("graphics", "rr_raw"), Some(LmbValue::Bool(true)))
+        && effective.upscaler.effective == "dlss"
+        && effective.ray_reconstruction.effective == "on";
+    enabled
+        .then_some([("LARP_RR_RAW", "1"), ("LARP_RR_RAW_TITLE", "beer")])
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| (key, value.to_owned()))
 }
 
 /// Resolves the startup pipeline for `doc`. The values of the `overridden` environment variable
@@ -643,12 +665,91 @@ mod tests {
     }
 
     #[test]
+    fn beer_rr_presets_arm_only_with_resolved_dlss_rr() {
+        use super::super::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
+        use larp_settings_core::presets::{BUILTIN_PRESETS, apply_preset};
+
+        let rtx = SystemCaps {
+            nvidia_arch: NvidiaArch::Blackwell50,
+            ..fail_open_caps()
+        };
+        for preset in BUILTIN_PRESETS
+            .iter()
+            .filter(|p| matches!(p.name.as_str(), "ps5_pro" | "high_end_pc"))
+        {
+            let mut doc = LmbDoc::new();
+            apply_preset(&mut doc, preset);
+            let lmb = LmbDocument::from_file_text(&doc.to_toml());
+            let plan = build_startup_plan(&lmb, false).resolve(|_| false);
+            assert!(plan.contains(&StartupEnv::Menu("LARP_RT_ULTRA", "crisp".to_owned())));
+            assert!(plan.contains(&StartupEnv::Menu("LARP_RR_RT_BLEND", "off".to_owned())));
+
+            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &rtx);
+            assert_eq!(
+                beer_rr_env(&doc, &effective).collect::<Vec<_>>(),
+                [
+                    ("LARP_RR_RAW", "1".to_owned()),
+                    ("LARP_RR_RAW_TITLE", "beer".to_owned())
+                ],
+                "{}",
+                preset.name,
+            );
+
+            for (vendor, arch) in [
+                (GpuVendor::Amd, NvidiaArch::None),
+                (GpuVendor::Intel, NvidiaArch::None),
+                (GpuVendor::Nvidia, NvidiaArch::Older),
+            ] {
+                let caps = SystemCaps {
+                    gpu_vendor: vendor,
+                    nvidia_arch: arch,
+                    ..rtx
+                };
+                let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
+                assert_eq!(
+                    beer_rr_env(&doc, &effective).count(),
+                    0,
+                    "{vendor:?} {arch:?}"
+                );
+            }
+        }
+
+        for text in [
+            "[graphics]\nrr_raw = false\nupscaler = 'dlss'\nray_reconstruction = true\n",
+            "[graphics]\nrr_raw = true\nupscaler = 'fsr'\nray_reconstruction = true\n",
+            "[graphics]\nrr_raw = true\nupscaler = 'dlss'\nray_reconstruction = false\n",
+        ] {
+            let doc = LmbDoc::parse(text);
+            let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &rtx);
+            assert_eq!(beer_rr_env(&doc, &effective).count(), 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn ampere_2x_arms_the_external_unlocker() {
+        let doc = LmbDoc::parse("[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\n");
+        let caps = SystemCaps {
+            nvidia_arch: NvidiaArch::Ampere30,
+            has_mfg_unlocker_dll: true,
+            ..fail_open_caps()
+        };
+        let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
+        let env = env_of(&effective);
+        assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
+        assert!(env.contains(&("LARP_FRAME_GENERATION", "2x".to_owned())));
+        assert!(env.contains(&("LARP_MFG_UNLOCKER", "1".to_owned())));
+    }
+
+    #[test]
     fn every_resolved_backend_and_multiplier_reaches_the_runtime_variables() {
         let caps = SystemCaps { nvidia_arch: NvidiaArch::Blackwell50, ..fail_open_caps() };
         let intel = SystemCaps { gpu_vendor: GpuVendor::Intel, nvidia_arch: NvidiaArch::None, ..fail_open_caps() };
         for (text, caps, want) in [
             ("fg_backend = \"dlss_streamline\"\nfg_multiplier = \"4x\"", caps, [Some("dlss"), Some("streamline"), Some("4x"), Some("0"), Some("on")]),
+            ("fg_backend = \"dlss_ngx\"\nfg_multiplier = \"2x\"", caps, [Some("dlss"), Some("ngx"), Some("2x"), Some("0"), Some("on")]),
             ("fg_backend = \"skodar\"\nfg_multiplier = \"3x\"", caps, [Some("dlss"), Some("streamline"), Some("3x"), Some("0"), Some("on")]),
+            ("fg_backend = \"mvfg\"\nfg_multiplier = \"2x\"", caps, [Some("mvfg"), Some("mvfg"), Some("2x"), Some("0"), Some("on")]),
+            ("frame_generator = \"mvfg\"\nframe_generation = \"6x\"", caps, [Some("mvfg"), Some("mvfg"), Some("6x"), Some("0"), Some("on")]),
             ("fg_backend = \"fsr\"\nfg_multiplier = \"2x\"\nlatency_mode = \"reflex_boost\"", caps, [Some("fsr"), None, Some("2x"), Some("0"), Some("boost")]),
             ("upscaler = \"xess\"\nfg_backend = \"xess\"\nfg_multiplier = \"6x\"", intel, [Some("xess"), None, Some("4x"), Some("4"), Some("off")]),
             ("fg_backend = \"dlss_ngx\"\nfg_multiplier = \"off\"\nlatency_mode = \"off\"", caps, [None, None, Some("off"), Some("0"), Some("off")]),
@@ -658,6 +759,7 @@ mod tests {
             let value = |var: &str| env.iter().find(|(name, _)| *name == var).map(|(_, v)| v.as_str());
             let got = ["LARP_FRAME_GENERATOR", "LARP_FG_BACKEND", "LARP_FRAME_GENERATION", "LARP_XESS_FG", "LARP_REFLEX"].map(value);
             assert_eq!(got, want, "{text}");
+            assert_eq!(value("LARP_MFG_UNLOCKER"), None, "{text}");
         }
     }
 

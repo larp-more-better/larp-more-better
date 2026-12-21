@@ -183,12 +183,13 @@ enum Route {
     Opt,
 }
 
-fn unrelated(row: Row, route: Route) -> (SettingId, u8) {
+fn unrelated(row: Row, route: Route) -> (SettingId, u16) {
     match route {
         Route::Canon => SettingId::ALL
             .into_iter()
             .find(|id| {
-                matches!(link(*id), Link::Canon)
+                // Beer RR is a grouped edit of several graphics keys.
+                *id != SettingId::RrRaw && matches!(link(*id), Link::Canon)
                     && id.canon().is_some_and(|canon| canon.key != row.key() && canon.tokens.get(1).is_some_and(|t| !t.is_empty()))
             })
             .map(|id| (id, 1))

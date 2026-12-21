@@ -1,7 +1,7 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
-use crate::gui::{Action, AppState, Input};
+use crate::gui::{Action, AppState, CloseGate, Input};
 use anyhow::{Context, Result, ensure};
-use larp_launcher::{self as core, discover};
+use larp_launcher::{self as core, discover, updater::relaunch_launcher};
 use larp_ui::{
     primitives::{OutputSpec, SLOT_MIDDLE},
     raster::Image,
@@ -882,6 +882,27 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.install_vise_zip(zip_path)?;
                 }
             }
+            Action::PickMfgUnlocker => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("MFG Unlocker (*.dll;*.zip)"),
+                        pszSpec: w!("*.dll;*.zip"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("DLL files (*.dll)"),
+                        pszSpec: w!("*.dll"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("ZIP archives (*.zip)"),
+                        pszSpec: w!("*.zip"),
+                    },
+                ];
+                let files = pick_files(hwnd, w!("Select MFG Unlocker DLL or ZIP"), false, &filters)
+                    .context("Could not open the MFG Unlocker file picker")?;
+                if let Some(path) = files.into_iter().next() {
+                    a.install_mfg_unlocker_file(path)?;
+                }
+            }
             Action::PickPresetImport => {
                 let filters = [
                     COMDLG_FILTERSPEC {
@@ -916,10 +937,10 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 &HSTRING::from("ms-settings:developers"),
                 "Could not open Windows Developer Mode settings",
             )?,
-            Action::CoreIsolation => shell_open(
+            Action::PagefileSettings => shell_open(
                 hwnd,
-                &HSTRING::from("windowsdefender://coreisolation"),
-                "Could not open Windows Core Isolation settings",
+                &HSTRING::from("SystemPropertiesPerformance.exe"),
+                "Could not open the Windows performance options",
             )?,
             Action::PowerSettings => shell_open(
                 hwnd,
@@ -942,15 +963,8 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                 let child = handoff(a.root(), &a.hw).context(crate::GameStart)?;
                 a.begin_launch(Box::new(child));
             }
-            Action::Restart(exe) => {
-                a.prepare_close();
-                larp_launcher::updater::relaunch_launcher(&exe)?;
-                return Ok(Some(Action::Quit));
-            }
-            Action::Quit => {
-                a.prepare_close();
-                return Ok(Some(Action::Quit));
-            }
+            Action::Restart(exe) => return Ok(Some(Action::Restart(exe))),
+            Action::Quit => return Ok(Some(Action::Quit)),
         }
         Ok(None)
     })();
@@ -968,11 +982,11 @@ struct View {
     surface: Surface,
     spec: OutputSpec,
     last_error: Option<String>,
-    closing: bool,
+    exit: CloseGate,
 }
 impl View {
     fn dispatch(&mut self, event: Event) -> Option<Action> {
-        if self.closing {
+        if self.exit.closing() {
             return None;
         }
         let a = &mut self.app;
@@ -998,13 +1012,10 @@ impl View {
         self.finish(effect)
     }
     fn finish(&mut self, effect: Result<Action>) -> Option<Action> {
-        let act = handle(&mut self.app, self.surface.hwnd, effect);
-        if act == Some(Action::Quit) && self.app.busy() {
-            self.closing = true;
-            self.app.toast("Finishing operation…".into(), None);
-            return None;
-        }
-        act
+        let act = handle(&mut self.app, self.surface.hwnd, effect)?;
+        self.exit
+            .request(&mut self.app, act, relaunch_launcher)
+            .then_some(Action::Quit)
     }
     fn render(&mut self, dirty: bool) -> bool {
         let hwnd = self.surface.hwnd;
@@ -1088,7 +1099,7 @@ fn interact(root: &Path) -> Result<()> {
         surface,
         spec: OutputSpec::new(0, 0, 0),
         last_error: None,
-        closing: false,
+        exit: CloseGate::default(),
     }));
     VIEW.with_borrow_mut(|v| *v = Rc::downgrade(&state));
     let mut pad = 0u16;
@@ -1118,7 +1129,7 @@ fn interact(root: &Path) -> Result<()> {
             }
             let now = Instant::now();
             let active = GetForegroundWindow() == hwnd;
-            if active && now >= next_pad && !v.closing {
+            if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
                 let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
                 let b = if connected { buttons(&input) } else { 0 };
@@ -1143,12 +1154,13 @@ fn interact(root: &Path) -> Result<()> {
             dirty |= v.app.check_game_owner();
             if v.app.polling() {
                 let effect = v.app.poll();
-                if !v.closing && v.finish(effect).is_some() {
+                if !v.exit.closing() && v.finish(effect).is_some() {
                     break 'events;
                 }
                 dirty = true;
             }
-            if v.closing && !v.app.busy() {
+            let view = &mut *v;
+            if view.exit.settle(&mut view.app, relaunch_launcher) {
                 break 'events;
             }
             let visible = v.render(dirty);
@@ -1238,7 +1250,7 @@ mod tests {
             surface,
             spec: OutputSpec::new(0, 0, 0),
             last_error: None,
-            closing: false,
+            exit: CloseGate::default(),
         };
         QUEUE.with_borrow_mut(VecDeque::clear);
         unsafe {

@@ -38,6 +38,7 @@ pub enum FgBackend {
     DlssNgx,
     Fsr,
     Xess,
+    Mvfg,
 }
 
 impl FgBackend {
@@ -49,6 +50,19 @@ impl FgBackend {
             Self::DlssNgx => "dlss_ngx",
             Self::Fsr => "fsr",
             Self::Xess => "xess",
+            Self::Mvfg => "mvfg",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::DlssStreamline => "Streamline (Skodar)",
+            Self::DlssNgx => "DLSS NGX",
+            Self::Fsr => "FSR",
+            Self::Xess => "XeSS",
+            Self::Mvfg => "MVFG",
         }
     }
 
@@ -62,6 +76,7 @@ impl FgBackend {
             "dlss_ngx" => Some(Self::DlssNgx),
             "fsr" => Some(Self::Fsr),
             "xess" => Some(Self::Xess),
+            "mvfg" => Some(Self::Mvfg),
             _ => None,
         }
     }
@@ -188,7 +203,21 @@ fn env_switched_off(value: &str) -> bool {
 fn env_names_another_generator(value: &str) -> bool {
     matches!(
         value,
-        "fsr" | "dlss" | "dlss_ngx" | "ngx" | "native" | "dlss_streamline" | "streamline" | "sl" | "skodar" | "on" | "off" | "0" | "false" | "no"
+        "fsr"
+            | "mvfg"
+            | "dlss"
+            | "dlss_ngx"
+            | "ngx"
+            | "native"
+            | "dlss_streamline"
+            | "streamline"
+            | "sl"
+            | "skodar"
+            | "on"
+            | "off"
+            | "0"
+            | "false"
+            | "no"
     )
 }
 
@@ -256,12 +285,22 @@ pub fn resolve_pipeline_intent(
         }
     }
 
-    let another_generator = env("LARP_FRAME_GENERATOR")
-        .or_else(|| env("LARP_FG_BACKEND"))
-        .is_some_and(|value| env_names_another_generator(&value));
+    let generator = env("LARP_FRAME_GENERATOR");
+    let backend = env("LARP_FG_BACKEND");
+    let another_generator = generator
+        .as_deref()
+        .or(backend.as_deref())
+        .is_some_and(env_names_another_generator);
     let xess = env("LARP_XESS_FG").filter(|value| !another_generator && !env_switched_off(value));
-    if let Some(value) = env("LARP_FG_BACKEND") {
+    if let Some(value) = backend {
         let token = match value.as_str() {
+            // These values disable Streamline while MVFG still presents its own frames.
+            "off" | "0" | "false" | "no" | "native" | "auto"
+                if generator.as_deref() == Some("mvfg") =>
+            {
+                overridden.insert("LARP_FRAME_GENERATOR".to_owned());
+                "mvfg"
+            }
             "on" | "streamline" | "sl" | "skodar" => "dlss_streamline",
             "ngx" | "native" => "dlss_ngx",
             "0" | "false" | "no" => "off",
@@ -272,7 +311,7 @@ pub fn resolve_pipeline_intent(
     } else if xess.is_some() {
         set(&mut effective, FgBackend, "xess".into());
         overridden.insert("LARP_XESS_FG".to_owned());
-    } else if let Some(value) = env("LARP_FRAME_GENERATOR") {
+    } else if let Some(value) = generator {
         let token = match value.as_str() {
             "dlss" => "auto",
             "skodar" => "dlss_streamline",
@@ -777,6 +816,12 @@ fn fg_requirements(backend: FgBackend, caps: &SystemCaps) -> Option<&'static str
     }
 }
 
+fn legacy_mfg_available(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
+    caps.has_mfg_unlocker_dll
+        && intent.mfg_unlocker != MfgUnlocker::Off
+        && intent.latency_mode != LatencyMode::FrameWarp
+}
+
 fn auto_backend(intent: &PipelineIntent, caps: &SystemCaps) -> FgBackend {
     if intent.upscaler == Upscaler::Xess && caps.has_xess_fg_dll {
         return FgBackend::Xess;
@@ -784,7 +829,7 @@ fn auto_backend(intent: &PipelineIntent, caps: &SystemCaps) -> FgBackend {
     if intent.upscaler == Upscaler::Dlss {
         if fg_requirements(FgBackend::DlssStreamline, caps).is_none()
             && (caps.native_fg()
-                || (caps.has_mfg_unlocker_dll && intent.mfg_unlocker != MfgUnlocker::Off))
+                || legacy_mfg_available(intent, caps))
         {
             return FgBackend::DlssStreamline;
         }
@@ -843,20 +888,25 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
         return make_off(FeatureTruth::blocked(&requested_text, reason, disable()));
     }
 
-    let legacy_rtx = matches!(
-        caps.nvidia_arch,
-        NvidiaArch::Ada40 | NvidiaArch::Ampere30 | NvidiaArch::Turing20
-    );
-    let has_legacy_mfg = caps.has_mfg_unlocker_dll
-        && intent.mfg_unlocker != MfgUnlocker::Off
-        && intent.latency_mode != LatencyMode::FrameWarp;
+    let unlocker_floor = match (backend, caps.nvidia_arch) {
+        (FgBackend::DlssStreamline, NvidiaArch::Ampere30 | NvidiaArch::Turing20) => 2,
+        (FgBackend::DlssStreamline, NvidiaArch::Ada40) => 3,
+        _ => u8::MAX,
+    };
+    let has_legacy_mfg = legacy_mfg_available(intent, caps);
+    if unlocker_floor == 2 && !has_legacy_mfg {
+        return make_off(FeatureTruth::blocked(
+            &requested_text,
+            "Streamline on RTX 20/30 requires the external MFG Unlocker in bin/mfg, enabled with Frame Warp off",
+            disable(),
+        ));
+    }
     let limit_for_pacing = intent.vsync
         && caps
             .refresh_hz
             .or_else(|| (intent.frame_rate != 0).then_some(intent.frame_rate))
             .is_some_and(|hz| hz <= 60);
-    let mfg_needs_unlocker =
-        backend == FgBackend::DlssStreamline && legacy_rtx && requested.factor() >= 3;
+    let mfg_needs_unlocker = requested.factor() >= unlocker_floor;
     if mfg_needs_unlocker
         && !has_legacy_mfg
         && intent.mfg_unlocker == MfgUnlocker::On
@@ -884,7 +934,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
             FgBackend::DlssStreamline if mfg_needs_unlocker && !has_legacy_mfg => (
                 FgMultiplier::X2,
                 Some(
-                    "3x and higher need the MFG Unlocker DLL enabled and Frame Warp off on RTX 20/30/40",
+                    "3x and higher need the MFG Unlocker enabled and Frame Warp off on RTX 40",
                 ),
             ),
             FgBackend::DlssNgx | FgBackend::Fsr => {
@@ -900,7 +950,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
             _ => (requested, None),
         }
     };
-    let unlocker = mfg_needs_unlocker && has_legacy_mfg && multiplier.factor() >= 3;
+    let unlocker = has_legacy_mfg && multiplier.factor() >= unlocker_floor;
     let effective = format!("{} {}", backend.as_str(), multiplier.as_str());
     FrameGeneration {
         backend,
@@ -1011,7 +1061,7 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
     } else if intent.mfg_unlocker == MfgUnlocker::On {
         FeatureTruth::blocked(
             "on",
-            "Use Streamline at 3x or higher on RTX 20/30/40 with the unlocker DLL and Frame Warp off, or set MFG Unlocker to Off",
+            "Use Streamline at 2x or higher on RTX 20/30 or 3x or higher on RTX 40, with the unlocker available and Frame Warp off",
             intent.fix(MFG, FixPatch::SetMfgUnlocker(MfgUnlocker::Off)),
         )
     } else {
@@ -1130,6 +1180,40 @@ mod tests {
         assert!(!caps_from_facts(&facts).has_mfg_unlocker_dll);
         facts.has_external_mfg_dll = true;
         assert!(caps_from_facts(&facts).has_mfg_unlocker_dll);
+    }
+
+    #[test]
+    fn rtx_20_and_30_need_the_external_unlocker_even_at_2x() {
+        let config = LmbDoc::parse("[graphics]\nfg_backend = 'auto'\nfg_multiplier = '2x'\n");
+        let mut intent = PipelineIntent::from_lmb(&config);
+        let mut facts = RawSystemFacts {
+            gpu_vendor: GpuVendor::Nvidia,
+            has_streamline_interposer: true,
+            has_streamline_dlssg: true,
+            has_dlssg_dll: true,
+            has_external_mfg_dll: true,
+            hags_registry_value: Some(true),
+            ..RawSystemFacts::default()
+        };
+        for arch in [NvidiaArch::Ampere30, NvidiaArch::Turing20] {
+            facts.nvidia_arch = arch;
+            let effective = resolve_pipeline(&intent, &caps_from_facts(&facts));
+            assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
+            assert_eq!(effective.fg_multiplier, FgMultiplier::X2);
+            assert_eq!(effective.mfg_unlocker.effective, "on");
+        }
+
+        facts.has_external_mfg_dll = false;
+        facts.nvidia_arch = NvidiaArch::Ampere30;
+        let caps = caps_from_facts(&facts);
+        assert_eq!(resolve_pipeline(&intent, &caps).fg_backend, FgBackend::Fsr);
+        intent.fg_backend = FgBackend::DlssStreamline;
+        let effective = resolve_pipeline(&intent, &caps);
+        assert_eq!(effective.fg_backend, FgBackend::Off);
+        assert!(matches!(
+            effective.frame_gen.status,
+            FeatureStatus::Blocked { ref reason, .. } if reason.contains("external MFG Unlocker")
+        ));
     }
 
     #[test]

@@ -90,7 +90,6 @@ pub(crate) struct TitleView {
     counter: bool,
     words: Option<Arc<[u32; 10]>>,
     alias: Alias,
-    captured_on: Option<u64>,
 }
 
 impl TitleView {
@@ -118,7 +117,6 @@ impl TitleView {
             counter,
             words,
             alias,
-            captured_on: Some(list.id()),
         })
     }
 
@@ -129,7 +127,6 @@ impl TitleView {
             counter: false,
             words: None,
             alias: Alias::None,
-            captured_on: None,
         }
     }
 
@@ -223,11 +220,7 @@ impl TitleView {
             layout: PREFIX_LAYOUTS.with(|prefix| {
                 let prefix = prefix.borrow();
                 if self.copy.pooled() {
-                    // Another list may have reused this copy's heap bytes. A
-                    // consumer-side transition alone does not prove ownership.
-                    (self.captured_on == Some(list.id()))
-                        .then(|| list.ordered_layout0(&self.copy, None))
-                        .flatten()
+                    None
                 } else if let Some(prefix) = prefix.as_ref() {
                     list.layout_from(&self.copy, 0, prefix_layout0(prefix, &self.copy))
                 } else {
@@ -387,9 +380,12 @@ fn planned(
     list: &HostList,
     requests: &[Request<'_>],
 ) -> Result<Vec<[barriers::Texture; 2]>, &'static str> {
+    for request in requests {
+        crate::rrraw::require_own(&request.view.copy)?;
+    }
     let facts: Vec<Facts<'_>> = requests.iter().map(|request| request.facts(list)).collect();
-    Ok(plan_access(&facts)?
-        .into_iter()
+    let steps = plan_access(&facts)?;
+    Ok(steps.into_iter()
         .map(|step| {
             bracket(
                 requests[step.subject].view.resource(),
@@ -1189,28 +1185,16 @@ mod tests {
     }
 
     #[test]
-    fn rrraw_pooled_surface_requires_local_layout() {
+    fn rrraw_pooled_surface_refuses_even_with_local_use() {
         let host = crate::host::host().unwrap();
-        let evaluate = host.new_list().unwrap();
+        let list = host.new_list().unwrap();
         let resource = crate::rrraw::stable_texture([8, 4], DXGI_FORMAT_R16G16_FLOAT).unwrap();
         let copy = Arc::new(HostTexture::new_pooled_for_test(resource, SHADER_RESOURCE));
-        let view = TitleView::of_copy(copy.clone(), Kind::Shader);
+        list.uses(std::ptr::null_mut(), &copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32);
+        let view = TitleView::of_copy(copy, Kind::Shader);
         let request = Request::read(&view, RAY_FORMATS, [8, 4]);
-        assert_eq!(evaluate.layout_of_now(&copy, 0), Some(SHADER_RESOURCE));
-        assert_eq!(request.facts(&evaluate).layout, None);
-        let key = FrameKey::Legacy(1);
-        let prefix = Arc::new(vec![]);
-        submitted(key, prefix.clone(), || {
-            assert_eq!(request.facts(&evaluate).layout, None);
-            assert!(plan_access(&[request.facts(&evaluate)]).is_err());
-        });
-        let [barrier, _] = barriers::around(view.resource(), [0; 6], COMMON, barriers::ACCESS_SHADER_RESOURCE);
-        evaluate.stated_all(std::slice::from_ref(&copy), &[barrier], &[(0, false)], false);
-        submitted(key, prefix.clone(), || assert_eq!(request.facts(&evaluate).layout, None));
-        let local = TitleView { captured_on: Some(evaluate.id()), ..view };
-        let request = Request::read(&local, RAY_FORMATS, [8, 4]);
-        submitted(key, prefix, || assert_eq!(request.facts(&evaluate).layout, Some(SHADER_RESOURCE)));
-        evaluate.close();
+        assert!(matches!(planned(&list, &[request]), Err(crate::rrraw::SHARED_BINDING)));
+        list.close();
     }
 
     #[test]

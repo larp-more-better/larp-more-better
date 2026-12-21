@@ -1,11 +1,11 @@
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_RESOURCE_VIEW_DESC, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::energy::{
     ComputePass, OutputState, PACKING, PackedTarget, Prepared, ReadView, WriteView, cached_pass,
-    check_extent, check_texture, groups, packed_outputs, tint_flags,
+    check_extent, check_texture, groups, packed_outputs, tint_flags, title_view,
 };
 
 #[derive(Clone, Copy)]
@@ -17,7 +17,9 @@ pub(crate) enum Layer {
 pub(crate) struct Inputs<'a> {
     pub samples: &'a ID3D12Resource,
     pub sample_format: DXGI_FORMAT,
+    pub sample_srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
     pub owners: &'a ID3D12Resource,
+    pub owner_srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
 }
 
 const ROOT: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))";
@@ -112,8 +114,18 @@ fn bindings<'a>(
     ) {
         return Err("raw reflection layer sample format is invalid");
     }
-    check_texture(inputs.samples, extent, inputs.sample_format)?;
+    if inputs.sample_srv.is_none() {
+        check_texture(inputs.samples, extent, inputs.sample_format)?;
+    }
+    let sample_srv = inputs.sample_srv.map(|mut view| {
+        view.Format = inputs.sample_format;
+        view
+    });
     check_texture(inputs.owners, extent, DXGI_FORMAT_R32_UINT)?;
+    let owner_srv = inputs.owner_srv.map(|mut view| {
+        view.Format = DXGI_FORMAT_R32_UINT;
+        view
+    });
     let shift = match layer {
         Layer::Water => 8,
         Layer::Alpha => 4,
@@ -122,8 +134,12 @@ fn bindings<'a>(
         | tint
         | (u32::from(targets[0].resource != targets[1].resource) << 2);
     let reads = [
-        ReadView::texture(inputs.samples, inputs.sample_format),
-        ReadView::texture(inputs.owners, DXGI_FORMAT_R32_UINT),
+        title_view(inputs.samples, extent, sample_srv)?,
+        if owner_srv.is_some() {
+            title_view(inputs.owners, extent, owner_srv)?
+        } else {
+            ReadView::texture(inputs.owners, DXGI_FORMAT_R32_UINT)
+        },
     ];
     let writes = packed_outputs(targets, extent)?;
     Ok((
@@ -235,7 +251,9 @@ mod tests {
                 let input = Inputs {
                     samples: &color,
                     sample_format: DXGI_FORMAT_R11G11B10_FLOAT,
+                    sample_srv: None,
                     owners: &owner,
+                    owner_srv: None,
                 };
                 let (reads, writes, words) = bindings(
                     layer,
@@ -319,7 +337,9 @@ mod tests {
         let inputs = || Inputs {
             samples: &samples,
             sample_format: DXGI_FORMAT_R11G11B10_FLOAT,
+            sample_srv: None,
             owners: &owners,
+            owner_srv: None,
         };
         assert_eq!(
             plan(

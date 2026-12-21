@@ -75,6 +75,20 @@ pub fn pipeline_intent(doc: &LmbDoc, overrides: &Map<String>) -> PipelineIntent 
     })
 }
 
+fn rtx_arch(hw: &discover::Hardware) -> Option<NvidiaArch> {
+    match hw.arch_name() {
+        "blackwell" => Some(NvidiaArch::Blackwell50),
+        "ada" => Some(NvidiaArch::Ada40),
+        "ampere" => Some(NvidiaArch::Ampere30),
+        "turing" => Some(NvidiaArch::Turing20),
+        _ => None,
+    }
+}
+
+pub fn rtx_capable(hw: &discover::Hardware) -> bool {
+    hw.vendor == Some(0x10de) && rtx_arch(hw).is_some()
+}
+
 pub fn system_caps(root: &Path, hw: &discover::Hardware, cfg: &LmbConfig) -> SystemCaps {
     let monitor = environment(&cfg.overrides, "LARP_MONITOR");
     let monitor = monitor.as_deref().unwrap_or(&cfg.display.monitor);
@@ -88,16 +102,9 @@ pub fn system_caps(root: &Path, hw: &discover::Hardware, cfg: &LmbConfig) -> Sys
         dlss_override.as_deref(),
         nr_override.as_deref(),
     );
-    let nvidia_arch = match hw.arch_name() {
-        "blackwell" => Some(NvidiaArch::Blackwell50),
-        "ada" => Some(NvidiaArch::Ada40),
-        "ampere" => Some(NvidiaArch::Ampere30),
-        "turing" => Some(NvidiaArch::Turing20),
-        _ => None,
-    };
     pipeline::normalize_caps(&RawHardwareProbe {
         vendor_id: hw.vendor,
-        nvidia_arch,
+        nvidia_arch: rtx_arch(hw),
         vram_mib: hw
             .dedicated_mib
             .and_then(|v| v.try_into().ok())
@@ -120,6 +127,47 @@ pub fn effective_pipeline(
         &pipeline_intent(&cfg.document(), &cfg.overrides),
         &system_caps(root, hw, cfg),
     )
+}
+
+pub(super) fn bootstrap_mfg_unlocker(
+    root: &Path,
+    cfg: &LmbConfig,
+    hw: &discover::Hardware,
+    effective: &EffectivePipeline,
+    vars: &mut Map<String>,
+) {
+    // Supply the external proxy's startup flags on RTX cards that need it for 2x and up.
+    if !cfg.mods.clean_launch
+        && hw.vendor == Some(0x10de)
+        && matches!(
+            rtx_arch(hw),
+            Some(NvidiaArch::Ampere30 | NvidiaArch::Turing20)
+        )
+        && effective.fg_backend == pipeline::FgBackend::DlssStreamline
+        && effective.mfg_unlocker.effective == "on"
+        && environment(&cfg.overrides, "LARP_MFG_UNLOCKER_DLL").is_none()
+        && crate::mfg_unlocker::installed_mfg_unlockers(root)
+            .next()
+            .is_some()
+    {
+        vars.insert("LARP_MFG_UNLOCKER".into(), "1".into());
+        if override_for(setting(SettingId::FgBackend), &cfg.overrides).is_none() {
+            vars.insert("LARP_FG_BACKEND".into(), "streamline".into());
+        }
+    }
+}
+
+pub fn beer_rr_requested(doc: &LmbDoc) -> bool {
+    doc.get("graphics", "rr_raw")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
+/// True when Beer RR is requested and DLSS Ray Reconstruction resolved on for this hardware.
+pub fn beer_rr_active(doc: &LmbDoc, effective: &EffectivePipeline) -> bool {
+    beer_rr_requested(doc)
+        && effective.upscaler.effective == "dlss"
+        && effective.ray_reconstruction.effective == "on"
 }
 
 pub fn pipeline_features(
@@ -236,7 +284,122 @@ pub(super) fn apply_pipeline_fix(cfg: &mut LmbConfig, patch: FixPatch) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use larp_settings_core::pipeline::{FgBackend, FgMultiplier, GpuVendor, LatencyMode, Upscaler};
+    use larp_settings_core::{
+        pipeline::{FgBackend, FgMultiplier, GpuVendor, LatencyMode, Upscaler},
+        toml::LmbValue,
+    };
+
+    #[test]
+    fn rtx_20_and_30_need_the_mfg_unlocker_from_2x_and_rtx_40_from_3x() {
+        use pipeline::{MfgUnlocker, resolve_pipeline};
+        let rtx = |nvidia_arch, has_mfg_unlocker_dll| SystemCaps {
+            gpu_vendor: GpuVendor::Nvidia,
+            nvidia_arch,
+            vram_mib: 8192,
+            hags_enabled: true,
+            has_streamline_dll: true,
+            has_dlssg_dll: true,
+            has_mfg_unlocker_dll,
+            has_xess_fg_dll: true,
+            has_dlss5_fp8: true,
+            has_dlss5_fp16: true,
+            hdr_capable: true,
+            vrr_capable: true,
+            refresh_hz: Some(144),
+        };
+        let ask = |fg_backend, fg_multiplier, mfg_unlocker, latency_mode, caps: &SystemCaps| {
+            resolve_pipeline(
+                &PipelineIntent {
+                    fg_backend,
+                    fg_multiplier,
+                    mfg_unlocker,
+                    latency_mode,
+                    ..PipelineIntent::default()
+                },
+                caps,
+            )
+        };
+        let reflex = LatencyMode::Reflex;
+        for arch in [NvidiaArch::Ampere30, NvidiaArch::Turing20] {
+            let with_dll = rtx(arch, true);
+            let bare = rtx(arch, false);
+            for backend in [FgBackend::Auto, FgBackend::DlssStreamline] {
+                for multiplier in [FgMultiplier::X2, FgMultiplier::X3, FgMultiplier::X4] {
+                    let on = ask(backend, multiplier, MfgUnlocker::Auto, reflex, &with_dll);
+                    assert_eq!(on.fg_backend, FgBackend::DlssStreamline, "{arch:?}");
+                    assert_eq!(on.fg_multiplier, multiplier, "{arch:?}");
+                    assert_eq!(
+                        on.mfg_unlocker.effective, "on",
+                        "{arch:?} {backend:?} {multiplier:?}"
+                    );
+                }
+            }
+
+            for (latency, caps) in [(reflex, &bare), (LatencyMode::FrameWarp, &with_dll)] {
+                let auto = ask(
+                    FgBackend::Auto,
+                    FgMultiplier::X2,
+                    MfgUnlocker::Auto,
+                    latency,
+                    caps,
+                );
+                assert_eq!(auto.fg_backend, FgBackend::Fsr, "{arch:?} {latency:?}");
+                assert_eq!(auto.fg_multiplier, FgMultiplier::X2);
+                assert_eq!(auto.mfg_unlocker.effective, "off");
+            }
+            for (multiplier, unlocker, caps) in [
+                (FgMultiplier::X2, MfgUnlocker::Auto, &bare),
+                (FgMultiplier::X3, MfgUnlocker::Auto, &bare),
+                (FgMultiplier::X2, MfgUnlocker::On, &bare),
+                (FgMultiplier::X2, MfgUnlocker::Off, &with_dll),
+            ] {
+                let blocked = ask(
+                    FgBackend::DlssStreamline,
+                    multiplier,
+                    unlocker,
+                    reflex,
+                    caps,
+                );
+                assert_eq!(
+                    blocked.fg_backend,
+                    FgBackend::Off,
+                    "{arch:?} {multiplier:?}"
+                );
+                assert_eq!(blocked.fg_multiplier, FgMultiplier::Off);
+                assert_ne!(blocked.mfg_unlocker.effective, "on");
+                assert!(
+                    matches!(
+                        blocked.frame_gen.status,
+                        FeatureStatus::Blocked {
+                            fix: Some(FixPatch::SetFgMultiplier(FgMultiplier::Off)),
+                            ..
+                        }
+                    ),
+                    "{arch:?} {multiplier:?} {unlocker:?}: {:?}",
+                    blocked.frame_gen
+                );
+            }
+        }
+
+        let ada = rtx(NvidiaArch::Ada40, true);
+        let native = ask(
+            FgBackend::DlssStreamline,
+            FgMultiplier::X2,
+            MfgUnlocker::Auto,
+            reflex,
+            &ada,
+        );
+        assert_eq!(native.fg_backend, FgBackend::DlssStreamline);
+        assert_eq!(native.mfg_unlocker.effective, "off");
+        let unlocked = ask(
+            FgBackend::DlssStreamline,
+            FgMultiplier::X3,
+            MfgUnlocker::Auto,
+            reflex,
+            &ada,
+        );
+        assert_eq!(unlocked.mfg_unlocker.effective, "on");
+    }
 
     #[test]
     fn unknown_hags_uses_the_windows_build_default() -> Result<()> {
@@ -392,6 +555,34 @@ mod tests {
         let caps = system_caps(root, &rtx20, &cfg);
         assert_eq!(caps.gpu_vendor, GpuVendor::Nvidia);
         assert_eq!(caps.nvidia_arch, NvidiaArch::Turing20);
+
+        assert!(rtx_capable(&rtx20));
+
+        for gpu in [
+            "NVIDIA GeForce GTX 1650",
+            "NVIDIA GeForce GTX 1660 Ti",
+            "NVIDIA GeForce GTX 1660 SUPER",
+        ] {
+            let gtx16 = discover::Hardware {
+                vendor: Some(0x10de),
+                gpu: Some(gpu.into()),
+                ..Default::default()
+            };
+            let caps = system_caps(root, &gtx16, &cfg);
+            assert_eq!(caps.gpu_vendor, GpuVendor::Nvidia, "{gpu}");
+            assert_eq!(caps.nvidia_arch, NvidiaArch::Older, "{gpu}");
+            assert!(!rtx_capable(&gtx16), "{gpu}");
+            let mut wants_rr = LmbConfig::default();
+            wants_rr.edit_document(|doc| {
+                doc.set("graphics", "upscaler", "dlss");
+                doc.set("graphics", "ray_reconstruction", LmbValue::Bool(true));
+                doc.set("graphics", "rr_raw", LmbValue::Bool(true));
+            });
+            let effective = effective_pipeline(root, &wants_rr, &gtx16);
+            assert_ne!(effective.upscaler.effective, "dlss", "{gpu}");
+            assert_ne!(effective.ray_reconstruction.effective, "on", "{gpu}");
+            assert!(!beer_rr_active(&wants_rr.document(), &effective), "{gpu}");
+        }
 
         // Non-NVIDIA zeroes nvidia_arch to None.
         let amd = discover::Hardware {

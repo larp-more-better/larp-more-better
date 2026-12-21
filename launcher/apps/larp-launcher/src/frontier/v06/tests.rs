@@ -1984,3 +1984,47 @@ fn hdr_max_nits_zero_or_auto_is_omitted_from_frontier_env() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn installed_mfg_unlocker_resolves_legacy_rtx_streamline() -> Result<()> {
+    let l = legacy::load_for(legacy::V06)?;
+    let env = Map::new();
+    let opt = Map::from([
+        ("streamline".into(), "on".into()),
+        ("mfg_unlocker".into(), "auto".into()),
+    ]);
+    for (model, vram_mib) in [("2080", 8192), ("3080", 10240)] {
+        let host = Host {
+            gpu: discover::Hardware {
+                gpu: Some(format!("GeForce RTX {model}")),
+                vendor: Some(0x10de),
+                hags_enabled: Some(true),
+                dedicated_mib: Some(vram_mib),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for name in ["winmm.dll", "MFGUnlocker.dll"] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            let picked = root.join(name);
+            fs::write(&picked, crate::mods::pe::synthetic_pe(0x8664, true, b""))?;
+            crate::mfg_unlocker::install_mfg_unlocker(root, &picked)?;
+            for factor in ["2x", "3x"] {
+                let game = Map::from([
+                    ("frame_generator".into(), "dlss".into()),
+                    ("reflex".into(), "on".into()),
+                    ("frame_generation".into(), factor.into()),
+                ]);
+                let (conflicts, notice) = preview(root, &l, &opt, &game, &env, &host.gpu)?;
+                assert!(conflicts.blockers.is_empty(), "{:?}", conflicts.blockers);
+                assert!(!conflicts.findings.iter().any(|id| id == "fg.unlock"));
+                assert!(notice.is_none());
+                let (out, _) = scoped_env(root, &l, &opt, &game, &env, &host)?;
+                assert_eq!(out["LARP_MFG_UNLOCKER"], "1");
+                assert_eq!(out["LARP_FG_BACKEND"], "streamline");
+            }
+        }
+    }
+    Ok(())
+}

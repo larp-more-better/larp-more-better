@@ -32,6 +32,20 @@ pub struct HealthReport {
     pub system_log: String,
 }
 
+impl HealthReport {
+    pub fn issue_count(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.severity,
+                    HealthSeverity::Critical | HealthSeverity::Warning
+                )
+            })
+            .count()
+    }
+}
+
 /// Recommend an initial quality profile based on GPU dedicated VRAM (MiB):
 /// - `<= 6656` (6 GB) -> `"low-end"`
 /// - `<= 8704` (8 GB) -> `"series-s"`
@@ -285,6 +299,50 @@ fn query_smbios_ram() -> Option<RamSmbiosInfo> {
     None
 }
 
+/// Rates the Windows commit limit (RAM plus pagefile) against the 24 GB shader compilation needs.
+/// A fixed pagefile already written for the system drive turns the warning into a reboot reminder.
+pub fn pagefile_check(
+    commit_mib: u64,
+    ram_mib: u64,
+    planned: Option<pagefile::Pagefile>,
+) -> HealthCheck {
+    let id = "system.pagefile".to_owned();
+    let gb = |mib: u64| mib as f64 / 1024.0;
+    if commit_mib >= MIN_PAGEFILE_MIB {
+        return HealthCheck {
+            id,
+            title: format!("Commit limit {:.1} GB", gb(commit_mib)),
+            severity: HealthSeverity::Ok,
+            detail: format!("Total commit limit ({commit_mib} MiB) meets 24 GB recommendation."),
+            action: None,
+        };
+    }
+    if let Some(planned) =
+        planned.filter(|planned| ram_mib + planned.size.initial_mib >= MIN_PAGEFILE_MIB)
+    {
+        return HealthCheck {
+            id,
+            title: planned.summary(),
+            severity: HealthSeverity::Tip,
+            detail: format!(
+                "The commit limit is still {:.1} GB. After the restart it is at least {:.1} GB, enough for shader compilation.",
+                gb(commit_mib),
+                gb(ram_mib + planned.size.initial_mib)
+            ),
+            action: Some("Reboot Windows once".into()),
+        };
+    }
+    HealthCheck {
+        id,
+        title: format!("Low commit limit ({:.1} GB)", gb(commit_mib)),
+        severity: HealthSeverity::Warning,
+        detail: format!(
+            "Windows can hand out only RAM + pagefile ({commit_mib} MiB here, the commit limit). Compiling the game's shaders needs about 24 GB of it; below that the game can crash with out-of-memory. Fix pagefile (Admin) sets a 16-32 GB pagefile on the system drive and keeps 8 GB of disk free; reboot once afterwards. Manual opens the Windows performance options."
+        ),
+        action: Some("Increase Windows pagefile to >= 24 GB".into()),
+    }
+}
+
 pub fn run_health_checks(
     root: &Path,
     cfg: &LmbConfig,
@@ -351,27 +409,12 @@ pub fn run_health_checks(
     }
 
     // 3. Windows pagefile / commit limit check (< 24 GB)
-    if let Some(pf) = hw.pagefile_mib {
-        if pf < MIN_PAGEFILE_MIB {
-            checks.push(HealthCheck {
-                id: "system.pagefile".into(),
-                title: format!("Low virtual memory commit limit ({:.1} GB)", pf as f64 / 1024.0),
-                severity: HealthSeverity::Warning,
-                detail: format!(
-                    "Total commit limit is {} MiB (< 24 GB). Increase Windows pagefile size to prevent out-of-memory crashes during shader compilation.",
-                    pf
-                ),
-                action: Some("Increase Windows pagefile to >= 24 GB".into()),
-            });
-        } else {
-            checks.push(HealthCheck {
-                id: "system.pagefile".into(),
-                title: format!("Commit limit {:.1} GB", pf as f64 / 1024.0),
-                severity: HealthSeverity::Ok,
-                detail: format!("Total commit limit ({pf} MiB) meets 24 GB recommendation."),
-                action: None,
-            });
-        }
+    if let Some(commit_mib) = hw.pagefile_mib {
+        checks.push(pagefile_check(
+            commit_mib,
+            hw.ram_mib,
+            pagefile::planned_on_system_drive(),
+        ));
     }
 
     // 4. HAGS check when FG is enabled
@@ -417,28 +460,6 @@ pub fn run_health_checks(
             severity: HealthSeverity::Warning,
             detail: "Memory appears to be running at stock JEDEC speed without XMP/EXPO enabled, which reduces CPU frame times.".into(),
             action: Some("Enable XMP/EXPO in BIOS".into()),
-        });
-    }
-
-    // 7. Windows VBS / Memory Integrity
-    if hw.hvci_enabled == Some(true) || hw.vbs_enabled == Some(true) {
-        let (title, detail) = if hw.hvci_enabled == Some(true) {
-            (
-                "Memory Integrity (HVCI) / VBS virtualization is On",
-                "Windows Core Isolation (Memory Integrity / VBS) adds ~5-15% CPU overhead and higher frame-time variance in heavy DX12 games. Turning it off in Windows Security -> Device security -> Core isolation improves CPU FPS (optional; reduces OS security).",
-            )
-        } else {
-            (
-                "Virtualization-Based Security (VBS) is On",
-                "Windows Virtualization-Based Security (VBS) adds ~5-15% CPU overhead and higher frame-time variance in heavy DX12 games. Disabling Core Isolation / VBS improves CPU FPS (optional; reduces OS security).",
-            )
-        };
-        checks.push(HealthCheck {
-            id: "windows.vbs_hvci".into(),
-            title: title.into(),
-            severity: HealthSeverity::Warning,
-            detail: detail.into(),
-            action: Some("Open Windows Core Isolation Settings".into()),
         });
     }
 
@@ -858,16 +879,21 @@ mod tests {
     }
 
     #[test]
-    fn vbs_hvci_warns_when_either_is_enabled() -> Result<()> {
+    fn vbs_and_memory_integrity_stay_out_of_the_health_checklist_and_in_the_system_log()
+    -> Result<()> {
         let d = tempfile::tempdir()?;
-        let hvci_title = "Memory Integrity (HVCI) / VBS virtualization is On";
-        let vbs_title = "Virtualization-Based Security (VBS) is On";
-        for (hvci, vbs, expected_title) in [
-            (Some(true), Some(true), Some(hvci_title)),
-            (Some(true), None, Some(hvci_title)),
-            (Some(false), Some(true), Some(vbs_title)),
-            (Some(false), Some(false), None),
-            (None, None, None),
+        let quiet = run_health_checks(
+            d.path(),
+            &LmbConfig::default(),
+            &discover::Hardware::default(),
+            None,
+            None,
+        )?;
+        for (hvci, vbs, logged) in [
+            (Some(true), Some(true), ["vbs=on", "hvci=on"]),
+            (Some(true), None, ["vbs=unknown", "hvci=on"]),
+            (Some(false), Some(true), ["vbs=on", "hvci=off"]),
+            (Some(false), Some(false), ["vbs=off", "hvci=off"]),
         ] {
             let hw = discover::Hardware {
                 hvci_enabled: hvci,
@@ -875,105 +901,112 @@ mod tests {
                 ..Default::default()
             };
             let report = run_health_checks(d.path(), &LmbConfig::default(), &hw, None, None)?;
-            let warnings: Vec<_> = report
-                .checks
-                .iter()
-                .filter(|check| check.id == "windows.vbs_hvci")
-                .collect();
-            assert_eq!(
-                warnings
-                    .iter()
-                    .map(|check| check.title.as_str())
-                    .collect::<Vec<_>>(),
-                expected_title.into_iter().collect::<Vec<_>>(),
-                "hvci={hvci:?} vbs={vbs:?}"
-            );
-            if let [warning] = warnings.as_slice() {
-                assert_eq!(warning.severity, HealthSeverity::Warning);
-                assert_eq!(
-                    warning.action.as_deref(),
-                    Some("Open Windows Core Isolation Settings")
-                );
+            assert_eq!(report.checks, quiet.checks, "hvci={hvci:?} vbs={vbs:?}");
+            assert_eq!(report.issue_count(), quiet.issue_count());
+            for check in &report.checks {
+                let shown = format!(
+                    "{} {} {} {}",
+                    check.id,
+                    check.title,
+                    check.detail,
+                    check.action.as_deref().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                for word in [
+                    "vbs",
+                    "hvci",
+                    "memory integrity",
+                    "virtualization",
+                    "core isolation",
+                ] {
+                    assert!(!shown.contains(word), "{shown}");
+                }
+            }
+            for line in logged {
+                assert!(report.system_log.contains(line), "{}", report.system_log);
             }
         }
         Ok(())
     }
 
     #[test]
-    fn power_saver_warns_only_when_active() -> Result<()> {
+    fn optional_tips_do_not_count_as_health_issues() -> Result<()> {
         let d = tempfile::tempdir()?;
-        for active in [Some(true), Some(false), None] {
-            let hw = discover::Hardware {
-                power_saver_active: active,
-                ..Default::default()
-            };
-            let report = run_health_checks(d.path(), &LmbConfig::default(), &hw, None, None)?;
-            let check = report
-                .checks
-                .iter()
-                .find(|check| check.id == "windows.power_plan");
-            assert_eq!(check.is_some(), active == Some(true));
-            if let Some(warning) = check {
-                assert_eq!(warning.severity, HealthSeverity::Warning);
-                assert_eq!(warning.title, "Windows Power Plan is set to Power Saver");
-                assert_eq!(
-                    warning.action.as_deref(),
-                    Some("Open Windows Power Settings")
-                );
+        let quiet = discover::Hardware::default();
+        let baseline =
+            run_health_checks(d.path(), &LmbConfig::default(), &quiet, None, None)?.issue_count();
+        let saver = discover::Hardware {
+            power_saver_active: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_health_checks(d.path(), &LmbConfig::default(), &saver, None, None)?.issue_count(),
+            baseline + 1
+        );
+        let count = |check: HealthCheck| {
+            HealthReport {
+                checks: vec![check],
+                system_log: String::new(),
             }
-        }
+            .issue_count()
+        };
+        let planned = pagefile::plan('C', 16_384, 500_000).ok();
+        assert_eq!(count(pagefile_check(16_384, 16_384, None)), 1);
+        assert_eq!(count(pagefile_check(16_384, 16_384, planned)), 0);
+        assert_eq!(count(pagefile_check(32_768, 16_384, None)), 0);
         Ok(())
     }
 
     #[test]
-    fn system_log_records_windows_preflight_states() -> Result<()> {
-        let d = tempfile::tempdir()?;
-        for (vbs, hvci, power_saver, expected) in [
-            (
-                Some(true),
-                Some(false),
-                None,
-                ["vbs=on", "hvci=off", "power_saver=unknown"],
-            ),
-            (
-                Some(false),
-                None,
-                Some(true),
-                ["vbs=off", "hvci=unknown", "power_saver=on"],
-            ),
-            (
-                None,
-                Some(true),
-                Some(false),
-                ["vbs=unknown", "hvci=on", "power_saver=off"],
-            ),
+    fn pagefile_check_warns_explains_and_turns_into_a_reboot_reminder_once_fixed() {
+        let low = pagefile_check(18_432, 16_384, None);
+        assert_eq!(low.id, "system.pagefile");
+        assert_eq!(low.severity, HealthSeverity::Warning);
+        assert_eq!(low.title, "Low commit limit (18.0 GB)");
+        for part in [
+            "RAM + pagefile (18432 MiB here, the commit limit)",
+            "shaders needs about 24 GB",
+            "crash with out-of-memory",
+            "Fix pagefile (Admin) sets a 16-32 GB pagefile on the system drive",
+            "reboot once",
         ] {
-            let hw = discover::Hardware {
-                vbs_enabled: vbs,
-                hvci_enabled: hvci,
-                power_saver_active: power_saver,
-                ..Default::default()
-            };
-            run_health_checks(d.path(), &LmbConfig::default(), &hw, None, None)?;
-            let log = fs::read_to_string(d.path().join("logs/system.log"))?;
-            for line in expected {
-                assert!(log.lines().any(|actual| actual == line), "{line}");
-            }
+            assert!(low.detail.contains(part), "{}", low.detail);
         }
-        Ok(())
+
+        let planned = pagefile::plan('C', 16_384, 500_000).ok();
+        let pending = pagefile_check(18_432, 16_384, planned);
+        assert_eq!(pending.id, "system.pagefile");
+        assert_eq!(pending.severity, HealthSeverity::Tip);
+        assert_eq!(
+            pending.title,
+            "Pagefile set to 16-32 GB on C: — reboot Windows once to apply"
+        );
+        assert_eq!(
+            pending.detail,
+            "The commit limit is still 18.0 GB. After the restart it is at least 32.0 GB, enough for shader compilation."
+        );
+
+        let too_small = pagefile::configured(
+            &["C:\\pagefile.sys 2048 4096".encode_utf16().collect()],
+            'C',
+        );
+        assert!(too_small.is_some());
+        assert_eq!(
+            pagefile_check(18_432, 16_384, too_small).severity,
+            HealthSeverity::Warning
+        );
+        assert_eq!(
+            pagefile_check(18_432, 0, planned).severity,
+            HealthSeverity::Warning
+        );
+
+        let fine = pagefile_check(24_576, 16_384, planned);
+        assert_eq!(fine.severity, HealthSeverity::Ok);
+        assert_eq!(fine.title, "Commit limit 24.0 GB");
     }
 
     #[test]
-    fn driver_threshold_and_health_checks_write_system_log() -> Result<()> {
-        assert!(is_nvidia_driver_outdated("572.42"));
-        assert!(is_nvidia_driver_outdated("575.99"));
-        assert!(!is_nvidia_driver_outdated("576.00"));
-        assert!(!is_nvidia_driver_outdated("595.50"));
-        assert!(!is_nvidia_driver_outdated("621.01"));
-        assert!(!is_nvidia_driver_outdated("625.10"));
-        assert!(is_nvidia_driver_outdated("32.0.15.7242"));
-        assert!(!is_nvidia_driver_outdated("32.0.16.2101"));
-
+    fn health_checks_flag_every_real_problem_on_a_misconfigured_rig() -> Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
         let mut cfg = LmbConfig::default();

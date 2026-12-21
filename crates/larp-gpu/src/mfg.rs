@@ -9,7 +9,8 @@
 //!   and NVIDIA OTA DLSS-G `.bin` modules for the 13-byte `ngx_mfg_gate` check, validates exact
 //!   uniqueness, forward `disp32` (`0x10..=0x400`), branch target `cmp r8d, 1`, valid SEH unwind
 //!   entries in the image, and `PAGE_EXECUTE_READ` protection, and patches the 2-byte conditional
-//!   branch `[0x0f, 0x84]` to short jump `[0xeb, 0x04]`.
+//!   branch `[0x0f, 0x84]` to short jump `[0xeb, 0x04]`. It also lowers the validated
+//!   `cap_mfg_gate` comparison to Ada so Streamline can see the higher limit before initialization.
 //! - If a loaded `nvngx_dlssg*.dll` / OTA `.bin` on `Ada` lacks the gate check or validation rejects
 //!   the patch, holds the safe maximum at `1` (`2x`) so NGX does not freeze, and exposes a status
 //!   note for the UI.
@@ -61,6 +62,10 @@ const GATE_PATCHED_JMP: [u8; 2] = [0xeb, 0x04];
 const GATE_TARGET_CMP_R8D_1: [u8; 4] = [0x41, 0x83, 0xf8, 0x01];
 const GATE_DISP32_MIN: i32 = 0x10;
 const GATE_DISP32_MAX: i32 = 0x400;
+
+const CAP_BLACKWELL: [u8; 4] = 0x1b0u32.to_le_bytes();
+const CAP_ADA: [u8; 4] = 0x190u32.to_le_bytes();
+const CAP_TARGET: [u8; 5] = [0xbf, 1, 0, 0, 0];
 
 const MFG_FAMILY_MAJOR: u16 = 310;
 
@@ -304,6 +309,8 @@ struct PeLayout {
     size_of_image: u32,
     exec_sections: Vec<ExecSection>,
     resources: Option<ExecSection>,
+    text: Option<ExecSection>,
+    exceptions: Option<ExecSection>,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -352,6 +359,7 @@ fn parse_pe_layout(headers: &[u8]) -> Option<PeLayout> {
     let _ = headers.get(sec_table..sec_table.checked_add(table_bytes)?)?;
 
     let mut exec_sections = Vec::new();
+    let mut text = None;
     for idx in 0..num_sections {
         let sec = sec_table + idx * 40;
         let virtual_size = read_u32_le(headers, sec + 8)?;
@@ -363,31 +371,35 @@ fn parse_pe_layout(headers: &[u8]) -> Option<PeLayout> {
         }
         let span = if virtual_size != 0 { virtual_size } else { raw_size };
         if virtual_address < size_of_image && span > 0 {
-            exec_sections.push(ExecSection {
+            let section = ExecSection {
                 rva: virtual_address,
                 size: span.min(size_of_image - virtual_address),
-            });
+            };
+            if headers.get(sec..sec + 8) == Some(b".text\0\0\0") {
+                text = Some(section);
+            }
+            exec_sections.push(section);
         }
     }
     Some(PeLayout {
         size_of_image,
         exec_sections,
-        resources: resource_directory(headers, opt_header, opt_size, size_of_image),
+        resources: image_directory(headers, opt_header, opt_size, size_of_image, 2),
+        text,
+        exceptions: image_directory(headers, opt_header, opt_size, size_of_image, 3),
     })
 }
 
-fn resource_directory(headers: &[u8], opt_header: usize, opt_size: usize, size_of_image: u32) -> Option<ExecSection> {
-    const DIRECTORY_COUNT: usize = 108;
-    const RESOURCE_ENTRY: usize = 112 + 2 * 8;
-    if opt_size < RESOURCE_ENTRY + 8 || read_u32_le(headers, opt_header + DIRECTORY_COUNT)? < 3 {
+fn image_directory(
+    headers: &[u8], opt_header: usize, opt_size: usize, size_of_image: u32, index: u32,
+) -> Option<ExecSection> {
+    let entry = 112 + index as usize * 8;
+    if opt_size < entry + 8 || read_u32_le(headers, opt_header + 108)? <= index {
         return None;
     }
-    let rva = read_u32_le(headers, opt_header + RESOURCE_ENTRY)?;
-    let size = read_u32_le(headers, opt_header + RESOURCE_ENTRY + 4)?;
-    (rva != 0 && size != 0 && rva < size_of_image).then(|| ExecSection {
-        rva,
-        size: size.min(size_of_image - rva),
-    })
+    let rva = read_u32_le(headers, opt_header + entry)?;
+    let size = read_u32_le(headers, opt_header + entry + 4)?;
+    (rva != 0 && size != 0 && rva.checked_add(size)? <= size_of_image).then_some(ExecSection { rva, size })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +504,53 @@ fn scan_and_validate_gate(
     })
 }
 
+fn scan_cap_mfg_gate(text: &ExecSlice<'_>, verify_seh: impl Fn(u32, u32) -> bool) -> GateScanResult {
+    let mut candidate = None;
+    let mut count = 0;
+    for (offset, window) in text.bytes.windows(17).enumerate() {
+        if window[..2] != [0x81, 0xfd] || window[6..8] != [0x0f, 0x8c]
+            || window[12..] != [0xbf, 5, 0, 0, 0]
+        {
+            continue;
+        }
+        let kind = if window[2..6] == CAP_BLACKWELL {
+            GateKind::Unpatched
+        } else if window[2..6] == CAP_ADA {
+            GateKind::AlreadyPatched
+        } else {
+            continue;
+        };
+        count += 1;
+        candidate = Some((offset, kind, read_i32_le(window, 8).unwrap()));
+    }
+    let Some((offset, kind, disp32)) = candidate else { return GateScanResult::NotFound };
+    if count != 1 {
+        return GateScanResult::Ambiguous(count);
+    }
+    if !(GATE_DISP32_MIN..=GATE_DISP32_MAX).contains(&disp32) {
+        return GateScanResult::Invalid("capability gate displacement is outside the expected range");
+    }
+    let target = offset + 12 + disp32 as usize;
+    if text.bytes.get(target..target + CAP_TARGET.len()) != Some(&CAP_TARGET) {
+        return GateScanResult::Invalid("capability gate branch target does not start with mov edi, 1");
+    }
+    let rva = text.rva + offset as u32;
+    let target_rva = text.rva + target as u32;
+    if !verify_seh(rva, target_rva + CAP_TARGET.len() as u32 - 1) {
+        return GateScanResult::Invalid("capability gate and branch target do not share a PE unwind range");
+    }
+    GateScanResult::Found(GateCandidate { rva, patch_rva: rva + 2, disp32, target_rva, kind, max_gen: 5 })
+}
+
+fn same_cap_unwind_range(record: &[u8], site: u32, last: u32, image_size: u32) -> bool {
+    matches!(
+        (read_u32_le(record, 0), read_u32_le(record, 4), read_u32_le(record, 8)),
+        (Some(begin), Some(end), Some(unwind))
+            if begin <= site && site <= last && last < end && end <= image_size
+                && (1..image_size).contains(&unwind)
+    )
+}
+
 fn is_readable_protect(protect: u32) -> bool {
     use windows_sys::Win32::System::Memory::{
         PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
@@ -513,6 +572,10 @@ fn is_readable_protect(protect: u32) -> bool {
 }
 
 fn range_is_readable(start: *const u8, len: usize) -> bool {
+    range_has_protection(start, len, is_readable_protect)
+}
+
+fn range_has_protection(start: *const u8, len: usize, allows: impl Fn(u32) -> bool) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
 
     if len == 0 {
@@ -526,7 +589,7 @@ fn range_is_readable(start: *const u8, len: usize) -> bool {
         let mut mbi = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
         let queried = unsafe { VirtualQuery(cursor as *const _, &mut mbi, size_of_val(&mbi)) };
-        if queried == 0 || mbi.State != MEM_COMMIT || !is_readable_protect(mbi.Protect) {
+        if queried == 0 || mbi.State != MEM_COMMIT || !allows(mbi.Protect) {
             return false;
         }
         let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
@@ -672,19 +735,13 @@ pub(crate) fn retain_newest_ota_providers<T>(items: Vec<(T, bool, Option<[u16; 4
     out
 }
 
-fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> PatchOutcome {
-    use std::sync::atomic::AtomicU16;
-    use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, RtlLookupFunctionEntry};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualProtect, VirtualQuery,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> (PatchOutcome, PatchOutcome) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
 
     let base = module as *const u8;
     let layout = match loaded_layout(base) {
         Ok(layout) => layout,
-        Err(why) => return PatchOutcome::Rejected(why),
+        Err(why) => return (PatchOutcome::Rejected(why), PatchOutcome::Rejected(why)),
     };
 
     let mut sections = Vec::with_capacity(layout.exec_sections.len());
@@ -727,6 +784,56 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         },
     );
 
+    let cap = layout.text.and_then(|text| {
+        let slice = sections.iter().find(|slice| slice.rva == text.rva && slice.bytes.len() == text.size as usize)?;
+        Some(scan_cap_mfg_gate(slice, |site, last| {
+            use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
+
+            let Some(directory) = layout.exceptions else { return false };
+            // SAFETY: the scanner checked both ends against the .text slice.
+            let start = unsafe { base.add(site as usize) };
+            if !range_has_protection(start, (last - site + 1) as usize, |prot| prot == PAGE_EXECUTE_READ) {
+                return false;
+            }
+            let image = base as u64;
+            let mut found_image = 0;
+            // SAFETY: the source offset lies in this module's validated .text range.
+            let entry = unsafe { RtlLookupFunctionEntry(image + u64::from(site), &mut found_image, std::ptr::null_mut()) };
+            if found_image != image || entry.is_null() {
+                return false;
+            }
+            let mut target_image = 0;
+            // SAFETY: the complete target instruction is inside the same .text slice.
+            let target_entry = unsafe {
+                RtlLookupFunctionEntry(image + u64::from(last), &mut target_image, std::ptr::null_mut())
+            };
+            if target_image != image || target_entry != entry {
+                return false;
+            }
+            let Some(offset) = (entry as u64).checked_sub(image + u64::from(directory.rva)) else { return false };
+            let size = size_of::<windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY>();
+            if offset % size as u64 != 0 || offset + size as u64 > u64::from(directory.size) {
+                return false;
+            }
+            let ptr = entry.cast::<u8>();
+            // SAFETY: the loader returned a static .pdata record, and its full span was checked.
+            range_is_readable(ptr, size)
+                && same_cap_unwind_range(unsafe { std::slice::from_raw_parts(ptr, size) }, site, last, layout.size_of_image)
+        }))
+    }).unwrap_or(GateScanResult::NotFound);
+    drop(sections);
+    (patch_gate(base, scan, false), patch_gate(base, cap, true))
+}
+
+fn patch_gate(base: *const u8, scan: GateScanResult, capability: bool) -> PatchOutcome {
+    use std::sync::atomic::AtomicU16;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, VirtualProtect, VirtualQuery,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
     let cand = match scan {
         GateScanResult::Found(cand) => cand,
         GateScanResult::NotFound => return PatchOutcome::GateMissing,
@@ -745,14 +852,16 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
     let remaining = (mbi.BaseAddress as usize)
         .saturating_add(mbi.RegionSize)
         .saturating_sub(patch_ptr as usize);
-    if remaining < 2 {
+    let width = if capability { CAP_ADA.len() } else { GATE_PATCHED_JMP.len() };
+    if remaining < width {
         return PatchOutcome::Rejected("patch crosses memory region");
     }
 
     if cand.kind == GateKind::AlreadyPatched {
         let base_prot = mbi.Protect & 0xFF;
         if (mbi.Protect & PAGE_GUARD) == 0
-            && matches!(base_prot, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)
+            && (base_prot == PAGE_EXECUTE_READ
+                || !capability && matches!(base_prot, PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE))
         {
             return PatchOutcome::AlreadyPatched { max_gen: cand.max_gen };
         }
@@ -764,14 +873,16 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
     }
 
     let mut old_protect = 0u32;
-    // SAFETY: `patch_ptr` is within a committed `PAGE_EXECUTE_READ` region of at least 2 bytes.
-    if unsafe { VirtualProtect(patch_ptr.cast(), 2, PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
+    // SAFETY: the entire patch is within a committed executable region.
+    if unsafe { VirtualProtect(patch_ptr.cast(), width, PAGE_EXECUTE_WRITECOPY, &mut old_protect) } == 0 {
         return PatchOutcome::Rejected("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
     }
 
-    // SAFETY: `patch_ptr` is committed and writable for 2 bytes under `PAGE_EXECUTE_WRITECOPY`.
+    // SAFETY: the patch range is committed and writable under PAGE_EXECUTE_WRITECOPY.
     unsafe {
-        if (patch_ptr as usize).is_multiple_of(2) {
+        if capability {
+            write_cap_threshold(patch_ptr);
+        } else if (patch_ptr as usize).is_multiple_of(2) {
             (*(patch_ptr as *const AtomicU16)).store(u16::from_le_bytes(GATE_PATCHED_JMP), Ordering::SeqCst);
         } else {
             std::ptr::write_unaligned(
@@ -779,19 +890,25 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
                 u16::from_le_bytes(GATE_PATCHED_JMP),
             );
         }
-        FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
+        FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), width);
     }
 
     let mut restored = 0u32;
-    // SAFETY: restores `old_protect` on the patched 2-byte range.
-    unsafe {
-        VirtualProtect(patch_ptr.cast(), 2, old_protect, &mut restored);
+    // SAFETY: restores the original protection on the same patch range.
+    if unsafe { VirtualProtect(patch_ptr.cast(), width, old_protect, &mut restored) } == 0 {
+        return PatchOutcome::Rejected("restoring executable page protection failed");
     }
 
     PatchOutcome::Patched {
         rva: cand.rva,
         max_gen: cand.max_gen,
     }
+}
+
+/// `patch_ptr` must point to the writable immediate of a validated capability gate.
+unsafe fn write_cap_threshold(patch_ptr: *const u8) {
+    // Only the low byte differs. Publish the new imm32 with one byte store.
+    unsafe { (*patch_ptr.cast::<AtomicU8>()).store(CAP_ADA[0], Ordering::SeqCst) };
 }
 
 pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
@@ -876,7 +993,14 @@ pub fn try_unlock_loaded_providers() {
             continue;
         }
 
-        let outcome = inspect_and_patch_module(module);
+        let (outcome, cap_outcome) = inspect_and_patch_module(module);
+        let ready = |result: &PatchOutcome| matches!(result, PatchOutcome::Patched { .. } | PatchOutcome::AlreadyPatched { .. });
+        match (ready(&outcome), ready(&cap_outcome)) {
+            (true, true) => tracing::info!(module = %file_name, "MFG Unlocker: both Ada gates ready (ngx_mfg_gate and cap_mfg_gate)"),
+            (true, false) => tracing::info!(module = %file_name, cap = ?cap_outcome, "MFG Unlocker: only Ada ngx_mfg_gate ready"),
+            (false, true) => tracing::warn!(module = %file_name, ngx = ?outcome, "MFG Unlocker: only Ada cap_mfg_gate ready; holding safe cap"),
+            (false, false) => {}
+        }
         let version = loaded_module_version(module);
         let verdict = ProviderVerdict::of(&outcome, version);
         verdicts.push((version, verdict));
@@ -1237,6 +1361,57 @@ mod tests {
         valid_text[0x40 + 8 + 0x103..0x40 + 8 + 0x103 + 4].copy_from_slice(&GATE_TARGET_CMP_R8D_1);
         let pe_seh_fail = build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &valid_text)], 0x2000);
         assert!(matches!(scan_pe_bytes(&pe_seh_fail, false), GateScanResult::Invalid(_)));
+    }
+
+    const CAP_SITE: usize = 0x2952;
+    const CAP_LANDING: usize = CAP_SITE + 12 + 0x9c;
+
+    fn cap_text() -> Vec<u8> {
+        let mut text = vec![0x90; 0x3000];
+        text[CAP_SITE..CAP_SITE + 17].copy_from_slice(&[
+            0x81, 0xfd, 0xb0, 1, 0, 0, 0x0f, 0x8c, 0x9c, 0, 0, 0, 0xbf, 5, 0, 0, 0,
+        ]);
+        text[CAP_LANDING..CAP_LANDING + 5].copy_from_slice(&CAP_TARGET);
+        text
+    }
+
+    fn scan_test_cap(text: &[u8], end: u32) -> GateScanResult {
+        let unwind: Vec<u8> = [0x166c0u32, end, 0x20000].into_iter().flat_map(u32::to_le_bytes).collect();
+        scan_cap_mfg_gate(&ExecSlice { rva: 0x14000, bytes: text }, |site, last| {
+            same_cap_unwind_range(&unwind, site, last, 0x21000)
+        })
+    }
+
+    #[test]
+    fn cap_mfg_gate_patches_only_the_ada_threshold_and_is_idempotent() {
+        let mut text = cap_text();
+        let GateScanResult::Found(gate) = scan_test_cap(&text, 0x16b01) else { panic!("expected a unique validated gate") };
+        assert_eq!(gate.rva, 0x16952);
+        assert_eq!(gate.patch_rva, 0x16954);
+        assert_eq!(gate.target_rva, 0x169fa);
+        assert_eq!(gate.kind, GateKind::Unpatched);
+        let immediate = CAP_SITE + 2;
+        assert_eq!(&text[immediate..immediate + 4], &CAP_BLACKWELL);
+        // SAFETY: the fixture is uniquely owned, writable, and the scanner verified the immediate.
+        unsafe { write_cap_threshold(text.as_mut_ptr().add(immediate)) };
+        assert_eq!(&text[immediate..immediate + 4], &CAP_ADA);
+        assert_eq!(scan_test_cap(&text, 0x16b01), GateScanResult::Found(GateCandidate {
+            kind: GateKind::AlreadyPatched,
+            ..gate
+        }));
+    }
+
+    #[test]
+    fn cap_mfg_gate_rejects_bad_target_displacement_unwind_and_duplicates() {
+        let mut text = cap_text();
+        assert!(matches!(scan_test_cap(&text, 0x169fe), GateScanResult::Invalid(_)));
+        text[CAP_LANDING] = 0x90;
+        assert!(matches!(scan_test_cap(&text, 0x16b01), GateScanResult::Invalid(_)));
+        text[CAP_SITE + 8..CAP_SITE + 12].copy_from_slice(&(-0x9ci32).to_le_bytes());
+        assert!(matches!(scan_test_cap(&text, 0x16b01), GateScanResult::Invalid(_)));
+        let mut text = cap_text();
+        text.copy_within(CAP_SITE..CAP_SITE + 17, CAP_SITE + 0x40);
+        assert_eq!(scan_test_cap(&text, 0x16b01), GateScanResult::Ambiguous(2));
     }
 
     #[test]

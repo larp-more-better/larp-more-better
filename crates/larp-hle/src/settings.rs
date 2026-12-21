@@ -287,18 +287,27 @@ fn gi_ultra_allowed(opt_in: Option<&str>) -> bool {
     opt_in.is_some_and(|v| v.trim() == "1")
 }
 
-/// Holds `global_illumination_quality` at High even when `rtultra::q3_ready()` is true
-/// unless `LARP_RT_GI_ULTRA=1` is explicitly set (prevents outdoor white fog at Ultra GI).
+/// Whether the user enabled Ultra RT GI for this launch.
+pub(crate) fn gi_ultra_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()))
+}
+
+/// Holds Ultra GI at High until the user opts in and the Q3 guards are ready.
 fn clamp_gi_ultra(
     written: Option<f64>,
     title: Option<f64>,
-    gi_ultra_free: bool,
-    _q3_ready: bool,
+    gi_ultra_requested: bool,
+    q3_ready: bool,
 ) -> Option<f64> {
-    if !gi_ultra_free && written.or(title).is_some_and(|v| v >= 3.0) {
+    if !(gi_ultra_requested && q3_ready) && written.or(title).is_some_and(|v| v >= 3.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            println!("settings       global_illumination_quality Ultra held at High: above it outdoor white fog appears (LARP_RT_GI_ULTRA=1 overrides)");
+            if gi_ultra_requested {
+                println!("settings       Ultra GI held at High because the Q3 safety guards are unavailable");
+            } else {
+                println!("settings       Ultra GI held at High (enable Ultra Ray-Traced GI and restart to use it)");
+            }
         });
         return Some(2.0);
     }
@@ -437,7 +446,6 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     static TREES_FREE: OnceLock<bool> = OnceLock::new();
     static THIN_FREE: OnceLock<bool> = OnceLock::new();
     static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
-    static GI_ULTRA_FREE: OnceLock<bool> = OnceLock::new();
     let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
     let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
         sun_shadows_clamped(
@@ -455,7 +463,7 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         || *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
-    let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
+    let gi_ultra_free = gi_ultra_requested() || crate::rtultra::experimental();
     clamp_ultra_setting(
         key,
         written,
@@ -735,6 +743,7 @@ fn generator_of_backend(backend: Option<&str>) -> Option<&'static str> {
     match backend.map(|b| b.trim().to_ascii_lowercase()).as_deref() {
         Some("xess") => Some("xess"),
         Some("fsr") => Some("fsr"),
+        Some("mvfg") => Some("mvfg"),
         _ => None,
     }
 }
@@ -1005,10 +1014,16 @@ fn use_saved_output(o: &mut Opt, match_monitor: bool) {
 /// the title settings manager is installed.
 pub fn prime_frame_generation() {
     for target in [Target::FrameGenerator, Target::FrameGeneration] {
-        let Some(def) = SETTINGS.iter().find(|def| def.target == target) else { continue };
-        if let Some(value) = def.env.and_then(|var| std::env::var(var).ok())
-            .and_then(|text| env_value(def, &text))
-        {
+        let Some(def) = SETTINGS.iter().find(|def| def.target == target) else {
+            continue;
+        };
+        let value = def.env.and_then(|var| std::env::var(var).ok()).or_else(|| {
+            if target != Target::FrameGenerator {
+                return None;
+            }
+            generator_of_backend(std::env::var("LARP_FG_BACKEND").ok().as_deref()).map(str::to_owned)
+        });
+        if let Some(value) = value.and_then(|text| env_value(def, &text)) {
             ours(target, Some(value));
         }
     }
@@ -2605,10 +2620,10 @@ mod tests {
         assert_eq!(clamp_gi_ultra(None, Some(3.0), false, true), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false, true), Some(2.0));
         assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
-        // Explicit LARP_RT_GI_ULTRA=1 opt-in permits Ultra GI.
+        // Opting in permits Ultra GI only after the guards have been installed.
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, true), Some(3.0));
-        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
+        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(2.0));
+        assert_eq!(clamp_gi_ultra(None, Some(3.0), true, false), Some(2.0));
     }
 
     #[test]
@@ -2684,7 +2699,7 @@ mod tests {
             super::write(block, gi_at, Kind::I32, 1.0);
             super::write(block, local_at, Kind::I32, 1.0);
         }
-        let want = if opted_in { [3.0, 3.0, 3.0] } else { [2.0, 0.0, 1.0] };
+        let want = if opted_in { [2.0, 3.0, 3.0] } else { [2.0, 0.0, 1.0] };
         for apply in 1..=2 {
             let (_, gi) = unsafe { super::apply_ours(block, stamps) }.expect("settings state");
             let written = [gi_at, sun_at, local_at].map(|at| unsafe { super::read(block, at, Kind::I32) });

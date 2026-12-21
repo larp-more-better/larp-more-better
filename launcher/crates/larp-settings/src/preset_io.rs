@@ -5,7 +5,8 @@
 //! settings (`[launcher] allow_custom_binary`, path overrides).
 
 use crate::lmb_config::{
-    CANONICAL_GAME_KEYS, LmbConfig, TomlValue, normalize_rr_rt_blend, normalize_upscaler_mode,
+    CANONICAL_GAME_KEYS, LmbConfig, RR_RT_BLEND_RETIRED, TomlValue, normalize_ui_half,
+    normalize_upscaler_mode,
 };
 use anyhow::{Result, bail};
 
@@ -223,11 +224,11 @@ fn import_ini_preset(target: &mut LmbConfig, text: &str) -> Result<PresetImportR
                     }
                 }
                 "rr_rt_blend" => {
-                    next.graphics.rr_rt_blend = normalize_rr_rt_blend(&lv);
+                    next.graphics.rr_rt_blend = RR_RT_BLEND_RETIRED.into();
                     applied += 1;
                 }
                 "ui_half" => {
-                    next.graphics.ui_half = lv;
+                    next.graphics.ui_half = normalize_ui_half(&lv);
                     applied += 1;
                 }
                 "weather_fix" => {

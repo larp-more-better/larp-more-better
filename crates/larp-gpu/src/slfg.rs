@@ -113,7 +113,9 @@ fn backend_named(env: Option<&str>) -> Option<BackendAsk> {
             once!(info, "frame generation: LARP_FG_BACKEND=skodar is retired and now aliases the unified Streamline DLSS-G backend");
             Some(BackendAsk::Streamline)
         }
-        Some("ngx" | "native" | "dlss_ngx" | "0" | "off" | "false" | "xess" | "fsr") => Some(BackendAsk::Native),
+        Some("ngx" | "native" | "dlss_ngx" | "0" | "off" | "false" | "no" | "xess" | "fsr" | "mvfg") => {
+            Some(BackendAsk::Native)
+        }
         Some(_) => None,
     }
 }
@@ -146,6 +148,9 @@ fn backend_streamline_from(env: Option<&str>, preferred: bool, inputs: BackendIn
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if crate::dlssfg::chosen() == crate::dlssfg::Generator::Mvfg {
+            return false;
+        }
         let env = std::env::var("LARP_FG_BACKEND").ok();
         let preferred = PREFERRED.load(Acquire);
         let ask = backend_ask(env.as_deref());
@@ -1477,6 +1482,7 @@ struct FrameSizes {
     vectors: [u32; 2],
     output: [u32; 2],
     picture: abi::Extent,
+    formats: abi::DlssgFormats,
 }
 
 #[derive(Default)]
@@ -1741,6 +1747,7 @@ pub(crate) struct PreparedPresent {
     no_reflex_frame: bool,
     tagged: bool,
     sizes: Option<FrameSizes>,
+    history: Option<crate::dlssfg::StreamlineHistory>,
     decision: TagDropDecision,
 }
 
@@ -1789,7 +1796,7 @@ pub(crate) fn tag_on_list(
     let hudless = hudless_with_fmt.map(|(color, _)| color);
     let ui_capture = crate::hudless::presented_ui(shown, size);
     let ui_fmt = ui_capture.as_ref().map(|(_, _, fmt)| *fmt);
-    let inputs = crate::dlssfg::for_streamline(asked_now != 0 && frame != 0);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let formats = normalize_dlssg_formats(
         shown_format,
         inputs.as_ref().map(|f| f.vectors_format),
@@ -1797,8 +1804,6 @@ pub(crate) fn tag_on_list(
         hudless_fmt,
         ui_fmt,
     );
-    let color_format_changed =
-        state.applied_formats.color != 0 && state.applied_formats.color != formats.color;
     state.pending_formats = Some(formats);
     state.pending_mvec_depth = inputs.as_ref().map_or(size, |f| f.render);
     state.pending_ui_recomp = ui_capture.is_some();
@@ -1817,6 +1822,7 @@ pub(crate) fn tag_on_list(
             no_reflex_frame: true,
             tagged: false,
             sizes: None,
+            history: None,
             decision: decide_before_present(state.on, wanted, false, false, 0, tag_drop_grace()),
         });
     }
@@ -1832,6 +1838,7 @@ pub(crate) fn tag_on_list(
             no_reflex_frame: false,
             tagged: false,
             sizes: None,
+            history: None,
             decision: decide_before_present(state.on, wanted, false, false, 0, tag_drop_grace()),
         });
     };
@@ -1844,9 +1851,9 @@ pub(crate) fn tag_on_list(
         vectors: f.vectors_size,
         output: size,
         picture: picture_extent,
+        formats,
     });
-    let reset_needed =
-        state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes || color_format_changed;
+    let reset_needed = state.force_reset || NEEDS_REARM.load(Acquire) || previous_sizes != sizes;
     let list = &copy.list;
     let tagged = inputs.as_ref().zip(sizes).is_some_and(|(f, sizes)| {
         let constants = f.constants(reset_needed);
@@ -1946,12 +1953,10 @@ pub(crate) fn tag_on_list(
     if decision.held_by_grace {
         GRACE_HELD.fetch_add(1, Relaxed);
     }
-    if tagged {
-        state.force_reset = false;
-    } else {
-        state.previous_sizes = None;
-        state.force_reset = true;
-    }
+    let history = inputs.as_ref().filter(|_| tagged).map(|frame| frame.history);
+    // Even successful tags need enabled options and a submitted list before
+    // their geometry can be the next frame's history.
+    state.force_reset = true;
     state.untagged_streak = decision.next_streak;
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let ui_tex = ui_capture.map(|(tex, _, _)| tex);
@@ -1969,6 +1974,7 @@ pub(crate) fn tag_on_list(
         no_reflex_frame: false,
         tagged,
         sizes,
+        history,
         decision,
     })
 }
@@ -1977,11 +1983,11 @@ pub(crate) fn tag_on_list(
 /// carrying `ONLY_VALID_NOW` tags has been executed on the native `DIRECT` queue,
 /// immediately before `IDXGISwapChain::Present`.
 #[inline(never)]
-pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) {
+pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) -> Option<crate::dlssfg::StreamlineHistory> {
     if !live() {
-        return;
+        return None;
     }
-    let Some(functions) = FUNCTIONS.get() else { return };
+    let functions = FUNCTIONS.get()?;
     let mut state_guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state_guard.get_or_insert_with(State::default);
     let was_on = state.on;
@@ -2003,12 +2009,14 @@ pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) {
             }
             maybe_emit_fg_state(prep.asked, false, 0, prep.no_reflex_frame);
         }
-        return;
+        return None;
     }
     pend(state, prep.asked_now, prep.tagged || prep.decision.held_by_grace);
     switch(functions, state, prep.decision.target_on, prep.wanted, size);
-    if prep.tagged && state.on {
+    let history = prep.history.filter(|_| state.on && prep.decision.target_on && state.failed_options.is_none());
+    if history.is_some() {
         state.previous_sizes = prep.sizes;
+        state.force_reset = false;
     }
     let is_on = state.on;
     let streak = state.untagged_streak;
@@ -2035,6 +2043,7 @@ pub(crate) fn before_present(prep: PreparedPresent, size: [u32; 2]) {
         }
         maybe_emit_fg_state(prep.asked, false, streak, false);
     }
+    history
 }
 
 /// Both `slDLSSGSetOptions` and `slDLSSGGetState` still succeed and populate
@@ -2656,6 +2665,7 @@ pub(crate) mod tests {
             vectors: [1280, 720],
             output,
             picture: abi::Extent::sized(output),
+            formats: abi::DlssgFormats::default(),
         };
         let letterboxed = FrameSizes {
             picture: abi::Extent { top: 72, left: 0, width: 2560, height: 1296 },
@@ -3007,6 +3017,18 @@ pub(crate) mod tests {
             assert!(!backend_streamline_from(Some(native), false, ready), "{native}");
             assert!(!backend_streamline_from(Some(native), true, ready), "{native} beats the MFG Unlocker pick");
         }
+    }
+
+    #[test]
+    fn mvfg_blocks_streamline_even_with_an_external_unlocker() {
+        let inputs = BackendInputs {
+            fg_asked: true,
+            external_mfg: true,
+            runtime_found: true,
+            ..BackendInputs::default()
+        };
+        assert_eq!(backend_named(Some("mvfg")), Some(BackendAsk::Native));
+        assert!(!backend_streamline_from(Some("mvfg"), true, inputs));
     }
 
     #[test]

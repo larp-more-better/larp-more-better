@@ -626,6 +626,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
                 vectors_jittered: ctx_flags & MV_JITTERED != 0,
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                synced_view: None,
             },
         );
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);

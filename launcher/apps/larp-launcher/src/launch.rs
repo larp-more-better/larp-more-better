@@ -476,6 +476,7 @@ pub struct LaunchPlan {
     clean_launch: bool,
     mods_active: bool,
     auto_backup_saves: bool,
+    slot: Option<frontier::LaunchSlot>,
     _lock: fs::File,
     #[cfg(windows)]
     _mutex: std::os::windows::io::OwnedHandle,
@@ -543,6 +544,91 @@ fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -
     Ok(())
 }
 
+// The fixture has PE headers but no NVIDIA Authenticode signature.
+#[cfg(all(test, not(windows)))]
+#[test]
+fn installed_mfg_unlocker_resolves_the_rtx_20_and_30_launch_plan() -> Result<()> {
+    use larp_settings_core::pipeline::{FgBackend, NvidiaArch};
+
+    for (model, arch) in [
+        ("2080", NvidiaArch::Turing20),
+        ("3080", NvidiaArch::Ampere30),
+    ] {
+        let hw = discover::Hardware {
+            gpu: Some(format!("GeForce RTX {model}")),
+            vendor: Some(0x10de),
+            hags_enabled: Some(true),
+            is_windows_11_or_newer: true,
+            refresh: Some(144),
+            ..Default::default()
+        };
+        for name in ["winmm.dll", "MFGUnlocker.dll"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let sl = root.join("bin/streamline");
+            fs::create_dir_all(&sl)?;
+            fs::write(root.join("bin/version.json"), br#"{"version":"v0.8.0"}"#)?;
+            fs::write(root.join("bin/larp.exe"), b"fixture")?;
+            fs::write(root.join("title.exe"), b"fixture")?;
+            for game_file in discover::GAME_FILES {
+                fs::write(root.join(game_file), [])?;
+            }
+
+            let mut pe = mods::pe::synthetic_pe(0x8664, true, &[0; 160]);
+            let nt = 0x80;
+            pe[nt + 24..nt + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+            pe[nt + 168..nt + 172].copy_from_slice(&((nt + 176) as u32).to_le_bytes());
+            pe[nt + 172..nt + 176].copy_from_slice(&8u32.to_le_bytes());
+            for dll in [
+                "nvngx_dlss.dll",
+                "nvngx_dlssg.dll",
+                "nvngx_dlssd.dll",
+                "sl.interposer.dll",
+                "sl.common.dll",
+                "sl.dlss_g.dll",
+                "sl.reflex.dll",
+                "sl.pcl.dll",
+            ] {
+                fs::write(sl.join(dll), &pe)?;
+            }
+            let picked = root.join(name);
+            fs::write(&picked, &pe)?;
+            assert_eq!(
+                crate::mfg_unlocker::install_mfg_unlocker(root, &picked)?,
+                name
+            );
+
+            for multiplier in ["2x", "3x"] {
+                let mut cfg = LmbConfig::default();
+                cfg.edit_document(|doc| {
+                    doc.set("graphics", "fg_backend", "dlss_streamline");
+                    doc.set("graphics", "fg_multiplier", multiplier);
+                    doc.set("graphics", "mfg_unlocker", "auto");
+                    doc.set("display", "vsync", "off");
+                });
+                store::save_lmb(root, &cfg, "Streamline frame generation")?;
+                let cfg = store::load_lmb(root)?;
+                let caps = frontier::system_caps(root, &hw, &cfg);
+                assert_eq!(caps.nvidia_arch, arch);
+                assert!(caps.has_mfg_unlocker_dll);
+                let effective = frontier::effective_pipeline(root, &cfg, &hw);
+                assert_eq!(effective.fg_backend, FgBackend::DlssStreamline);
+                assert_eq!(effective.fg_multiplier.as_str(), multiplier);
+                assert_eq!(effective.mfg_unlocker.effective, "on");
+                let case = format!("RTX {model}, {name}, {multiplier}");
+                let guardrails = frontier::evaluate_guardrails(root, &cfg, &hw);
+                assert!(guardrails.is_empty(), "{case}: {guardrails:?}");
+                let plan = preflight(root, &hw)?;
+                assert!(plan.use_v07, "{case}");
+                assert_eq!(plan.vars["LARP_FG_BACKEND"], "streamline", "{case}");
+                assert_eq!(plan.vars["LARP_MFG_UNLOCKER"], "1", "{case}");
+                assert!(plan.warnings.is_empty(), "{case}: {:?}", plan.warnings);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn preflight(root: &Path, hw: &discover::Hardware) -> Result<LaunchPlan> {
     prepare(root, None, false, || Ok(hw.clone()))
 }
@@ -594,15 +680,14 @@ fn prepare(
                 notice.reason
             ));
         }
-        if frontier::reconcile_cache_epoch(
+        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let reconciled = frontier::reconcile_cache_epoch(
             root,
             &mut cfg,
             frontier::ReleaseShaders::of(&r),
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .as_deref(),
-        )
-        .changed
+            local_app_data.as_deref(),
+        );
+        if reconciled.changed
             && let Some(edit) = store::preview_lmb(root, &cfg)?
         {
             store::save_locked(root, &[edit])?;
@@ -653,6 +738,8 @@ fn prepare(
 
         let argv = args_v07(root, &title, &cfg)?;
         let screen = hw.selected_resolution(&cfg.display.monitor);
+        let slot =
+            frontier::LaunchSlot::of(root, &cfg, local_app_data.as_deref(), reconciled.carry);
         return Ok(LaunchPlan {
             title_id,
             base,
@@ -668,6 +755,7 @@ fn prepare(
             clean_launch,
             mods_active,
             auto_backup_saves,
+            slot,
             _lock,
             #[cfg(windows)]
             _mutex,
@@ -781,6 +869,7 @@ fn prepare(
         clean_launch: false,
         mods_active,
         auto_backup_saves: false,
+        slot: None,
         _lock,
         #[cfg(windows)]
         _mutex,
@@ -987,6 +1076,108 @@ fn v06_plain_launch_rate_preserves_customizations() -> Result<()> {
     Ok(())
 }
 
+fn claim_cache_slot(
+    root: &Path,
+    slot: Option<frontier::LaunchSlot>,
+) -> Result<Option<frontier::LaunchClaim>> {
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    let claim = slot
+        .claim()
+        .context("The shader cache is busy in another launcher. Close it and press Play again")?;
+    if let Err(e) = &claim.carried {
+        launcher_log(root, &format!("Pipeline catalog not carried: {e:#}"));
+    }
+    Ok(Some(claim))
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_failed_preflight_leaves_the_catalog_carry_for_the_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("bin"))?;
+    fs::write(root.join("bin/larp.exe"), b"engine")?;
+    fs::write(root.join("title.exe"), b"title")?;
+    let ship = |epoch: &str, hash: &str| {
+        fs::write(
+            root.join("bin/version.json"),
+            format!(r#"{{"version":"v0.7.0","cache_epoch":"{epoch}","shader_hash":"{hash}"}}"#),
+        )
+    };
+    let radeon = discover::Hardware {
+        vendor: Some(0x1002),
+        ..Default::default()
+    };
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let cache = |root: &Path| -> Result<PathBuf> {
+        Ok(frontier::resolved_cache_dir(
+            root,
+            &store::load_lmb(root)?,
+            local.as_deref(),
+        ))
+    };
+
+    ship("v070-a", "aa")?;
+    drop(prepare(root, None, true, || Ok(radeon.clone()))?);
+    let old = cache(root)?;
+    fs::create_dir_all(old.join("pipelines"))?;
+    for (name, list) in [
+        ("created-pipelines.bin", &b"pipeline list"[..]),
+        ("created-shaders.bin", b"shader list"),
+    ] {
+        fs::write(old.join("pipelines").join(name), list)?;
+    }
+
+    ship("v070-b", "bb")?;
+    let geforce = discover::Hardware {
+        vendor: Some(0x10de),
+        gpu: Some("NVIDIA GeForce RTX 4070".into()),
+        ..Default::default()
+    };
+    let refused = prepare(root, None, true, || Ok(geforce)).err();
+    assert!(
+        format!(
+            "{:#}",
+            refused.context("preflight passed without the DLSS library")?
+        )
+        .contains("nvngx_dlss.dll")
+    );
+    let fresh = cache(root)?;
+    assert_ne!(
+        fresh, old,
+        "the failed preflight did not record the new slot"
+    );
+    assert!(!fresh.join("pipelines").exists());
+
+    let mut plan = prepare(root, None, true, || Ok(radeon))?;
+    let frontier::LaunchClaim { carried, .. } =
+        plan.slot.take().context("managed slot")?.claim()?;
+    carried?;
+    assert_eq!(
+        fs::read(fresh.join("pipelines/created-pipelines.bin"))?,
+        b"pipeline list"
+    );
+    assert_eq!(
+        fs::read(fresh.join("pipelines/created-shaders.bin"))?,
+        b"shader list"
+    );
+    drop(plan);
+
+    let mut plan = prepare(root, None, true, || {
+        Ok(discover::Hardware {
+            vendor: Some(0x1002),
+            ..Default::default()
+        })
+    })?;
+    let frontier::LaunchClaim { carried, .. } =
+        plan.slot.take().context("managed slot")?.claim()?;
+    carried?;
+    assert_eq!(fs::read_dir(fresh.join("pipelines"))?.count(), 2);
+    Ok(())
+}
+
 pub fn play(root: &Path, facts: Option<&str>) -> Result<i32> {
     play_with_options(root, facts, None, false)
 }
@@ -1024,11 +1215,13 @@ pub fn play_with_options(
         clean_launch,
         mods_active,
         auto_backup_saves,
+        slot,
         _lock,
         #[cfg(windows)]
         _mutex,
     } = plan;
     let root = base.as_path();
+    let _slot = claim_cache_slot(root, slot)?;
     if !use_v07 && r.legacy {
         seed_settings(root, &title_id, &r.version, &game, &vars, screen.as_deref())?;
     }

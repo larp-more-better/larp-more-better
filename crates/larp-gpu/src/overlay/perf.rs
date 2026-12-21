@@ -85,16 +85,13 @@ pub fn style() -> Style {
 
 pub fn set_style(next: Style) {
     STYLE.store(next as u8, Ordering::Release);
-    if next == Style::Modern {
-        CLASSIC_PINNED.store(false, Ordering::Release);
-    }
-    let classic = classic_owns_corner();
-    super::ingame::hide_hud(classic);
-    if !classic {
+    if CLASSIC_PINNED.swap(false, Ordering::AcqRel) {
         let _sampler = sampler::lock();
         super::painted::sized(Size::Off);
         super::hide_corner();
     }
+    super::ingame::hide_hud(false);
+    super::ingame::set_hud_style(next as u8);
 }
 
 pub fn parse_shader_toast(value: Option<&str>) -> bool {
@@ -125,7 +122,6 @@ fn toggles() -> u32 {
     }
     let start = match std::env::var("LARP_PERF_OVERLAY") {
         Ok(val) => Size::from_setting(&val),
-        Err(_) if style() == Style::Classic && !bench() && !super::ingame::bench() => Size::Small,
         Err(_) => Size::Off,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
@@ -159,10 +155,6 @@ pub fn key(held: bool, shift: bool) {
     }
     if shift {
         toggle_classic_pinned();
-        return;
-    }
-    if style() == Style::Classic {
-        toggle();
         return;
     }
     if classic_pinned() {
@@ -220,12 +212,12 @@ fn foreground_for_legacy_poll() -> windows::Win32::Foundation::HWND {
 
 static YIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(super) fn classic_pinned() -> bool {
+pub fn classic_pinned() -> bool {
     CLASSIC_PINNED.load(Ordering::Acquire)
 }
 
 pub(super) fn classic_owns_corner() -> bool {
-    classic_pinned() || style() == Style::Classic
+    classic_pinned()
 }
 
 pub(super) fn ingame_owns_corner() -> bool {

@@ -1,3 +1,11 @@
+use larp_settings_core::pipeline::FgBackend;
+
+// larp-game owns the option definitions. Compile its data here without adding a
+// package dependency, so both settings surfaces use the same choices and timing.
+#[allow(dead_code)]
+#[path = "../../larp-game/src/settings.rs"]
+mod game_settings;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum When {
     Now,
@@ -74,17 +82,24 @@ pub enum SettingId {
     UpscaleQuality,
     DlssPreset,
     RayReconstruction,
+    RrRaw,
+    RtQuality,
+    RrPreset,
     RrMode,
     FrameGen,
     StreamlineFg,
+    FgCamera,
     Reflex,
-    RtQuality,
     Refresh,
     Hdr,
+    Exposure,
     HdrPeak,
     Sharpening,
     TextureDetail,
     MotionBlur,
+    HudPlacement,
+    HudScale,
+    Language,
     PerfHud,
     Prompts,
     ReduceMotion,
@@ -100,6 +115,8 @@ pub enum SettingId {
     Vignette,
     Resolution,
     Vsync,
+    VramLimit,
+    NvapiCvv,
     RtGiUltra,
     ControlPreset,
     FirstPerson,
@@ -110,6 +127,7 @@ pub enum SettingId {
     SharpenMode,
     DsTriggers,
     DsHaptics,
+    DsPs5Feel,
     Achievements,
     AimVignette,
     PerfOverlayStyle,
@@ -242,8 +260,27 @@ pub enum SettingId {
     RawVrsEnabled,
     RawTimecycleQuality,
     RawManualMipBias,
+    HdrExposure,
+    HdrHighlights,
+    HdrShadows,
+    HdrContrast,
+    HdrSaturation,
+    HdrHighlightSaturation,
+    HdrBlowout,
+    HdrBlackFloor,
+    HdrVignette,
+    HdrDither,
+    HdrHueCorrection,
+    HdrGradeStrength,
+    HdrWhiteClip,
+    HdrGammaCorrection,
+    HdrHueProcessor,
+    HdrPerChannel,
+    HdrBlowoutRestoration,
+    HdrSaturationCorrection,
+    HdrGradeHueCorrection,
+    HdrRenodxUpgrade,
     MotionBlurScale,
-    RrRaw,
     GyroMode,
     GyroSpace,
     GyroSensitivityX,
@@ -254,7 +291,7 @@ pub enum SettingId {
     GyroCalibrate,
 }
 
-pub const SETTING_COUNT: usize = 182;
+pub const SETTING_COUNT: usize = 211;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -262,17 +299,24 @@ impl SettingId {
         SettingId::UpscaleQuality,
         SettingId::DlssPreset,
         SettingId::RayReconstruction,
+        SettingId::RrRaw,
+        SettingId::RtQuality,
+        SettingId::RrPreset,
         SettingId::RrMode,
         SettingId::FrameGen,
         SettingId::StreamlineFg,
+        SettingId::FgCamera,
         SettingId::Reflex,
-        SettingId::RtQuality,
         SettingId::Refresh,
         SettingId::Hdr,
+        SettingId::Exposure,
         SettingId::HdrPeak,
         SettingId::Sharpening,
         SettingId::TextureDetail,
         SettingId::MotionBlur,
+        SettingId::HudPlacement,
+        SettingId::HudScale,
+        SettingId::Language,
         SettingId::PerfHud,
         SettingId::Prompts,
         SettingId::ReduceMotion,
@@ -288,6 +332,8 @@ impl SettingId {
         SettingId::Vignette,
         SettingId::Resolution,
         SettingId::Vsync,
+        SettingId::VramLimit,
+        SettingId::NvapiCvv,
         SettingId::RtGiUltra,
         SettingId::ControlPreset,
         SettingId::FirstPerson,
@@ -298,6 +344,7 @@ impl SettingId {
         SettingId::SharpenMode,
         SettingId::DsTriggers,
         SettingId::DsHaptics,
+        SettingId::DsPs5Feel,
         SettingId::Achievements,
         SettingId::AimVignette,
         SettingId::PerfOverlayStyle,
@@ -430,8 +477,27 @@ impl SettingId {
         SettingId::RawVrsEnabled,
         SettingId::RawTimecycleQuality,
         SettingId::RawManualMipBias,
+        SettingId::HdrExposure,
+        SettingId::HdrHighlights,
+        SettingId::HdrShadows,
+        SettingId::HdrContrast,
+        SettingId::HdrSaturation,
+        SettingId::HdrHighlightSaturation,
+        SettingId::HdrBlowout,
+        SettingId::HdrBlackFloor,
+        SettingId::HdrVignette,
+        SettingId::HdrDither,
+        SettingId::HdrHueCorrection,
+        SettingId::HdrGradeStrength,
+        SettingId::HdrWhiteClip,
+        SettingId::HdrGammaCorrection,
+        SettingId::HdrHueProcessor,
+        SettingId::HdrPerChannel,
+        SettingId::HdrBlowoutRestoration,
+        SettingId::HdrSaturationCorrection,
+        SettingId::HdrGradeHueCorrection,
+        SettingId::HdrRenodxUpgrade,
         SettingId::MotionBlurScale,
-        SettingId::RrRaw,
         SettingId::GyroMode,
         SettingId::GyroSpace,
         SettingId::GyroSensitivityX,
@@ -455,6 +521,39 @@ impl SettingId {
         crate::canon::of(self)
     }
 
+    pub const fn game_key(self) -> Option<&'static str> {
+        match self {
+            Self::RrPreset => Some("rr_preset"),
+            Self::Exposure => Some("exposure"),
+            Self::HudPlacement => Some("hud_placement"),
+            Self::HudScale => Some("hud_scale"),
+            Self::VramLimit => Some("vram_limit"),
+            Self::NvapiCvv => Some("nvapi_cvv"),
+            Self::Language => Some("language"),
+            Self::HdrExposure => Some("hdr_exposure"),
+            Self::HdrHighlights => Some("hdr_highlights"),
+            Self::HdrShadows => Some("hdr_shadows"),
+            Self::HdrContrast => Some("hdr_contrast"),
+            Self::HdrSaturation => Some("hdr_saturation"),
+            Self::HdrHighlightSaturation => Some("hdr_highlight_saturation"),
+            Self::HdrBlowout => Some("hdr_blowout"),
+            Self::HdrBlackFloor => Some("hdr_black_floor"),
+            Self::HdrVignette => Some("hdr_vignette"),
+            Self::HdrDither => Some("hdr_dither"),
+            Self::HdrHueCorrection => Some("hdr_hue_correction"),
+            Self::HdrGradeStrength => Some("hdr_grade_strength"),
+            Self::HdrWhiteClip => Some("hdr_white_clip"),
+            Self::HdrGammaCorrection => Some("hdr_gamma_correction"),
+            Self::HdrHueProcessor => Some("hdr_hue_processor"),
+            Self::HdrPerChannel => Some("hdr_per_channel"),
+            Self::HdrBlowoutRestoration => Some("hdr_blowout_restoration"),
+            Self::HdrSaturationCorrection => Some("hdr_saturation_correction"),
+            Self::HdrGradeHueCorrection => Some("hdr_grade_hue_correction"),
+            Self::HdrRenodxUpgrade => Some("hdr_renodx_upgrade"),
+            _ => None,
+        }
+    }
+
     pub fn listed(self) -> bool {
         !UNLISTED.contains(&self)
     }
@@ -465,7 +564,7 @@ impl SettingId {
     }
 }
 
-pub const UNLISTED: [SettingId; 1] = [SettingId::DlssNr];
+pub const UNLISTED: [SettingId; 2] = [SettingId::DlssNr, SettingId::RrRtBlend];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -492,65 +591,126 @@ pub struct SettingSpec {
     pub when: When,
     pub control: Control,
     pub options: &'static [&'static str],
-    pub default: u8,
+    pub default: u16,
     pub blurb: [&'static str; 2],
 }
 
 pub mod value {
-    pub const PRESET_FIRST_SAVED: u8 = 6;
-    pub const OFF: u8 = 0;
-    pub const ON: u8 = 1;
-    pub const UPSCALER_DLSS: u8 = 0;
-    pub const UPSCALER_OFF: u8 = 3;
-    pub const UPSCALER_DLSS_RR: u8 = 4;
-    pub const FG_OFF: u8 = 0;
-    pub const FG_2X: u8 = 1;
-    pub const FG_3X: u8 = 2;
-    pub const FG_4X: u8 = 3;
-    pub const FG_6X: u8 = 5;
-    pub const FG_BACKEND_AUTO: u8 = 0;
-    pub const FG_BACKEND_OFF: u8 = 1;
-    pub const FG_BACKEND_STREAMLINE: u8 = 2;
-    pub const RT_STOCK: u8 = 0;
-    pub const RT_CRISP: u8 = 1;
-    pub const RT_MAX: u8 = 2;
-    pub const RT_AUTO: u8 = 3;
-    pub const FPS_UNLIMITED: u8 = 0;
-    pub const FPS_30: u8 = 1;
-    pub const FPS_40: u8 = 2;
-    pub const FPS_60: u8 = 3;
-    pub const FPS_120: u8 = 4;
-    pub const FPS_240: u8 = 5;
-    pub const HUD_OFF: u8 = 0;
-    pub const HUD_COMPACT: u8 = 1;
-    pub const HUD_EXPANDED: u8 = 2;
-    pub const PERF_STYLE_MODERN: u8 = 0;
-    pub const PERF_STYLE_CLASSIC: u8 = 1;
-    pub const CORNER_TOP_RIGHT: u8 = 0;
-    pub const CORNER_TOP_CENTER: u8 = 1;
-    pub const CORNER_TOP_LEFT: u8 = 2;
-    pub const CORNER_BOTTOM_RIGHT: u8 = 3;
-    pub const CORNER_BOTTOM_LEFT: u8 = 4;
-    pub const PROMPTS_AUTO: u8 = 0;
-    pub const PROMPTS_XBOX: u8 = 1;
-    pub const PROMPTS_PLAYSTATION: u8 = 2;
-    pub const PROMPTS_KEYBOARD: u8 = 3;
-    pub const PROMPTS_STEAM: u8 = 4;
-    pub const WINDOW_BORDERLESS: u8 = 0;
-    pub const WINDOW_FULLSCREEN: u8 = 1;
-    pub const WINDOW_WINDOWED: u8 = 2;
-    pub const SHARPEN_NIS: u8 = 0;
-    pub const SHARPEN_CAS: u8 = 1;
-    pub const PAD_FIRST_PERSON_OFF: u8 = 0;
-    pub const PAD_FIRST_PERSON_SQUARE_DPAD_DOWN: u8 = 1;
-    pub const PAD_FIRST_PERSON_STICKS: u8 = 2;
-    pub const PAD_FIRST_PERSON_GRIP: u8 = 3;
-    pub const HDR_BRIGHTNESS_NEUTRAL: u8 = 10;
+    pub const PRESET_FIRST_SAVED: u16 = 6;
+    pub const OFF: u16 = 0;
+    pub const ON: u16 = 1;
+    pub const UPSCALER_DLSS: u16 = 0;
+    pub const UPSCALER_OFF: u16 = 3;
+    pub const UPSCALER_DLSS_RR: u16 = 4;
+    pub const FG_OFF: u16 = 0;
+    pub const FG_2X: u16 = 1;
+    pub const FG_3X: u16 = 2;
+    pub const FG_4X: u16 = 3;
+    pub const FG_6X: u16 = 5;
+    pub const FG_BACKEND_AUTO: u16 = 0;
+    pub const FG_BACKEND_OFF: u16 = 1;
+    pub const FG_BACKEND_STREAMLINE: u16 = 2;
+    pub const RT_STOCK: u16 = 0;
+    pub const RT_CRISP: u16 = 1;
+    pub const RT_MAX: u16 = 2;
+    pub const RT_AUTO: u16 = 3;
+    pub const FPS_UNLIMITED: u16 = 0;
+    pub const FPS_30: u16 = 1;
+    pub const FPS_40: u16 = 2;
+    pub const FPS_60: u16 = 3;
+    pub const FPS_120: u16 = 4;
+    pub const FPS_240: u16 = 5;
+    pub const HUD_OFF: u16 = 0;
+    pub const HUD_COMPACT: u16 = 1;
+    pub const HUD_EXPANDED: u16 = 2;
+    pub const PERF_STYLE_MODERN: u16 = 0;
+    pub const PERF_STYLE_CLASSIC: u16 = 1;
+    pub const CORNER_TOP_RIGHT: u16 = 0;
+    pub const CORNER_TOP_CENTER: u16 = 1;
+    pub const CORNER_TOP_LEFT: u16 = 2;
+    pub const CORNER_BOTTOM_RIGHT: u16 = 3;
+    pub const CORNER_BOTTOM_LEFT: u16 = 4;
+    pub const PROMPTS_AUTO: u16 = 0;
+    pub const PROMPTS_XBOX: u16 = 1;
+    pub const PROMPTS_PLAYSTATION: u16 = 2;
+    pub const PROMPTS_KEYBOARD: u16 = 3;
+    pub const PROMPTS_STEAM: u16 = 4;
+    pub const WINDOW_BORDERLESS: u16 = 0;
+    pub const WINDOW_FULLSCREEN: u16 = 1;
+    pub const WINDOW_WINDOWED: u16 = 2;
+    pub const SHARPEN_NIS: u16 = 0;
+    pub const SHARPEN_CAS: u16 = 1;
+    pub const PAD_FIRST_PERSON_OFF: u16 = 0;
+    pub const PAD_FIRST_PERSON_SQUARE_DPAD_DOWN: u16 = 1;
+    pub const PAD_FIRST_PERSON_STICKS: u16 = 2;
+    pub const PAD_FIRST_PERSON_GRIP: u16 = 3;
+    pub const HDR_BRIGHTNESS_NEUTRAL: u16 = 10;
 }
 
 const OFF_ON: &[&str] = &["Off", "On"];
 pub const PRESET_CHOICES: &[&str] = &["Custom", "PS5 Pro", "Series X", "Series S", "Low Spec 8 GB", "High-End PC", "Saved 1", "Saved 2", "Saved 3", "Saved 4"];
 pub const CUSTOM: &str = "Custom";
+
+const fn same_key(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a.as_bytes()[i] != b.as_bytes()[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn game_def(id: SettingId) -> &'static game_settings::Setting {
+    let key = id.game_key().expect("game setting key");
+    let mut i = 0;
+    while i < game_settings::SETTINGS.len() {
+        let def = &game_settings::SETTINGS[i];
+        if same_key(def.key, key) {
+            return def;
+        }
+        i += 1;
+    }
+    panic!("game setting definition missing")
+}
+
+const fn game_choices<const N: usize>(id: SettingId) -> [&'static str; N] {
+    let choices = game_def(id).choices;
+    // The leading empty pick uses the engine's unset/default behavior.
+    let mut labels = [""; N];
+    let mut i = 0;
+    while i < choices.len() {
+        labels[i + 1] = choices[i].text;
+        i += 1;
+    }
+    labels
+}
+
+macro_rules! game_row {
+    ($id:ident, $home:ident, $control:ident, $label:literal, $first:literal, $second:literal) => {
+        SettingSpec {
+            id: SettingId::$id,
+            label: $label,
+            home: Tab::$home,
+            advanced: true,
+            when: match game_def(SettingId::$id).when {
+                game_settings::When::Now => When::Now,
+                game_settings::When::Reset => When::Reset,
+                game_settings::When::Start(_) => When::Start,
+            },
+            control: Control::$control,
+            options: &game_choices::<{ game_def(SettingId::$id).choices.len() + 1 }>(
+                SettingId::$id,
+            ),
+            default: 0,
+            blurb: [$first, $second],
+        }
+    };
+}
 
 pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     SettingSpec {
@@ -599,7 +759,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         id: SettingId::RayReconstruction,
         label: "Ray Reconstruction",
         home: Tab::Graphics,
-        advanced: true,
+        advanced: false,
         when: When::Reset,
         control: Control::Toggle,
         options: OFF_ON,
@@ -609,6 +769,42 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Needs DLSS as the upscaler.",
         ],
     },
+    SettingSpec {
+        id: SettingId::RrRaw,
+        label: "Beer RR (Raw Reflections)",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Start,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Feeds the raw reflection signal into DLSS Ray Reconstruction.",
+            "Requires DLSS Ray Reconstruction and a restart.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::RtQuality,
+        label: "Ray Tracing Quality",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["Default (stock)", "Crisp", "Max", "Auto", "Raw", "RR"],
+        default: 0,
+        blurb: [
+            "Fine-tunes how ray-traced lighting is cleaned up each frame.",
+            "Default keeps the stock look; Crisp and Max look sharper.",
+        ],
+    },
+    game_row!(
+        RrPreset,
+        Graphics,
+        Choice,
+        "Ray Reconstruction Preset",
+        "Chooses the DLSS Ray Reconstruction model.",
+        "Default follows the engine's preset."
+    ),
     SettingSpec {
         id: SettingId::RrMode,
         label: "Ray Reconstruction Mode",
@@ -639,17 +835,36 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
     },
     SettingSpec {
         id: SettingId::StreamlineFg,
-        label: "Frame Gen Backend",
+        label: "Frame Generation Backend",
         home: Tab::Graphics,
         advanced: false,
         when: When::Start,
         control: Control::Choice,
-        options: &["Auto", "Off", "NVIDIA Streamline", "NVIDIA NGX", "FSR", "XeSS"],
+        options: &[
+            FgBackend::Auto.label(),
+            FgBackend::Off.label(),
+            FgBackend::DlssStreamline.label(),
+            FgBackend::DlssNgx.label(),
+            FgBackend::Fsr.label(),
+            FgBackend::Xess.label(),
+            FgBackend::Mvfg.label(),
+        ],
         default: 0,
         blurb: [
-            "Chooses which backend runs frame generation.",
-            "Takes effect the next time the game starts.",
+            "Auto chooses a backend for your upscaler and hardware.",
+            "Choose a backend here and restart to apply it.",
         ],
+    },
+    SettingSpec {
+        id: SettingId::FgCamera,
+        label: "FG Camera Mode",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["Projection (Default)", "Synced (GPU)", "Real (CPU)"],
+        default: 0,
+        blurb: ["", ""],
     },
     SettingSpec {
         id: SettingId::Reflex,
@@ -663,20 +878,6 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: [
             "Cuts the delay between pressing a button and seeing it happen.",
             "Boost goes a bit further at the cost of a little more power.",
-        ],
-    },
-    SettingSpec {
-        id: SettingId::RtQuality,
-        label: "RT denoiser tuning",
-        home: Tab::Graphics,
-        advanced: false,
-        when: When::Start,
-        control: Control::Choice,
-        options: &["Default (stock)", "Crisp", "Max", "Auto", "Raw", "RR"],
-        default: 0,
-        blurb: [
-            "Fine-tunes how ray-traced lighting is cleaned up each frame.",
-            "Default keeps the stock look; Crisp and Max look sharper.",
         ],
     },
     SettingSpec {
@@ -707,6 +908,14 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Turn it on only if your display supports HDR.",
         ],
     },
+    game_row!(
+        Exposure,
+        DisplayHdr,
+        Slider,
+        "Exposure (EV)",
+        "Brightens or darkens the finished picture.",
+        "Zero keeps the original brightness."
+    ),
     SettingSpec {
         id: SettingId::HdrPeak,
         label: "HDR Peak Brightness",
@@ -778,6 +987,30 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "100% is the game's standard strength.",
         ],
     },
+    game_row!(
+        HudPlacement,
+        OverlayHud,
+        Choice,
+        "HUD Placement",
+        "Moves the radar to the edges of an ultrawide screen.",
+        "Centered keeps the original placement."
+    ),
+    game_row!(
+        HudScale,
+        OverlayHud,
+        Slider,
+        "HUD Scale",
+        "Changes the size of the radar at the bottom left.",
+        "100% keeps its original size."
+    ),
+    game_row!(
+        Language,
+        OverlayHud,
+        Choice,
+        "Language",
+        "Sets the language for the menu and performance HUD.",
+        "Default follows the system language."
+    ),
     SettingSpec {
         id: SettingId::PerfHud,
         label: "Performance Overlay",
@@ -976,16 +1209,35 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: ["Synchronizes presentation to display refresh.", "Changes apply immediately."],
     },
+    game_row!(
+        VramLimit,
+        Experimental,
+        Choice,
+        "Video Memory Limit",
+        "Caps textures and pools at a share of the GPU's memory.",
+        "Off uses the engine's normal budget."
+    ),
+    game_row!(
+        NvapiCvv,
+        Experimental,
+        Choice,
+        "NVAPI CPU-Visible VRAM (CVV)",
+        "Uses CPU-visible VRAM on supported NVIDIA cards.",
+        "Needs Resizable BAR. Restart to apply."
+    ),
     SettingSpec {
         id: SettingId::RtGiUltra,
-        label: "RT GI Ultra",
+        label: "Ultra Ray-Traced GI",
         home: Tab::Experimental,
         advanced: false,
         when: When::Start,
         control: Control::Toggle,
         options: OFF_ON,
         default: 0,
-        blurb: ["Enables the higher ray-traced GI preset.", "Takes effect the next time you launch."],
+        blurb: [
+            "Improves the quality of ray-traced indirect light.",
+            "Uses more GPU time and video memory. Restart to apply.",
+        ],
     },
     SettingSpec {
         id: SettingId::ControlPreset,
@@ -1028,7 +1280,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         when: When::Now,
         control: Control::Choice,
         options: &["Off", "Square / X + D-Pad Down", "L3 + R3", "Steam Right Grip"],
-        default: value::PAD_FIRST_PERSON_SQUARE_DPAD_DOWN,
+        default: value::PAD_FIRST_PERSON_OFF,
         blurb: ["Switches between first and third person on a controller.", "Changes apply straight away."],
     },
     SettingSpec {
@@ -1069,7 +1321,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         when: When::Now,
         control: Control::Choice,
         options: &["NVIDIA NIS", "FidelityFX CAS"],
-        default: value::SHARPEN_NIS,
+        default: value::SHARPEN_CAS,
         blurb: ["Chooses the filter that sharpens the upscaled image.", "Changes apply straight away."],
     },
     SettingSpec {
@@ -1093,6 +1345,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 1,
         blurb: ["Plays game audio through the DualSense haptic motors.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::DsPs5Feel,
+        label: "DualSense PS5 feel",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["Auto", "On", "Off"],
+        default: 0,
+        blurb: [
+            "Uses PS5 engine and shake tuning on PlayStation",
+            "DualSense pads only. Auto disables it for Xbox controllers.",
+        ],
     },
     SettingSpec {
         id: SettingId::Achievements,
@@ -1132,8 +1398,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: &["Modern", "Classic (v0.6.3)"],
         default: value::PERF_STYLE_MODERN,
         blurb: [
-            "Pick the modern pill HUD or the classic v0.6.3 graph.",
-            "Classic includes the frametime graph; F10 stays modern.",
+            "Choose the modern bar or the v0.6.3 frosted glass HUD.",
+            "Classic shows feature chips and an expanded frametime graph.",
         ],
     },
     SettingSpec {
@@ -1345,9 +1611,9 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: true,
         when: When::Start,
         control: Control::Choice,
-        options: &["Off", "Auto", "On"],
+        options: &["Off"],
         default: 0,
-        blurb: ["Blends ray-traced lighting into Ray Reconstruction.", "Takes effect the next time the game starts."],
+        blurb: ["Legacy RT reflection denoiser bypass.", "Use Beer RR for raw reflections."],
     },
     SettingSpec {
         id: SettingId::DirectionalShadowQuality,
@@ -2570,6 +2836,166 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 0,
         blurb: ["Engine field 0x620; Game default leaves it.", "Takes effect the next time the game starts."],
     },
+    game_row!(
+        HdrExposure,
+        DisplayHdr,
+        Slider,
+        "HDR Exposure",
+        "Adjusts the overall brightness of the HDR scene.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrHighlights,
+        DisplayHdr,
+        Slider,
+        "HDR Highlights",
+        "Changes brightness in the lightest parts of the scene.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrShadows,
+        DisplayHdr,
+        Slider,
+        "HDR Shadows",
+        "Changes brightness in the darkest parts of the scene.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrContrast,
+        DisplayHdr,
+        Slider,
+        "HDR Contrast",
+        "Changes the difference between light and dark tones.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrSaturation,
+        DisplayHdr,
+        Slider,
+        "HDR Saturation",
+        "Changes overall color intensity in the HDR scene.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrHighlightSaturation,
+        DisplayHdr,
+        Slider,
+        "HDR Highlight Saturation",
+        "Changes color intensity in bright highlights.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrBlowout,
+        DisplayHdr,
+        Slider,
+        "HDR Highlight Blowout",
+        "Adjusts how bright colors fade toward white.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrBlackFloor,
+        DisplayHdr,
+        Slider,
+        "HDR Black Floor",
+        "Raises the darkest black level in the HDR scene.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrVignette,
+        DisplayHdr,
+        Slider,
+        "HDR Vignette",
+        "Changes how much the edges of the picture darken.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrDither,
+        DisplayHdr,
+        Slider,
+        "HDR Dither",
+        "Adds fine noise to reduce bands in HDR gradients.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrHueCorrection,
+        DisplayHdr,
+        Slider,
+        "HDR Hue Correction",
+        "Adjusts how closely bright colors keep their hue.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrGradeStrength,
+        DisplayHdr,
+        Slider,
+        "HDR Grade Strength",
+        "Adjusts how strongly the game's color grade is applied.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrWhiteClip,
+        DisplayHdr,
+        Slider,
+        "HDR White Clip",
+        "Adjusts where the tone mapper clips bright whites.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrGammaCorrection,
+        DisplayHdr,
+        Choice,
+        "HDR Gamma Correction",
+        "Chooses the gamma correction applied to the grade.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrHueProcessor,
+        DisplayHdr,
+        Choice,
+        "HDR Hue Processor",
+        "Chooses the color model used for hue correction.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrPerChannel,
+        DisplayHdr,
+        Choice,
+        "HDR Per-Channel Tone Mapping",
+        "Tone-maps each color channel separately when enabled.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrBlowoutRestoration,
+        DisplayHdr,
+        Slider,
+        "HDR Blowout Restoration",
+        "Restores color in bright areas during tone mapping.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrSaturationCorrection,
+        DisplayHdr,
+        Slider,
+        "HDR Saturation Correction",
+        "Adjusts saturation compensation in the HDR grade.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrGradeHueCorrection,
+        DisplayHdr,
+        Slider,
+        "HDR Grade Hue Correction",
+        "Reduces hue shifts from the game's color grade.",
+        "Applies live while HDR grading is active."
+    ),
+    game_row!(
+        HdrRenodxUpgrade,
+        DisplayHdr,
+        Choice,
+        "HDR Grade Upgrade (RenoDX)",
+        "Uses RenoDX to carry the game's SDR grade into HDR.",
+        "Applies live while HDR grading is active."
+    ),
     SettingSpec {
         id: SettingId::MotionBlurScale,
         label: "Motion Blur Strength",
@@ -2582,20 +3008,6 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: [
             "Scales motion blur shutter length when Motion Blur is on.",
             "Changes apply straight away.",
-        ],
-    },
-    SettingSpec {
-        id: SettingId::RrRaw,
-        label: "Raw Reflections",
-        home: Tab::Experimental,
-        advanced: true,
-        when: When::Start,
-        control: Control::Toggle,
-        options: OFF_ON,
-        default: 0,
-        blurb: [
-            "Feeds raw RT reflection rays to DLSS Ray Reconstruction.",
-            "Experimental; takes effect the next time the game starts.",
         ],
     },
     SettingSpec {
@@ -2769,7 +3181,7 @@ impl FromIterator<SettingId> for IdSet {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
-    values: [u8; SETTING_COUNT],
+    values: [u16; SETTING_COUNT],
     unknown: IdSet,
 }
 
@@ -2787,12 +3199,12 @@ impl Settings {
         }
     }
 
-    pub fn get(&self, id: SettingId) -> u8 {
+    pub fn get(&self, id: SettingId) -> u16 {
         self.values[id.index()]
     }
 
     /// The value the host is known to hold, or `None` when it holds a choice this menu cannot show.
-    pub fn known(&self, id: SettingId) -> Option<u8> {
+    pub fn known(&self, id: SettingId) -> Option<u16> {
         self.is_known(id).then(|| self.get(id))
     }
 
@@ -2811,8 +3223,8 @@ impl Settings {
         self.get(id) != value::OFF
     }
 
-    pub fn set(&mut self, id: SettingId, v: u8) -> bool {
-        let max = id.spec().options.len() as u8 - 1;
+    pub fn set(&mut self, id: SettingId, v: u16) -> bool {
+        let max = id.spec().options.len() as u16 - 1;
         let v = v.min(max);
         let changed = self.values[id.index()] != v || !self.is_known(id);
         self.values[id.index()] = v;
@@ -2820,7 +3232,7 @@ impl Settings {
         changed
     }
 
-    pub fn with(mut self, id: SettingId, v: u8) -> Self {
+    pub fn with(mut self, id: SettingId, v: u16) -> Self {
         self.set(id, v);
         self
     }
@@ -2829,19 +3241,65 @@ impl Settings {
         if !self.is_known(id) {
             return CUSTOM;
         }
-        id.spec().options[self.get(id) as usize]
+        match id.spec().options[usize::from(self.get(id))] {
+            "" => "Default",
+            text => text,
+        }
     }
 
-    pub fn stepped(&self, id: SettingId, delta: i32, wrap: bool) -> u8 {
+    pub(crate) fn blurb(&self, id: SettingId) -> &'static [&'static str] {
+        if id == SettingId::FgCamera {
+            return &[
+                "Camera data sent to DLSS Frame Generation.",
+                "Projection avoids pan ghosting; Synced (GPU) uses",
+                "render-frame matrices to reduce character warble;",
+                "Real uses legacy CPU camera.",
+            ];
+        }
+        if id != SettingId::StreamlineFg {
+            return &id.spec().blurb;
+        }
+
+        let backend = self
+            .known(id)
+            .and_then(|index| id.canon()?.tokens.get(usize::from(index)))
+            .and_then(|token| FgBackend::from_token(token));
+        match backend {
+            Some(FgBackend::Off) => &["Disables frame generation.", "Restart to apply."],
+            Some(FgBackend::DlssStreamline) => &[
+                "Skodar runs DLSS frame generation through NVIDIA Streamline.",
+                "Needs RTX and the Streamline files. Restart to apply.",
+            ],
+            Some(FgBackend::DlssNgx) => &[
+                "Runs NVIDIA DLSS frame generation directly, up to 2×.",
+                "Needs RTX 40 or 50. Restart to apply.",
+            ],
+            Some(FgBackend::Fsr) => &[
+                "Uses AMD's frame generation on supported GPUs, up to 2×.",
+                "Restart to apply.",
+            ],
+            Some(FgBackend::Xess) => &[
+                "Uses Intel's frame generation. Intel Arc supports up to 4×.",
+                "Restart to apply.",
+            ],
+            Some(FgBackend::Mvfg) => &[
+                "Uses the game's motion to generate frames at 2×–6×.",
+                "Works on RTX 40/50 without Streamline. Restart to apply.",
+            ],
+            Some(FgBackend::Auto) | None => &id.spec().blurb,
+        }
+    }
+
+    pub fn stepped(&self, id: SettingId, delta: i32, wrap: bool) -> u16 {
         let n = id.spec().options.len() as i32;
         if !self.is_known(id) {
-            return if delta > 0 { 0 } else { (n - 1) as u8 };
+            return if delta > 0 { 0 } else { (n - 1) as u16 };
         }
         let v = self.get(id) as i32 + delta;
         if wrap {
-            v.rem_euclid(n) as u8
+            v.rem_euclid(n) as u16
         } else {
-            v.clamp(0, n - 1) as u8
+            v.clamp(0, n - 1) as u16
         }
     }
 }
@@ -2889,7 +3347,10 @@ impl Rows {
         let mut len = 0;
         for s in &CATALOG {
             let labelled = !wanted.is_empty() && s.label.to_lowercase().contains(&wanted);
-            if s.id.listed() && (raw || !s.id.is_raw()) && (labelled || found(s.id)) {
+            let renodx = s.id.game_key().is_some_and(|key| {
+                key.starts_with("hdr_") && matches!(wanted.as_str(), "renodx" | "lut" | "grade")
+            });
+            if s.id.listed() && (raw || !s.id.is_raw()) && (labelled || renodx || found(s.id)) {
                 ids[len] = s.id;
                 len += 1;
             }
@@ -2982,6 +3443,42 @@ mod tests {
     }
 
     #[test]
+    fn streamline_frame_gen_backend_shows_the_skodar_label() {
+        let id = SettingId::StreamlineFg;
+        let settings = Settings::defaults().with(id, value::FG_BACKEND_STREAMLINE);
+        assert_eq!(settings.label(id), "Streamline (Skodar)");
+        let mvfg = id
+            .canon()
+            .unwrap()
+            .tokens
+            .iter()
+            .position(|token| *token == "mvfg")
+            .unwrap();
+        let settings = settings.with(id, mvfg as u16);
+        assert_eq!(settings.label(id), "MVFG");
+        assert!(settings.blurb(id)[1].contains("without Streamline"));
+    }
+
+    #[test]
+    fn beer_rr_is_beside_ray_reconstruction_and_searchable() {
+        let rows = Rows::for_tab(Tab::Graphics, false);
+        assert!(rows.as_slice().windows(3).any(|rows| {
+            rows == [
+                SettingId::RayReconstruction,
+                SettingId::RrRaw,
+                SettingId::RtQuality,
+            ]
+        }));
+        for query in ["beer", "rr", "raw", "reflections"] {
+            assert!(
+                Rows::search(query, false)
+                    .as_slice()
+                    .contains(&SettingId::RrRaw)
+            );
+        }
+    }
+
+    #[test]
     fn simple_mode_hides_only_advanced_rows() {
         let simple = Rows::for_tab(Tab::Graphics, false);
         let advanced = Rows::for_tab(Tab::Graphics, true);
@@ -3049,10 +3546,10 @@ mod tests {
         assert_eq!(s.label(SettingId::UpscaleQuality), "Quality");
         assert_eq!(SettingId::Upscaler.spec().options[3], "Off");
         assert_eq!(s.get(SettingId::PadChord), value::ON, "Start and Select open the quick panel");
-        assert_eq!(s.label(SettingId::PadFirstPerson), "Square / X + D-Pad Down");
+        assert_eq!(s.label(SettingId::PadFirstPerson), "Off");
         assert_eq!(s.label(SettingId::WindowMode), "Borderless");
         assert_eq!(s.label(SettingId::HdrBrightness), "1.00");
-        assert_eq!(s.label(SettingId::SharpenMode), "NVIDIA NIS");
+        assert_eq!(s.label(SettingId::SharpenMode), "FidelityFX CAS");
         assert_eq!(s.label(SettingId::PerfOverlayStyle), "Modern");
         assert_eq!(s.label(SettingId::PerfCorner), "Top Right");
         assert_eq!(s.get(SettingId::ShaderToast), value::ON);
@@ -3069,6 +3566,7 @@ mod tests {
             (SettingId::PadFirstPerson, When::Now),
             (SettingId::DsTriggers, When::Now),
             (SettingId::DsHaptics, When::Now),
+            (SettingId::DsPs5Feel, When::Start),
             (SettingId::Vignette, When::Now),
             (SettingId::AimVignette, When::Start),
             (SettingId::WeatherFix, When::Start),
@@ -3110,8 +3608,9 @@ mod tests {
     }
 
     #[test]
-    fn dlss5_neural_rendering_is_listed_on_no_tab_in_either_view() {
-        assert_eq!(UNLISTED, [SettingId::DlssNr]);
+    fn hidden_settings_stay_out_of_tabs_and_search() {
+        let hidden = [SettingId::DlssNr, SettingId::RrRtBlend];
+        assert_eq!(UNLISTED, hidden);
         for tab in Tab::ALL {
             for advanced in [false, true] {
                 let expected: Vec<SettingId> = CATALOG
@@ -3119,12 +3618,15 @@ mod tests {
                     .filter(|s| s.home == tab)
                     .filter(|s| advanced || !s.advanced)
                     .map(|s| s.id)
-                    .filter(|&id| id != SettingId::DlssNr)
+                    .filter(|id| !hidden.contains(id))
                     .collect();
                 assert_eq!(Rows::for_tab(tab, advanced).as_slice(), expected.as_slice(), "{tab:?} {advanced}");
             }
         }
-        assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq([SettingId::DlssNr]));
+        assert!(SettingId::ALL.into_iter().filter(|&id| !id.listed()).eq(hidden));
+        for query in ["RR ray tracing blend", "rr_rt_blend"] {
+            assert!(!Rows::search(query, true).as_slice().contains(&SettingId::RrRtBlend));
+        }
     }
 
     #[test]

@@ -8548,11 +8548,8 @@ impl State {
             note_dropped();
             return;
         }
-        if crate::dlss::rr_active()
-            && p.stages.first().is_some_and(|s| s.shader.hash == crate::rrhit::RESOLVE)
-            && let Some(cam) = self.rr_camera_lookup()
-        {
-            crate::rrhit::note_camera(cam, crate::frame::current());
+        if p.stages.first().is_some_and(|s| s.shader.hash == crate::rrhit::RESOLVE) {
+            self.capture_resolve_camera(list, None, x != 0 && y != 0 && z != 0);
         }
         if crate::dlss::rr_active() && crate::rrhit::wanted() {
             let rr_hit_source = crate::rrhit::hit_source();
@@ -13745,8 +13742,40 @@ impl State {
         }
     }
 
-    /// Reads the GPU-synchronous camera CBV from `71883e40620a567a` slot `(1, 152)` for DLSS-RR.
-    fn rr_camera_lookup(&self) -> Option<crate::rrhit::GpuCamera> {
+    fn capture_resolve_camera(&self, list: &HostList, rr_frame: Option<u64>, unconditional: bool) {
+        let rr = crate::dlss::rr_active();
+        let fg = unconditional && crate::dlssfg::wants_synced_camera() && !crate::rrraw::state::boot_mode();
+        if !(rr || fg) {
+            return;
+        }
+        let Some(camera) = self.rr_camera_lookup() else { return };
+        if rr {
+            crate::rrhit::note_camera(camera.rr, rr_frame.unwrap_or_else(crate::frame::current));
+        }
+        if fg && let Some(depth) = self.fg_resolve_depth() {
+            crate::rrhit::note_fg_camera(list, &depth.texture, camera.pose);
+        }
+    }
+
+    fn fg_resolve_depth(&self) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+        let (slot, dwords) = crate::rrhit::CAMERA_DEPTH;
+        let crate::descriptor::View::Shader(depth, Some(words)) = self.raw_view(true, slot, dwords)? else {
+            return None;
+        };
+        let srv = unsafe { std::ptr::from_ref(words.as_ref()).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
+        if srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+            return None;
+        }
+        let subresource = unsafe { srv.Anonymous.Texture2D };
+        if subresource.MostDetailedMip != 0 || subresource.PlaneSlice != 0 {
+            return None;
+        }
+        let copy = crate::resource::host_copy(depth as This)?;
+        (!copy.pooled()).then_some(copy)
+    }
+
+    /// Reads the GPU camera CBV from resolve slot (1, 152).
+    fn rr_camera_lookup(&self) -> Option<crate::rrhit::ResolveCamera> {
         let heap = match self.heaps[0] {
             0 => return None,
             h => crate::descriptor::heap(h as This),
@@ -14158,13 +14187,10 @@ impl State {
                 }
             }
         }
-        // Capture GPU-synchronous camera from 71883e40 CBV (1, 152) whenever RR is active.
-        if kind == 2 /* DISPATCH */
-            && crate::dlss::rr_active()
-            && crate::pipeline::first_program_is(self.pipeline as This, crate::rrhit::RESOLVE)
-            && let Some(cam) = self.rr_camera_lookup()
-        {
-            crate::rrhit::note_camera(cam, rr_guard.0.unwrap_or_else(crate::frame::current));
+        if kind == DISPATCH && crate::pipeline::first_program_is(self.pipeline as This, crate::rrhit::RESOLVE) {
+            // A GPU-predicated resolve may produce nothing. Keep RR's existing
+            // capture behavior, but require an unconditional invocation for FG.
+            self.capture_resolve_camera(list, rr_guard.0, counter.is_none() && max == 1);
         }
         // Snapshot SpecularHitDistance for DLSS Ray Reconstruction.
         if let Some(frame) = rr_guard.0 {

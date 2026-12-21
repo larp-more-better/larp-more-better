@@ -230,11 +230,12 @@ registry! {
         DlssPreset, "graphics", "dlss_preset", "DLSS model preset", FrameReset, Quality, choices!("default", "j", "k", "l", "m"), "default", Engine("LARP_DLSS_PRESET");
         RayReconstruction, "graphics", "ray_reconstruction", "Ray Reconstruction", FrameReset, Quality, Kind::Bool, "off", Engine("LARP_UPSCALER");
         RrMode, "graphics", "rr_mode", "Ray Reconstruction quality", FrameReset, Quality, choices!("default", "native", "quality", "balanced", "perf", "ultra-perf"), "default", Engine("LARP_DLSS_RR_SCALE");
-        FgBackend, "graphics", "fg_backend", "Frame generation backend", Restart, Quality, choices!("auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess"), "auto", Engine("LARP_FG_BACKEND");
+        FgCamera, "graphics", "fg_camera", "FG camera mode", Restart, Quality, choices!("projection", "synced", "real"), "projection", Engine("LARP_FG_CAMERA");
+        FgBackend, "graphics", "fg_backend", "Frame generation backend", Restart, Quality, choices!("auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"), "auto", Engine("LARP_FG_BACKEND");
         FgMultiplier, "graphics", "fg_multiplier", "Frame generation multiplier", FrameReset, Quality, choices!("off", "2x", "3x", "4x", "5x", "6x"), "off", Engine("LARP_FRAME_GENERATION");
         LatencyMode, "graphics", "latency_mode", "Latency mode", Live, Quality, choices!("off", "reflex", "reflex_boost", "frame_warp"), "reflex", Engine("LARP_REFLEX");
         Sharpening, "graphics", "sharpening", "Sharpening", Live, Quality, floats(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]), "0", Engine("LARP_SHARPENING");
-        SharpenMode, "graphics", "sharpen_mode", "Sharpening mode", Live, Quality, choices!("nis", "cas"), "nis", Engine("LARP_SHARPEN_MODE");
+        SharpenMode, "graphics", "sharpen_mode", "Sharpening mode", Live, Quality, choices!("nis", "cas"), "cas", Engine("LARP_SHARPEN_MODE");
         TextureDetail, "graphics", "texture_detail", "Texture detail", Live, Quality, choices!("full", "1 level down", "2 levels down"), "full", Engine("LARP_TEXTURE_DETAIL");
         TextureBias, "graphics", "texture_bias", "Texture LOD bias", Live, Quality, choices!("auto", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"), "auto", Engine("LARP_TEXTURE_BIAS");
         RtUltra, "graphics", "rt_ultra", "Ray tracing quality", Restart, Quality, choices!("off", "auto", "crisp", "max", "raw", "rr"), "off", Engine("LARP_RT_ULTRA");
@@ -249,13 +250,13 @@ registry! {
         Aniso16, "graphics", "aniso_16", "16x anisotropic filtering", Restart, Quality, Kind::Bool, "on", Engine("LARP_ANISO_16");
         HairTileShadows, "graphics", "hair_tile_shadows", "Hair tile shadows", Restart, Quality, Kind::Bool, "on", Engine("LARP_HAIR_TILE_SHADOWS");
         TreeTessellation, "graphics", "tree_tessellation", "Tree tessellation", Restart, Quality, Kind::Bool, "off", block(0x5CC, BlockKind::Bool);
-        RrRtBlend, "graphics", "rr_rt_blend", "RR ray tracing blend", Restart, Quality, choices!("off", "auto", "on"), "off", Engine("LARP_RR_RT_BLEND");
+        RrRtBlend, "graphics", "rr_rt_blend", "RR ray tracing blend", Restart, Quality, choices!("off"), "off", Engine("LARP_RR_RT_BLEND");
         DirectionalShadowQuality, "graphics", "directional_shadow_quality", "Sun shadow quality", Restart, Quality, INHERITED_QUALITY, "default", block(0x4A0, I32);
         LocalShadowQuality, "graphics", "local_shadow_quality", "Local shadow quality", Restart, Quality, INHERITED_QUALITY, "default", block(0x4B8, I32);
         VolumetricsQuality, "graphics", "volumetrics_quality", "Volumetrics quality", Restart, Quality, INHERITED_QUALITY, "default", block(0x4D8, I32);
         ReflectionQuality, "graphics", "reflection_quality", "Reflection quality", Restart, Quality, INHERITED_QUALITY, "default", block(0x4C4, I32);
         WaterQuality, "graphics", "water_quality", "Water quality", Restart, Quality, INHERITED_QUALITY, "default", block(0x4DC, I32);
-        CardBudget, "graphics", "card_budget", "Video memory budget", Restart, Quality, int(0, 65536, 1, "MB"), "0", Engine("--card-budget");
+        CardBudget, "graphics", "card_budget", "Video memory budget", Restart, UserPersonal, int(0, 65536, 1, "MB"), "0", Engine("--card-budget");
         ScalingMode, "graphics", "scaling_mode", "Title render scale", FrameReset, Quality, Kind::Enum(&[c("default", -1.0), c("1/1", 0.0), c("1/2", 1.0), c("2/3", 2.0), c("3/4", 3.0), c("4/5", 4.0), c("5/6", 5.0), c("7/8", 6.0), c("9/10", 7.0), c("11/12", 8.0), c("14/15", 9.0), c("29/30", 10.0)]), "default", block(0x594, I32);
         Taa, "graphics", "taa", "Temporal anti-aliasing", FrameReset, Quality, Kind::Enum(&[c("default", -1.0), c("0", 0.0), c("1", 1.0), c("2", 2.0)]), "default", block(0x4CC, I32);
         Gamma, "display", "gamma", "Gamma", Live, UserPersonal, int(0, 30, 1, ""), "15", block(0x490, U32);
@@ -286,7 +287,7 @@ registry! {
         Prompts, "controls", "prompts", "Button prompts", Live, UserPersonal, choices!("auto", "xbox", "playstation", "steam", "keys"), "auto", Engine("LARP_PROMPTS");
         ControlPreset, "controls", "preset", "Keyboard and mouse preset", Live, UserPersonal, choices!("default", "classic", "vodka", "custom"), "default", Engine("control_preset");
         FirstPerson, "controls", "first_person", "First person", Live, UserPersonal, Kind::Bool, "off", Engine("first_person");
-        PadFirstPerson, "controls", "pad_first_person", "First-person shortcut", Live, UserPersonal, choices!("square_dpad_down", "off", "stick_clicks", "steam_grip"), "square_dpad_down", Engine("LARP_PAD_FIRST_PERSON");
+        PadFirstPerson, "controls", "pad_first_person", "First-person shortcut", Live, UserPersonal, choices!("square_dpad_down", "off", "stick_clicks", "steam_grip"), "off", Engine("LARP_PAD_FIRST_PERSON");
         GyroMode, "controls", "gyro_mode", "Gyro activation", Live, UserPersonal, choices!("off", "always", "aiming", "on_foot"), "off", Engine("LARP_GYRO_MODE");
         GyroSpace, "controls", "gyro_space", "Gyro space", Live, UserPersonal, choices!("player", "world", "local_yaw", "local_roll", "local_yaw_roll", "laser"), "player", Engine("LARP_GYRO_SPACE");
         GyroSensitivityX, "controls", "gyro_sensitivity_x", "Gyro horizontal sensitivity", Live, UserPersonal, floats(&GYRO_SENSITIVITY_STOPS), "2", Engine("LARP_GYRO_SENSITIVITY_X");
@@ -295,6 +296,7 @@ registry! {
         GyroTightening, "controls", "gyro_tightening", "Gyro tightening", Live, UserPersonal, floats(&[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.5, 10.0]), "1.5", Engine("LARP_GYRO_TIGHTENING");
         GyroTouchPause, "controls", "gyro_touch_pause", "Touchpad pauses gyro", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_GYRO_TOUCH_PAUSE");
         DsHaptics, "controls", "ds_haptics", "DualSense haptics", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_HAPTICS");
+        DsPs5Feel, "controls", "ds_ps5_feel", "DualSense PS5 feel", Restart, UserPersonal, choices!("auto", "on", "off"), "auto", Engine("LARP_DS_PS5_FEEL");
         DsHapticsGain, "controls", "ds_haptics_gain", "DualSense haptics gain", Restart, UserPersonal, int(-12, 12, 1, "dB"), "0", Engine("LARP_HAPTICS_GAIN_DB");
         DsTriggers, "controls", "ds_triggers", "DualSense adaptive triggers", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_TRIGGERS");
         DsTriggerStrength, "controls", "ds_trigger_strength", "DualSense trigger strength", Restart, UserPersonal, int(0, 100, 1, "%"), "100", Engine("LARP_DS_TRIGGER_STRENGTH");
@@ -324,7 +326,7 @@ registry! {
         DlssNrSkin, "graphics", "dlss_nr_skin", "DLSS 5 NR skin", Restart, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_SKIN");
         DlssNrBuild, "graphics", "dlss_nr_build", "DLSS 5 model build", Restart, Quality, choices!("auto", "fp8", "fp16"), "auto", Engine("LARP_DLSS_NR_BUILD");
         RtGiUltra, "graphics", "rt_gi_ultra", "Ultra ray-traced GI", Restart, Quality, Kind::Bool, "off", Engine("LARP_RT_GI_ULTRA");
-        RrRaw, "graphics", "rr_raw", "Raw reflections", Restart, Quality, Kind::Bool, "off", Engine("LARP_RR_RAW");
+        RrRaw, "graphics", "rr_raw", "Beer RR (Raw Reflections)", Restart, Quality, Kind::Bool, "off", Engine("LARP_RR_RAW");
         FrameWarpWithFg, "graphics", "frame_warp_with_fg", "Allow Frame Warp with frame generation", Restart, Quality, Kind::Bool, "off", Engine("LARP_FRAME_WARP_WITH_FG");
         MfgUnlocker, "graphics", "mfg_unlocker", "MFG Unlocker", Restart, Quality, choices!("auto", "off"), "auto", Engine("LARP_MFG_UNLOCKER");
         FirstPersonFov, "controls", "first_person_fov", "First-person FOV (Experimental)", Live, UserPersonal, int(60, 120, 1, "°"), "0", Engine("first_person_fov");
@@ -341,9 +343,9 @@ registry! {
         ExtraIds, "addons", "extra_ids", "Other add-on IDs", Restart, UserPersonal, Kind::Text, "", Backend::LauncherOnly;
         LowMemory, "graphics", "low_memory", "Memory mode", Restart, Quality, choices!("auto", "on", "off"), "auto", Backend::LauncherOnly;
         PrewarmTier, "graphics", "prewarm_tier", "Shader prewarm", Restart, UserPersonal, choices!("full", "essential", "fast", "off"), "full", Backend::LauncherOnly;
-        VramLimit, "graphics", "vram_limit", "VRAM cap", Restart, Quality, choices!("off", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95"), "off", Backend::LauncherOnly;
+        VramLimit, "graphics", "vram_limit", "VRAM cap", Restart, Quality, choices!("off", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95"), "off", Engine("LARP_CARD_BUDGET_PERCENT");
         ShaderReplace, "graphics", "shader_replace", "Shader replacements", Restart, UserPersonal, choices!("auto", "on", "off"), "auto", Backend::LauncherOnly;
-        UiHalf, "graphics", "ui_half", "HUD and UI resolution", Restart, Quality, choices!("default", "half", "off"), "default", Backend::LauncherOnly;
+        UiHalf, "graphics", "ui_half", "HUD and UI resolution", Restart, Quality, choices!("default", "off"), "default", Backend::LauncherOnly;
         CheckUpdates, "updates", "check_on_startup", "Check for updates", Restart, UserPersonal, Kind::Bool, "on", Backend::LauncherOnly;
         UpdateChannel, "updates", "channel", "Update channel", Restart, UserPersonal, choices!("auto", "stable", "experimental"), "auto", Backend::LauncherOnly;
     }

@@ -34,7 +34,7 @@ impl Bind {
 
     fn from_text(text: &str) -> Self {
         match text.trim().to_ascii_lowercase().as_str() {
-            "" | "default" | "square_dpad_down" | "square+dpad_down" | "x_dpad_down" | "3" => {
+            "square_dpad_down" | "square+dpad_down" | "x_dpad_down" | "3" => {
                 Self::SquareDpadDown
             }
             "off" | "0" | "false" | "no" | "none" => Self::Off,
@@ -202,14 +202,14 @@ mod tests {
         }
         set_binding(9);
         assert_eq!(binding(), Bind::Off);
-        for default_bind in ["", " ", "default", "DEFAULT", "square_dpad_down", "3"] {
-            assert_eq!(Bind::from_text(default_bind), Bind::SquareDpadDown, "{default_bind:?}");
+        for square_bind in ["square_dpad_down", "square+dpad_down", "x_dpad_down", "3"] {
+            assert_eq!(Bind::from_text(square_bind), Bind::SquareDpadDown, "{square_bind:?}");
         }
         assert_eq!(Bind::from_text(" Steam_Grip "), Bind::SteamGrip);
         assert_eq!(Bind::from_text("2"), Bind::SteamGrip);
         assert_eq!(Bind::from_text("stick_clicks"), Bind::StickClicks);
         assert_eq!(Bind::from_text("1"), Bind::StickClicks);
-        for off in ["off", " OFF ", "0", "false", "no", "none", "unknown"] {
+        for off in ["", " ", "default", "DEFAULT", "off", " OFF ", "0", "false", "no", "none", "unknown"] {
             assert_eq!(Bind::from_text(off), Bind::Off, "{off}");
         }
     }

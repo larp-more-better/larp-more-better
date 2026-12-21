@@ -3262,6 +3262,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let transparency = if raw_transparency == reactive { std::ptr::null_mut() } else { raw_transparency };
     let transparency_state: u32 = read(desc, TRANSPARENCY_MASK_STATE);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let camera_jitter = jitter;
     // Sanitize non-finite inputs before DLSS evaluation so a single NaN/Inf
     // cannot poison temporal history (pink/white artifact blobs).
     for j in &mut jitter {
@@ -3415,6 +3416,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    synced_view: None,
                 },
             );
             if let Some(out_raw) = output(list, out) {
@@ -3478,6 +3480,17 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
     let mut idle_rr = None;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        let wants_synced = crate::dlssfg::wants_synced_camera();
+        let view_of = |camera: &crate::rrraw::hit::Camera| {
+            crate::dlssfg::View::synced(camera, planes, fov, render, depth_inverted, camera_jitter)
+        };
+        // Retire this recording's resolve captures on every stock DLSS
+        // dispatch, including skipped upscales, so a later dispatch cannot reuse them.
+        let stock_view = if wants_synced && boot_raw.is_none() {
+            crate::rrhit::take_fg_camera(list, crate::resource::host_resource(title_depth), view_of)
+        } else {
+            None
+        };
         let color_res = input_resource(list, color);
         let found = (color_res.map(ID3D12Resource::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
@@ -3543,6 +3556,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let trace_camera = boot_raw.zip(raw_depth).and_then(|(frame, depth)| {
             crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter)
         });
+        let synced_view = if wants_synced && boot_raw.is_some() {
+            trace_camera.as_ref().and_then(view_of)
+        } else {
+            stock_view
+        };
         let raw_matrices = boot_raw.map(|_| {
             let mut hint = None;
             let mut viewport_matrices = || {
@@ -3556,7 +3574,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 .or_else(viewport_matrices)
                 .ok_or(RR_NO_CAMERA)
         });
-        let rr_inputs = active_rr.then(|| rr_inputs(render, planes, fov, depth_inverted, raw_matrices, (title_vectors as usize, title_depth as usize)));
+        let rr_inputs = active_rr.then(|| rr_inputs([render, upscale], planes, fov, depth_inverted, raw_matrices, (title_vectors as usize, title_depth as usize)));
         let rr_reason = rr_inputs.as_ref().and_then(|inputs| inputs.as_ref().err().copied());
         let rr_inputs = rr_inputs.and_then(Result::ok);
         let guide_sizes = rr_inputs
@@ -4091,6 +4109,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     ctx.flags & FFX_HDR != 0,
                 );
             }
+            if wants_synced {
+                crate::dlssfg::note_synced_camera(synced_view.is_some());
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -4109,6 +4130,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    synced_view,
                 },
             );
         }
@@ -4325,12 +4347,28 @@ impl Drop for RawExit {
     }
 }
 
-static LAST_VALID_RR_CAMERA: Mutex<Option<[[[f32; 4]; 4]; 2]>> = Mutex::new(None);
+type RrCameraMatrices = [[[f32; 4]; 4]; 2];
+
+#[derive(Default)]
+struct RrCameraCarry(Option<([[u32; 2]; 2], RrCameraMatrices)>);
+
+impl RrCameraCarry {
+    fn resolve(&mut self, sizes: [[u32; 2]; 2], fresh: Option<RrCameraMatrices>) -> Option<RrCameraMatrices> {
+        if let Some(matrices) = fresh {
+            self.0 = Some((sizes, matrices));
+            return Some(matrices);
+        }
+        // Taking the slot limits carry to one miss, even if the size changed.
+        self.0.take().filter(|&(previous, _)| previous == sizes).map(|(_, matrices)| matrices)
+    }
+}
+
+static LAST_VALID_RR_CAMERA: Mutex<RrCameraCarry> = Mutex::new(RrCameraCarry(None));
 
 /// Clears the cached last-valid RR camera (called on camera-cut `reset`, teardown, and frame reset).
 #[doc(hidden)]
 pub fn clear_rr_camera() {
-    *LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
 }
 
 /// Official Streamline `dlss_dEntry.cpp:385-410,942` & `ProgrammingGuideDLSS_RR.md` §5.0 exposure contract:
@@ -4415,7 +4453,15 @@ pub fn rr_camera_matrices(
     fov: f32,
     depth_inverted: bool,
 ) -> Result<[[[f32; 4]; 4]; 2], &'static str> {
-    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+    stock_rr_camera_matrices([render, render], planes, fov, depth_inverted)
+}
+
+fn stock_rr_camera_matrices(
+    sizes: [[u32; 2]; 2], planes: [f32; 2], fov: f32, depth_inverted: bool,
+) -> Result<RrCameraMatrices, &'static str> {
+    let [render, _] = sizes;
+    if planes.iter().any(|p| p.is_nan()) || sizes.iter().flatten().any(|&extent| extent == 0) {
+        clear_rr_camera();
         return Err(RR_NO_CAMERA);
     }
     // 1. Primary: GPU-synchronous camera from 71883e40 CBV (1, 152) (zero CPU-vs-GPU drift).
@@ -4426,23 +4472,12 @@ pub fn rr_camera_matrices(
     let mut cpu_matrices = || -> Option<[[[f32; 4]; 4]; 2]> {
         *cpu_cached.get_or_insert_with(|| crate::dlssfg::camera_matrices(planes, fov, depth_inverted))
     };
-    if let Some(cam) = crate::rrhit::take_camera_for_frame(crate::frame::current(), || cpu_matrices().map(|m| m[0]))
-        && let Some(matrices) = gpu_camera_matrices(cam, render, planes, fov, depth_inverted)
-    {
-        *LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrices);
-        return Ok(matrices);
-    }
-    // 2. Secondary: CPU camera hook (`dlssfg::camera_matrices`).
-    if let Some(matrices) = cpu_matrices() {
-        *LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(matrices);
-        return Ok(matrices);
-    }
-    // 3. Tertiary: hold last valid non-identity camera across a single missing frame (cleared on reset).
-    if let Some(held) = *LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) {
-        return Ok(held);
-    }
-    // 4. Never feed WorldToViewMatrix = IDENTITY with world-space normals: cleanly skip RR this frame.
-    Err(RR_NO_CAMERA)
+    let fresh = crate::rrhit::take_camera_for_frame(crate::frame::current(), || cpu_matrices().map(|m| m[0]))
+        .and_then(|cam| gpu_camera_matrices(cam, render, planes, fov, depth_inverted))
+        .or_else(cpu_matrices);
+    LAST_VALID_RR_CAMERA.lock().unwrap_or_else(|e| e.into_inner())
+        .resolve(sizes, fresh)
+        .ok_or(RR_NO_CAMERA)
 }
 
 fn note_raw_camera_origin(
@@ -4482,7 +4517,7 @@ pub(crate) fn raw_trace_camera_matrices(
 }
 
 fn rr_inputs(
-    render: [u32; 2],
+    sizes: [[u32; 2]; 2],
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
@@ -4491,25 +4526,35 @@ fn rr_inputs(
 ) -> Result<(crate::gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
     if RR_BROKEN.load(Relaxed) {
         crate::rrhit::clear_camera();
+        clear_rr_camera();
         return Err("a ray reconstruction call failed earlier in the run");
     }
     if crate::rrdecode::failed() {
         crate::rrhit::clear_camera();
+        clear_rr_camera();
         rr_broke("the guide decode pass failed to compile");
         return Err("a ray reconstruction call failed earlier in the run");
     }
     if !crate::rrdecode::ready() {
         crate::rrhit::clear_camera();
+        clear_rr_camera();
         return Err("the guide decode pass is not compiled yet");
     }
-    let guides = match crate::gbuffer::guides(render, vectors, depth) {
+    let guides = match crate::gbuffer::guides(sizes[0], vectors, depth) {
         Ok(guides) => guides,
         Err(why) => {
             crate::rrhit::clear_camera();
+            clear_rr_camera();
             return Err(why);
         }
     };
-    let camera = raw_matrices.unwrap_or_else(|| rr_camera_matrices(render, planes, fov, depth_inverted))?;
+    let camera = match raw_matrices {
+        Some(matrices) => {
+            clear_rr_camera();
+            matrices
+        }
+        None => stock_rr_camera_matrices(sizes, planes, fov, depth_inverted),
+    }?;
     Ok((guides, camera))
 }
 
@@ -5584,6 +5629,21 @@ mod rr_tests {
         );
         unregister_live_context(sr_ptr);
         assert!(!crate::gbuffer::watching());
+    }
+
+    #[test]
+    fn rr_camera_carries_once_and_expires_on_resize() {
+        let mut carry = RrCameraCarry::default();
+        let sizes = [[1280, 720], [2560, 1440]];
+        let matrices = [[[1.0; 4]; 4]; 2];
+        assert_eq!(carry.resolve(sizes, Some(matrices)), Some(matrices));
+        assert_eq!(carry.resolve(sizes, None), Some(matrices));
+        assert_eq!(carry.resolve(sizes, None), None);
+        for resized in [[[1920, 1080], sizes[1]], [sizes[0], [3840, 2160]]] {
+            assert_eq!(carry.resolve(sizes, Some(matrices)), Some(matrices));
+            assert_eq!(carry.resolve(resized, None), None);
+            assert_eq!(carry.resolve(sizes, None), None);
+        }
     }
 
     #[test]

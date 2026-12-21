@@ -436,6 +436,7 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     a.load_config();
     a.until = 0.;
     assert!(notices(&a).is_empty() && a.cache_dir() == fresh);
+    finish_carry(&mut a)?;
 
     frame(&mut a)?;
     click(&mut a, NAV + 8)?;
@@ -449,6 +450,345 @@ fn new_cache_epoch_rotates_the_default_cache_and_offers_one_click_cleanup() -> R
     assert!(saved(&a)?.meta.old_cache_dir.is_empty() && a.old_cache().is_none() && !a.external);
     frame(&mut a)?;
     assert!(parts(&a, OLD_CACHE).is_empty());
+    Ok(())
+}
+
+fn rotated_slot_with_a_catalog_to_carry(a: &mut AppState) -> Result<(PathBuf, PathBuf, Vec<u8>)> {
+    let managed = a.local_app_data.as_ref().unwrap().join("larp-more-better");
+    let old = managed.join("cache-v07");
+    ship(a, "v0.7.0", Some("v070-a"), Some(HASH_A));
+    pack(&old)?;
+    fs::create_dir_all(old.join("pipelines"))?;
+    let catalog = vec![0x5a; 3 << 20];
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        fs::write(old.join("pipelines").join(name), &catalog)?;
+    }
+    Ok((old, managed.join("cache-v070-b"), catalog))
+}
+
+fn slot_lock(slot: &Path) -> Result<fs::File> {
+    let name = slot.file_name().unwrap().to_str().unwrap();
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(slot.with_file_name(format!(".{name}.catalog.lock")))?)
+}
+
+fn finish_carry(a: &mut AppState) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while a.carry_status().is_some() {
+        ensure!(Instant::now() < deadline, "carry never finished");
+        a.poll()?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn carried(slot: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<String> = match fs::read_dir(slot.join("pipelines")) {
+        Ok(entries) => entries
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?,
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn rotation_carries_the_pipeline_catalog_in_the_background_and_reports_it() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (old, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    assert!(a.carry_status().is_none() && !a.finishing());
+
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert_eq!(saved(&a)?.meta.cache_slot, "v070-b");
+    assert_eq!(a.cache_dir(), fresh);
+    let status = a.carry_status().context("carry not reported")?;
+    assert!(
+        status.starts_with("Carrying compiled pipelines"),
+        "{status}"
+    );
+    assert!(a.polling() && !a.busy());
+    assert!(a.banners().iter().any(|b| b.text == status));
+    for tool in [OLD_CACHE, CACHE_CLEAR] {
+        assert_eq!(
+            a.activate(tool, 1, None).unwrap_err().to_string(),
+            "Wait for the shader cache carry-over to finish"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !a.carry_status().is_some_and(|status| status.ends_with('%')) {
+        ensure!(Instant::now() < deadline, "the carry never took the slot");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lock = slot_lock(&fresh)?;
+    assert!(
+        lock.try_lock().is_err(),
+        "the rotated slot was saved without its carry holding the slot"
+    );
+
+    finish_carry(&mut a)?;
+    assert!(a.banners().iter().all(|b| !b.text.starts_with("Carrying")));
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("the finished carry kept the slot"))?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+        assert_eq!(fs::read(old.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(fs::read_dir(fresh.join("pipelines"))?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_carry_that_could_not_take_the_slot_runs_on_the_next_open() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert_eq!(saved(&a)?.meta.cache_slot, "v070-b");
+    finish_carry(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    drop(a);
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    assert_eq!(
+        carried(&fresh)?,
+        [String::new(); 0],
+        "a carry ran under a running game"
+    );
+    drop(reopened);
+    playing.unlock()?;
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert!(reopened.carry_status().is_some());
+    finish_carry(&mut reopened)?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+    let mut settled = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut settled, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut settled)?;
+    playing.unlock()?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(carried(&fresh)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn quitting_stops_the_carry_at_once_and_the_next_open_finishes_it() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, catalog) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    assert!(a.carry_status().is_some());
+
+    a.prepare_close();
+    assert!(a.carry_status().is_none() && !a.finishing());
+    let published = |slot: &Path| -> Result<Vec<String>> {
+        Ok(carried(slot)?
+            .into_iter()
+            .filter(|name| !name.ends_with(".carrying"))
+            .collect())
+    };
+    let at_quit = published(&fresh)?;
+    slot_lock(&fresh)?
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("quitting kept the slot"))?;
+    drop(a);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        published(&fresh)?,
+        at_quit,
+        "a stopped carry published after the launcher quit"
+    );
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        assert_eq!(fs::read(fresh.join("pipelines").join(name))?, catalog);
+    }
+    assert_eq!(carried(&fresh)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn quitting_keeps_a_stalled_carry_and_its_slot_until_the_worker_exits() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let (_, fresh, _) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+    let playing = slot_lock(&fresh)?;
+    playing.lock()?;
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut a)?;
+    playing.unlock()?;
+    let carry = frontier::CatalogCarry::pending(&a.root, &a.cfg, a.local_app_data.as_deref())
+        .context("carry still pending")?;
+    let (job, resume) = frontier::CarryJob::stalled(carry, Duration::from_secs(60))?;
+    a.carry_job = Some(job);
+
+    a.prepare_close();
+    assert!(
+        a.carry_status().is_some(),
+        "quitting dropped a carry whose worker still owns the slot"
+    );
+    for tool in [OLD_CACHE, CACHE_CLEAR] {
+        assert_eq!(
+            a.activate(tool, 1, None).unwrap_err().to_string(),
+            "Wait for the shader cache carry-over to finish"
+        );
+    }
+    assert!(
+        slot_lock(&fresh)?.try_lock().is_err(),
+        "the slot was free while the stopped carry still ran"
+    );
+
+    resume.send(())?;
+    finish_carry(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    slot_lock(&fresh)?
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("the finished carry kept the slot"))?;
+    Ok(())
+}
+
+#[test]
+fn quit_and_restart_wait_for_a_stalled_carry_to_release_the_slot() -> Result<()> {
+    for restart in [false, true] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        let (_, fresh, _) = rotated_slot_with_a_catalog_to_carry(&mut a)?;
+        let playing = slot_lock(&fresh)?;
+        playing.lock()?;
+        ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+        finish_carry(&mut a)?;
+        playing.unlock()?;
+        let carry = frontier::CatalogCarry::pending(&a.root, &a.cfg, a.local_app_data.as_deref())
+            .context("carry still pending")?;
+        let (job, resume) = frontier::CarryJob::stalled(carry, Duration::from_secs(60))?;
+        a.carry_job = Some(job);
+
+        let exe = d.path().join("larp-launcher.exe");
+        let act = if restart {
+            Action::Restart(exe.clone())
+        } else {
+            Action::Quit
+        };
+        let relaunched = std::cell::RefCell::new(Vec::new());
+        let relaunch = |exe: &Path| -> Result<()> {
+            let free = slot_lock(&fresh)?.try_lock().is_ok();
+            relaunched.borrow_mut().push((exe.to_owned(), free));
+            Ok(())
+        };
+        let mut gate = CloseGate::default();
+        assert!(
+            !gate.request(&mut a, act, relaunch),
+            "the window closed while a stalled carry owned the slot"
+        );
+        assert!(gate.closing() && a.finishing());
+        assert!(!gate.settle(&mut a, relaunch));
+        assert!(
+            relaunched.borrow().is_empty(),
+            "the replacement started before the carry settled"
+        );
+        assert!(slot_lock(&fresh)?.try_lock().is_err());
+
+        resume.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            a.poll()?;
+            if gate.settle(&mut a, relaunch) {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "the window never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let expected = if restart { vec![(exe, true)] } else { vec![] };
+        assert_eq!(*relaunched.borrow(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_idle_window_closes_at_once_and_a_failed_restart_keeps_it_open() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let exe = d.path().join("larp-launcher.exe");
+
+    let mut gate = CloseGate::default();
+    assert!(!gate.request(&mut a, Action::Restart(exe.clone()), |exe| {
+        bail!("Updated launcher missing at {}", exe.display())
+    }));
+    assert!(!gate.closing());
+
+    let mut spawned = None;
+    assert!(
+        CloseGate::default().request(&mut a, Action::Restart(exe.clone()), |exe| {
+            spawned = Some(exe.to_owned());
+            Ok(())
+        })
+    );
+    assert_eq!(spawned, Some(exe));
+    assert!(CloseGate::default().request(&mut a, Action::Quit, |_| bail!("Quit relaunched")));
+    Ok(())
+}
+
+#[test]
+fn clearing_the_cache_never_brings_back_a_carried_legacy_catalog() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    let legacy = a
+        .local_app_data
+        .as_ref()
+        .unwrap()
+        .join("larp-epoch3-frontier/cache-v06");
+    pack(&legacy)?;
+    fs::create_dir_all(legacy.join("pipelines"))?;
+    for name in ["created-pipelines.bin", "created-shaders.bin"] {
+        fs::write(legacy.join("pipelines").join(name), b"v06 catalog")?;
+    }
+    ship(&mut a, "v0.7.0", Some("v070-a"), Some(HASH_A));
+    assert_eq!(a.cache_dir(), legacy);
+    ship(&mut a, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut a)?;
+    let fresh = a.cache_dir();
+    assert_ne!(fresh, legacy);
+    assert_eq!(carried(&fresh)?.len(), 2);
+    assert!(
+        a.old_cache().is_none(),
+        "a v06 cache was offered for deletion"
+    );
+
+    a.activate(CACHE_CLEAR, 1, None)?;
+    smoke::wait(&mut a)?;
+    assert_eq!(carried(&fresh)?, [String::new(); 0]);
+    assert!(saved(&a)?.meta.old_cache_dir.is_empty());
+    drop(a);
+
+    let mut reopened = fixture(d.path(), None, d.path().join("art"))?;
+    ship(&mut reopened, "v0.7.1", Some("v070-b"), Some(HASH_B));
+    finish_carry(&mut reopened)?;
+    assert_eq!(
+        carried(&fresh)?,
+        [String::new(); 0],
+        "a cleared cache got the legacy catalog back"
+    );
+    assert!(legacy.join("pipelines/created-shaders.bin").is_file());
     Ok(())
 }
 
@@ -1941,6 +2281,176 @@ fn task4_sync_interval_hdr_1nit_tonemappers_and_classic_overlay_schema() -> Resu
     assert!(!env.contains_key("LARP_SHADER_TOAST"));
     assert!(!env.contains_key("LARP_DS_SPEAKER"));
     assert!(!env.contains_key("LARP_DS_SPEAKER_GAIN_DB"));
+    Ok(())
+}
+
+fn override_keys_on_disk(a: &AppState) -> Result<Vec<String>> {
+    let text = fs::read_to_string(a.root.join("lmb.toml"))?;
+    Ok(larp_settings_core::toml::LmbDoc::parse(&text)
+        .section("overrides")
+        .map(|(key, _)| key.to_owned())
+        .collect())
+}
+
+fn reopened_at_home(dir: &Path) -> Result<AppState> {
+    let mut a = fixture(dir, None, dir.join("art"))?;
+    a.goto(Page::Home);
+    a.until = 0.;
+    frame(&mut a)?;
+    Ok(a)
+}
+
+#[test]
+fn home_dlc_chip_click_folds_a_blocking_owned_override_into_addons() -> Result<()> {
+    for (key, list, ultimate_shown, vice_city_shown, carried) in [
+        (
+            "LARP_OWNED",
+            "9PN4LLBR8RCH, abcd1234",
+            true,
+            false,
+            vec!["ABCD1234"],
+        ),
+        ("larp_owned", "", false, false, vec![]),
+        ("larp_owned", "9PN4LLBR8RCH", true, false, vec![]),
+        ("Larp_Owned", "9PLVSSH8849X", false, true, vec![]),
+        ("LARP_OWNED", "9PLVSSH8849X,NONE", false, true, vec![]),
+    ] {
+        let d = tempfile::tempdir()?;
+        let mut a = app(d.path())?;
+        a.save_now("Stale override", |c| {
+            c.addons.ultimate_edition = !ultimate_shown;
+            c.addons.vice_city_pack = !vice_city_shown;
+            c.addons.extra_ids = vec!["KEEP5678".into()];
+            c.overrides.insert(key.into(), list.into());
+            c.overrides
+                .insert("LARP_CUSTOM_FLAG".into(), "hello".into());
+            Ok(())
+        })?;
+        assert_eq!(frontier::owned_override(&saved(&a)?), Some(list), "{key}");
+        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG", key]);
+        drop(a);
+        let mut a = reopened_at_home(d.path())?;
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_ULTIMATE),
+            ultimate_shown,
+            "{list}"
+        );
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_VICE_CITY),
+            vice_city_shown,
+            "{list}"
+        );
+
+        click(&mut a, HOME_DLC_VICE_CITY)?;
+        assert_eq!(override_keys_on_disk(&a)?, ["LARP_CUSTOM_FLAG"], "{key}");
+        assert!(
+            !fs::read_to_string(a.root.join("lmb.toml"))?
+                .to_ascii_lowercase()
+                .contains("larp_owned"),
+            "{key}"
+        );
+        let disk = saved(&a)?;
+        assert!(frontier::owned_override(&disk).is_none(), "{list}");
+        assert_eq!(disk.overrides["LARP_CUSTOM_FLAG"], "hello");
+        assert_eq!(disk.overrides.len(), 1, "{list}");
+        assert_eq!(disk.addons.ultimate_edition, ultimate_shown, "{list}");
+        assert_eq!(disk.addons.vice_city_pack, !vice_city_shown, "{list}");
+        let mut extras = vec!["KEEP5678"];
+        extras.extend(&carried);
+        assert_eq!(disk.addons.extra_ids, extras, "{list}");
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_ULTIMATE),
+            ultimate_shown,
+            "{list}"
+        );
+        assert_eq!(
+            a.home_dlc_owned(HOME_DLC_VICE_CITY),
+            !vice_city_shown,
+            "{list}"
+        );
+        let state = if vice_city_shown {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        assert_eq!(
+            a.message,
+            format!(
+                "Vice City Pack DLC {state} · removed the LARP_OWNED override that was blocking your DLC choices"
+            )
+        );
+        let (env, _) = frontier::v07_env(&a.root, &disk, &frontier::Host::default())?;
+        assert!(!env.contains_key("LARP_OWNED"), "{list}");
+
+        frame(&mut a)?;
+        click(&mut a, HOME_DLC_ULTIMATE)?;
+        let disk = saved(&a)?;
+        assert_eq!(disk.addons.ultimate_edition, !ultimate_shown, "{list}");
+        assert_eq!(disk.addons.vice_city_pack, !vice_city_shown, "{list}");
+        let state = if ultimate_shown {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        assert_eq!(a.message, format!("Ultimate Edition DLC {state}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_built_in_dlc_listed_in_extra_ids_turns_off_from_home_and_pre_launch() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Listed DLC", |c| {
+        c.addons.extra_ids = vec!["9PLVSSH8849X".into(), "CUSTOM77".into()];
+        Ok(())
+    })?;
+    drop(a);
+    let mut a = reopened_at_home(d.path())?;
+    assert!(a.home_dlc_owned(HOME_DLC_VICE_CITY) && !a.cfg.addons.vice_city_pack);
+
+    click(&mut a, HOME_DLC_VICE_CITY)?;
+    assert_eq!(a.message, "Vice City Pack DLC disabled");
+    assert!(!a.home_dlc_owned(HOME_DLC_VICE_CITY));
+    let disk = saved(&a)?;
+    assert!(!disk.addons.vice_city_pack && !disk.addons.ultimate_edition);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+    assert_eq!(disk.owned_addon_ids(), ["CUSTOM77"]);
+    assert!(!fs::read_to_string(a.root.join("lmb.toml"))?.contains("9PLVSSH8849X"));
+
+    frame(&mut a)?;
+    click(&mut a, HOME_DLC_VICE_CITY)?;
+    assert!(a.home_dlc_owned(HOME_DLC_VICE_CITY));
+    let disk = saved(&a)?;
+    assert!(disk.addons.vice_city_pack);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+
+    a.save_now("Listed DLC", |c| {
+        c.addons.extra_ids = vec!["custom77, 9pn4llbr8rch".into()];
+        Ok(())
+    })?;
+    drop(a);
+    let mut a = reopened_at_home(d.path())?;
+    assert!(a.home_dlc_owned(HOME_DLC_ULTIMATE) && !a.cfg.addons.ultimate_edition);
+    click(&mut a, NAV + 6)?;
+    frame(&mut a)?;
+    show(&mut a, "ultimate_edition")?;
+    click(&mut a, row_id("ultimate_edition"))?;
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert!(disk.addons.ultimate_edition && disk.addons.vice_city_pack);
+    assert_eq!(disk.addons.extra_ids, ["CUSTOM77"]);
+    show(&mut a, "ultimate_edition")?;
+    click(&mut a, row_id("ultimate_edition"))?;
+    a.flush()?;
+    let disk = saved(&a)?;
+    assert!(!disk.addons.ultimate_edition && disk.addons.vice_city_pack);
+    assert_eq!(disk.owned_addon_ids(), ["9PLVSSH8849X", "CUSTOM77"]);
+    assert!(
+        !fs::read_to_string(a.root.join("lmb.toml"))?
+            .to_ascii_uppercase()
+            .contains("9PN4LLBR8RCH")
+    );
     Ok(())
 }
 

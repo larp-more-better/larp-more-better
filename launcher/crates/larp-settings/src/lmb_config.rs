@@ -68,10 +68,12 @@ pub fn normalize_upscaler_mode(raw: &str) -> String {
     }
 }
 
-pub fn normalize_rr_rt_blend(raw: &str) -> String {
+pub const RR_RT_BLEND_RETIRED: &str = "off";
+
+pub fn normalize_ui_half(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" | "default" | "0" | "false" | "off" => "off".into(),
-        "1" | "true" | "on" => "on".into(),
+        "half" | "on" | "1" => "default".into(),
+        "0" => "off".into(),
         other => other.into(),
     }
 }
@@ -195,7 +197,7 @@ impl DisplayConfig {
 }
 
 fn default_sharpen_mode() -> String {
-    "nis".into()
+    "cas".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -277,7 +279,7 @@ impl Default for GraphicsConfig {
             movies: "intro".into(),
             tree_tessellation_enabled: false,
             hair_tile_shadows: true,
-            rr_rt_blend: "off".into(),
+            rr_rt_blend: RR_RT_BLEND_RETIRED.into(),
             aniso_16: true,
             weather_fix: true,
             rain_fix: true,
@@ -360,7 +362,7 @@ impl Default for ControlsConfig {
             menu_mouse: true,
             first_person: false,
             first_person_fov: 0,
-            pad_first_person: "square_dpad_down".into(),
+            pad_first_person: "off".into(),
             ds_haptics: true,
             ds_haptics_gain: 0,
             ds_triggers: true,
@@ -380,11 +382,11 @@ impl ControlsConfig {
     pub fn set_pad_first_person(&mut self, raw: &str) -> bool {
         let choice = raw.trim().to_ascii_lowercase();
         match choice.as_str() {
-            "default" | "square_dpad_down" => {
-                self.pad_first_person = "square_dpad_down".into();
+            "default" => {
+                self.pad_first_person = "off".into();
                 true
             }
-            "off" | "stick_clicks" | "steam_grip" => {
+            "square_dpad_down" | "off" | "stick_clicks" | "steam_grip" => {
                 self.pad_first_person = choice;
                 true
             }
@@ -942,7 +944,7 @@ impl LmbConfig {
         const HELPFUL_OVERRIDES: &[(&str, &str)] = &[
             (
                 "LARP_TEXTURE_BIAS",
-                "# IN CASE YOU'RE EXPERIENCING FLICKER WITH RR, UNCOMMENT THIS:\n# LARP_TEXTURE_BIAS = \"nvidia\"\n",
+                "# RR FLICKER: texture bias defaults to the NVIDIA DLSS curve (auto). Uncomment for the softer Nyquist curve:\n# LARP_TEXTURE_BIAS = \"nyquist\"\n",
             ),
             (
                 "LARP_DLSS_RR_PRESET",
@@ -1620,9 +1622,7 @@ impl LmbConfig {
                         self.graphics.hair_tile_shadows = b;
                     }
                 }
-                "rr_rt_blend" => {
-                    self.graphics.rr_rt_blend = normalize_rr_rt_blend(&as_string(&val))
-                }
+                "rr_rt_blend" => self.graphics.rr_rt_blend = RR_RT_BLEND_RETIRED.into(),
                 "aniso_16" => {
                     if let Some(b) = as_bool(&val) {
                         self.graphics.aniso_16 = b;
@@ -1643,7 +1643,7 @@ impl LmbConfig {
                         self.graphics.water_disturber_order = b;
                     }
                 }
-                "ui_half" => self.graphics.ui_half = as_string(&val).to_ascii_lowercase(),
+                "ui_half" => self.graphics.ui_half = normalize_ui_half(&as_string(&val)),
                 "low_memory" => self.graphics.low_memory = as_string(&val).to_ascii_lowercase(),
                 "prewarm_tier" => self.graphics.prewarm_tier = as_string(&val).to_ascii_lowercase(),
                 "vram_limit" => self.graphics.vram_limit = as_string(&val).to_ascii_lowercase(),
@@ -2662,13 +2662,17 @@ my_list = [\"a\", \"b\"]\n";
     ];
 
     #[test]
-    fn ps5_pro_lowers_raster_shadows_raises_volumetrics_and_keeps_the_risky_features_off() {
+    fn ps5_pro_sets_expected_shadows_textures_volumetrics_and_keeps_the_risky_features_off() {
         use larp_settings_core::toml::LmbDoc;
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("ps5-pro").unwrap();
         let game = |key: &str| cfg.graphics.game.get(key).map(String::as_str);
-        assert_eq!(game("directional_shadow_quality"), Some("low"));
-        assert_eq!(game("local_shadow_quality"), Some("low"));
+        assert_eq!(game("directional_shadow_quality"), Some("high"));
+        assert_eq!(game("local_shadow_quality"), Some("medium"));
+        assert_eq!(game("ped_max_texture_quality"), Some("ultra"));
+        assert_eq!(game("ped_prop_max_texture_quality"), Some("ultra"));
+        assert_eq!(game("weapon_max_texture_quality"), Some("high"));
+        assert_eq!(game("max_tex_upgrades_per_frame"), Some("20"));
         assert_eq!(game("volumetrics_quality"), Some("high"));
         assert_eq!(game("vrs_enabled"), Some("false"));
         assert_eq!(game("async_compute_enabled"), Some("false"));
@@ -2704,7 +2708,7 @@ my_list = [\"a\", \"b\"]\n";
                 "2x",
                 "on",
                 "on",
-                "half",
+                "default",
                 3600,
                 "85",
             ),
@@ -2717,7 +2721,7 @@ my_list = [\"a\", \"b\"]\n";
                 "2x",
                 "on",
                 "on",
-                "half",
+                "default",
                 3600,
                 "85",
             ),
@@ -2805,6 +2809,7 @@ my_list = [\"a\", \"b\"]\n";
                 let mut want = LmbConfig::default();
                 want.display.frame_rate = 120;
                 want.display.hdr_paper_white = 250;
+                want.graphics.card_budget = 512;
                 let mut cfg = want.clone();
                 want.apply_profile(to).unwrap();
                 cfg.apply_profile(from).unwrap();
@@ -2817,7 +2822,6 @@ my_list = [\"a\", \"b\"]\n";
                     doc.set("raw_block", "alpha_transmission", "ultra");
                 });
                 cfg.graphics.stream_budget = 4096;
-                cfg.graphics.card_budget = 512;
                 cfg.graphics.low_memory = "on".into();
                 cfg.graphics.ui_half = "half".into();
                 cfg.graphics.rr_mode = "quality".into();
@@ -2825,13 +2829,19 @@ my_list = [\"a\", \"b\"]\n";
                 assert_eq!(cfg, want, "{from} -> {to}");
                 assert_eq!(cfg.display.frame_rate, 120, "{from} -> {to}");
                 assert_eq!(cfg.display.hdr_paper_white, 250, "{from} -> {to}");
+                assert_eq!(cfg.graphics.card_budget, 512, "{from} -> {to}");
                 let doc = cfg.document();
                 assert!(doc.get("graphics", "lod_scale").is_none(), "{from} -> {to}");
                 assert!(
                     doc.get("graphics", "view_distance").is_none(),
                     "{from} -> {to}"
                 );
-                assert!(doc.get("graphics", "rr_raw").is_none(), "{from} -> {to}");
+                let beer_rr = matches!(to, "ps5-pro" | "high-end").then_some(LmbValue::Bool(true));
+                assert_eq!(
+                    doc.get("graphics", "rr_raw"),
+                    beer_rr.as_ref(),
+                    "{from} -> {to}"
+                );
                 assert!(
                     doc.get("raw_block", "grass_lod").is_none(),
                     "{from} -> {to}"
@@ -2935,11 +2945,70 @@ my_list = [\"a\", \"b\"]\n";
     }
 
     #[test]
+    fn override_edits_replace_every_spelling_the_file_used() {
+        use larp_settings_core::toml::LmbDoc;
+        let source = "[overrides]\nlarp_owned = \"9PN4LLBR8RCH\"\nLarp_Owned = \"NONE\"\nlarp_custom_flag = \"hello\"\nLARP_KEEP = \"1\"\n";
+        let keys = |cfg: &LmbConfig| -> Vec<String> {
+            LmbDoc::parse(&cfg.document().to_toml())
+                .section("overrides")
+                .map(|(key, _)| key.to_owned())
+                .collect()
+        };
+        let reload =
+            |cfg: &LmbConfig| LmbConfig::from_document(LmbDoc::parse(&cfg.document().to_toml()));
+        let loaded = LmbConfig::from_document(LmbDoc::parse(source));
+        assert_eq!(loaded.overrides["LARP_OWNED"], "9PN4LLBR8RCH");
+        assert_eq!(
+            keys(&loaded),
+            ["LARP_KEEP", "Larp_Owned", "larp_custom_flag", "larp_owned"],
+            "an untouched override keeps the spelling of its file"
+        );
+
+        let mut removed = loaded.clone();
+        removed.overrides.remove("LARP_OWNED");
+        assert_eq!(keys(&removed), ["LARP_KEEP", "larp_custom_flag"]);
+        assert!(!reload(&removed).overrides.contains_key("LARP_OWNED"));
+
+        let mut updated = loaded.clone();
+        updated
+            .overrides
+            .insert("LARP_OWNED".into(), "9PLVSSH8849X".into());
+        updated
+            .overrides
+            .insert("LARP_CUSTOM_FLAG".into(), "bye".into());
+        assert_eq!(
+            keys(&updated),
+            ["LARP_CUSTOM_FLAG", "LARP_KEEP", "LARP_OWNED"]
+        );
+        let reloaded = reload(&updated);
+        assert_eq!(reloaded.overrides["LARP_OWNED"], "9PLVSSH8849X");
+        assert_eq!(reloaded.overrides["LARP_CUSTOM_FLAG"], "bye");
+        assert_eq!(reloaded.overrides["LARP_KEEP"], "1");
+
+        let disk = LmbConfig::from_document(LmbDoc::parse(
+            &source.replace("\"hello\"", "\"changed elsewhere\""),
+        ));
+        let mut mine = removed.clone();
+        mine.rebase_document(&loaded, &disk);
+        assert_eq!(keys(&mine), ["LARP_KEEP", "larp_custom_flag"]);
+        assert_eq!(mine.overrides["LARP_CUSTOM_FLAG"], "changed elsewhere");
+        assert!(!mine.overrides.contains_key("LARP_OWNED"));
+
+        let mut renamed = loaded.clone();
+        renamed.overrides.remove("LARP_KEEP");
+        renamed.overrides.insert("larp_keep".into(), "2".into());
+        assert_eq!(
+            reload(&renamed).overrides.get("LARP_KEEP"),
+            Some(&"2".into())
+        );
+    }
+
+    #[test]
     fn controller_polish_defaults_match_the_engine() {
         let cfg = LmbConfig::default();
         assert!(cfg.controls.ds_touchpad_map);
         assert!(!cfg.controls.first_person);
-        assert_eq!(cfg.controls.pad_first_person, "square_dpad_down");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(cfg.ui.pad_chord);
         assert_eq!(cfg.controls.bindings_rev, CONTROLS_BINDINGS_REV);
         let text = cfg.serialize();
@@ -2961,7 +3030,7 @@ my_list = [\"a\", \"b\"]\n";
             "bindings_rev = 2",
             "ds_touchpad_map = true",
             "first_person = false",
-            "pad_first_person = \"square_dpad_down\"",
+            "pad_first_person = \"off\"",
             "pad_chord = true",
         ] {
             assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}");
@@ -3006,8 +3075,8 @@ my_list = [\"a\", \"b\"]\n";
         assert_eq!(default.display.hdr_brightness, 1.0);
         assert_eq!(default.display.hdr_brightness_override(), None);
         assert!(!default.serialize().contains("hdr_brightness"));
-        assert_eq!(default.graphics.sharpen_mode, "nis");
-        assert_eq!(default.controls.pad_first_person, "square_dpad_down");
+        assert_eq!(default.graphics.sharpen_mode, "cas");
+        assert_eq!(default.controls.pad_first_person, "off");
 
         for (input, expected) in [
             ("0.1", 0.25),
@@ -3153,7 +3222,7 @@ future_ui_flag = \"keep\"\n";
         assert_eq!(cfg.graphics.upscaler_mode, "quality");
         assert_eq!(cfg.graphics.rr_rt_blend, "off");
         assert_eq!(cfg.graphics.low_memory, "on");
-        assert_eq!(cfg.graphics.ui_half, "half");
+        assert_eq!(cfg.graphics.ui_half, "default");
         assert_eq!(cfg.graphics.vram_limit, "85");
         assert!(!cfg.graphics.tree_tessellation_enabled);
         let reparsed = LmbConfig::from_document(larp_settings_core::toml::LmbDoc::parse(
@@ -3179,11 +3248,37 @@ future_ui_flag = \"keep\"\n";
                 LmbConfig::parse(&format!("[graphics]\nupscaler_mode = \"{alias}\"\n")).unwrap();
             assert_eq!(parsed.graphics.upscaler_mode, "ultra-quality", "{alias}");
         }
-        for legacy in ["default", "auto", "off", "0"] {
+        for legacy in [
+            "default", "auto", "off", "0", "on", "1", "true", "strip", "raw", "0.5",
+        ] {
             let parsed =
                 LmbConfig::parse(&format!("[graphics]\nrr_rt_blend = \"{legacy}\"\n")).unwrap();
             assert_eq!(parsed.graphics.rr_rt_blend, "off", "{legacy}");
+            assert!(
+                parsed.serialize().contains("rr_rt_blend = \"off\""),
+                "{legacy}"
+            );
         }
+    }
+
+    #[test]
+    fn saved_half_resolution_ui_loads_as_default_and_off_stays_off() {
+        for (saved, expected) in [
+            ("half", "default"),
+            ("Half", "default"),
+            ("on", "default"),
+            ("1", "default"),
+            ("default", "default"),
+            ("off", "off"),
+            ("0", "off"),
+        ] {
+            let parsed = LmbConfig::parse(&format!("[graphics]\nui_half = \"{saved}\"\n")).unwrap();
+            assert_eq!(parsed.graphics.ui_half, expected, "{saved}");
+        }
+        let half =
+            larp_settings_core::registry::setting(larp_settings_core::registry::SettingId::UiHalf);
+        assert!(!half.accepts("half"));
+        assert!(half.accepts("default") && half.accepts("off"));
     }
 
     #[test]
@@ -3192,8 +3287,10 @@ future_ui_flag = \"keep\"\n";
         assert_eq!(cfg.graphics.rr_rt_blend, "off");
         let out = cfg.serialize();
         assert!(out.contains("rr_rt_blend = \"off\""));
-        assert!(out.contains("# IN CASE YOU'RE EXPERIENCING FLICKER WITH RR, UNCOMMENT THIS:"));
-        assert!(out.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
+        assert!(out.contains(
+            "# RR FLICKER: texture bias defaults to the NVIDIA DLSS curve (auto). Uncomment for the softer Nyquist curve:\n# LARP_TEXTURE_BIAS = \"nyquist\"\n"
+        ));
+        assert!(!out.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
         assert!(out.contains("# LARP_DLSS_RR_PRESET = \"d\""));
         assert!(out.contains("# LARP_PREWARM_TIER = \"fast\""));
         assert_eq!(LmbConfig::parse(&out).unwrap(), cfg);
@@ -3208,7 +3305,7 @@ future_ui_flag = \"keep\"\n";
             .insert("LARP_TEXTURE_BIAS".into(), "nvidia".into());
         let with_bias = cfg.serialize();
         assert!(with_bias.contains("LARP_TEXTURE_BIAS = \"nvidia\"\n"));
-        assert!(!with_bias.contains("# LARP_TEXTURE_BIAS = \"nvidia\""));
+        assert!(!with_bias.contains("# LARP_TEXTURE_BIAS"));
         assert!(with_bias.contains("# LARP_DLSS_RR_PRESET = \"d\""));
         let parsed_with_bias = LmbConfig::parse(&with_bias).unwrap();
         assert_eq!(parsed_with_bias.overrides, cfg.overrides);

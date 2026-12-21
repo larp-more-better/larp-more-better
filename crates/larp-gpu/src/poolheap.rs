@@ -1530,7 +1530,8 @@ fn lay_out(
         .zip(tile_maps)
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place {
-            object: o.member.object, heap: o.heap, offset: offsets[i], desc: o.member.desc, flags: o.desc.Flags, tiles,
+            object: o.member.object, heap: o.heap, offset: offsets[i],
+            desc: o.member.desc, flags: o.desc.Flags, tiles,
         }))
         .collect();
     Ok(Layout { range, placement, heaps, places, heap_bytes: held, own_bytes: own, lifetimes })
@@ -2014,7 +2015,7 @@ mod tiled_tests {
         let tier3 = D3D12_TILED_RESOURCES_TIER_3.0;
         let tier1 = D3D12_TILED_RESOURCES_TIER_1.0;
         for (budget, own) in [(14500, 4277), (11229, 2774)] {
-            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0)
+            let why = crate::cardmem::shares_by_need(true, budget << 20, own << 20, 0, false)
                 .map(crate::cardmem::ShareNeed::why);
             let first = |vendor, tier| shared_backing(why, || tiled_gate(true, tier, vendor == 0x10de, false));
             assert_eq!(first(0x10de, tier2).map(|(_, tiled)| tiled), Some(true));
@@ -2022,7 +2023,7 @@ mod tiled_tests {
             assert_eq!(first(0x1002, tier2).map(|(_, tiled)| tiled), Some(false));
             assert_eq!(first(0x8086, tier2).map(|(_, tiled)| tiled), Some(false));
         }
-        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0)
+        let flagship = crate::cardmem::shares_by_need(true, 31419 << 20, 8000 << 20, 0, false)
             .map(crate::cardmem::ShareNeed::why);
         assert_eq!(shared_backing(flagship, || panic!("an unshared layout cannot tile")), None);
         assert!(!tiled_gate(false, tier2, true, false));

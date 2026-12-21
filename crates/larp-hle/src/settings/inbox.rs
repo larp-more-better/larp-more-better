@@ -1540,7 +1540,7 @@ fn apply_live_or_reset_setting(
             return SettingResult::bad(key, raw, err);
         }
         larp_ingame_ui::gyro::set_choice(id, index);
-        s.store.canon_edits.insert(id.index(), index);
+        s.store.canon_edits.insert(id.index(), u16::from(index));
         if id == UiSettingId::GyroMode && index != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
             return SettingResult::start(key, raw, Some(norm.to_owned()));
         }
@@ -1629,7 +1629,7 @@ fn apply_live_or_reset_setting(
             if let Some(reason) = store::opt_lock(s, o) {
                 return SettingResult::bad(key, raw, lock_error(reason, def));
             }
-            let target_text = match overlay::rr_text(s, v) {
+            let target_text = match overlay::rr_text(s, u16::from(v)) {
                 Ok(t) => t,
                 Err(_) => {
                     return SettingResult::bad(
@@ -2262,9 +2262,9 @@ fn apply_live_or_reset_setting(
                 "medium" => (ui_value::HUD_EXPANDED, "expanded", "medium"),
                 _ => return SettingResult::bad(key, raw, format!("invalid perf_overlay: {raw:?}")),
             };
-            larp_gpu::overlay::ingame::set_hud_mode(v);
+            larp_gpu::overlay::ingame::set_hud_mode(v as u8);
             if !larp_gpu::overlay::ingame::usable()
-                || larp_gpu::overlay::perf::style() == larp_gpu::overlay::perf::Style::Classic
+                || larp_gpu::overlay::perf::classic_pinned()
             {
                 larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(v)));
             }
@@ -2284,10 +2284,6 @@ fn apply_live_or_reset_setting(
             };
             let style = larp_gpu::overlay::perf::Style::from_choice(v);
             larp_gpu::overlay::perf::set_style(style);
-            if style == larp_gpu::overlay::perf::Style::Classic {
-                let hud = overlay::shown(s, UiSettingId::PerfHud).unwrap_or(ui_value::HUD_COMPACT);
-                larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(hud)));
-            }
             if let Err(err) = apply_kept_cache_and_persist(s, "perf_overlay_style", kept, persist) {
                 return SettingResult::bad(key, raw, err);
             }
@@ -2570,14 +2566,14 @@ bad_line_without_equals
     }
 
     #[test]
-    fn registry_counts_and_unambiguous_resolution_cover_all_112_plus_9_diag() {
+    fn registry_counts_and_unambiguous_resolution_cover_all_settings_and_diagnostics() {
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 112);
+        assert_eq!(REGISTRY.len(), 114);
         assert_eq!(live_count, 43);
         assert_eq!(reset_count, 10);
-        assert_eq!(restart_count, 59);
+        assert_eq!(restart_count, 61);
 
         for (key, expected) in [
             ("controls.gyro_mode", CoreId::GyroMode),
@@ -3298,15 +3294,17 @@ bad_line_without_equals
         let after_rr = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
         assert_eq!(after_rr.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
 
-        // 3. @persist = true: preset = ps5_pro clears leaked Quality keys (lod_scale, rr_raw) while
-        //    preserving UserPersonal display.frame_rate = 90.
+        // 3. @persist = true: PS5 Pro enables Beer RR, clears leaked LOD scale,
+        //    and preserves the user's frame rate cap.
         let p2 = parse_batch("@persist = true\npreset = ps5_pro\n");
         let (r2, _) = apply_batch(&p2, Some(&mut s));
         assert_eq!(r2[0].status, ApplyStatus::Start);
         assert_eq!(r2[0].effective.as_deref(), Some("ps5_pro"));
         let after_preset = larp_settings_core::toml::LmbDoc::parse(&std::fs::read_to_string(&lmb).unwrap());
         assert_eq!(after_preset.get("graphics", "lod_scale"), None, "preset must clear leaked lod_scale");
-        assert_eq!(after_preset.get("graphics", "rr_raw"), None, "preset must clear quality key rr_raw");
+        assert_eq!(after_preset.get("graphics", "rr_raw"), Some(&LmbValue::Bool(true)));
+        assert_eq!(after_preset.get("graphics", "rt_ultra").and_then(LmbValue::as_str), Some("crisp"));
+        assert_eq!(after_preset.get("graphics", "rr_rt_blend").and_then(LmbValue::as_str), Some("off"));
         assert_eq!(
             after_preset.get("meta", "profile").and_then(LmbValue::as_str),
             Some("ps5_pro")

@@ -51,7 +51,7 @@ impl Game {
     }
 
     fn booted(pause: GamePauseState, chord: bool, bench: bool) -> Self {
-        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u8::from(chord));
+        let boot = Settings::defaults().with(SettingId::BootHint, value::OFF).with(SettingId::PadChord, u16::from(chord));
         let rig = Rig { shell: OverlayShell::new(boot, display_4k(), 0.0), host: RecordingHost::default(), t: 0.0, bench };
         Self { rig, bridge: Bridge::default(), pause }
     }

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use crate::host::HostList;
 
@@ -39,6 +40,8 @@ pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
 pub(crate) const CAMERA_CBV: (usize, u64) = (1, 152);
 /// Minimum dword count read from [`CAMERA_CBV`].
 pub(crate) const CAMERA_CBV_WORDS: usize = 51;
+/// Scene depth SRV read by the resolve at the selected full-resolution pixel.
+pub(crate) const CAMERA_DEPTH: (usize, u64) = (0, 752);
 /// The pre-spatial reflection filter (`CS_SpatialFilter_Std`) for optional `LARP_RR_HIT_SOURCE=prespatial`.
 pub(crate) const SPATIAL: &str = "63381c3250b287fa";
 /// Pre-spatial raw hit-distance view on `CS_SpatialFilter_Std`: second root table, 56 dwords (+224 bytes) in.
@@ -704,7 +707,12 @@ impl GpuCameraRing {
 
 static GPU_CAMERA: Mutex<GpuCameraRing> = Mutex::new(GpuCameraRing::new());
 
-pub(crate) fn read_cbv_camera(addr: u64, size: u32) -> Option<GpuCamera> {
+pub(crate) struct ResolveCamera {
+    pub rr: GpuCamera,
+    pub pose: crate::rrraw::hit::Camera,
+}
+
+pub(crate) fn read_cbv_camera(addr: u64, size: u32) -> Option<ResolveCamera> {
     let want = CAMERA_CBV_WORDS * 4;
     if addr == 0 || (size as usize) < want {
         return None;
@@ -719,7 +727,87 @@ pub(crate) fn read_cbv_camera(addr: u64, size: u32) -> Option<GpuCamera> {
     let words: [u32; CAMERA_CBV_WORDS] = std::array::from_fn(|i| {
         u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
     });
-    GpuCamera::of_constants(&words)
+    let rr = GpuCamera::of_constants(&words)?;
+    let word = |i: usize| f32::from_bits(words[i]);
+    let matrix = |at| std::array::from_fn(|r| std::array::from_fn(|c| word(at + r * 4 + c)));
+    let mut projection: [[f32; 4]; 4] = matrix(16);
+    let jitter = [projection[2][0], projection[2][1]];
+    projection[2][0] = 0.0;
+    projection[2][1] = 0.0;
+    let pose = crate::rrraw::hit::Camera {
+        world_to_view: matrix(0), view_to_world: matrix(32), projection, jitter,
+        position: [word(48), word(49), word(50)],
+    };
+    Some(ResolveCamera { rr, pose })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FgResolveKey {
+    recording: u64,
+    tick: u64,
+    depth: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FgResolve {
+    key: FgResolveKey,
+    pose: crate::rrraw::hit::Camera,
+}
+
+struct FgCameraRing {
+    entries: [Option<FgResolve>; CAMERA_RING],
+    next: usize,
+    // If an unconsumed candidate was evicted, that command recording may
+    // have had two views. Refuse it until a new recording with a higher id.
+    evicted_through: u64,
+}
+
+impl FgCameraRing {
+    const fn new() -> Self {
+        Self { entries: [None; CAMERA_RING], next: 0, evicted_through: 0 }
+    }
+
+    fn note(&mut self, entry: FgResolve) {
+        if let Some(evicted) = self.entries[self.next].replace(entry) {
+            self.evicted_through = self.evicted_through.max(evicted.key.recording);
+        }
+        self.next = (self.next + 1) % CAMERA_RING;
+    }
+
+    fn take<T>(&mut self, key: FgResolveKey, validate: impl Fn(&crate::rrraw::hit::Camera) -> Option<T>) -> Option<T> {
+        let mut matching = 0;
+        let mut pose = None;
+        for slot in &mut self.entries {
+            if slot.is_some_and(|entry| entry.key.recording == key.recording) {
+                let entry = slot.take().unwrap();
+                if entry.key == key && let Some(view) = validate(&entry.pose) {
+                    matching += 1;
+                    pose = Some(view);
+                }
+            }
+        }
+        (matching == 1 && key.recording > self.evicted_through).then_some(pose).flatten()
+    }
+}
+
+static FG_GPU_CAMERA: Mutex<FgCameraRing> = Mutex::new(FgCameraRing::new());
+
+/// Pair within the same reset-scoped list recording as the upscale. The
+/// depth backing identifies its view; projection and pixel jitter are
+/// checked at the consumer. A different list or tick gives no proof.
+pub(crate) fn note_fg_camera(list: &HostList, depth: &ID3D12Resource, pose: crate::rrraw::hit::Camera) {
+    let key = FgResolveKey { recording: list.id(), tick: crate::frame::current(), depth: depth.as_raw() as usize };
+    FG_GPU_CAMERA.lock().unwrap_or_else(|p| p.into_inner()).note(FgResolve { key, pose });
+}
+
+pub(crate) fn take_fg_camera<T>(
+    list: &HostList,
+    depth: Option<&ID3D12Resource>,
+    validate: impl Fn(&crate::rrraw::hit::Camera) -> Option<T>,
+) -> Option<T> {
+    let depth = depth.map_or(0, |resource| resource.as_raw() as usize);
+    let key = FgResolveKey { recording: list.id(), tick: crate::frame::current(), depth };
+    FG_GPU_CAMERA.lock().unwrap_or_else(|p| p.into_inner()).take(key, validate)
 }
 
 pub(crate) fn note_camera(camera: GpuCamera, frame: u64) {
@@ -1516,6 +1604,32 @@ mod tests {
         assert_eq!(dropped_r16f.load(Ordering::SeqCst), 1);
         drop(cleared);
         assert_eq!(dropped_peer_a.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fg_camera_ring_requires_the_recording_view_and_tick_and_refuses_ambiguity() {
+        let identity = std::array::from_fn(|r| std::array::from_fn(|c| f32::from(u8::from(r == c))));
+        let pose = crate::rrraw::hit::Camera {
+            world_to_view: identity, view_to_world: identity,
+            position: [5000.0, 0.0, 0.0], projection: identity, jitter: [0.0; 2],
+        };
+        let n = FgResolveKey { recording: 100, tick: 7, depth: 42 };
+        let next = FgResolveKey { recording: 101, ..n };
+        let other_view = FgResolveKey { depth: 43, ..n };
+        let mut ring = FgCameraRing::new();
+        let get = |pose: &crate::rrraw::hit::Camera| Some(pose.position);
+        for key in [next, other_view, n] {
+            ring.note(FgResolve { key, pose });
+        }
+        assert_eq!(ring.take(n, get), Some(pose.position));
+        assert_eq!(ring.take(n, get), None);
+        assert_eq!(ring.take(next, get), Some(pose.position));
+        ring.note(FgResolve { key: n, pose });
+        assert_eq!(ring.take(FgResolveKey { tick: 8, ..n }, get), None);
+        for _ in 0..2 {
+            ring.note(FgResolve { key: next, pose });
+        }
+        assert_eq!(ring.take(next, get), None);
     }
 
     #[test]

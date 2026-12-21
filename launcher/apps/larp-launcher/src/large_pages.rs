@@ -163,6 +163,13 @@ pub fn enable_for_current_user() -> Result<EnableOutcome> {
     win::enable_for_current_user()
 }
 
+/// Runs this launcher elevated with `params` through one UAC prompt and waits for it. Returns the
+/// worker's exit code, or `None` when the user dismissed the prompt.
+#[cfg(windows)]
+pub fn run_self_elevated(params: &str, start_failure: &'static str) -> Result<Option<u32>> {
+    win::run_self_elevated(params, start_failure)
+}
+
 /// Elevated worker entry point invoked via
 /// `larp-launcher.exe --grant-large-pages <SID>`.
 ///
@@ -466,8 +473,23 @@ mod win {
         // CRITICAL: Resolve the real (non-elevated) user's SID BEFORE UAC so
         // elevating via a separate admin account still grants to this user.
         let sid = current_user_sid()?;
-        let exe = std::env::current_exe().context("Cannot locate launcher executable")?;
         let params = format_runas_params(&sid)?;
+        let Some(exit_code) =
+            run_self_elevated(&params, "Failed to start elevated Large Pages setup")?
+        else {
+            return Ok(EnableOutcome::Canceled);
+        };
+        if exit_code != 0 {
+            bail!(
+                "Failed to grant SeLockMemoryPrivilege: {}",
+                format_win32_error_code(exit_code)
+            );
+        }
+        Ok(outcome_for_grant_success(pre_status))
+    }
+
+    pub fn run_self_elevated(params: &str, start_failure: &'static str) -> Result<Option<u32>> {
+        let exe = std::env::current_exe().context("Cannot locate launcher executable")?;
         let file_h = HSTRING::from(exe.as_path());
         let params_h = HSTRING::from(params);
 
@@ -488,9 +510,9 @@ mod win {
         let launch_res = unsafe { ShellExecuteExW(&mut op) };
         if let Err(err) = launch_res {
             if err.code() == ERROR_CANCELLED.to_hresult() {
-                return Ok(EnableOutcome::Canceled);
+                return Ok(None);
             }
-            return Err(err).context("Failed to start elevated Large Pages setup");
+            return Err(err).context(start_failure);
         }
 
         let proc_guard = HandleGuard(op.hProcess);
@@ -505,13 +527,7 @@ mod win {
             GetExitCodeProcess(proc_guard.0, &mut exit_code)
                 .context("GetExitCodeProcess failed")?;
         }
-        if exit_code != 0 {
-            bail!(
-                "Failed to grant SeLockMemoryPrivilege: {}",
-                format_win32_error_code(exit_code)
-            );
-        }
-        Ok(outcome_for_grant_success(pre_status))
+        Ok(Some(exit_code))
     }
 }
 

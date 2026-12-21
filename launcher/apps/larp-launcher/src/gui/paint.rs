@@ -3,7 +3,7 @@ use image::{
     DynamicImage,
     imageops::{self, FilterType},
 };
-use larp_launcher::preflight::HealthSeverity;
+use larp_launcher::preflight::{HealthCheck, HealthSeverity};
 
 pub(super) const WHITE: Rgba = Rgba::hex(0xfffaff);
 pub(super) const SUB: Rgba = Rgba::hex(0xc9c6dc);
@@ -58,6 +58,16 @@ pub(super) fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
 pub(super) fn boxy(p: &mut Painter, r: Rect, c: Rgba) {
     p.rect(r, c, 16.);
     p.border(r, LINE, 1., 16., None);
+}
+fn health_detail(p: &mut Painter, panel: Rect, row_top: f32, check: &HealthCheck) {
+    let w = panel.w - 24.;
+    let h = 46. + p.wrapped_height(&check.detail, w - 32., ty(14.));
+    let r = Rect::new(panel.x + 12., row_top - h - 4., w, h);
+    p.rect(r, Rgba::hex(0x2a2542), 12.);
+    p.border(r, CYAN.alpha(0.6), 1., 12., None);
+    let title = fit(p, &check.title, w - 32., 15.);
+    label(p, &title, r.x + 16., r.y + 26., 15., WHITE);
+    p.wrap(&check.detail, r.x + 16., r.y + 48., w - 32., ty(14.), WHITE);
 }
 fn load_artwork(
     root: &Path,
@@ -276,6 +286,7 @@ impl AppState {
         for (i, preset) in BUILTIN_PRESETS.iter().enumerate() {
             let name = preset_library::display_name(&preset.name);
             let subtitle = match preset.name.as_str() {
+                "ps5_pro" | "high_end_pc" if self.beer_rr_offered() => "Beer RR · 2× FG",
                 "ps5_pro" | "high_end_pc" => "Balanced RR · 2× FG",
                 "series_x" => "Quality · 2× FG",
                 "series_s" => "Balanced · 2× FG",
@@ -641,8 +652,19 @@ impl AppState {
             );
             slot += rows;
         }
-        self.health_panel(p, Rect::new(x + 640., y + 230., 592., 280.));
+        let health = Rect::new(x + 640., y + 230., 592., 280.);
+        let health_hover = self.health_panel(p, health);
         label(p, "Quality preset", x + 48., y + 531., 17., SUB);
+        if self.beer_rr_offered() {
+            let on = beer_rr::is_on(&self.settings);
+            let text = if on {
+                format!("{} ✓", beer_rr::PILL)
+            } else {
+                beer_rr::PILL.to_string()
+            };
+            let w = p.measure(&text, ty(15.), false) + 32.;
+            self.button(p, BEER_RR, Rect::new(x + 200., y + 509., w, 32.), &text, on);
+        }
         let enabled = self.writable();
         self.cards(p, x + 48., y + 551., enabled);
         let mut left = x + 48.;
@@ -656,8 +678,8 @@ impl AppState {
         } else {
             "Add to Steam"
         };
-        let ult_on = self.cfg.addons.ultimate_edition;
-        let vc_on = self.cfg.addons.vice_city_pack;
+        let ult_on = self.home_dlc_owned(HOME_DLC_ULTIMATE);
+        let vc_on = self.home_dlc_owned(HOME_DLC_VICE_CITY);
         let mut chips = vec![
             (GAME, game.to_string(), false),
             (STEAM, steam.to_string(), false),
@@ -689,8 +711,11 @@ impl AppState {
             self.button(p, id, Rect::new(left, y + 682., bw, 44.), &text, active);
             left += bw + 12.;
         }
+        if let Some((top, check)) = health_hover {
+            health_detail(p, health, top, &check);
+        }
     }
-    fn health_panel(&mut self, p: &mut Painter, r: Rect) {
+    fn health_panel(&mut self, p: &mut Painter, r: Rect) -> Option<(f32, HealthCheck)> {
         boxy(p, r, PANEL.with_alpha(235));
         label(p, "System health", r.x + 20., r.y + 34., 19., WHITE);
         let Some(report) = &self.health else {
@@ -700,7 +725,7 @@ impl AppState {
                 "Checking your PC…"
             };
             label(p, t, r.x + 20., r.y + 74., 16., SUB);
-            return;
+            return None;
         };
         let mut checks: Vec<_> = report.checks.clone();
         checks.sort_by_key(|c| match c.severity {
@@ -709,15 +734,7 @@ impl AppState {
             HealthSeverity::Tip => 2,
             HealthSeverity::Ok => 3,
         });
-        let issues = checks
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.severity,
-                    HealthSeverity::Critical | HealthSeverity::Warning
-                )
-            })
-            .count();
+        let issues = report.issue_count();
         let (pill, color) = match issues {
             0 => ("All good".to_string(), CYAN),
             1 => ("1 issue".to_string(), AMBER),
@@ -727,6 +744,7 @@ impl AppState {
         let pr = Rect::new(r.right() - pw - 18., r.y + 14., pw, 28.);
         p.rect(pr, color.alpha(0.2), 14.);
         p.text_center(&pill, pr.x + pw * 0.5, pr.y + 20., ty(14.), color);
+        let mut hovered = None;
         for (i, c) in checks.iter().take(5).enumerate() {
             let top = r.y + 58. + i as f32 * 44.;
             let dot = match c.severity {
@@ -735,29 +753,34 @@ impl AppState {
                 HealthSeverity::Tip | HealthSeverity::Ok => CYAN,
             };
             p.rect(Rect::new(r.x + 20., top + 12., 10., 10.), dot, 5.);
-            let fix = match (c.id.as_str(), c.severity) {
-                (_, HealthSeverity::Ok) => None,
-                ("nvidia.shader_heap", _) => Some((HEAP, "Fix")),
-                ("windows.developer_mode", _) => Some((DEVELOPER, "Open settings")),
-                ("windows.vbs_hvci", _) => Some((CORE_ISOLATION, "Open settings")),
-                ("windows.power_plan", _) => Some((POWER_SETTINGS, "Open settings")),
-                _ => None,
+            let buttons: &[(u32, &str, f32)] = match (c.id.as_str(), c.severity) {
+                (_, HealthSeverity::Ok) => &[],
+                ("nvidia.shader_heap", _) => &[(HEAP, "Fix", 132.)],
+                ("windows.developer_mode", _) => &[(DEVELOPER, "Open settings", 132.)],
+                ("windows.power_plan", _) => &[(POWER_SETTINGS, "Open settings", 132.)],
+                ("system.pagefile", HealthSeverity::Warning) => &[
+                    (PAGEFILE, "Fix pagefile (Admin)", 184.),
+                    (PAGEFILE_SETTINGS, "Manual", 80.),
+                ],
+                _ => &[],
             };
-            let room = if fix.is_some() { 390. } else { 530. };
+            let room = 530. - buttons.iter().map(|(_, _, w)| w + 8.).sum::<f32>();
             let t = fit(p, &c.title, room, 15.);
             label(p, &t, r.x + 40., top + 21., 15., WHITE);
             let d = fit(p, &c.detail, room, 13.);
             p.text(&d, r.x + 40., top + 39., ty(13.), SUB, false);
-            if let Some((id, text)) = fix {
-                self.button(
-                    p,
-                    id,
-                    Rect::new(r.right() - 150., top + 4., 132., 34.),
-                    text,
-                    false,
-                );
+            let row = HEALTH_ROW + i as u32;
+            p.hit(row, Part::Label, Rect::new(r.x + 12., top, room + 36., 44.));
+            if self.highlighted(row) {
+                hovered = Some((top, c.clone()));
+            }
+            let mut right = r.right() - 18.;
+            for &(id, text, w) in buttons.iter().rev() {
+                self.button(p, id, Rect::new(right - w, top + 4., w, 34.), text, false);
+                right -= w + 8.;
             }
         }
+        hovered
     }
     fn consent(&mut self, p: &mut Painter, r: Rect) {
         boxy(p, r, PANEL);
@@ -948,7 +971,7 @@ impl AppState {
     fn item_height(item: Item) -> f32 {
         match item {
             Item::Head(_) => HEAD_H,
-            Item::Row(_) => ROW_STRIDE,
+            Item::Row(_) | Item::MfgUnlocker => ROW_STRIDE,
             Item::Guard(_) => GUARD_H,
             Item::Preset(_) | Item::Choice(..) => OPTION_H,
         }
@@ -1028,6 +1051,10 @@ impl AppState {
                     Item::Preset(i) => TEMPLATE + *i as u32,
                     Item::Choice(_, j) => CHOICE + *j as u32,
                     Item::Guard(i) => GUARD + *i as u32 * 4,
+                    Item::MfgUnlocker if matches!(self.focus, MFG_REMOVE | MFG_DOWNLOAD) => {
+                        self.focus
+                    }
+                    Item::MfgUnlocker => MFG_INSTALL,
                     Item::Head(_) => 0,
                 };
                 if id == self.focus {
@@ -1093,6 +1120,7 @@ impl AppState {
                         );
                     }
                     Item::Guard(i) => self.setting_guard(p, x, top, i),
+                    Item::MfgUnlocker => self.mfg_controls(p, x + LIST_X, top),
                 }
             }
             top += hh;
@@ -1167,24 +1195,17 @@ impl AppState {
             12.,
         );
         let t = fit(p, row.title, 380., 17.);
-        let badge = self.overridden(i);
+        let badge = self.row_badge(i);
         label(
             p,
             &t,
             r.x + 18.,
-            r.y + if badge { 25. } else { 37. },
+            r.y + if badge.is_some() { 25. } else { 37. },
             17.,
             WHITE.alpha(a),
         );
-        if badge {
-            label(
-                p,
-                "Overridden by [overrides]",
-                r.x + 18.,
-                r.y + 46.,
-                13.,
-                AMBER,
-            );
+        if let Some(badge) = badge {
+            label(p, badge, r.x + 18., r.y + 46., 13., AMBER);
         }
         if !enabled {
             p.hit(id, Part::Label, r);
@@ -1292,17 +1313,33 @@ impl AppState {
         } else {
             self.focus
         };
-        let r = Rect::new(x + SIDE_X, y + LIST_TOP + 22., SIDE_W, 240.);
-        boxy(p, r, PANEL.with_alpha(235));
         let row = (ROW..TITLE)
             .contains(&focus)
             .then(|| (focus - ROW) as usize)
             .and_then(|i| ROWS.get(i));
+        let about = row.map_or("", |row| row.about);
+        let about_h = if about.is_empty() {
+            0.
+        } else {
+            p.wrapped_height(about, SIDE_W - 40., ty(15.)) + 10.
+        };
+        let r = Rect::new(x + SIDE_X, y + LIST_TOP + 22., SIDE_W, 240. + about_h);
+        boxy(p, r, PANEL.with_alpha(235));
         if let Some(row) = row {
             let t = fit(p, row.title, SIDE_W - 40., 19.);
             label(p, &t, r.x + 20., r.y + 36., 19., WHITE);
-            p.wrap(row.help, r.x + 20., r.y + 68., SIDE_W - 40., ty(15.), SUB);
-            let mut top = r.y + 113.;
+            if !about.is_empty() {
+                p.wrap(about, r.x + 20., r.y + 68., SIDE_W - 40., ty(15.), WHITE);
+            }
+            p.wrap(
+                row.help,
+                r.x + 20.,
+                r.y + 68. + about_h,
+                SIDE_W - 40.,
+                ty(15.),
+                SUB,
+            );
+            let mut top = r.y + 113. + about_h;
             for (id, name, truth) in frontier::pipeline_features(&self.pipeline) {
                 if Self::guard_for_row(row.key).contains(&id) {
                     let status = format!("{name} · {}", truth.effective);
@@ -1410,8 +1447,13 @@ impl AppState {
             Some(LargePageNotice::Canceled) | Some(LargePageNotice::Error(_)) => 30.,
             _ => 0.,
         };
-        let base_h = if is_filtered { 244. } else { 212. };
-        let r = Rect::new(x, y, w, base_h + status_extra);
+        let note = if is_filtered {
+            "Optional CPU boost (~1–2% FPS, steadier 0.1% lows) from 2 MB memory pages. Windows 11 strips 'Lock pages in memory' from admin accounts unless the app runs as Administrator: grant once (one UAC prompt), reboot, then launch as Administrator — or use a standard user account."
+        } else {
+            "Optional CPU boost (~1–2% FPS, steadier 0.1% lows): the game keeps its memory in 2 MB pages instead of 4 KB ones. One Windows admin prompt (UAC) grants 'Lock pages in memory'; sign out or reboot once to activate."
+        };
+        let note_h = p.wrapped_height(note, w - 40., ty(14.));
+        let r = Rect::new(x, y, w, 120. + note_h + status_extra);
         boxy(p, r, PANEL.with_alpha(235));
         label(
             p,
@@ -1436,11 +1478,6 @@ impl AppState {
             },
             false,
         );
-        let note = if is_filtered {
-            "Windows UAC strips Lock Pages in Memory from non-elevated Admin accounts. Grant once, reboot, then launch as Administrator — or use a standard user account."
-        } else {
-            "Optional CPU & 0.1% low boost (~1–2%). Grants 'Lock pages in memory' once; requires sign-out or reboot."
-        };
         p.wrap(note, r.x + 20., r.y + 104., r.w - 40., ty(14.), SUB);
         match &self.large_pages_note {
             Some(LargePageNotice::Canceled) => {
@@ -1568,6 +1605,42 @@ impl AppState {
             );
         }
     }
+    fn mfg_controls(&mut self, p: &mut Painter, x: f32, y: f32) {
+        let installed: Vec<_> = mfg_unlocker::installed_mfg_unlockers(&self.root).collect();
+        let has_dll = !installed.is_empty();
+        let writable = self.writable() && !self.busy();
+        if has_dll {
+            let paths: Vec<_> = installed
+                .iter()
+                .map(|name| format!("bin\\mfg\\{name}"))
+                .collect();
+            let status = fit(p, &format!("Installed: {}", paths.join(", ")), 405., 15.);
+            label(p, &status, x + 4., y + 32., 15., SUB);
+            self.button(
+                p,
+                if writable { MFG_REMOVE } else { 0 },
+                Rect::new(x + 634., y + 5., 130., 42.),
+                "Remove",
+                false,
+            );
+        } else {
+            self.button(
+                p,
+                if writable { MFG_DOWNLOAD } else { 0 },
+                Rect::new(x, y + 5., 282., 42.),
+                mfg_unlocker::DOWNLOAD_LABEL,
+                writable,
+            );
+        }
+        self.button(
+            p,
+            if writable { MFG_INSTALL } else { 0 },
+            Rect::new(x + if has_dll { 420. } else { 294. }, y + 5., 202., 42.),
+            "Locate DLL / ZIP...",
+            false,
+        );
+    }
+
     fn tools(&mut self, p: &mut Painter, x: f32, y: f32) {
         label(p, "Tools", x + 48., y + 140., 30., WHITE);
         let status_line = self.update_status_line();
@@ -1769,13 +1842,18 @@ impl AppState {
                 false,
             );
         }
+        let mut report_y = row2 + 52.;
+        if self.mfg_controls_visible() {
+            self.mfg_controls(p, x + 48., report_y);
+            report_y += 53.;
+        }
         if let Some(path) = self.last_report.clone() {
             let t = fit(p, &format!("Last report · {}", path.display()), 860., 15.);
-            label(p, &t, x + 48., row2 + 76., 15., SUB);
+            label(p, &t, x + 48., report_y + 24., 15., SUB);
             self.button(
                 p,
                 REPORT_REVEAL,
-                Rect::new(x + 1064., row2 + 52., 168., 38.),
+                Rect::new(x + 1064., report_y, 168., 38.),
                 "Show file",
                 false,
             );
@@ -2004,7 +2082,9 @@ impl AppState {
         label(p, "Starting the game", r.x + 40., r.y + 64., 30., WHITE);
         let (phase, fraction, message) = match &self.launch {
             Some(l) => (
-                l.phase(),
+                self.carry_status()
+                    .filter(|_| l.progress.is_none())
+                    .unwrap_or_else(|| l.phase()),
                 l.fraction(),
                 l.progress
                     .as_ref()

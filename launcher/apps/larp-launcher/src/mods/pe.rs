@@ -60,7 +60,7 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<PeInfo> {
     );
     let pe_off = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
     ensure!(
-        pe_off.checked_add(24).is_some_and(|end| end <= bytes.len()),
+        pe_off >= 0x40 && pe_off.checked_add(24).is_some_and(|end| end <= bytes.len()),
         "Corrupt or truncated PE header offset"
     );
     ensure!(

@@ -263,7 +263,7 @@ pub fn experimental() -> bool {
 
 /// Whether global illumination Ultra runs as full-res Q3 (otherwise clamped to High).
 pub fn q3_ready() -> bool {
-    Q3_READY.load(Relaxed)
+    Q3_READY.load(Acquire)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,7 +313,7 @@ unsafe fn write<T: Copy + PartialEq>(base: usize, rva: usize, v: T) {
 }
 
 fn degenerate(v: [f32; 4]) -> bool {
-    (v[1] - v[0]).abs() < 1e-4 && v[0] > 0.5
+    v.iter().any(|value| !value.is_finite()) || ((v[1] - v[0]).abs() < 1e-4 && v[0] > 0.5)
 }
 
 unsafe fn stock_mismatches(base: usize) -> Vec<&'static str> {
@@ -338,9 +338,11 @@ unsafe fn stock_mismatches(base: usize) -> Vec<&'static str> {
 unsafe fn q3_mismatches(base: usize) -> Vec<&'static str> {
     let mut bad = Vec::new();
     let i = |rva| unsafe { read::<i32>(base, rva) };
+    let scale = unsafe { read::<f32>(base, Q3_PROBE_SCALE) };
     if i(Q3_PROBE_SPACING) != 8
         || i(Q3_PROBE_MULT) != 1
-        || (unsafe { read::<f32>(base, Q3_PROBE_SCALE) } - 4.0).abs() > 1e-4
+        || !scale.is_finite()
+        || (scale - 4.0).abs() > 1e-4
     {
         bad.push("Q3 screen probes");
     }
@@ -381,8 +383,9 @@ unsafe fn sync_upscale(base: usize) {
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
-            larp_gpu::rrhit::set_full_res_reflections(tier == 3);
+            let full_res = tier == 3 && q3_ready();
+            write(base, SR_UPSCALE, u8::from(!full_res));
+            larp_gpu::rrhit::set_full_res_reflections(full_res);
         }
     }
 }
@@ -510,7 +513,7 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
     let base = BASE.load(Relaxed);
     unsafe {
         guard_q3(base);
-        if Q3_READY.load(Relaxed) {
+        if q3_ready() {
             write_q3_row(base, true);
         }
         sync_upscale(base);
@@ -520,7 +523,7 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
 unsafe fn on_sr_reset_armed(base: usize) {
     unsafe {
         guard_q3(base);
-        if Q3_READY.load(Relaxed) {
+        if q3_ready() {
             write_q3_row(base, true);
         }
         crate::rrtitle::on_reset(base);
@@ -583,10 +586,29 @@ pub fn install(base: usize) -> bool {
     reset.is_ok()
 }
 
+fn install_q3(base: usize, hooks_in: bool) {
+    if !hooks_in || !UPSCALE_OK.load(Relaxed) {
+        tracing::warn!("RT Ultra: Q3 requires the reset and destroy hooks and a verified SR_UPSCALE switch");
+        return;
+    }
+    let mismatch = unsafe { q3_mismatches(base) };
+    if !mismatch.is_empty() {
+        tracing::warn!("RT Ultra: Q3 safety clamps skipped because stock values differ ({})", mismatch.join(", "));
+        return;
+    }
+    unsafe { write_q3_row(base, true) };
+    Q3_READY.store(true, Release);
+    unsafe { sync_upscale(base) };
+    tracing::info!(probes = q3_probes().0, "RT Ultra: full-res Q3 safety clamps installed");
+}
+
 fn install_tuning(base: usize, guarded: u32, hooks_in: bool) {
     let m = mode();
     let explicit_set = explicit_mode_configured();
     let q2plus = experimental_asked();
+    if q2plus || crate::settings::gi_ultra_requested() {
+        install_q3(base, hooks_in);
+    }
     if m == 0 && (explicit_set || rr_denoiser() == RrDenoiser::Stock) && !q2plus {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
@@ -610,13 +632,6 @@ fn install_tuning(base: usize, guarded: u32, hooks_in: bool) {
         let atlas_32 = probe_atlas_32_enabled();
         unsafe { apply_q2_plus_row((base + Q2) as *mut u8, atlas_32) };
         EXPERIMENTAL.store(true, Relaxed);
-        let q3_bad = unsafe { q3_mismatches(base) };
-        if !q3_bad.is_empty() {
-            tracing::warn!("RT Ultra: full-res Q3 mismatch ({}); Q2+ active only", q3_bad.join(", "));
-        } else if hooks_in && UPSCALE_OK.load(Relaxed) {
-            unsafe { write_q3_row(base, true) };
-            Q3_READY.store(true, Relaxed);
-        }
         let (spacing, ..) = q3_probes();
         tracing::info!(
             guarded,
@@ -850,7 +865,7 @@ pub fn frame() {
         Some((which, t)) => {
             unsafe { apply_tune(base, t) };
             if WROTE.swap(which, Relaxed) != which {
-                if Q3_READY.load(Relaxed) {
+                if q3_ready() {
                     unsafe { write_q3_row(base, false) };
                 }
                 tracing::info!(
@@ -871,7 +886,7 @@ pub fn frame() {
                 if let Some(stock) = STOCK_GLOBALS.get() {
                     unsafe { restore_stock_globals(base, stock) };
                 }
-                if Q3_READY.load(Relaxed) {
+                if q3_ready() {
                     unsafe { write_q3_row(base, false) };
                 }
                 tracing::info!("RT Ultra: restored stock reflection denoiser while DLSS Ray Reconstruction is not denoising");
@@ -932,6 +947,68 @@ mod tests {
         assert_eq!(parse_mode(Some("raw")), 3);
         assert_eq!(parse_mode(Some("rr")), 3);
         assert_eq!(tune_for_mode(3), (3, RAW));
+    }
+
+    #[test]
+    fn ultra_gi_opt_in_installs_q3_safety_clamps_without_experimental_rt() {
+        const CHILD: &str = "LARP_TEST_ULTRA_GI_GUARDS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_RT_GI_ULTRA", "1")
+                .env_remove("LARP_RT_EXPERIMENTAL")
+                .env("LARP_RT_ULTRA", "off")
+                .env("LARP_RR_DENOISER", "stock")
+                .env("LARP_RT_Q3_PROBES", "16")
+                .env_remove("LARP_RT_PROBE_ATLAS_32")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        let mock = crate::rrtitle::title_guard::Guarded::new(0x0880_0000);
+        let base = mock.base;
+        unsafe {
+            write(base, Q2 + 0x40, 24i32);
+            write(base, Q3_PROBE_SPACING, 8i32);
+            write(base, Q3_PROBE_MULT, 1i32);
+            write(base, Q3_PROBE_SCALE, f32::NAN);
+            for cap in Q3_CAPS {
+                write(base, cap, 16i32);
+            }
+            write(base, PROBE_CLAMP, 32i32);
+            write(base, Q3 + 0xF0, 32i32);
+            write(base, Q3_ROUGH[0], [1.0f32; 4]);
+            write(base, LIVE_REMAP[0], [f32::NAN, 1.0, 1.0, 1.0]);
+            write(base, GI_TIER, 3i32);
+            write(base, SR_UPSCALE, 1u8);
+        }
+        UPSCALE_OK.store(true, Relaxed);
+        let guarded = unsafe { guard_q3(base) };
+        assert_eq!(guarded, 2);
+
+        install_tuning(base, guarded, true);
+        assert!(!q3_ready(), "a nonfinite stock probe scale fails the Q3 identity check");
+        unsafe { write(base, Q3_PROBE_SCALE, 4.0f32) };
+        install_tuning(base, guarded, false);
+        assert!(!q3_ready(), "missing hooks hold Q3 off");
+        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 1);
+
+        install_tuning(base, guarded, true);
+        assert!(q3_ready());
+        assert!(!experimental());
+        assert_eq!(unsafe { read::<i32>(base, Q2 + 0x40) }, 24);
+        assert_eq!(unsafe { read::<i32>(base, Q3_PROBE_SPACING) }, 16);
+        assert_eq!(unsafe { read::<i32>(base, Q3_PROBE_MULT) }, 2);
+        assert_eq!(unsafe { read::<f32>(base, Q3_PROBE_SCALE) }, 2.0);
+        assert_eq!(Q3_CAPS.map(|rva| unsafe { read::<i32>(base, rva) }), [2, 2, 2]);
+        assert_eq!(unsafe { read::<i32>(base, PROBE_CLAMP) }, 16);
+        assert_eq!(unsafe { read::<i32>(base, Q3 + 0xF0) }, 16);
+        assert_eq!(unsafe { read::<[f32; 4]>(base, Q3_ROUGH[0]) }, SAFE_ROUGH);
+        assert_eq!(unsafe { read::<[f32; 4]>(base, LIVE_REMAP[0]) }, SAFE_REMAP);
+        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 0);
     }
 
     #[test]
@@ -1111,8 +1188,9 @@ mod tests {
         let state = crate::rrtitle::title_guard::raw_state();
         let taken = SPATIAL.taken.load(Relaxed);
         assert!(!install(base));
+        assert!(!q3_ready());
         unsafe { on_sr_reset(std::ptr::null_mut()) };
-        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 0);
+        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 1);
         frame();
         let stock = unsafe { read_stock_globals(base) };
         let _ = STOCK_GLOBALS.set(stock);
@@ -1129,7 +1207,7 @@ mod tests {
             write(base, SR_UPSCALE, 1u8);
             sync_upscale(base);
         }
-        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 0);
+        assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 1);
         BASE.store(0, Relaxed);
         TUNING.store(false, Relaxed);
         STOCK_OK.store(false, Relaxed);
@@ -1182,6 +1260,7 @@ mod tests {
         let base = mock.base;
         BASE.store(base, Relaxed);
         UPSCALE_OK.store(true, Relaxed);
+        Q3_READY.store(true, Release);
         for (tier, expected) in [(3i32, 0u8), (2, 1), (0, 1)] {
             unsafe {
                 write(base, GI_TIER, tier);
@@ -1197,6 +1276,7 @@ mod tests {
         UPSCALE_OK.store(false, Relaxed);
         unsafe { on_sr_frame_update(std::ptr::null_mut()) };
         assert_eq!(unsafe { read::<u8>(base, SR_UPSCALE) }, 1);
+        Q3_READY.store(false, Release);
         BASE.store(0, Relaxed);
         unsafe { on_sr_frame_update(std::ptr::null_mut()) };
         larp_gpu::rrhit::set_full_res_reflections(false);

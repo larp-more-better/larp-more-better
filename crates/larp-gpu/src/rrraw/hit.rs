@@ -95,7 +95,7 @@ impl Camera {
         })
     }
 
-    pub(super) fn jitter_pixels(self, render: [u32; 2]) -> [f32; 2] {
+    pub(crate) fn jitter_pixels(self, render: [u32; 2]) -> [f32; 2] {
         [
             self.jitter[0] * render[0] as f32 * -0.5,
             self.jitter[1] * render[1] as f32 * 0.5,
@@ -677,7 +677,7 @@ pub(super) fn note_on(
     Ok(stamp)
 }
 
-pub(super) fn jitter_matches(a: [f32; 2], b: [f32; 2]) -> bool {
+pub(crate) fn jitter_matches(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() < 0.015 && (a[1] - b[1]).abs() < 0.015
 }
 

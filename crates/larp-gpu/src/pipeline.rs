@@ -963,14 +963,13 @@ pub(crate) fn parse_runtime_rr_rt_blend(value: Option<&str>) -> larp_shader::emi
     larp_shader::emit::parse_rr_rt_blend(value)
 }
 
-/// Process-wide runtime `LARP_RR_RT_BLEND` policy (default: `RrRtBlend::Off`).
+/// The legacy denoiser override must yield before Beer RR prepares its pipelines.
 pub(crate) fn rr_rt_blend() -> larp_shader::emit::RrRtBlend {
-    larp_shader::emit::rr_rt_blend()
-}
-
-/// Whether the runtime `LARP_RR_RT_BLEND` policy leaves the stock RT denoiser programs bound.
-pub fn rr_rt_blend_is_off() -> bool {
-    rr_rt_blend() == larp_shader::emit::RrRtBlend::Off
+    if crate::rrraw::requested() || crate::rrraw::armed() {
+        larp_shader::emit::RrRtBlend::Off
+    } else {
+        larp_shader::emit::rr_rt_blend()
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -2287,6 +2286,29 @@ pub(crate) mod shed_tests {
         let pending = make::Pending::new(Vec::new(), None);
         assert!(!make::is_ready(&pending));
     }
+    #[test]
+    fn beer_rr_takes_precedence_over_an_explicit_legacy_blend() {
+        use larp_shader::emit::RrRtBlend;
+
+        const CASE: &str = "LARP_TEST_RAW_BLEND_POLICY";
+        let Ok(case) = std::env::var(CASE) else {
+            for raw in ["off", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CASE, raw)
+                    .env("LARP_RR_RAW", raw)
+                    .env("LARP_RR_RAW_TITLE", "beer")
+                    .env("LARP_RR_RT_BLEND", "on")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            }
+            return;
+        };
+        let expected = if case == "1" { RrRtBlend::Off } else { RrRtBlend::Strip(0.0) };
+        assert_eq!(super::rr_rt_blend(), expected);
+    }
+
     #[test]
     fn runtime_rr_rt_blend_defaults_to_off_and_preserves_explicit_opt_ins() {
         use larp_shader::emit::{RrRtBlend, rr_strip};

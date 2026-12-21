@@ -23,6 +23,36 @@ const SECTIONS: &[&str] = &[
     "raw_block",
 ];
 
+fn remove_override_spellings(doc: &mut LmbDoc, section: &str, key: &str) {
+    if section != "overrides" {
+        return;
+    }
+    let spellings: Vec<String> = doc
+        .section(section)
+        .map(|(spelling, _)| spelling)
+        .filter(|spelling| spelling.eq_ignore_ascii_case(key))
+        .map(str::to_owned)
+        .collect();
+    for spelling in spellings {
+        doc.remove(section, &spelling);
+    }
+}
+
+fn project_changes(target: &mut LmbDoc, before: &LmbDoc, after: &LmbDoc, section: &str) {
+    for (key, _) in before.section(section) {
+        if after.get(section, key).is_none() {
+            remove_override_spellings(target, section, key);
+            target.remove(section, key);
+        }
+    }
+    for (key, value) in after.section(section) {
+        if before.get(section, key) != Some(value) {
+            remove_override_spellings(target, section, key);
+            target.set(section, key, value.clone());
+        }
+    }
+}
+
 fn legacy_value(value: &LmbValue) -> Option<TomlValue> {
     Some(match value {
         LmbValue::Bool(value) => TomlValue::Bool(*value),
@@ -64,6 +94,7 @@ impl LmbConfig {
             FgBackend::DlssNgx => ("dlss", "off"),
             FgBackend::Fsr => ("fsr", "auto"),
             FgBackend::Xess => ("xess", "auto"),
+            FgBackend::Mvfg => ("mvfg", "auto"),
         };
         cfg.graphics.frame_generator = generator.into();
         cfg.graphics.streamline = streamline.into();
@@ -124,16 +155,7 @@ impl LmbConfig {
                 .chain(self.extra_sections.keys())
                 .map(String::as_str),
         ) {
-            for (key, value) in after.section(section) {
-                if before.get(section, key) != Some(value) {
-                    doc.set(section, key, value.clone());
-                }
-            }
-            for (key, _) in before.section(section) {
-                if after.get(section, key).is_none() {
-                    doc.remove(section, key);
-                }
-            }
+            project_changes(&mut doc, &before, &after, section);
         }
         if !self.controls.bindings.is_empty()
             && before
@@ -208,16 +230,7 @@ impl LmbConfig {
                 .chain(self.extra_sections.keys())
                 .map(String::as_str),
         ) {
-            for (key, value) in mine.section(section) {
-                if before.get(section, key) != Some(value) {
-                    latest.set(section, key, value.clone());
-                }
-            }
-            for (key, _) in before.section(section) {
-                if mine.get(section, key).is_none() {
-                    latest.remove(section, key);
-                }
-            }
+            project_changes(&mut latest, &before, &mine, section);
         }
         *self = Self::from_document(latest);
     }

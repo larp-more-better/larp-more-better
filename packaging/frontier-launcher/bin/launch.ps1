@@ -456,10 +456,11 @@ $spec = [ordered]@{
     max_refresh     = @('auto', '^(auto|[1-9][0-9]{1,3})$', 'auto or a refresh rate in Hz')
     view_distance   = @('1.00', '^[0-3](\.[0-9]{1,2})?$', 'a scale such as 1.00 (the game''s) or 1.25')
     fg_target       = @('off', '^(off|auto|[1-9][0-9]{1,3})$', 'off, auto or frames a second')
+    fg_camera       = @('projection', '^(projection|synced|real)$', 'projection, synced or real')
     fg_min_fps      = @('off', '^(off|[2-9][0-9]|[1-4][0-9]{2})$', 'off or frames a second (20 to 499)')
     precompile      = @('off', '^(on|off)$', 'on or off')
     streamline      = @('auto', '^(auto|on|off)$', 'auto, on or off')
-    rr_rt_blend     = @('auto', '^(auto|off|0|0\.5|0\.75|raw|bypass)$', 'auto, off, 0, 0.5 or 0.75')
+    rr_rt_blend     = @('off', '^off$', 'off')
     rr_raw          = @('off', '^(on|off)$', 'on or off')
     stream_pool_12g = @('default', '^(default|auto|on|off)$', 'default, auto, on or off')
     weather_fix     = @('on', '^(on|off)$', 'on or off')
@@ -483,7 +484,7 @@ $spec = [ordered]@{
     opt_release_held = @('on', '^(on|off)$', 'on or off')
     opt_window_clip = @('on', '^(on|off)$', 'on or off')
     kept_textures   = @('default', '^(default|[1-9][0-9]{2,5})$', 'default or a number of MB (as 4096)')
-    ui_half         = @('default', '^(default|on|off)$', 'default, on or off')
+    ui_half         = @('default', '^(default|off)$', 'default or off')
     dlss_preset     = @('default', '^(default|j|k|l|m)$', 'default, j, k, l or m')
     dlss_nr         = @('off', '^(off|on)$', 'off or on')
     dlss_nr_build   = @('standard', '^(standard|fp16)$', 'standard or fp16')
@@ -680,7 +681,7 @@ function Apply-LaunchProfileOptions(
         if (-not $IsTool -and $lk -notin $profileOwned -and $FromIni.Contains($lk) -and $bundledCount -ge 2 -and $vals.Count -eq $bundledCount -and @($vals | Select-Object -Unique).Count -eq 1) { [void]$userKept.Add($lk) }
     }
     # On a restored automatic profile, preserve any explicit non-default user
-    # edit in options.ini (such as ui_half = on or kept_textures = 512) instead
+    # edit in options.ini (such as ui_half = default or kept_textures = 512) instead
     # of clobbering it back to the auto-selected profile's value.
     if (-not $IsTool -and $StartupSource -eq 'persisted-auto') {
         foreach ($po in $profileOwned) {
@@ -1360,6 +1361,7 @@ if (-not $env:LARP_SHADER_REPLACE) {
     }
 }
 $env:LARP_FG_TARGET = $opt['fg_target']
+if (-not $env:LARP_FG_CAMERA -and $opt['fg_camera'] -ne 'projection') { $env:LARP_FG_CAMERA = $opt['fg_camera'] }
 $env:LARP_FG_MIN_FPS = $opt['fg_min_fps']
 if ($opt['fg_hudless'] -eq 'off') { $env:LARP_FG_HUDLESS = '0' } elseif ($opt['fg_hudless'] -eq 'on') { $env:LARP_FG_HUDLESS = '1' }
 if ($opt['amd_leave_out'] -ne 'default') { $env:LARP_AMD_LEAVE_OUT = $opt['amd_leave_out'] }
@@ -1398,11 +1400,14 @@ try {
     if ($uRow) { $curUpscaler = $uRow.Value.Trim().ToLowerInvariant() }
 } catch { }
 if ($curUpscaler -eq 'dlss-rr') { $env:LARP_RR_HIT_DISTANCE = '1' }
-if ($opt['rr_rt_blend'] -ne 'auto' -and -not $env:LARP_RR_RT_BLEND) { $env:LARP_RR_RT_BLEND = $opt['rr_rt_blend'] }
-if ($opt['rr_raw'] -eq 'on' -and -not $env:LARP_RR_RAW) { $env:LARP_RR_RAW = '1' }
+if ($opt['rr_rt_blend'] -eq 'off' -and -not $env:LARP_RR_RT_BLEND) { $env:LARP_RR_RT_BLEND = 'off' }
+if ($opt['rr_raw'] -eq 'on') {
+    if (-not $env:LARP_RR_RAW) { $env:LARP_RR_RAW = '1' }
+    if ($curUpscaler -eq 'dlss-rr' -and -not $env:LARP_RR_RAW_TITLE) { $env:LARP_RR_RAW_TITLE = 'beer' }
+}
 # Screen surfaces kept in video memory first (WDDM priorities; default: cards over 12 GB, crates\larp-gpu\src\residency.rs).
 if ($opt['vram_priority'] -ne 'default' -and -not $env:LARP_RESIDENCY_PRIORITY) { $env:LARP_RESIDENCY_PRIORITY = $(if ($opt['vram_priority'] -eq 'on') { '1' } else { '0' }) }
-function Set-ControllerAndMfgEnvironment($Options, [string]$BinDir = '', [string]$GpuName = '', [string]$MenuMfg = '', [string]$Generator = '') {
+function Set-ControllerAndMfgEnvironment($Options) {
     if ($Options['ds_triggers'] -eq 'off') { $env:LARP_DS_TRIGGERS = '0' }
     if ($Options['ds_haptics'] -eq 'off') { $env:LARP_DS_HAPTICS = '0' }
     $env:LARP_HAPTICS_GAIN_DB = $Options['ds_haptics_gain']
@@ -1414,9 +1419,8 @@ function Set-ControllerAndMfgEnvironment($Options, [string]$BinDir = '', [string
     if ($Options['ds_police_radio'] -eq 'off') { $env:LARP_DS_POLICE_RADIO = '0' }
     if ($Options['mfg_unlocker'] -eq 'on') { $env:LARP_MFG_UNLOCKER = '1' }
     elseif ($Options['mfg_unlocker'] -eq 'off') { $env:LARP_MFG_UNLOCKER = '0' }
-    elseif (-not $env:LARP_MFG_UNLOCKER -and -not $MenuMfg -and $Generator -ne 'skodar' -and $BinDir -and $GpuName -notmatch 'GeForce RTX\s*50\d\d' -and (Test-MfgUnlockerDll $BinDir)) { $env:LARP_MFG_UNLOCKER = '1' }
 }
-Set-ControllerAndMfgEnvironment $opt $bin $(if ($primaryAdapter) { [string]$primaryAdapter.Name } else { '' }) (Get-MenuMfgUnlocker $gameIniPath) (Get-ChosenFrameGenerator $gameIniPath)
+Set-ControllerAndMfgEnvironment $opt
 $warp = if ($fromIni.Contains('frame_warp')) {
     if ($opt['frame_warp'] -eq 'on') { 'native' } else { 'off' }
 } elseif ($opt['frame_warp'] -eq 'on' -or $opt['reflex2'] -eq 'on') {
@@ -1440,9 +1444,7 @@ if ($opt['opt_view_mirror'] -eq 'off') { $env:LARP_OPT_VIEW_MIRROR = '0' }
 if ($opt['opt_list_reuse'] -eq 'off') { $env:LARP_OPT_LIST_REUSE = '0' }
 if ($opt['opt_release_held'] -eq 'off') { $env:LARP_OPT_RELEASE_HELD = '0' }
 if ($opt['kept_textures'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_textures'] }
-if ($opt['ui_half'] -ne 'default' -and -not $env:LARP_UI_HALF) {
-    $env:LARP_UI_HALF = if ($opt['ui_half'] -eq 'on') { '1' } else { '0' }
-}
+if ($opt['ui_half'] -eq 'off' -and -not $env:LARP_UI_HALF) { $env:LARP_UI_HALF = '0' }
 if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default' -and -not $env:LARP_DLSS_PRESET) { $env:LARP_DLSS_PRESET = $opt['dlss_preset'] }
 
 $miPurge = Resolve-MimallocPurgeDelay $hostRamMb ([string]$env:MIMALLOC_PURGE_DELAY) ($opt['low_memory'] -eq 'on')
@@ -1467,13 +1469,25 @@ function Set-FrameGenerationEnvironment($Options, [string]$SettingsPath, [string
     $fg = Get-GameFrameGenSettings $SettingsPath
     $multiplier = if ($env:LARP_FRAME_GENERATION) { $env:LARP_FRAME_GENERATION } else { $fg.FrameGeneration }
     $menuMfg = Get-MenuMfgUnlocker $SettingsPath
+    $warpOn = ([string]$env:LARP_FRAME_WARP).Trim() -in @('1', 'on', 'true', 'native', 'ngx')
+    $hasDropIn = Test-MfgUnlockerDll $BinDir
     if ($Options['mfg_unlocker'] -eq 'auto' -and -not $env:LARP_MFG_UNLOCKER -and
-        -not $EnvironmentOverrides.Contains('LARP_MFG_UNLOCKER') -and -not $menuMfg -and
-        (Get-ChosenFrameGenerator $SettingsPath) -ne 'skodar' -and
-        ([string]$multiplier).Trim() -match '^[3-6]x$' -and $GpuName -match 'GeForce RTX\s+40\d\d') {
-        $env:LARP_MFG_UNLOCKER = '1'
+        -not $EnvironmentOverrides.Contains('LARP_MFG_UNLOCKER') -and -not $menuMfg) {
+        $generator = Get-ChosenFrameGenerator $SettingsPath
+        $backend = ([string]$env:LARP_FG_BACKEND).Trim()
+        if ($hasDropIn -and $GpuName -notmatch 'GeForce RTX\s*50\d\d' -and
+            $fg.FrameGeneration -match '^[2-6]x$' -and ([string]$multiplier).Trim() -match '^[2-6]x$' -and
+            $generator -in '', 'default', 'auto', 'dlss' -and
+            $backend -in '', 'auto', 'default', 'streamline', 'sl', 'dlss_streamline' -and
+            -not $warpOn -and -not $XessOn -and
+            (Test-Streamline $BinDir $env:LARP_STREAMLINE_DIR $env:LARP_DLSS_PATH)) {
+            $env:LARP_MFG_UNLOCKER = '1'
+        } elseif (-not $hasDropIn -and $generator -ne 'skodar' -and
+            ([string]$multiplier).Trim() -match '^[3-6]x$' -and $GpuName -match 'GeForce RTX\s+40\d\d') {
+            $env:LARP_MFG_UNLOCKER = '1'
+        }
     }
-    $mfgSwitch = if ($env:LARP_MFG_UNLOCKER) { [string]$env:LARP_MFG_UNLOCKER } elseif (Test-MfgUnlockerDll $BinDir) { $menuMfg } else { '' }
+    $mfgSwitch = if ($env:LARP_MFG_UNLOCKER) { [string]$env:LARP_MFG_UNLOCKER } elseif ($hasDropIn) { $menuMfg } else { '' }
     $mfgRequested = $mfgSwitch.Trim() -in @('1', 'true', 'on') -or [bool]$env:LARP_MFG_UNLOCKER_DLL
     if ($mfgRequested) {
         $mfgDll = Find-MfgUnlockerDll $BinDir $env:LARP_MFG_UNLOCKER_DLL
@@ -1489,7 +1503,6 @@ function Set-FrameGenerationEnvironment($Options, [string]$SettingsPath, [string
             Write-Host "Frame generation guard: $GpuName at $multiplier -> LARP_FRAME_GENERATOR=$guarded"
         }
     }
-    $warpOn = ([string]$env:LARP_FRAME_WARP).Trim() -in @('1', 'on', 'true', 'native', 'ngx')
     if ($warpOn -and $XessOn -and -not $EnvironmentOverrides.Contains('LARP_XESS_FG')) {
         $env:LARP_XESS_FG = 'off'
     }

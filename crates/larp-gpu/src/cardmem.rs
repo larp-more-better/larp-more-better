@@ -188,6 +188,11 @@ impl Figures {
     pub(crate) fn near_target(&self) -> bool {
         self.used.saturating_add(self.reserve()) >= self.target()
     }
+
+    // Small DXGI budgets keep the reserve as recovery hysteresis.
+    fn pressure_near_target(self) -> bool {
+        self.system < PRESSURE_HYSTERESIS_BUDGET && self.near_target()
+    }
 }
 
 /// The budget under which [`Figures::tight_budget`] holds.
@@ -298,7 +303,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
     let prev_state = LookState::of(prev_figures);
     let next_state = LookState::of(l.figures);
     LOOK_STATE.store(next_state as u8, Relaxed);
-    LOOK_NEAR_TARGET.store(l.figures.is_some_and(|f| f.near_target()), Relaxed);
+    LOOK_PRESSURE_NEAR_TARGET.store(l.figures.is_some_and(Figures::pressure_near_target), Relaxed);
     publish_headroom(&HEADROOM, l.figures);
     let budget_moved = match (prev_figures, l.figures) {
         (Some(prev), Some(curr)) => {
@@ -798,6 +803,7 @@ pub(crate) struct Sample {
     pub(crate) card_over_target: bool,
     /// The card's use is past the budget, where the system starts paging.
     pub(crate) card_over_budget: bool,
+    /// The card is within the target reserve and has a small DXGI budget.
     pub(crate) card_near_target: bool,
 }
 
@@ -807,8 +813,9 @@ const MOST_PRESSURE: u32 = 4;
 /// budget, where the system pages, thins the nearest band.
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 1800;
+const LOWER_FRAMES: u32 = 150;
+const BOUNCE_FRAMES: u32 = 300;
+const PRESSURE_HYSTERESIS_BUDGET: u64 = 12 << 30;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -911,7 +918,7 @@ pub(crate) fn pressure_tick(frame: u64) {
         &PRESSURE,
         &PRESSURE_LEVEL,
         crate::pager::pressure_sample,
-        || look_for_pressure(look_state(), look_near_target(), crate::poolheap::has_replaced()),
+        || look_for_pressure(look_state(), LOOK_PRESSURE_NEAR_TARGET.load(Relaxed), crate::poolheap::has_replaced()),
         trim::wake,
     );
 }
@@ -1372,11 +1379,7 @@ pub(crate) fn headroom() -> Headroom {
     read_headroom(&HEADROOM)
 }
 
-static LOOK_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn look_near_target() -> bool {
-    LOOK_NEAR_TARGET.load(Relaxed)
-}
+static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
 pub(crate) fn pressure_level() -> u32 {
@@ -1409,7 +1412,7 @@ pub(crate) fn large_card_now() -> bool {
 /// nothing else, so a card with room keeps a host copy of its own for each
 /// resource. `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
 /// `false`/`off`/`no`) says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
+pub fn share_pool() -> bool {
     share_pool_why().is_some()
 }
 
@@ -1437,8 +1440,17 @@ fn by_card() -> Option<&'static str> {
     }
     let asked = share_asked();
     // The look at the system is taken only when nothing above it decides.
+    let budget = if asked.is_none() && !crate::host::is_uma_if_ready() {
+        // This can create the host at raw-title arm time, when UMA was not
+        // yet known. Check the selected device again before using its budget.
+        figures().map(|f| f.budget).or_else(|| {
+            let cap = ASKED.load(Relaxed);
+            (cap != 0 && cap < share_under(crate::host::on_wine())).then_some(cap)
+        })
+    } else {
+        None
+    };
     let uma = asked.is_none() && crate::host::is_uma_if_ready();
-    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
     let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
     *DECIDED.get_or_init(|| {
         match decision.source {
@@ -1456,7 +1468,11 @@ fn by_card() -> Option<&'static str> {
                 threshold >> 20,
                 crate::host::on_wine(),
                 if !decision.share && by_need_budget(!crate::host::on_wine() && asked.is_none(), budget) {
-                    format!("; sharing can still turn on above {SHARE_OVER}% of budget or under local memory pressure")
+                    if crate::rrraw::armed() {
+                        "; sharing can still turn on under local memory pressure".to_owned()
+                    } else {
+                        format!("; sharing can still turn on above {SHARE_OVER}% of budget or under local memory pressure")
+                    }
                 } else {
                     String::new()
                 }
@@ -1483,7 +1499,7 @@ pub(crate) fn may_share_by_need() -> bool {
 
 pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>, non_alias_local: u64) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let need = shares_by_need(!crate::host::on_wine() && share_asked().is_none(), figures?.budget, own, non_alias_local)?;
+        let need = shares_by_need(!crate::host::on_wine() && share_asked().is_none(), figures?.budget, own, non_alias_local, crate::rrraw::armed())?;
         let why = need.why();
         // Member size is stable across placements. A pressure sample can
         // include transient caches and own backing from the previous layout.
@@ -1516,11 +1532,11 @@ impl ShareNeed {
     }
 }
 
-pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64) -> Option<ShareNeed> {
+pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias_local: u64, raw_title_armed: bool) -> Option<ShareNeed> {
     if !by_need_budget(native_auto, budget) {
         return None;
     }
-    if own > budget * SHARE_OVER / 100 {
+    if !raw_title_armed && own > budget * SHARE_OVER / 100 {
         return Some(ShareNeed::Size);
     }
     let total = own.saturating_add(non_alias_local);
@@ -1715,31 +1731,41 @@ mod share_tests {
     use super::{ShareNeed, parse_alias_share_override, share_decision, shares_by_need};
 
     #[test]
+    fn raw_title_mode_keeps_own_memory_over_the_size_line() {
+        let budget = 15209 << 20;
+        let own = 3_441_229_824;
+        assert_eq!(shares_by_need(true, budget, own, 0, false), Some(ShareNeed::Size));
+        assert_eq!(shares_by_need(true, budget, own, 0, true), None);
+        assert_eq!(shares_by_need(true, budget, own, budget * 85 / 100, true), Some(ShareNeed::Headroom));
+        assert_eq!(shares_by_need(true, 8192 << 20, 2048 << 20, 3200 << 20, true), Some(ShareNeed::WorldReserve));
+    }
+
+    #[test]
     fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
         let mb = |n: u64| n << 20;
         // A 2,774 MiB layout at this budget exceeds 20%.
-        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0), Some(ShareNeed::Size));
-        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000)).is_none());
-        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325)).is_none());
-        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1), Some(ShareNeed::Headroom));
-        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120)).is_none());
-        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1), Some(ShareNeed::WorldReserve));
-        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400)).is_none());
-        assert!(shares_by_need(true, mb(11323), mb(5500), 0).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(3400), 0).is_some());
-        assert!(shares_by_need(true, mb(12200), mb(3400), 0).is_some());
-        assert!(shares_by_need(true, mb(11323), mb(1800), 0).is_none());
+        assert_eq!(shares_by_need(true, mb(11229), mb(2774), 0, false), Some(ShareNeed::Size));
+        assert!(shares_by_need(true, mb(31419), mb(7000), mb(30000), false).is_none());
+        assert!(shares_by_need(true, mb(14500), mb(1000), mb(11325), false).is_none());
+        assert_eq!(shares_by_need(true, mb(14500), mb(1000), mb(11325) + 1, false), Some(ShareNeed::Headroom));
+        assert!(shares_by_need(true, mb(8192), mb(1000), mb(4120), false).is_none());
+        assert_eq!(shares_by_need(true, mb(8192), mb(1000), mb(4120) + 1, false), Some(ShareNeed::WorldReserve));
+        assert!(shares_by_need(true, mb(9216), mb(1000), mb(5400), false).is_none());
+        assert!(shares_by_need(true, mb(11323), mb(5500), 0, false).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400), 0, false).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400), 0, false).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800), 0, false).is_none());
         // The by-need gate ends at a 16 GiB process budget.
-        assert!(shares_by_need(true, mb(14400), mb(3800), 0).is_some());
-        assert!(shares_by_need(true, mb(15200), mb(5855), 0).is_some());
-        assert!(shares_by_need(true, mb(16383), mb(5855), 0).is_some());
-        assert!(shares_by_need(true, mb(16384), mb(5855), 0).is_none());
-        assert!(shares_by_need(true, mb(16384), u64::MAX, 0).is_none());
-        assert!(shares_by_need(true, mb(23400), mb(5855), 0).is_none());
-        assert!(shares_by_need(true, mb(31000), mb(5855), 0).is_none());
+        assert!(shares_by_need(true, mb(14400), mb(3800), 0, false).is_some());
+        assert!(shares_by_need(true, mb(15200), mb(5855), 0, false).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855), 0, false).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855), 0, false).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX, 0, false).is_none());
+        assert!(shares_by_need(true, mb(23400), mb(5855), 0, false).is_none());
+        assert!(shares_by_need(true, mb(31000), mb(5855), 0, false).is_none());
         // An explicit override or Wine bypasses the by-need policy.
-        assert!(shares_by_need(false, mb(11323), mb(5500), 0).is_none());
-        assert!(shares_by_need(false, mb(15500), mb(15000), 0).is_none());
+        assert!(shares_by_need(false, mb(11323), mb(5500), 0, false).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000), 0, false).is_none());
     }
 
     #[test]
@@ -2644,18 +2670,33 @@ mod pressure_tests {
     }
 
     #[test]
-    fn the_use_within_the_reserve_under_the_target_holds_the_level() {
+    fn an_8_gib_card_within_the_reserve_holds_the_level() {
+        let f = card(8 * GIB, 7 * GIB);
+        assert!(f.near_target() && f.used < f.target());
+        let near = Sample { card_near_target: f.pressure_near_target(), ..CALM };
         let mut p = Pressure::default();
-        assert!(run(&mut p, NEAR, 100_000).is_empty());
+        assert!(run(&mut p, near, 100_000).is_empty());
         assert_eq!(p.level, 0);
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 2), [1, 2]);
-        assert!(run(&mut p, NEAR, 100_000).is_empty());
+        assert!(run(&mut p, near, 100_000).is_empty());
         assert_eq!(p.level, CARD_OVER_MOST);
-        for _ in 0..1000 {
-            assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
-            assert!(run(&mut p, NEAR, 1).is_empty());
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, near, 1).is_empty());
+        assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty());
+    }
+
+    #[test]
+    fn a_budget_of_at_least_12_gib_recovers_within_the_reserve() {
+        for budget in [12 * GIB - 1, 12 * GIB, 16 * GIB] {
+            let f = card(budget, 0);
+            let f = card(budget, f.target() - f.reserve());
+            assert!(f.near_target() && f.used < f.target());
+            let near = Sample { card_near_target: f.pressure_near_target(), ..CALM };
+            let mut p = Pressure::default();
+            assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
+            assert!(run(&mut p, near, LOWER_FRAMES - 1).is_empty());
+            assert_eq!(p.step(near), (budget >= 12 * GIB).then_some(1));
         }
-        assert_eq!(p.level, CARD_OVER_MOST);
     }
 
     #[test]
@@ -2680,12 +2721,11 @@ mod pressure_tests {
     }
 
     #[test]
-    fn a_lowering_undone_fifteen_seconds_later_is_a_bounce() {
-        const FIFTEEN_SECONDS: u32 = 900;
+    fn a_lowering_undone_at_the_bounce_deadline_is_a_bounce() {
         let mut p = Pressure::default();
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [0]);
-        assert!(run(&mut p, CALM, FIFTEEN_SECONDS - RAISE_FRAMES).is_empty());
+        assert!(run(&mut p, CALM, BOUNCE_FRAMES - RAISE_FRAMES).is_empty());
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert_eq!(p.bounces, 1);
         assert!(run(&mut p, CALM, (LOWER_FRAMES << 1) - 1).is_empty());

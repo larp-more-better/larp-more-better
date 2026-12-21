@@ -85,7 +85,7 @@ pub enum Status {
     Adjusted(Line<160>),
     Blocked {
         reason: Line<160>,
-        fix: Option<(SettingId, u8)>,
+        fix: Option<(SettingId, u16)>,
     },
     Overridden(Line<64>),
 }
@@ -95,7 +95,7 @@ impl Status {
         matches!(self, Status::Adjusted(_) | Status::Blocked { .. })
     }
 
-    pub fn fix(&self) -> Option<(SettingId, u8)> {
+    pub fn fix(&self) -> Option<(SettingId, u16)> {
         match self {
             Status::Blocked { fix, .. } => *fix,
             _ => None,
@@ -146,7 +146,7 @@ impl Truth {
         self.warnings().next()
     }
 
-    pub fn first_fix(&self) -> Option<(SettingId, u8)> {
+    pub fn first_fix(&self) -> Option<(SettingId, u16)> {
         self.warnings().find_map(|(_, s)| s.fix())
     }
 
@@ -219,7 +219,7 @@ fn status(truth: &FeatureTruth, s: &Settings, locked: &IdSet) -> Status {
 }
 
 /// The sheet edit that carries `patch`, or `None` when no row can express it.
-pub fn row_fix(patch: FixPatch, s: &Settings) -> Option<(SettingId, u8)> {
+pub fn row_fix(patch: FixPatch, s: &Settings) -> Option<(SettingId, u16)> {
     let flag = |on: bool| if on { "on" } else { "off" };
     let (id, token) = match patch {
         FixPatch::SetUpscaler(u) => (SettingId::Upscaler, u.as_str()),
@@ -235,7 +235,7 @@ pub fn row_fix(patch: FixPatch, s: &Settings) -> Option<(SettingId, u8)> {
         FixPatch::SetHdr(on) => (SettingId::Hdr, flag(on)),
     };
     let v = id.canon()?.tokens.iter().position(|t| *t == token)?;
-    Some((id, u8::try_from(v).ok()?))
+    Some((id, u16::try_from(v).ok()?))
 }
 
 #[cfg(test)]
@@ -261,11 +261,14 @@ mod tests {
     }
 
     fn sweep() -> impl Iterator<Item = Settings> {
-        let axes: [(SettingId, u8); 8] = [
+        let axes: [(SettingId, u16); 8] = [
             (SettingId::Upscaler, 6),
             (SettingId::RayReconstruction, 2),
             (SettingId::FrameGen, 4),
-            (SettingId::StreamlineFg, SettingId::StreamlineFg.spec().options.len() as u8),
+            (
+                SettingId::StreamlineFg,
+                SettingId::StreamlineFg.spec().options.len() as u16,
+            ),
             (SettingId::Reflex, 4),
             (SettingId::DlssNr, 2),
             (SettingId::Hdr, 2),
@@ -275,7 +278,7 @@ mod tests {
         (0..total).map(move |mut i| {
             let mut s = Settings::defaults();
             for (id, n) in axes {
-                s = s.with(id, (i % usize::from(n)) as u8);
+                s = s.with(id, (i % usize::from(n)) as u16);
                 i /= usize::from(n);
             }
             s

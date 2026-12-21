@@ -1,5 +1,5 @@
 //! The PS5 build's haptic feel in the Xbox build 1.0.2.1 (`LARP_DS_PS5_FEEL`,
-//! default on; `0` keeps the Xbox build's): the haptics gain the PS5 mixes
+//! auto installs only with a PlayStation pad attached at startup): the haptics gain the PS5 mixes
 //! `PadHaptics` at, the PS5's engine haptics settings per vehicle class, and
 //! the PS5's pad-shake motor levels. Every site is compared with the bytes it
 //! replaces first; the hooks act as on the PS5 only while a PlayStation pad
@@ -26,11 +26,23 @@ const SUBMIT: usize = 0x112_d9d0;
 const SHAKE_MANAGER: usize = 0xab7_78d0;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static STOCK_SHAKE: AtomicUsize = AtomicUsize::new(0);
+static STOCK_TRACKS: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn wanted(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
-    })
+pub(crate) fn ps5_feel_choice(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => "on",
+        "0" | "off" | "false" | "no" => "off",
+        _ => "auto",
+    }
+}
+
+pub(super) fn wanted(raw: Option<&str>, playstation_present: impl FnOnce() -> bool) -> bool {
+    match raw.map(ps5_feel_choice) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => playstation_present(),
+    }
 }
 
 fn vehicle_class(class: u32) -> Option<usize> {
@@ -46,36 +58,12 @@ fn engine_keys(index: usize, playstation: bool) -> impl Iterator<Item = u32> {
 }
 
 fn ps5_shake(v: f32) -> (i32, i32) {
-    let level = if v.is_nan() || v < 0.0 {
-        1
+    let level = if v.is_nan() || v <= 0.0 {
+        0
     } else {
         v.min(1.0).mul_add(254.0, 1.0) as i32
     };
     (level, level)
-}
-
-fn xbox_shake(v: f32) -> (i32, i32) {
-    let v = if v.is_nan() || v < 0.0 { 0.0 } else { v.min(1.0) };
-    if v == 0.0 {
-        return (0, 0);
-    }
-    let light = v.mul_add(249.0, 1.0) as i32;
-    let heavy = v.mul_add(160.0, 40.0) as i32;
-    if v < 0.2 {
-        (0, light)
-    } else if v > 0.9 {
-        (heavy, 250)
-    } else {
-        (heavy, light)
-    }
-}
-
-fn shake_levels(intensity: f32, playstation: bool) -> (i32, i32) {
-    if playstation {
-        ps5_shake(intensity)
-    } else {
-        xbox_shake(intensity)
-    }
 }
 
 fn entry_jump(at: usize, entry_len: usize, to: usize) -> Option<Vec<u8>> {
@@ -114,14 +102,53 @@ fn submit(duration: i32, (heavy, light): (i32, i32), delay: i32) -> usize {
 }
 
 extern "system" fn shake(duration: i32, intensity: f32, delay: i32) -> usize {
-    submit(duration, shake_levels(intensity, playstation_open()), delay)
+    if playstation_open() {
+        return submit(duration, ps5_shake(intensity), delay);
+    }
+    // SAFETY: published before SHAKE is redirected, with the title's calling convention.
+    let stock: extern "system" fn(i32, f32, i32) -> usize =
+        unsafe { std::mem::transmute(STOCK_SHAKE.load(Ordering::Acquire)) };
+    stock(duration, intensity, delay)
 }
 
 extern "system" fn tracks(duration: i32, intensity: f32) -> usize {
     if playstation_open() {
         return 0;
     }
-    submit(duration, xbox_shake(intensity), 0)
+    // SAFETY: published before TRACKS is redirected, with the title's calling convention.
+    let stock: extern "system" fn(i32, f32) -> usize =
+        unsafe { std::mem::transmute(STOCK_TRACKS.load(Ordering::Acquire)) };
+    stock(duration, intensity)
+}
+
+// Both checked stock prologues end with vmulss xmm0,xmm1,[rip+disp32].
+// Keep the same scalar address when executing those bytes in a trampoline.
+fn relocate_shake_entry(entry: &[u8; 12], at: usize, trampoline: usize, image: std::ops::Range<usize>) -> Option<[u8; 12]> {
+    let disp = i32::from_le_bytes(entry[8..].try_into().unwrap());
+    let target = at.checked_add(entry.len())?.checked_add_signed(disp as isize)?;
+    if target < image.start || target.checked_add(4)? > image.end {
+        return None;
+    }
+    let relative = i32::try_from(target as i64 - trampoline.checked_add(entry.len())? as i64).ok()?;
+    let mut relocated = *entry;
+    relocated[8..].copy_from_slice(&relative.to_le_bytes());
+    Some(relocated)
+}
+
+#[cfg(windows)]
+unsafe fn stock_trampoline(entry: &[u8; 12], at: usize, trampoline: usize, image: std::ops::Range<usize>) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let Some(relocated) = relocate_shake_entry(entry, at, trampoline, image) else { return false };
+    let jump = super::haptics::absolute_jump(at + entry.len());
+    // SAFETY: the caller reserved disjoint 32-byte slots in a new executable page.
+    unsafe {
+        let out = trampoline as *mut u8;
+        std::ptr::copy_nonoverlapping(relocated.as_ptr(), out, relocated.len());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), out.add(relocated.len()), jump.len());
+        FlushInstructionCache(GetCurrentProcess(), out.cast(), relocated.len() + jump.len()) != 0
+    }
 }
 
 /// Which PS5 feel sites went in.
@@ -171,8 +198,24 @@ pub(super) unsafe fn install(base: usize, size: usize) -> Placed {
     if engine_ok {
         placed.engine = place(0, hooks[0]);
     }
-    if shake_ok {
-        placed.shake = place(1, hooks[1]) && place(2, hooks[2]);
+    // Reserve distinct slots after the three 16-byte jump relays.
+    let stock_shake = page + 64;
+    let stock_tracks = page + 96;
+    let image = base..base + size;
+    // SAFETY: both sites matched their full stock prologues and the two slots are in our page.
+    if shake_ok
+        && unsafe { stock_trampoline(&SHAKE_ENTRY, base + SHAKE, stock_shake, image.clone()) }
+        && unsafe { stock_trampoline(&TRACKS_ENTRY, base + TRACKS, stock_tracks, image) }
+    {
+        STOCK_SHAKE.store(stock_shake, Ordering::Release);
+        STOCK_TRACKS.store(stock_tracks, Ordering::Release);
+        if place(1, hooks[1]) {
+            placed.shake = place(2, hooks[2]);
+            if !placed.shake {
+                // SAFETY: restore the validated stock prologue while all title code is stopped.
+                unsafe { super::haptics::write_image(base + SHAKE, &SHAKE_ENTRY) };
+            }
+        }
     }
     placed
 }
@@ -182,19 +225,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shake_levels_follow_each_build() {
-        assert_eq!(xbox_shake(0.0), (0, 0));
-        assert_eq!(xbox_shake(0.02), (0, 5));
-        assert_eq!(xbox_shake(0.5), (120, 125));
-        assert_eq!(xbox_shake(0.95), (192, 250));
-        assert_eq!(xbox_shake(-1.0), (0, 0));
+    fn playstation_shake_clamps_and_zero_stops_both_motors() {
         assert_eq!(ps5_shake(0.02), (6, 6));
         assert_eq!(ps5_shake(0.5), (128, 128));
         assert_eq!(ps5_shake(2.0), (255, 255));
-        assert_eq!(ps5_shake(0.0), (1, 1));
-        assert_eq!(ps5_shake(f32::NAN), (1, 1));
-        assert_eq!(shake_levels(0.5, true), (128, 128));
-        assert_eq!(shake_levels(0.5, false), (120, 125));
+        assert_eq!(ps5_shake(0.0), (0, 0));
+        assert_eq!(ps5_shake(-1.0), (0, 0));
+        assert_eq!(ps5_shake(f32::NAN), (0, 0));
+    }
+
+    #[test]
+    fn stock_shake_trampolines_preserve_both_rip_relative_scalars() {
+        let base = 0x8000_0000;
+        let trampoline = base - 0x10000;
+        for (site, entry) in [(SHAKE, SHAKE_ENTRY), (TRACKS, TRACKS_ENTRY)] {
+            let at = base + site;
+            let copied = relocate_shake_entry(&entry, at, trampoline, base..base + 0xb00_0000).unwrap();
+            assert_eq!(copied[..8], entry[..8]);
+            let address = |bytes: [u8; 12], pc: usize| {
+                pc + bytes.len() + i32::from_le_bytes(bytes[8..].try_into().unwrap()) as usize
+            };
+            assert_eq!(address(copied, trampoline), address(entry, at));
+            assert!(relocate_shake_entry(&entry, at, trampoline, base..at + entry.len()).is_none());
+        }
     }
 
     #[test]
@@ -220,12 +273,17 @@ mod tests {
     }
 
     #[test]
-    fn the_feel_is_on_unless_turned_off() {
-        assert!(wanted(None));
-        assert!(wanted(Some("1")));
-        assert!(!wanted(Some("0")));
-        assert!(!wanted(Some(" off ")));
-        assert!(!wanted(Some("FALSE")));
+    fn auto_requires_a_playstation_pad_and_explicit_modes_skip_the_probe() {
+        for raw in [None, Some("auto"), Some(" AUTO ")] {
+            assert!(wanted(raw, || true));
+            assert!(!wanted(raw, || false));
+        }
+        for raw in ["1", " on ", "TRUE"] {
+            assert!(wanted(Some(raw), || panic!("force-on needs no startup HID probe")));
+        }
+        for raw in ["0", " off ", "FALSE", "no"] {
+            assert!(!wanted(Some(raw), || panic!("off needs no startup HID probe")));
+        }
     }
 
     #[cfg(windows)]

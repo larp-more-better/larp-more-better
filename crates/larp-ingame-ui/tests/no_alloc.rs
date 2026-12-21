@@ -44,13 +44,13 @@ fn allocations(f: impl FnOnce()) -> u64 {
 struct NullHost;
 
 impl OverlayHost for NullHost {
-    fn apply_live_setting(&mut self, _: SettingId, _: u8, when: When) -> Result<When, HostError> {
+    fn apply_live_setting(&mut self, _: SettingId, _: u16, when: When) -> Result<When, HostError> {
         Ok(when)
     }
-    fn persist_setting(&mut self, _: SettingId, _: u8) -> Result<(), HostError> {
+    fn persist_setting(&mut self, _: SettingId, _: u16) -> Result<(), HostError> {
         Ok(())
     }
-    fn undo_last(&mut self, _: &[(SettingId, u8)]) {}
+    fn undo_last(&mut self, _: &[(SettingId, u16)]) {}
     fn current_display_info(&self) -> DisplayInfo {
         display_4k()
     }
@@ -159,6 +159,45 @@ fn the_mini_pill_never_allocates_as_its_rate_vram_and_ram_change() {
     assert!(lines >= samples.len() / 2, "the pill's line changed on only {lines} frames");
     let seen = shell.perf_status();
     assert!(seen.vram_used_gb > 0.0 && seen.vram_total_gb > 0.0 && seen.ram_used_gb > 0.0);
+}
+
+#[test]
+fn classic_glass_hud_never_allocates_after_the_glyphs_are_warm() {
+    let spec = OutputSpec::new(3840, 2160, 1);
+    let samples = gameplay_samples();
+    for mode in [value::HUD_COMPACT, value::HUD_EXPANDED] {
+        let boot = Settings::defaults()
+            .with(SettingId::BootHint, value::OFF)
+            .with(SettingId::PerfOverlayStyle, value::PERF_STYLE_CLASSIC)
+            .with(SettingId::PerfHud, mode);
+        let mut shell = OverlayShell::new(boot, display_4k(), 0.0);
+        let mut text = TextSystem::new();
+        let mut packet = FramePacket::with_capacity();
+        let mut host = NullHost;
+        let mut t = 0.0;
+        let mut draw = |revision: u64, sample: FrameSample| {
+            t += 1.0 / 120.0;
+            shell.set_perf_status(perf_status());
+            shell.push_frame_sample(sample);
+            shell.tick(t, &mut host);
+            assert_ne!(
+                shell.build(&mut packet, &mut text, spec, revision).unwrap(),
+                0
+            );
+        };
+        for (i, sample) in samples.iter().copied().enumerate() {
+            draw(i as u64, sample);
+        }
+        assert_eq!(
+            allocations(|| {
+                for (i, sample) in samples.iter().copied().enumerate() {
+                    draw(1000 + i as u64, sample);
+                }
+            }),
+            0,
+            "mode {mode}"
+        );
+    }
 }
 
 #[test]
@@ -287,13 +326,13 @@ fn achievements_toast_queue_and_tab_never_allocate_once_warmed() {
     }
 
     impl OverlayHost for AchHost {
-        fn apply_live_setting(&mut self, _: SettingId, _: u8, w: When) -> Result<When, HostError> {
+        fn apply_live_setting(&mut self, _: SettingId, _: u16, w: When) -> Result<When, HostError> {
             Ok(w)
         }
-        fn persist_setting(&mut self, _: SettingId, _: u8) -> Result<(), HostError> {
+        fn persist_setting(&mut self, _: SettingId, _: u16) -> Result<(), HostError> {
             Ok(())
         }
-        fn undo_last(&mut self, _: &[(SettingId, u8)]) {}
+        fn undo_last(&mut self, _: &[(SettingId, u16)]) {}
         fn current_display_info(&self) -> DisplayInfo {
             display_4k()
         }

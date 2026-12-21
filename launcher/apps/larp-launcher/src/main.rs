@@ -4,7 +4,7 @@ mod gui;
 mod window;
 use anyhow::{Context, Result, bail, ensure};
 use larp_launcher::{
-    atomic, clean, discover, large_pages, launch, nv_heap, report, steam_shortcut, store,
+    atomic, clean, discover, large_pages, launch, nv_heap, pagefile, report, steam_shortcut, store,
 };
 use larp_settings::{Map, conflicts::*, legacy, pacing::*, store::Ini};
 use std::{env, fs, path::Path, process::ExitCode};
@@ -42,6 +42,7 @@ enum CliAction {
     GrantLargePages {
         sid: String,
     },
+    FixPagefile,
 }
 
 fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
@@ -71,6 +72,7 @@ fn parse_cli_args(args: &[&str]) -> Result<CliAction> {
             );
             return Ok(CliAction::GrantLargePages { sid: (*sid).into() });
         }
+        [pagefile::CLI_FLAG] => return Ok(CliAction::FixPagefile),
         _ => {}
     }
 
@@ -259,8 +261,10 @@ fn run() -> Result<()> {
         return result;
     }
     let action = parse_cli_args(&refs)?;
-    if !matches!(action, CliAction::GrantLargePages { .. })
-        && larp_launcher::updater::resume_update(root)?
+    if !matches!(
+        action,
+        CliAction::GrantLargePages { .. } | CliAction::FixPagefile
+    ) && larp_launcher::updater::resume_update(root)?
     {
         return Ok(());
     }
@@ -386,6 +390,10 @@ fn run() -> Result<()> {
                 code => std::process::exit(code as i32),
             }
         }
+        CliAction::FixPagefile => match pagefile::apply_elevated_exit_code() {
+            0 => Ok(()),
+            code => std::process::exit(code as i32),
+        },
     }
 }
 fn main() -> ExitCode {
@@ -486,6 +494,15 @@ mod cli_tests {
         );
         assert!(parse_cli_args(&["--check-update", "--channel"]).is_err());
         assert!(parse_cli_args(&["--check-update", "--bogus"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_the_fix_pagefile_worker_flag_only_without_arguments() -> Result<()> {
+        assert_eq!(pagefile::CLI_FLAG, "--fix-pagefile");
+        assert_eq!(parse_cli_args(&["--fix-pagefile"])?, CliAction::FixPagefile);
+        assert!(parse_cli_args(&["--fix-pagefile", "D:"]).is_err());
+        assert!(parse_cli_args(&["--fix-pagefile", "16384", "32768"]).is_err());
         Ok(())
     }
 

@@ -35,6 +35,7 @@ pub enum ToastKind {
     AutoFixed,
     Undone,
     SettingSaved(SettingId, When),
+    BeerRrEnabled,
     ApplyFailed(SettingId),
     SaveFailed(SettingId),
     BundleCapturing,
@@ -82,11 +83,11 @@ pub trait OverlayHost {
     fn apply_live_setting(
         &mut self,
         id: SettingId,
-        value: u8,
+        value: u16,
         when: When,
     ) -> Result<When, HostError>;
-    fn persist_setting(&mut self, id: SettingId, value: u8) -> Result<(), HostError>;
-    fn undo_last(&mut self, restored: &[(SettingId, u8)]);
+    fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError>;
+    fn undo_last(&mut self, restored: &[(SettingId, u16)]);
     fn current_display_info(&self) -> DisplayInfo;
     fn trigger_toast(&mut self, kind: ToastKind);
 
@@ -101,7 +102,7 @@ pub trait OverlayHost {
     }
 
     /// The value the host now holds for `id`, read back after a linked setting changed it.
-    fn current(&self, _id: SettingId) -> Option<u8> {
+    fn current(&self, _id: SettingId) -> Option<u16> {
         None
     }
 

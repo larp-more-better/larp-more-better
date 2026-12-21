@@ -97,24 +97,20 @@ pub(crate) fn boot_mode(
 
 pub(crate) fn startup_backend(boot_upscaler: Option<u32>) -> Result<(), &'static str> {
     use larp_gpu::dlss;
-    backend_for(
-        boot_upscaler,
-        || dlss::effective_upscaler() == dlss::DLSS_RR && dlss::answers(),
-        larp_gpu::pipeline::rr_rt_blend_is_off,
-    )
+    backend_for(boot_upscaler, || {
+        dlss::effective_upscaler() == dlss::DLSS_RR && dlss::answers()
+    })?;
+    if larp_gpu::cardmem::share_pool() { Err("alias_pool_shared") } else { Ok(()) }
 }
 
 pub(crate) fn backend_for(
     boot_upscaler: Option<u32>,
     rr_there: impl FnOnce() -> bool,
-    blend_off: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
     if boot_upscaler != Some(larp_gpu::dlss::DLSS_RR) {
         Err("boot_upscaler_not_rr")
     } else if !rr_there() {
         Err("rr_not_there")
-    } else if !blend_off() {
-        Err("rr_rt_blend_not_off")
     } else {
         Ok(())
     }
@@ -2220,7 +2216,7 @@ mod tests {
             let asked = asked_at(title, false, ProbeMode::Off);
             let backend = || {
                 read += 1;
-                backend_for(Some(larp_gpu::dlss::DLSS_RR), || true, || false)
+                backend_for(Some(larp_gpu::dlss::DLSS_RR), || true)
             };
             assert_eq!(arm_asked(mock.base, asked, true, backend, |r| reports.push(r)), Ok(()), "{title:?}");
             settings_applied(Some(3.0), Some(2.0));
@@ -2413,35 +2409,16 @@ mod tests {
     }
 
     #[test]
-    fn the_backend_refuses_a_blend_that_is_not_off_after_the_rr_checks_and_only_reads_what_it_needs() {
+    fn the_backend_requires_an_active_dlss_rr_upscaler() {
         let rr = Some(larp_gpu::dlss::DLSS_RR);
         let never = || -> bool { panic!("read past an earlier refusal") };
-        assert_eq!(backend_for(None, never, never), Err("boot_upscaler_not_rr"));
-        assert_eq!(backend_for(Some(larp_gpu::dlss::DLSS), never, never), Err("boot_upscaler_not_rr"));
-        assert_eq!(backend_for(rr, || false, never), Err("rr_not_there"));
-        assert_eq!(backend_for(rr, || true, || false), Err("rr_rt_blend_not_off"));
-        assert_eq!(backend_for(rr, || true, || true), Ok(()));
-        assert!(larp_gpu::pipeline::rr_rt_blend_is_off(), "the test process runs with LARP_RR_RT_BLEND unset");
-    }
-
-    #[test]
-    fn a_requested_boot_with_a_blend_that_is_not_off_writes_nothing_and_tells_the_host_why() {
-        let _serial = title_guard::serial();
-        clear_globals();
-        let mock = title_guard::Guarded::new(0x0880_0000);
-        mock.guard(0, 0x0880_0000);
-        let mut reports = Vec::new();
-        for title in [TitleMode::Off, TitleMode::Beer, TitleMode::Hooks, TitleMode::Full] {
-            let asked = asked_at(title, true, ProbeMode::Off);
-            let blended = || backend_for(Some(larp_gpu::dlss::DLSS_RR), || true, || false);
-            assert_eq!(arm_asked(mock.base, asked, true, blended, |r| reports.push(r)), Ok(()), "{title:?}");
-        }
-        let blend = |title| gpu_report(0, 0, title, "rr_rt_blend_not_off");
-        use larp_gpu::rrraw::TitleMode as Gpu;
-        assert_eq!(reports, [blend(Gpu::Beer), blend(Gpu::Beer), blend(Gpu::Hooks), blend(Gpu::Full)]);
-        assert_eq!(mock.hits(), 0);
-        assert!(!armed());
-        TELEMETRY.store(false, Relaxed);
+        assert_eq!(backend_for(None, never), Err("boot_upscaler_not_rr"));
+        assert_eq!(
+            backend_for(Some(larp_gpu::dlss::DLSS), never),
+            Err("boot_upscaler_not_rr")
+        );
+        assert_eq!(backend_for(rr, || false), Err("rr_not_there"));
+        assert_eq!(backend_for(rr, || true), Ok(()));
     }
 
     #[test]
@@ -2608,6 +2585,25 @@ mod tests {
         assert_eq!(refused, "LARP_RR_RAW_TITLE mode=hooks ok=0 sites=0000000 hooks=00 stubs=00 held=none reason=rr_raw_unset");
         let _ = unsafe { ((mock.base + SR_UPSCALE) as *const u8).read_volatile() };
         assert_eq!(mock.hits(), 1);
+    }
+
+    #[test]
+    fn a_shared_pool_refuses_the_raw_title_mode_with_its_reason() {
+        let _serial = title_guard::serial();
+        clear_globals();
+        let mock = title_guard::Guarded::new(0x0880_0000);
+        mock.guard(0, 0x0880_0000);
+        let mut boot = boot(TitleMode::Beer, true, true);
+        boot.backend = Err("alias_pool_shared");
+        assert_eq!(boot_mode(boot.title, boot.requested, boot.backend), Err("alias_pool_shared"));
+        let mut report = None;
+        assert_eq!(arm_for(mock.base, boot, |r| report = Some(r)), Ok(()));
+        assert_eq!(mock.hits(), 0);
+        assert!(!armed());
+        let report = report.unwrap();
+        assert_eq!(report, gpu_report(0, 0, larp_gpu::rrraw::TitleMode::Beer, "alias_pool_shared"));
+        let line = arm_line(boot.title, &[], &ArmOutcome::refused(report.reason));
+        assert!(line.contains("ok=0 sites=0000000") && line.ends_with("reason=alias_pool_shared"));
     }
 
     #[test]

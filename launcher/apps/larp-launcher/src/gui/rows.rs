@@ -1,5 +1,6 @@
 use larp_settings::lmb_config::LmbConfig;
 use larp_settings_core::{
+    pipeline::FgBackend,
     registry::{self, BlockKind, RAW_BLOCK_REGISTRY, REGISTRY, SearchHit, SettingId, Tab, When},
     toml::{LmbDoc, LmbValue, parse_tolerant_bool},
 };
@@ -60,19 +61,62 @@ pub(crate) struct Row {
     pub source: SearchHit,
     pub key: &'static str,
     pub title: &'static str,
+    pub about: &'static str,
     pub help: &'static str,
     pub section: Section,
     pub kind: Kind,
 }
 
 pub(crate) static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
-    REGISTRY
+    let mut rows: Vec<Row> = REGISTRY
         .iter()
         .map(SearchHit::Setting)
         .chain(RAW_BLOCK_REGISTRY.iter().map(SearchHit::RawBlock))
         .map(Row::new)
-        .collect()
+        .collect();
+    place_after(&mut rows, "rr_raw", "ray_reconstruction");
+    place_after(&mut rows, "fg_camera", "fg_multiplier");
+    rows
 });
+
+fn place_after(rows: &mut Vec<Row>, key: &str, neighbour: &str) {
+    let Some(from) = rows.iter().position(|row| row.key == key) else {
+        return;
+    };
+    let row = rows.remove(from);
+    let at = rows
+        .iter()
+        .position(|row| row.key == neighbour)
+        .map_or(from, |i| i + 1);
+    rows.insert(at, row);
+}
+
+fn about(key: &str) -> &'static str {
+    match key {
+        "fg_backend" => {
+            "Auto picks for you: Streamline (Skodar) on RTX 40/50 with DLSS (RTX 20/30 too once the MFG Unlocker is installed), XeSS when XeSS is the upscaler, and FSR on AMD, Intel and everything else. Streamline (Skodar) is NVIDIA DLSS frame generation with multi-frame. DLSS NGX is the older NVIDIA path, 2x only. MVFG is the engine's own generator, 2x to 6x on any GPU. FSR runs on any GPU at 2x. XeSS reaches 4x on Intel Arc."
+        }
+        "fg_multiplier" => {
+            "How many frames are shown for each rendered frame. 2x works on every backend. 3x and up need Streamline (Skodar) on RTX 50 (or the MFG Unlocker on RTX 40), MVFG, or XeSS on Intel Arc. On RTX 20/30, Streamline (Skodar) needs the MFG Unlocker in bin/mfg even at 2x; without it Auto uses FSR."
+        }
+        "ray_reconstruction" => {
+            "DLSS Ray Reconstruction cleans up ray-traced lighting and reflections with NVIDIA's AI denoiser. Needs an RTX GPU and DLSS as the upscaler."
+        }
+        "rr_raw" => {
+            "Sharper, cleaner ray-traced reflections: raw reflection rays go straight to DLSS Ray Reconstruction. Needs an NVIDIA RTX GPU; on AMD, Intel and GTX cards it stays inactive, also inside the PS5 Pro and High-End PC presets that ship with it. One click wires the whole combo: DLSS + Ray Reconstruction + RT Quality (Crisp) + Raw Reflections, with the legacy RR blend switched off. Turning it off leaves the rest alone."
+        }
+        "fg_camera" => {
+            "Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera."
+        }
+        "ds_ps5_feel" => {
+            "Uses PS5 engine and shake tuning on PlayStation DualSense controllers only. Auto leaves Xbox controllers on stock Xbox rumble."
+        }
+        "rt_gi_ultra" => {
+            "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
+        }
+        _ => "",
+    }
+}
 
 impl Row {
     fn new(source: SearchHit) -> Self {
@@ -81,6 +125,7 @@ impl Row {
                 let section = match def.tab {
                     Tab::Graphics if def.id == SettingId::StreamBudget => Section::PreLaunch,
                     Tab::Graphics => Section::Core,
+                    Tab::Experimental if def.id == SettingId::RrRaw => Section::Core,
                     Tab::DisplayHdr => Section::Display,
                     Tab::Controls => Section::Controls,
                     Tab::OverlayHud => Section::Overlay,
@@ -129,10 +174,23 @@ impl Row {
             source,
             key: source.key(),
             title: source.label(),
+            about: about(source.key()),
             help,
             section,
             kind,
         }
+    }
+
+    pub(crate) fn listed(self) -> bool {
+        self.key != "rr_rt_blend"
+    }
+
+    pub(crate) fn grants_addon(self) -> bool {
+        matches!(
+            self.source,
+            SearchHit::Setting(def)
+                if matches!(def.id, SettingId::UltimateEdition | SettingId::ViceCityPack)
+        )
     }
 
     pub(crate) fn location(self) -> (&'static str, &'static str) {
@@ -264,13 +322,19 @@ impl Row {
         {
             return format!("{value:.2}×");
         }
+        if self.key == "fg_backend"
+            && let Some(backend) = FgBackend::from_token(raw)
+        {
+            return backend.label().into();
+        }
         match raw {
             "vanilla" | "game" if self.key == "hdr_tonemap" => "Vanilla (Game)".into(),
+            "projection" if self.key == "fg_camera" => "Projection (Default)".into(),
+            "synced" if self.key == "fg_camera" => "Synced (GPU)".into(),
+            "real" if self.key == "fg_camera" => "Real (CPU)".into(),
             "renodrt" => "RenoDRT".into(),
             "renodx" => "RenoDX".into(),
             "psychov" => "PsychoV".into(),
-            "dlss_streamline" => "DLSS Streamline".into(),
-            "dlss_ngx" => "DLSS NGX".into(),
             "frame_warp" => "Frame Warp (Exp.)".into(),
             "dlss" => "DLSS".into(),
             "fsr" => "FSR".into(),

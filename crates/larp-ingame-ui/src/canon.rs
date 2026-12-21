@@ -41,6 +41,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::SharpenMode => Some(&Canon { section: "graphics", key: "sharpen_mode", tokens: &["nis", "cas"] }),
         SettingId::DsTriggers => Some(&Canon { section: "controls", key: "ds_triggers", tokens: &["off", "on"] }),
         SettingId::DsHaptics => Some(&Canon { section: "controls", key: "ds_haptics", tokens: &["off", "on"] }),
+        SettingId::DsPs5Feel => Some(&Canon { section: "controls", key: "ds_ps5_feel", tokens: &["auto", "on", "off"] }),
         SettingId::Achievements => Some(&Canon { section: "achievements", key: "enabled", tokens: &["off", "on"] }),
         SettingId::AimVignette => Some(&Canon { section: "graphics", key: "aim_vignette", tokens: &["off", "on"] }),
         SettingId::PerfOverlayStyle => Some(&Canon { section: "ui", key: "perf_overlay_style", tokens: &["modern", "classic"] }),
@@ -50,7 +51,8 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::RainFix => Some(&Canon { section: "graphics", key: "rain_fix", tokens: &["off", "on"] }),
         SettingId::FirstPersonFov => Some(&Canon { section: "controls", key: "first_person_fov", tokens: &["0", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120"] }),
         SettingId::MixedInput => Some(&Canon { section: "controls", key: "mixed_input", tokens: &["off", "on"] }),
-        SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess"] }),
+        SettingId::FgCamera => Some(&Canon { section: "graphics", key: "fg_camera", tokens: &["projection", "synced", "real"] }),
+        SettingId::StreamlineFg => Some(&Canon { section: "graphics", key: "fg_backend", tokens: &["auto", "off", "dlss_streamline", "dlss_ngx", "fsr", "xess", "mvfg"] }),
         SettingId::TextureBias => Some(&Canon { section: "graphics", key: "texture_bias", tokens: &["auto", "0", "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2"] }),
         SettingId::ViewDistance => Some(&Canon { section: "graphics", key: "view_distance", tokens: &["0.75", "1", "1.25", "1.5"] }),
         SettingId::SoftShadows => Some(&Canon { section: "graphics", key: "soft_shadows", tokens: &["default", "low", "medium", "high", "ultra"] }),
@@ -58,7 +60,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::Aniso16 => Some(&Canon { section: "graphics", key: "aniso_16", tokens: &["off", "on"] }),
         SettingId::HairTileShadows => Some(&Canon { section: "graphics", key: "hair_tile_shadows", tokens: &["off", "on"] }),
         SettingId::TreeTessellation => Some(&Canon { section: "graphics", key: "tree_tessellation", tokens: &["off", "on"] }),
-        SettingId::RrRtBlend => Some(&Canon { section: "graphics", key: "rr_rt_blend", tokens: &["off", "auto", "on"] }),
+        SettingId::RrRtBlend => Some(&Canon { section: "graphics", key: "rr_rt_blend", tokens: &["off"] }),
         SettingId::DirectionalShadowQuality => Some(&Canon { section: "graphics", key: "directional_shadow_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
         SettingId::LocalShadowQuality => Some(&Canon { section: "graphics", key: "local_shadow_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
         SettingId::VolumetricsQuality => Some(&Canon { section: "graphics", key: "volumetrics_quality", tokens: &["default", "low", "medium", "high", "ultra"] }),
@@ -255,10 +257,13 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_an_lmb_key_are_the_session_template_and_start_rows() {
+    fn rows_outside_the_shared_registry_use_a_specific_host_route() {
         for id in SettingId::ALL.into_iter().filter(|id| id.listed()) {
             match id.canon() {
-                None => assert!(ROWS_OUTSIDE_LMB_CANON.contains(&id), "{id:?} has no lmb key"),
+                None => assert!(
+                    id.game_key().is_some() || ROWS_OUTSIDE_LMB_CANON.contains(&id),
+                    "{id:?} has no settings route"
+                ),
                 Some(c) if c.section == "raw_block" => {}
                 Some(c) => assert!(
                     REGISTRY.iter().any(|def| def.surface == Surface::Both && def.section == c.section && def.key == c.key),

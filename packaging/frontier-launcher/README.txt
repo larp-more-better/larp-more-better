@@ -77,7 +77,9 @@ Memory mode (Performance tab)
 
 DLSS Multi Frame Generation
 ---------------------------
-With mfg_unlocker = auto, the launcher looks for winmm.dll or MFGUnlocker.dll
+With mfg_unlocker = auto, the launcher requests an external unlocker on
+non-RTX-50 cards only for saved 2x or higher DLSS frame generation with
+the Streamline backend and runtime. It looks for winmm.dll or MFGUnlocker.dll
 in bin\mfg and mfg, then in the larp mfg or mfg-unlocker folders
 under LocalAppData. A bin\winmm.dll proxy beside larp.exe is the last candidate.
 An explicit LARP_MFG_UNLOCKER_DLL selects a single file in place of the search.

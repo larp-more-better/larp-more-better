@@ -86,7 +86,11 @@ pub fn is_dead_option_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     DEAD_OPTION_KEYS.contains(&lower.as_str())
         || lower == "_console"
-        || lower.starts_with("dlc_")
+        || (lower.starts_with("dlc_")
+            && !matches!(
+                lower.as_str(),
+                "dlc_ultimate_edition" | "dlc_vice_city_pack"
+            ))
         || (lower.starts_with("launcher_")
             && !matches!(
                 lower.as_str(),
@@ -633,7 +637,7 @@ fn migrate_from_legacy_locked(
                     let s = v.to_ascii_lowercase();
                     if matches!(s.as_str(), "default" | "auto" | "on" | "off") {
                         cfg.graphics.rr_rt_blend =
-                            larp_settings::lmb_config::normalize_rr_rt_blend(&s);
+                            larp_settings::lmb_config::RR_RT_BLEND_RETIRED.into();
                         report.migrated_keys.push("graphics.rr_rt_blend".into());
                     }
                 }
@@ -658,7 +662,7 @@ fn migrate_from_legacy_locked(
                 "ui_half" => {
                     let s = v.to_ascii_lowercase();
                     if matches!(s.as_str(), "default" | "half" | "off") {
-                        cfg.graphics.ui_half = s;
+                        cfg.graphics.ui_half = larp_settings::lmb_config::normalize_ui_half(&s);
                         report.migrated_keys.push("graphics.ui_half".into());
                     }
                 }
@@ -785,20 +789,19 @@ fn migrate_from_legacy_locked(
                     }
                 }
                 "owned_addons" => {
-                    for part in v.split(',') {
-                        let id = part.trim().to_ascii_uppercase();
-                        if id.is_empty() || id == "NONE" {
-                            continue;
-                        }
-                        if id == ADDON_ULTIMATE_EDITION {
-                            cfg.addons.ultimate_edition = true;
-                        } else if id == ADDON_VICE_CITY_PACK {
-                            cfg.addons.vice_city_pack = true;
-                        } else if !cfg.addons.extra_ids.contains(&id) {
-                            cfg.addons.extra_ids.push(id);
-                        }
-                    }
+                    frontier::grant_addons(&mut cfg, v);
                     report.migrated_keys.push("addons".into());
+                }
+                "dlc_ultimate_edition" | "dlc_vice_city_pack" => {
+                    if parse_bool_str(v) == Some(true) {
+                        let addon = if k == "dlc_ultimate_edition" {
+                            ADDON_ULTIMATE_EDITION
+                        } else {
+                            ADDON_VICE_CITY_PACK
+                        };
+                        frontier::grant_addons(&mut cfg, addon);
+                        report.migrated_keys.push("addons".into());
+                    }
                 }
                 "frame_rate" => {
                     if let Ok(n) = v.parse::<u32>() {
@@ -832,6 +835,9 @@ fn migrate_from_legacy_locked(
             if k == "LARP_CACHE_DIR" && !v.is_empty() {
                 cfg.meta.cache_dir = v;
                 report.migrated_keys.push("meta.cache_dir".into());
+            } else if k == frontier::OWNED_OVERRIDE {
+                frontier::grant_addons(&mut cfg, &v);
+                report.migrated_keys.push("addons".into());
             } else {
                 cfg.overrides.insert(k.clone(), v);
                 report.migrated_keys.push(format!("overrides.{k}"));
@@ -1392,7 +1398,7 @@ dlc_old = 1
         assert_eq!(cfg.graphics.game["texture_quality"], "ultra");
         assert!(!cfg.graphics.game.contains_key("sync_interval"));
         assert!(cfg.controls.first_person && !cfg.graphics.game.contains_key("first_person"));
-        assert_eq!(cfg.controls.pad_first_person, "square_dpad_down");
+        assert_eq!(cfg.controls.pad_first_person, "off");
         assert!(!cfg.controls.ds_speaker);
         assert!(!cfg.controls.ds_police_radio);
         assert!(cfg.controls.keyboard_driving);
@@ -1443,6 +1449,88 @@ dlc_old = 1
                 "ini={ini_body:?}"
             );
             assert!(!is_dead_option_key("dark_edges"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dlc_switches_and_env_owned_ids_migrate_into_addons() -> Result<()> {
+        for live in ["dlc_ultimate_edition", "DLC_Vice_City_Pack"] {
+            assert!(!is_dead_option_key(live), "{live}");
+        }
+        for dead in ["dlc_old", "dlc_", "dlc_vice_city_pack_2"] {
+            assert!(is_dead_option_key(dead), "{dead}");
+        }
+        for (options, env, ultimate, vice_city, extras) in [
+            (
+                "owned_addons = none\ndlc_vice_city_pack = on\n",
+                "LARP_CUSTOM_FLAG = hello\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "owned_addons = none\ndlc_ultimate_edition = on\ndlc_vice_city_pack = off\n",
+                "",
+                true,
+                false,
+                vec![],
+            ),
+            (
+                "dlc_vice_city_pack = on\n",
+                "LARP_OWNED = 9pn4llbr8rch, custom77\nLARP_CUSTOM_FLAG = hello\n",
+                true,
+                true,
+                vec!["CUSTOM77"],
+            ),
+            (
+                "owned_addons = 9PLVSSH8849X\n",
+                "LARP_OWNED =\n",
+                false,
+                true,
+                vec![],
+            ),
+            (
+                "dlc_ultimate_edition = off\ndlc_vice_city_pack = 0\n",
+                "larp_owned = \"9PLVSSH8849X\"\n",
+                false,
+                true,
+                vec![],
+            ),
+        ] {
+            let d = tempfile::tempdir()?;
+            let root = d.path();
+            fs::write(root.join("options.ini"), options)?;
+            if !env.is_empty() {
+                fs::write(root.join("env.ini"), env)?;
+            }
+            let (cfg, report) = migrate_from_legacy(root, false)?;
+            let case = format!("options={options:?} env={env:?}");
+            assert_eq!(cfg.addons.ultimate_edition, ultimate, "{case}");
+            assert_eq!(cfg.addons.vice_city_pack, vice_city, "{case}");
+            assert_eq!(cfg.addons.extra_ids, extras, "{case}");
+            assert!(
+                !cfg.overrides
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("LARP_OWNED")),
+                "{case}"
+            );
+            assert_eq!(
+                cfg.overrides.get("LARP_CUSTOM_FLAG").map(String::as_str),
+                env.contains("LARP_CUSTOM_FLAG").then_some("hello"),
+                "{case}"
+            );
+            assert!(report.migrated_keys.iter().any(|k| k == "addons"), "{case}");
+            assert!(frontier::owned_override(&cfg).is_none(), "{case}");
+            let mut owned = Vec::new();
+            if ultimate {
+                owned.push(ADDON_ULTIMATE_EDITION.to_owned());
+            }
+            if vice_city {
+                owned.push(ADDON_VICE_CITY_PACK.to_owned());
+            }
+            owned.extend(extras.iter().map(|id| id.to_string()));
+            assert_eq!(cfg.owned_addon_ids(), owned, "{case}");
         }
         Ok(())
     }
@@ -1637,8 +1725,8 @@ dlc_old = 1
     #[test]
     fn migration_preserves_only_explicit_shortcut_choices() -> Result<()> {
         for (legacy, expected) in [
-            ("", "square_dpad_down"),
-            ("pad_first_person = default", "square_dpad_down"),
+            ("", "off"),
+            ("pad_first_person = default", "off"),
             ("pad_first_person = square_dpad_down", "square_dpad_down"),
             ("pad_first_person = Off", "off"),
             ("pad_first_person = stick_clicks", "stick_clicks"),

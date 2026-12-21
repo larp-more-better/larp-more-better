@@ -92,7 +92,7 @@ impl Runtime {
             let i = read(var)
                 .as_deref()
                 .and_then(|text| choice_index(id, text))
-                .unwrap_or(id.spec().default);
+                .unwrap_or_else(|| u8::try_from(id.spec().default).expect("gyro defaults fit in one byte"));
             choices |= u64::from(i) << (slot * 8);
         }
         Self {

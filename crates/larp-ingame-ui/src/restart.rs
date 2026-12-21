@@ -39,7 +39,7 @@ impl RestartTracker {
         &self.applied
     }
 
-    pub fn mark_applied(&mut self, id: SettingId, value: u8) {
+    pub fn mark_applied(&mut self, id: SettingId, value: u16) {
         self.applied.set(id, value);
     }
 

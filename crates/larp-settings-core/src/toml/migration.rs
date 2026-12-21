@@ -247,6 +247,7 @@ fn migrate_backend(doc: &mut LmbDoc, report: &mut MigrationReport) {
     let xess_off = xess.as_deref().and_then(parse_tolerant_bool) == Some(false);
     let old_backend = match generator.as_deref() {
         Some("skodar") => Some("dlss_streamline"),
+        Some("mvfg") => Some("mvfg"),
         _ if xess_explicit => Some("xess"),
         Some("fsr") => Some("fsr"),
         Some("xess") if xess_off => Some("off"),
@@ -336,6 +337,9 @@ pub(crate) fn canonical_value(def: &SettingDef, value: &LmbValue) -> Option<LmbV
         ("graphics", "upscaler_mode", "ultra quality") => "ultra-quality",
         ("graphics", "rr_mode" | "dlss_preset", "auto" | "0") => "default",
         ("graphics", "sharpening", "off") => "0",
+        ("graphics", "rr_rt_blend", _) => "off",
+        ("graphics", "ui_half", "half" | "on" | "1") => "default",
+        ("graphics", "ui_half", "0") => "off",
         ("graphics", "vram_limit", value) => value.trim_end_matches('%'),
         ("graphics", "dlss_nr_build", "standard") => "fp16",
         ("graphics", "fg_multiplier", value) => multiplier(value)?,

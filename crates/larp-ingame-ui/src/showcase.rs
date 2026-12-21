@@ -23,15 +23,15 @@ pub const NAMES: [&str; 5] = [
 
 #[derive(Clone, Debug, Default)]
 pub struct RecordingHost {
-    pub applied: Vec<(SettingId, u8, When)>,
-    pub persisted: Vec<(SettingId, u8)>,
-    pub undone: Vec<Vec<(SettingId, u8)>>,
+    pub applied: Vec<(SettingId, u16, When)>,
+    pub persisted: Vec<(SettingId, u16)>,
+    pub undone: Vec<Vec<(SettingId, u16)>>,
     pub toasts: Vec<ToastKind>,
     pub force_restart: Option<SettingId>,
     pub fail_apply: Option<SettingId>,
     pub fail_persist: Option<SettingId>,
     pub timing: Vec<(SettingId, When)>,
-    pub holds: Vec<(SettingId, u8)>,
+    pub holds: Vec<(SettingId, u16)>,
     pub exports: usize,
     pub refuse_export: bool,
     pub held: Option<Settings>,
@@ -62,7 +62,7 @@ impl OverlayHost for RecordingHost {
     fn apply_live_setting(
         &mut self,
         id: SettingId,
-        value: u8,
+        value: u16,
         when: When,
     ) -> Result<When, HostError> {
         if self.fail_apply == Some(id) {
@@ -77,7 +77,7 @@ impl OverlayHost for RecordingHost {
         Ok(effective)
     }
 
-    fn persist_setting(&mut self, id: SettingId, value: u8) -> Result<(), HostError> {
+    fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError> {
         if self.fail_persist == Some(id) {
             return Err(HostError::Io);
         }
@@ -85,7 +85,7 @@ impl OverlayHost for RecordingHost {
         Ok(())
     }
 
-    fn undo_last(&mut self, restored: &[(SettingId, u8)]) {
+    fn undo_last(&mut self, restored: &[(SettingId, u16)]) {
         self.undone.push(restored.to_vec());
     }
 
@@ -104,7 +104,7 @@ impl OverlayHost for RecordingHost {
             .map_or(id.spec().when, |(_, w)| *w)
     }
 
-    fn current(&self, id: SettingId) -> Option<u8> {
+    fn current(&self, id: SettingId) -> Option<u16> {
         self.holds.iter().find(|(h, _)| *h == id).map(|(_, v)| *v)
     }
 

@@ -665,12 +665,12 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
 }
 
 /// Resolves physical monitor dimensions for `match_monitor` startup, keeping
-/// `Console::SeriesS` capped at `1920x1080` even on 1440p/4K 16:9 monitors
+/// `Console::SeriesS` capped at `2560x1440` even on 4K monitors
 /// unless the user explicitly overrides `LARP_RESOLUTION` / `display.resolution`.
 fn resolve_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
     let clamped = larp_gpu::monitor::clamp_match_monitor(w, h, series_s);
-    if series_s && (clamped.0 > 1920 || clamped.1 > 1080) {
-        (1920, 1080)
+    if series_s && (clamped.0 > 2560 || clamped.1 > 1440) {
+        (2560, 1440)
     } else {
         clamped
     }
@@ -1056,7 +1056,7 @@ mod prompt_style_tests {
     }
 }
 
-pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 16] = [
+pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 17] = [
     ("controls", "LARP_CONTROLS", |v| match v {
         "mnk" => Some("mnk"),
         "pad" => Some("pad"),
@@ -1077,6 +1077,12 @@ pub(crate) const MENU_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 16]
     ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| match v {
         "1" => Some("1"),
         "0" => Some("0"),
+        _ => None,
+    }),
+    ("fg_camera", "LARP_FG_CAMERA", |v| match v {
+        "projection" => Some("projection"),
+        "synced" => Some("synced"),
+        "real" => Some("real"),
         _ => None,
     }),
     ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
@@ -1173,9 +1179,11 @@ const SHEET_VARS: [(&str, &str, fn(&str) -> Option<&'static str>); 9] = [
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Run before startup probes, mods and the title.
-const PIPELINE_VARS: [&str; 13] = [
+const PIPELINE_VARS: [&str; 15] = [
     "LARP_UPSCALER",
     "LARP_DLSS_RR",
+    "LARP_RR_RAW",
+    "LARP_RR_RAW_TITLE",
     "LARP_FG_BACKEND",
     "LARP_FRAME_GENERATOR",
     "LARP_XESS_FG",
@@ -1228,11 +1236,13 @@ fn apply_pipeline(
     overridden: std::collections::BTreeSet<String>,
     bench: bool,
     enforce_pipeline: bool,
-) -> bool {
+    probe_caps: impl FnOnce(&Path) -> larp_hle::settings::boot::SystemCaps,
+) {
     use larp_hle::settings::boot;
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let caps = boot::probe_caps(&exe_dir);
-    let (_, effective) = boot::resolve(&doc.canonical_doc(), caps, overridden.clone());
+    let caps = probe_caps(&exe_dir);
+    let canonical = doc.canonical_doc();
+    let (_, effective) = boot::resolve(&canonical, caps, overridden.clone());
     let receipt = effective.format_boot_receipt();
     tracing::info!("{receipt}");
     for line in receipt.lines() {
@@ -1240,10 +1250,14 @@ fn apply_pipeline(
     }
     larp_hle::settings::audit::arm(bench);
     if bench && !enforce_pipeline {
-        return false;
+        return;
     }
     let nr_override = boot::nr_override_dir();
-    for (var, value) in boot::pipeline_env(&effective, &exe_dir, nr_override.as_deref()) {
+    let env = boot::pipeline_env(&effective, &exe_dir, nr_override.as_deref());
+    for (var, value) in env
+        .into_iter()
+        .chain(boot::beer_rr_env(&canonical, &effective))
+    {
         if overridden.contains(var) {
             continue;
         }
@@ -1252,10 +1266,18 @@ fn apply_pipeline(
         boot::note_pipeline_var(var);
         println!("settings       pipeline: {var}={value}");
     }
-    false
 }
 
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+    menu_choices_with_probe(exe, stream, card, larp_hle::settings::boot::probe_caps)
+}
+
+fn menu_choices_with_probe(
+    exe: &Path,
+    stream: Option<u64>,
+    card: Option<u64>,
+    probe_caps: impl FnOnce(&Path) -> larp_hle::settings::boot::SystemCaps,
+) -> (Option<u64>, Option<u64>) {
     let bench = larp_gpu::overlay::ingame::bench_mode(std::env::vars());
     if let Some(lmb_path) = larp_hle::settings::lmb_config::active_path() {
         let inherited: std::collections::BTreeSet<String> = PIPELINE_VARS
@@ -1335,9 +1357,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
         let mut overridden = inherited;
         overridden.extend(plan.overrides.iter().map(|(key, _)| key.clone()));
-        let skodar = apply_pipeline(&doc, overridden, bench, enforce_pipeline);
+        apply_pipeline(&doc, overridden, bench, enforce_pipeline, probe_caps);
         larp_hle::settings::prime_frame_generation();
-        crate::mods::set_skodar_at_start(skodar);
         return (stream.or(plan.stream_budget_mb), card.or(plan.card_budget_mb));
     }
 
@@ -1369,7 +1390,34 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
-    crate::mods::set_skodar_at_start(false);
+    if value("fg_backend").as_deref() == Some("mvfg")
+        && std::env::var_os("LARP_FG_BACKEND").is_none()
+        && std::env::var_os("LARP_FRAME_GENERATOR").is_none()
+    {
+        // SAFETY: single-threaded startup before worker threads spawn.
+        unsafe { std::env::set_var("LARP_FRAME_GENERATOR", "mvfg") };
+        larp_hle::settings::set_by_menu("LARP_FRAME_GENERATOR");
+        larp_hle::settings::boot::note_pipeline_var("LARP_FRAME_GENERATOR");
+    }
+    if std::env::var("LARP_FRAME_GENERATOR").as_deref() == Ok("mvfg") {
+        if std::env::var_os("LARP_FG_BACKEND").is_none() {
+            // SAFETY: single-threaded startup before worker threads spawn.
+            unsafe { std::env::set_var("LARP_FG_BACKEND", "mvfg") };
+            larp_hle::settings::set_by_menu("LARP_FG_BACKEND");
+        }
+        if std::env::var_os("LARP_FRAME_GENERATION").is_none()
+            && let Some(multiplier) = value("frame_generation")
+            && matches!(
+                multiplier.as_str(),
+                "off" | "2x" | "3x" | "4x" | "5x" | "6x"
+            )
+        {
+            // SAFETY: single-threaded startup before worker threads spawn.
+            unsafe { std::env::set_var("LARP_FRAME_GENERATION", &multiplier) };
+            larp_hle::settings::set_by_menu("LARP_FRAME_GENERATION");
+        }
+        larp_hle::settings::prime_frame_generation();
+    }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
@@ -1446,6 +1494,79 @@ mod menu_choice_tests {
         assert_eq!(std::env::var("LARP_PERF_OVERLAY").as_deref(), Ok("mini"));
         settings::load(stale);
         assert_eq!(larp_gpu::dlssfg::asked_count(), 1);
+    }
+
+    #[test]
+    fn mvfg_boot_keeps_the_native_generator_through_title_settings_load() {
+        use larp_gpu::{dlssfg, mfg, slfg};
+        use larp_hle::settings::{self, lmb_config};
+        use settings::boot::{FgBackend, GpuVendor, NvidiaArch, SystemCaps};
+
+        const CHILD: &str = "LARP_TEST_MVFG_BOOT";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["canonical", "overrides", "backend_only"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", "run::menu_choice_tests::mvfg_boot_keeps_the_native_generator_through_title_settings_load"])
+                    .env(CHILD, case);
+                for var in super::PIPELINE_VARS {
+                    child.env_remove(var);
+                }
+                assert!(child.status().unwrap().success(), "{case}");
+            }
+            return;
+        };
+
+        let (text, count, backend) = match case.as_str() {
+            "canonical" => (
+                "[graphics]\nupscaler = \"dlss\"\nfg_backend = \"mvfg\"\nfg_multiplier = \"3x\"\n",
+                2,
+                "mvfg",
+            ),
+            "overrides" => (
+                "[graphics]\nupscaler = \"dlss\"\n[overrides]\nLARP_FRAME_GENERATOR = \"mvfg\"\nLARP_FRAME_GENERATION = \"2x\"\nLARP_FG_BACKEND = \"off\"\n",
+                1,
+                "off",
+            ),
+            "backend_only" => (
+                "[graphics]\nupscaler = \"dlss\"\n[overrides]\nLARP_FG_BACKEND = \"mvfg\"\nLARP_FRAME_GENERATION = \"2x\"\n",
+                1,
+                "mvfg",
+            ),
+            _ => panic!("unknown case {case}"),
+        };
+        let dir = std::env::temp_dir().join(format!("larp-mvfg-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("lmb.toml");
+        std::fs::write(&config, text).unwrap();
+        let stale = dir.join("settings.ini");
+        std::fs::write(&stale, "frame_generation = off\nframe_generator = dlss\n").unwrap();
+        lmb_config::set_active_path(lmb_config::resolve_active_path(Some(&config)));
+
+        super::menu_choices_with_probe(&dir.join("title.exe"), None, None, |_| SystemCaps {
+            gpu_vendor: GpuVendor::Nvidia,
+            nvidia_arch: NvidiaArch::Ada40,
+            hags_enabled: true,
+            has_mfg_unlocker_dll: true,
+            has_streamline_dll: true,
+            has_dlssg_dll: true,
+            ..SystemCaps::default()
+        });
+
+        assert_eq!(settings::boot::boot_effective().unwrap().fg_backend, FgBackend::Mvfg);
+        assert_eq!(std::env::var("LARP_FRAME_GENERATOR").as_deref(), Ok("mvfg"));
+        assert_eq!(std::env::var("LARP_FG_BACKEND").as_deref(), Ok(backend));
+        assert_eq!(dlssfg::chosen(), dlssfg::Generator::Mvfg);
+        assert_eq!(dlssfg::asked_count(), count);
+
+        settings::load(stale);
+        mfg::set_external_loaded(true);
+        assert!(!slfg::backend_streamline());
+        assert!(!dlssfg::dlss_generator_selected());
+        assert_eq!(dlssfg::chosen(), dlssfg::Generator::Mvfg);
+        assert_eq!(dlssfg::asked_count(), count);
+        settings::boot::release_lock();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1558,12 +1679,12 @@ mod v070_ux_tests {
     use super::{SHEET_VARS, is_native_ultrawide, resolve_match_monitor};
 
     #[test]
-    fn match_monitor_keeps_series_s_capped_at_1080p_on_4k_and_1440p_monitors() {
-        // Series S stays <= 1920x1080 under match_monitor (explicit LARP_RESOLUTION bypasses this helper).
-        assert_eq!(resolve_match_monitor(3840, 2160, true), (1920, 1080));
-        assert_eq!(resolve_match_monitor(2560, 1440, true), (1920, 1080));
-        assert_eq!(resolve_match_monitor(3440, 1440, true), (1920, 1080));
-        assert_eq!(resolve_match_monitor(2560, 1600, true), (1920, 1080));
+    fn match_monitor_keeps_series_s_capped_at_1440p_on_4k_and_1440p_monitors() {
+        // Series S stays <= 2560x1440 under match_monitor (explicit LARP_RESOLUTION bypasses this helper).
+        assert_eq!(resolve_match_monitor(3840, 2160, true), (2560, 1440));
+        assert_eq!(resolve_match_monitor(2560, 1440, true), (2560, 1440));
+        assert_eq!(resolve_match_monitor(3440, 1440, true), (2560, 1440));
+        assert_eq!(resolve_match_monitor(2560, 1600, true), (2560, 1440));
         assert_eq!(resolve_match_monitor(1920, 1080, true), (1920, 1080));
         assert_eq!(resolve_match_monitor(1280, 800, true), (1280, 720));
         // Series X preserves native 16:9, ultrawide, and 16:10 (2560x1600 / 1920x1200) monitor resolutions.

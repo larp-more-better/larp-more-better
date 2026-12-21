@@ -32,7 +32,7 @@ enum Link {
 
 const REFLEX: &str = "reflex";
 const REFLEX_PICKS: [&str; 3] = ["off", "on", "boost"];
-const FRAME_WARP_CHOICE: u8 = 3;
+const FRAME_WARP_CHOICE: u16 = 3;
 const LATENCY_TOKENS: [&str; 4] = ["off", "reflex", "reflex_boost", "frame_warp"];
 
 const UPSCALERS: [&str; 6] = ["dlss", "fsr", "xess", "off", "dlss-rr", "dittosr"];
@@ -41,6 +41,7 @@ const DLSS_RR: &str = "dlss-rr";
 const UPSCALER: &str = "upscaler";
 const PAD_CHORD: &str = "overlay_pad_chord";
 const DLSS_PRESET: &str = "dlss_preset";
+const RT_ULTRA: &str = "rt_ultra";
 const MOTION_BLUR: &str = "motion_blur";
 const MOTION_BLUR_SCALE: &str = "motion_blur_scale";
 const BLUR_STEPS: [&str; 7] = ["off", "0.25", "0.5", "0.75", "1", "1.5", "2"];
@@ -73,11 +74,18 @@ fn link(id: SettingId) -> Link {
         SettingId::FrameGen => {
             Link::Opt { key: "frame_generation", picks: &["off", "2x", "3x", "4x", "5x", "6x"] }
         }
+        SettingId::FgCamera if lmb_config::active_path().is_some() => Link::Canon,
+        SettingId::FgCamera => Link::Kept {
+            key: "fg_camera",
+            var: Some("LARP_FG_CAMERA"),
+            values: &["projection", "synced", "real"],
+            takes: Takes::Start,
+        },
         SettingId::StreamlineFg if lmb_config::active_path().is_some() => Link::Canon,
         SettingId::StreamlineFg => Link::Kept {
             key: "fg_backend",
             var: Some("LARP_FG_BACKEND"),
-            values: &["", "off", "streamline", "ngx", "fsr", "xess"],
+            values: &["", "off", "streamline", "ngx", "fsr", "xess", "mvfg"],
             takes: Takes::Start,
         },
         SettingId::Reflex => Link::Latency,
@@ -105,7 +113,7 @@ fn link(id: SettingId) -> Link {
             picks: &["off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1"],
         },
         SettingId::RtQuality => {
-            Link::Kept { key: "rt_ultra", var: Some("LARP_RT_ULTRA"), values: &["", "crisp", "max", "auto", "raw", "rr"], takes: Takes::Start }
+            Link::Kept { key: RT_ULTRA, var: Some("LARP_RT_ULTRA"), values: &["", "crisp", "max", "auto", "raw", "rr"], takes: Takes::Start }
         }
         SettingId::Hdr => Link::Kept { key: "hdr", var: Some("LARP_HDR"), values: &["", "1"], takes: Takes::Start },
         SettingId::Prompts => Link::Kept {
@@ -171,6 +179,9 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::DsTriggers => Link::Kept { key: "ds_triggers", var: Some("LARP_DS_TRIGGERS"), values: &["0", "1"], takes: Takes::Now },
         SettingId::DsHaptics => Link::Kept { key: "ds_haptics", var: Some("LARP_DS_HAPTICS"), values: &["0", "1"], takes: Takes::Now },
+        SettingId::DsPs5Feel => Link::Kept {
+            key: "ds_ps5_feel", var: Some("LARP_DS_PS5_FEEL"), values: &["auto", "on", "off"], takes: Takes::Start,
+        },
         SettingId::Achievements => Link::Achievements,
         SettingId::AimVignette => Link::Kept { key: "aim_vignette", var: Some("LARP_AIM_VIGNETTE"), values: &["0", "1"], takes: Takes::Start },
         SettingId::PerfOverlayStyle => Link::Kept {
@@ -316,6 +327,36 @@ fn link(id: SettingId) -> Link {
         | SettingId::RawTimecycleQuality
         | SettingId::RawManualMipBias
         | SettingId::RrRaw => Link::Canon,
+        SettingId::RrPreset
+        | SettingId::Exposure
+        | SettingId::HudPlacement
+        | SettingId::HudScale
+        | SettingId::VramLimit
+        | SettingId::NvapiCvv
+        | SettingId::Language
+        | SettingId::HdrExposure
+        | SettingId::HdrHighlights
+        | SettingId::HdrShadows
+        | SettingId::HdrContrast
+        | SettingId::HdrSaturation
+        | SettingId::HdrHighlightSaturation
+        | SettingId::HdrBlowout
+        | SettingId::HdrBlackFloor
+        | SettingId::HdrVignette
+        | SettingId::HdrDither
+        | SettingId::HdrHueCorrection
+        | SettingId::HdrGradeStrength
+        | SettingId::HdrWhiteClip
+        | SettingId::HdrGammaCorrection
+        | SettingId::HdrHueProcessor
+        | SettingId::HdrPerChannel
+        | SettingId::HdrBlowoutRestoration
+        | SettingId::HdrSaturationCorrection
+        | SettingId::HdrGradeHueCorrection
+        | SettingId::HdrRenodxUpgrade => Link::Opt {
+            key: id.game_key().expect("game setting key"),
+            picks: id.spec().options,
+        },
         SettingId::MotionBlurScale => Link::Opt {
             key: MOTION_BLUR_SCALE,
             picks: &["0.25", "0.5", "0.75", "1", "1.5", "2"],
@@ -372,14 +413,14 @@ pub(super) fn set_pick(s: &mut State, o: usize, text: Option<&str>) -> Result<Ta
     Ok(takes(store::apply_pick(s, o, pick)))
 }
 
-fn upscaler_text(_s: &State, v: u8) -> Result<&'static str, HostError> {
+fn upscaler_text(_s: &State, v: u16) -> Result<&'static str, HostError> {
     match UPSCALERS.get(usize::from(v)) {
         Some(t) => Ok(*t),
         None => Err(HostError::Rejected),
     }
 }
 
-pub(super) fn rr_text(s: &State, v: u8) -> Result<Option<&'static str>, HostError> {
+pub(super) fn rr_text(s: &State, v: u16) -> Result<Option<&'static str>, HostError> {
     let o = opt(s, UPSCALER)?;
     let now = chosen(&s.opts[o]);
     let dlss = matches!(now, Some(DLSS | DLSS_RR));
@@ -396,7 +437,7 @@ fn blur_choice(v: usize) -> Option<(&'static str, Option<&'static str>)> {
     BLUR_STEPS.get(v).map(|&step| if step == "off" { ("off", None) } else { ("on", Some(step)) })
 }
 
-fn apply_blur(s: &mut State, v: u8) -> Result<Takes, HostError> {
+fn apply_blur(s: &mut State, v: u16) -> Result<Takes, HostError> {
     let (enabled, scale) = blur_choice(usize::from(v)).ok_or(HostError::Rejected)?;
     let blur = opt(s, MOTION_BLUR)?;
     let strength = opt(s, MOTION_BLUR_SCALE)?;
@@ -419,7 +460,7 @@ fn apply_blur(s: &mut State, v: u8) -> Result<Takes, HostError> {
     Ok(takes(s.opts[blur].when(s.live)))
 }
 
-fn shown_blur(s: &State) -> Option<u8> {
+fn shown_blur(s: &State) -> Option<u16> {
     let blur = &s.opts[opt(s, MOTION_BLUR).ok()?];
     let enabled = chosen(blur).map_or_else(
         || blur.title.is_none_or(|v| v != 0.0),
@@ -435,7 +476,7 @@ fn shown_blur(s: &State) -> Option<u8> {
     };
     BLUR_STEPS[1..].iter()
         .position(|text| text.parse::<f64>().is_ok_and(|step| (step - scale).abs() < 0.001))
-        .map(|i| i as u8 + 1)
+        .map(|i| i as u16 + 1)
 }
 
 fn start_row(key: &str) -> Result<(usize, &'static extra::Start), HostError> {
@@ -443,7 +484,13 @@ fn start_row(key: &str) -> Result<(usize, &'static extra::Start), HostError> {
     Ok((i, &extra::STARTS[i]))
 }
 
-fn apply_start(s: &mut State, id: SettingId, key: &str, picks: &[&str], v: u8) -> Result<Takes, HostError> {
+fn apply_start(
+    s: &mut State,
+    id: SettingId,
+    key: &str,
+    picks: &[&str],
+    v: u16,
+) -> Result<Takes, HostError> {
     let (i, row) = start_row(key)?;
     let pick = *picks.get(usize::from(v)).ok_or(HostError::Rejected)?;
     let to = row.values.iter().position(|(value, _)| *value == pick).ok_or(HostError::Rejected)?;
@@ -454,10 +501,13 @@ fn apply_start(s: &mut State, id: SettingId, key: &str, picks: &[&str], v: u8) -
     Ok(id.spec().when)
 }
 
-fn shown_start(s: &State, key: &str, picks: &[&str]) -> Option<u8> {
+fn shown_start(s: &State, key: &str, picks: &[&str]) -> Option<u16> {
     let (i, row) = start_row(key).ok()?;
     let value = row.values[extra::current(s, i)].0;
-    picks.iter().position(|p| *p == value).and_then(|i| u8::try_from(i).ok())
+    picks
+        .iter()
+        .position(|p| *p == value)
+        .and_then(|i| u16::try_from(i).ok())
 }
 
 #[derive(Clone, Copy)]
@@ -524,18 +574,18 @@ fn canon_doc(s: &State) -> &LmbDoc {
     })
 }
 
-fn shown_canon(s: &State, id: SettingId) -> Option<u8> {
+fn shown_canon(s: &State, id: SettingId) -> Option<u16> {
     if let Some(&v) = s.store.canon_edits.get(&id.index()) {
         return Some(v);
     }
     let (canon, _) = canon_of(id).ok()?;
     match canon_doc(s).get(canon.section, canon.key) {
-        Some(value) => token_index(canon, value).and_then(|i| u8::try_from(i).ok()),
+        Some(value) => token_index(canon, value).and_then(|i| u16::try_from(i).ok()),
         None => Some(id.spec().default),
     }
 }
 
-fn canon_edit(id: SettingId, v: u8) -> Result<PendingLmbEdit, HostError> {
+fn canon_edit(id: SettingId, v: u16) -> Result<PendingLmbEdit, HostError> {
     let (canon, field) = canon_of(id)?;
     let token = *canon.tokens.get(usize::from(v)).ok_or(HostError::Rejected)?;
     let value = match token {
@@ -573,19 +623,22 @@ fn saved_templates(dir: &std::path::Path) -> Vec<Template> {
         .collect()
 }
 
-fn template_choice(all: &[Template], name: &str) -> u8 {
-    all.iter().position(|template| template.name == name).and_then(|i| u8::try_from(i + 1).ok()).unwrap_or(0)
+fn template_choice(all: &[Template], name: &str) -> u16 {
+    all.iter()
+        .position(|template| template.name == name)
+        .and_then(|i| u16::try_from(i + 1).ok())
+        .unwrap_or(0)
 }
 
-fn detect_template(all: &[Template], doc: &LmbDoc) -> u8 {
+fn detect_template(all: &[Template], doc: &LmbDoc) -> u16 {
     template_choice(all, templates::detect_active_preset(doc, all))
 }
 
-fn shown_template(s: &State) -> u8 {
+fn shown_template(s: &State) -> u16 {
     s.store.template.unwrap_or_else(|| detect_template(templates(s), canon_doc(s)))
 }
 
-fn template_edit(s: &State, v: u8) -> Result<PendingLmbEdit, HostError> {
+fn template_edit(s: &State, v: u16) -> Result<PendingLmbEdit, HostError> {
     let all = templates(s);
     let template = match usize::from(v).checked_sub(1) {
         None => None,
@@ -605,7 +658,7 @@ pub(super) fn frame_warp_on(s: &State) -> bool {
     shown(s, SettingId::FrameWarp) == Some(value::ON)
 }
 
-fn apply_latency(s: &mut State, v: u8) -> Result<Takes, HostError> {
+fn apply_latency(s: &mut State, v: u16) -> Result<Takes, HostError> {
     let reflex = match v {
         FRAME_WARP_CHOICE => "on",
         _ => *REFLEX_PICKS.get(usize::from(v)).ok_or(HostError::Rejected)?,
@@ -620,11 +673,11 @@ fn apply_latency(s: &mut State, v: u8) -> Result<Takes, HostError> {
     if !warp_changes {
         return Ok(takes);
     }
-    apply(s, SettingId::FrameWarp, u8::from(warp))?;
+    apply(s, SettingId::FrameWarp, u16::from(warp))?;
     Ok(Takes::Start)
 }
 
-fn shown_opt(s: &State, id: SettingId, key: &str, picks: &[&str]) -> Option<u8> {
+fn shown_opt(s: &State, id: SettingId, key: &str, picks: &[&str]) -> Option<u16> {
     let o = &s.opts[opt(s, key).ok()?];
     if id == SettingId::Resolution && chosen(o).is_none() {
         return Some(id.spec().default);
@@ -635,10 +688,10 @@ fn shown_opt(s: &State, id: SettingId, key: &str, picks: &[&str]) -> Option<u8> 
         .iter()
         .position(|p| p.eq_ignore_ascii_case(text))
         .or_else(|| picks.iter().position(|p| p.is_empty()).filter(|_| unset))
-        .and_then(|i| u8::try_from(i).ok())
+        .and_then(|i| u16::try_from(i).ok())
 }
 
-fn profile_index(profile: crate::modules::gameinput::mouse::Profile) -> u8 {
+fn profile_index(profile: crate::modules::gameinput::mouse::Profile) -> u16 {
     use crate::modules::gameinput::mouse::Profile;
     match profile {
         Profile::Modern => 0,
@@ -648,7 +701,7 @@ fn profile_index(profile: crate::modules::gameinput::mouse::Profile) -> u8 {
     }
 }
 
-pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostError> {
+pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostError> {
     if fixed(s, id) {
         return Err(HostError::Rejected);
     }
@@ -682,20 +735,16 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostEr
                     }
                 }
                 SettingId::PerfHud => {
-                    larp_gpu::overlay::ingame::set_hud_mode(v);
+                    larp_gpu::overlay::ingame::set_hud_mode(v as u8);
                     if !larp_gpu::overlay::ingame::usable()
-                        || larp_gpu::overlay::perf::style() == larp_gpu::overlay::perf::Style::Classic
+                        || larp_gpu::overlay::perf::classic_pinned()
                     {
                         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(v)));
                     }
                 }
                 SettingId::PerfOverlayStyle => {
-                    let style = larp_gpu::overlay::perf::Style::from_choice(v);
+                    let style = larp_gpu::overlay::perf::Style::from_choice(v as u8);
                     larp_gpu::overlay::perf::set_style(style);
-                    if style == larp_gpu::overlay::perf::Style::Classic {
-                        let hud = shown(s, SettingId::PerfHud).unwrap_or(value::HUD_COMPACT);
-                        larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(u32::from(hud)));
-                    }
                 }
                 SettingId::PerfCorner => {
                     let _ = larp_gpu::overlay::panels::set("panel_corner", kept);
@@ -709,18 +758,20 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostEr
                     use crate::modules::gameinput::mouse::{Profile, set_profile};
                     set_profile(Profile::parse(kept).ok_or(HostError::Rejected)?).map_err(|_| HostError::Io)?;
                 }
-                SettingId::Prompts => larp_game::prompts::hook::set_mode(v),
+                SettingId::Prompts => larp_game::prompts::hook::set_mode(v as u8),
                 SettingId::DsTriggers => crate::modules::gameinput::set_adaptive_triggers(v == value::ON),
                 SettingId::DsHaptics => crate::modules::gameinput::set_haptics(v == value::ON),
                 SettingId::DepthOfField => super::set_dof_enabled(v == value::ON),
                 SettingId::RainFix => super::set_rain_fix_enabled(v == value::ON),
                 SettingId::TouchpadMap => crate::modules::gameinput::set_touchpad_map(v == value::ON),
-                SettingId::PadFirstPerson => crate::modules::gameinput::set_pad_first_person(v),
+                SettingId::PadFirstPerson => crate::modules::gameinput::set_pad_first_person(v as u8),
                 SettingId::Vignette if vignette_live() => larp_gpu::tonemap::set_vignette_off(v == value::OFF),
                 SettingId::HdrBrightness => {
                     larp_gpu::tonemap::set_brightness(kept.parse().map_err(|_| HostError::Rejected)?);
                 }
-                SettingId::SharpenMode => larp_gpu::sharpen::set_mode(sharpen_mode(v).ok_or(HostError::Rejected)?),
+                SettingId::SharpenMode => {
+                    larp_gpu::sharpen::set_mode(sharpen_mode(v).ok_or(HostError::Rejected)?)
+                }
                 _ => {}
             }
             s.store.edited.insert(key);
@@ -765,11 +816,31 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostEr
             if lmb_config::active_path().is_none() {
                 return Err(HostError::Unavailable);
             }
+            if id == SettingId::RrRaw && v == value::ON {
+                let crisp_needed = shown(s, SettingId::RtQuality) == Some(value::RT_STOCK);
+                if crisp_needed && fixed(s, SettingId::RtQuality) {
+                    return Err(HostError::Rejected);
+                }
+                let upscaler = opt(s, UPSCALER)?;
+                if chosen(&s.opts[upscaler]) != Some(DLSS_RR) {
+                    set_pick(s, upscaler, Some(DLSS_RR))?;
+                }
+                if crisp_needed {
+                    s.store.edited.insert(RT_ULTRA);
+                    store::set_cached_value(s, RT_ULTRA, Some("crisp"));
+                }
+            }
             s.store.canon_edits.insert(id.index(), v);
-            if larp_ingame_ui::gyro::set_choice(id, v) {
-                return Ok(if id == SettingId::GyroMode && v != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
-                    Takes::Start
-                } else { Takes::Now });
+            if let Ok(gyro_index) = u8::try_from(v)
+                && larp_ingame_ui::gyro::set_choice(id, gyro_index)
+            {
+                return Ok(
+                    if id == SettingId::GyroMode && v != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
+                        Takes::Start
+                    } else {
+                        Takes::Now
+                    },
+                );
             }
             Ok(Takes::Start)
         }
@@ -789,7 +860,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u8) -> Result<Takes, HostEr
     }
 }
 
-fn persist(s: &mut State, id: SettingId, v: u8) -> Result<(), HostError> {
+fn persist(s: &mut State, id: SettingId, v: u16) -> Result<(), HostError> {
     let o = match link(id) {
         Link::Kept { key, values, .. } => {
             let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
@@ -800,7 +871,7 @@ fn persist(s: &mut State, id: SettingId, v: u8) -> Result<(), HostError> {
         Link::Session => return Ok(()),
         Link::Latency => {
             store::persist_pick(s, opt(s, REFLEX)?).map_err(|_| HostError::Io)?;
-            return persist(s, SettingId::FrameWarp, u8::from(v == FRAME_WARP_CHOICE));
+            return persist(s, SettingId::FrameWarp, u16::from(v == FRAME_WARP_CHOICE));
         }
         Link::Achievements => {
             let mut cfg = crate::achievements::config();
@@ -844,8 +915,8 @@ impl StartupSwitches {
         }
     }
 
-    fn choice(&self, id: SettingId) -> Option<u8> {
-        Some(u8::from(match id {
+    fn choice(&self, id: SettingId) -> Option<u16> {
+        Some(u16::from(match id {
             SettingId::Hdr => self.hdr,
             SettingId::FrameWarp => self.frame_warp,
             SettingId::DlssNr => self.neural_rendering,
@@ -855,8 +926,8 @@ impl StartupSwitches {
     }
 }
 
-pub(super) fn shown(s: &State, id: SettingId) -> Option<u8> {
-    let index = |i: usize| u8::try_from(i).ok();
+pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
+    let index = |i: usize| u16::try_from(i).ok();
     match link(id) {
         Link::Opt { key, picks } => shown_opt(s, id, key, picks),
         Link::Latency if frame_warp_on(s) => Some(FRAME_WARP_CHOICE),
@@ -872,16 +943,20 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u8> {
         }
         Link::RayReconstruction => {
             let text = chosen(&s.opts[opt(s, UPSCALER).ok()?]);
-            Some(u8::from(text.is_some_and(|t| t.eq_ignore_ascii_case(DLSS_RR))))
+            Some(u16::from(
+                text.is_some_and(|t| t.eq_ignore_ascii_case(DLSS_RR)),
+            ))
         }
         Link::MotionBlur => shown_blur(s),
         Link::Start { key, picks } => shown_start(s, key, picks),
-        Link::KbmEnabled => Some(u8::from(crate::modules::gameinput::mouse::live_enabled())),
-        Link::KeyboardDriving => Some(u8::from(crate::modules::gameinput::mouse::keyboard_driving_wanted())),
-        Link::Achievements => Some(u8::from(crate::achievements::config().enabled)),
+        Link::KbmEnabled => Some(u16::from(crate::modules::gameinput::mouse::live_enabled())),
+        Link::KeyboardDriving => Some(u16::from(
+            crate::modules::gameinput::mouse::keyboard_driving_wanted(),
+        )),
+        Link::Achievements => Some(u16::from(crate::achievements::config().enabled)),
         Link::Canon => shown_canon(s, id),
         Link::Session if id == SettingId::GyroCalibrate => Some(0),
-        Link::Session => Some(u8::from(s.store.raw_tweaks)),
+        Link::Session => Some(u16::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { key, var, values, .. } => {
             if !s.store.edited.contains(key) && let Some(v) = s.store.startup_switches.as_ref().and_then(|boot| boot.choice(id)) {
@@ -928,7 +1003,7 @@ pub(super) fn brightness_index(text: &str) -> Option<usize> {
         .position(|step| step.parse::<f64>().is_ok_and(|step| (step - wanted).abs() < 0.001))
 }
 
-pub(super) fn sharpen_mode(v: u8) -> Option<larp_gpu::sharpen::Mode> {
+pub(super) fn sharpen_mode(v: u16) -> Option<larp_gpu::sharpen::Mode> {
     use larp_gpu::sharpen::Mode;
     match v {
         value::SHARPEN_NIS => Some(Mode::Nis),
@@ -937,14 +1012,14 @@ pub(super) fn sharpen_mode(v: u8) -> Option<larp_gpu::sharpen::Mode> {
     }
 }
 
-fn sharpen_index(mode: larp_gpu::sharpen::Mode) -> u8 {
+fn sharpen_index(mode: larp_gpu::sharpen::Mode) -> u16 {
     match mode {
         larp_gpu::sharpen::Mode::Nis => value::SHARPEN_NIS,
         larp_gpu::sharpen::Mode::Cas => value::SHARPEN_CAS,
     }
 }
 
-fn inherited_hud(legacy: Option<&str>) -> u8 {
+fn inherited_hud(legacy: Option<&str>) -> u16 {
     use larp_gpu::overlay::perf::Size;
     match legacy.map(Size::from_setting) {
         Some(Size::Off) => value::HUD_OFF,
@@ -953,7 +1028,7 @@ fn inherited_hud(legacy: Option<&str>) -> u8 {
     }
 }
 
-fn upscaler_index(upscaler: u32) -> Option<u8> {
+fn upscaler_index(upscaler: u32) -> Option<u16> {
     use larp_gpu::dlss;
     let text = match upscaler {
         dlss::DLSS => DLSS,
@@ -967,8 +1042,11 @@ fn upscaler_index(upscaler: u32) -> Option<u8> {
     upscaler_row(text)
 }
 
-fn upscaler_row(text: &str) -> Option<u8> {
-    UPSCALERS.iter().position(|u| u.eq_ignore_ascii_case(text)).and_then(|i| u8::try_from(i).ok())
+fn upscaler_row(text: &str) -> Option<u16> {
+    UPSCALERS
+        .iter()
+        .position(|u| u.eq_ignore_ascii_case(text))
+        .and_then(|i| u16::try_from(i).ok())
 }
 
 fn kept_text(key: &str, env: Option<Option<String>>, saved: Option<String>) -> Option<String> {
@@ -982,7 +1060,9 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
     match key {
         "fg_backend" if kept.eq_ignore_ascii_case("auto") => "",
         "fg_backend" if kept.eq_ignore_ascii_case("sl") => "streamline",
+        RT_ULTRA if kept.eq_ignore_ascii_case("off") => "",
         "ds_triggers" | "ds_haptics" if kept.eq_ignore_ascii_case("auto") => "1",
+        "ds_ps5_feel" => crate::modules::gameinput::ps5_feel_choice(kept),
         "vsync" | "rt_gi_ultra" | "vignette" | "aim_vignette" | "heatwave" | "weather_fix" | "rain_fix" | "ds_touchpad_map" | "ds_triggers" | "ds_haptics" | "shader_toast" => {
             match super::lmb_config::parse_tolerant_bool(kept) {
                 Some(true) => "1",
@@ -1012,8 +1092,8 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
             _ => kept,
         },
         "pad_first_person" => match kept.to_ascii_lowercase().as_str() {
-            "" | "default" | "square+dpad_down" | "x_dpad_down" | "3" => "square_dpad_down",
-            "0" | "false" | "no" | "none" => "off",
+            "square+dpad_down" | "x_dpad_down" | "3" => "square_dpad_down",
+            "" | "default" | "0" | "false" | "no" | "none" => "off",
             "1" => "stick_clicks",
             "2" => "steam_grip",
             _ => kept,
@@ -1134,7 +1214,7 @@ const PRESET_SETTINGS: [SettingId; 8] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Preset {
-    choice: u8,
+    choice: u16,
 }
 
 impl Preset {
@@ -1148,6 +1228,7 @@ enum PendingLmbEdit {
     GameSettings(Vec<(&'static str, &'static str)>),
     Achievements(crate::achievements::AchievementsConfig),
     Canonical { section: &'static str, key: &'static str, value: Option<core::LmbValue> },
+    BeerRr { crisp: bool },
     Template { template: Option<Template>, profile: String },
 }
 
@@ -1172,6 +1253,22 @@ fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>, m
             }
             *doc = LmbDocument::from_file_text(&canonical.to_toml());
         }
+        Some(PendingLmbEdit::BeerRr { crisp }) => {
+            let mut canonical = doc.canonical_doc();
+            canonical.set("graphics", "rr_raw", core::LmbValue::Bool(true));
+            canonical.set("graphics", "rr_rt_blend", "off");
+            canonical.set("graphics", UPSCALER, DLSS);
+            canonical.set("graphics", "ray_reconstruction", core::LmbValue::Bool(true));
+            if crisp
+                && canonical
+                    .get("graphics", RT_ULTRA)
+                    .and_then(core::LmbValue::as_str)
+                    .is_none_or(|mode| mode == "off")
+            {
+                canonical.set("graphics", RT_ULTRA, "crisp");
+            }
+            *doc = LmbDocument::from_file_text(&canonical.to_toml());
+        }
         Some(PendingLmbEdit::Template { template, profile }) => {
             let mut canonical = doc.canonical_doc();
             if let Some(template) = &template {
@@ -1187,7 +1284,7 @@ fn apply_pending_lmb_edit(doc: &mut LmbDocument, edit: Option<PendingLmbEdit>, m
     }
 }
 
-fn settle_template(doc: &mut LmbDocument, all: &[Template], before: u8) -> u8 {
+fn settle_template(doc: &mut LmbDocument, all: &[Template], before: u16) -> u16 {
     let mut canonical = doc.canonical_doc();
     let after = detect_template(all, &canonical);
     if before != 0 && after == 0 {
@@ -1202,7 +1299,11 @@ fn should_leave_preset(s: &State, id: SettingId) -> bool {
         && s.store.preset.as_ref().is_some_and(|preset| preset.choice != 0)
 }
 
-fn stage_lmb_persist(s: &mut State, id: SettingId, v: u8) -> Result<Option<PendingLmbEdit>, HostError> {
+fn stage_lmb_persist(
+    s: &mut State,
+    id: SettingId,
+    v: u16,
+) -> Result<Option<PendingLmbEdit>, HostError> {
     let picks: Vec<usize> = match link(id) {
         Link::Kept { key, values, .. } => {
             let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
@@ -1211,6 +1312,12 @@ fn stage_lmb_persist(s: &mut State, id: SettingId, v: u8) -> Result<Option<Pendi
             return Ok(Some(PendingLmbEdit::MenuValue { key, value: to }));
         }
         Link::KbmEnabled | Link::KeyboardDriving | Link::Start { .. } | Link::Session => return Ok(None),
+        Link::Canon if id == SettingId::RrRaw && v == value::ON => {
+            let upscaler = opt(s, UPSCALER)?;
+            s.file.set(UPSCALER, DLSS_RR, s.opts[upscaler].def.page);
+            let crisp = shown(s, SettingId::RtQuality) == Some(value::RT_CRISP);
+            return Ok(Some(PendingLmbEdit::BeerRr { crisp }));
+        }
         Link::Canon => return canon_edit(id, v).map(Some),
         Link::Template => return template_edit(s, v).map(Some),
         Link::Latency => {
@@ -1254,7 +1361,12 @@ fn stage_lmb_persist(s: &mut State, id: SettingId, v: u8) -> Result<Option<Pendi
 pub struct OverlaySettings;
 
 impl OverlayHost for OverlaySettings {
-    fn apply_live_setting(&mut self, id: SettingId, value: u8, _when: Takes) -> Result<Takes, HostError> {
+    fn apply_live_setting(
+        &mut self,
+        id: SettingId,
+        value: u16,
+        _when: Takes,
+    ) -> Result<Takes, HostError> {
         let result = {
             let mut guard = state();
             let s = guard.as_mut().ok_or(HostError::Unavailable)?;
@@ -1268,7 +1380,7 @@ impl OverlayHost for OverlaySettings {
         result
     }
 
-    fn persist_setting(&mut self, id: SettingId, value: u8) -> Result<(), HostError> {
+    fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError> {
         let lmb = lmb_config::active_path();
         if let Some(lmb) = lmb {
             let staged = {
@@ -1329,7 +1441,7 @@ impl OverlayHost for OverlaySettings {
         result
     }
 
-    fn undo_last(&mut self, restored: &[(SettingId, u8)]) {
+    fn undo_last(&mut self, restored: &[(SettingId, u16)]) {
         println!("settings       overlay: undid {} change(s)", restored.len());
     }
 
@@ -1357,7 +1469,7 @@ impl OverlayHost for OverlaySettings {
         state().as_ref().map_or(id.spec().when, |s| timing(s, id))
     }
 
-    fn current(&self, id: SettingId) -> Option<u8> {
+    fn current(&self, id: SettingId) -> Option<u16> {
         state().as_ref().and_then(|s| shown(s, id))
     }
 

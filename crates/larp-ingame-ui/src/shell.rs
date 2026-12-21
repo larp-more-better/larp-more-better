@@ -18,8 +18,10 @@ use crate::input::{Action, BACKSPACE, Device, Dir, InputController, InputEvent, 
 use crate::paint::{self, ROW_H, View};
 use crate::prewarm::{Prewarm, PrewarmReport};
 use crate::restart::{PendingSet, RestartTracker};
-use crate::settings::{Control, IdSet, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
-use crate::telemetry::{FrameSample, PerfStatus, Telemetry};
+use crate::settings::{
+    Control, IdSet, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value,
+};
+use crate::telemetry::{FrameSample, PerfStatus, SPARK_FRAMES, Telemetry};
 use crate::truth::{Feature, PipelineBase, Truth};
 
 pub const HINT_SECONDS: f64 = 4.0;
@@ -38,13 +40,13 @@ pub mod node {
     pub const MODE_SIMPLE: u32 = 3;
     pub const MODE_ADVANCED: u32 = 4;
     pub const TAB_BASE: u32 = 10;
-    pub const ROW_BASE: u32 = 20;
-    pub const FIX: u32 = 208;
-    pub const LATER: u32 = 209;
-    pub const UNDO: u32 = 210;
-    pub const EXPORT: u32 = 211;
-    pub const BUG_BUNDLE: u32 = 212;
-    pub const EXIT_GAME: u32 = 213;
+    pub const ROW_BASE: u32 = 300;
+    pub const FIX: u32 = 200;
+    pub const LATER: u32 = 201;
+    pub const UNDO: u32 = 202;
+    pub const EXPORT: u32 = 203;
+    pub const BUG_BUNDLE: u32 = 204;
+    pub const EXIT_GAME: u32 = 205;
     pub const ACH_FILTER_ALL: u32 = 220;
     pub const ACH_FILTER_UNLOCKED: u32 = 221;
     pub const ACH_FILTER_LOCKED: u32 = 222;
@@ -59,7 +61,8 @@ pub mod node {
 
 const ACH_CTRL_COUNT: usize = 6;
 
-const _: () = assert!(node::ROW_BASE + SETTING_COUNT as u32 <= node::FIX);
+const _: () = assert!(node::ACH_CTRL_TEST_TOAST < node::ROW_BASE);
+const _: () = assert!(node::ROW_BASE + SETTING_COUNT as u32 <= node::ACH_ROW_BASE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetState {
@@ -75,7 +78,7 @@ pub enum HudMode {
 }
 
 impl HudMode {
-    pub fn from_value(v: u8) -> Self {
+    pub fn from_value(v: u16) -> Self {
         match v {
             value::HUD_COMPACT => HudMode::Compact,
             value::HUD_EXPANDED => HudMode::Expanded,
@@ -83,7 +86,7 @@ impl HudMode {
         }
     }
 
-    pub fn value(self) -> u8 {
+    pub fn value(self) -> u16 {
         match self {
             HudMode::Off => value::HUD_OFF,
             HudMode::Compact => value::HUD_COMPACT,
@@ -262,12 +265,12 @@ impl AchToastState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UndoRecord {
-    changes: [(u8, u8, u8); UNDO_MAX],
+    changes: [(u8, u16, u16); UNDO_MAX],
     len: usize,
 }
 
 impl UndoRecord {
-    fn push(&mut self, id: SettingId, old: u8, new: u8) {
+    fn push(&mut self, id: SettingId, old: u16, new: u16) {
         if self.len < UNDO_MAX {
             self.changes[self.len] = (id as u8, old, new);
             self.len += 1;
@@ -282,7 +285,7 @@ impl UndoRecord {
         self.len == 0
     }
 
-    pub fn get(&self, i: usize) -> Option<(SettingId, u8, u8)> {
+    pub fn get(&self, i: usize) -> Option<(SettingId, u16, u16)> {
         (i < self.len).then(|| {
             let (id, old, new) = self.changes[i];
             (SettingId::ALL[id as usize], old, new)
@@ -507,7 +510,7 @@ impl OverlayShell {
         HudMode::from_value(self.live(SettingId::PerfHud))
     }
 
-    fn live(&self, id: SettingId) -> u8 {
+    fn live(&self, id: SettingId) -> u16 {
         self.restart.applied().get(id)
     }
 
@@ -921,10 +924,16 @@ impl OverlayShell {
         self.set_focus(i, t, true);
     }
 
-    pub fn set_hud_mode(&mut self, mode: u8, t: f64) {
+    pub fn set_hud_mode(&mut self, mode: u16, t: f64) {
         self.settings.set(SettingId::PerfHud, mode);
         self.restart.mark_applied(SettingId::PerfHud, mode);
         self.sync_hud(t);
+    }
+
+    pub fn set_perf_overlay_style(&mut self, style: u16) {
+        self.settings.set(SettingId::PerfOverlayStyle, style);
+        self.restart
+            .mark_applied(SettingId::PerfOverlayStyle, style);
     }
 
     fn sync_hud(&mut self, t: f64) {
@@ -947,7 +956,7 @@ impl OverlayShell {
     fn write(
         &mut self,
         id: SettingId,
-        v: u8,
+        v: u16,
         show_feedback: bool,
         t: f64,
         host: &mut dyn OverlayHost,
@@ -967,6 +976,7 @@ impl OverlayShell {
         };
         let gyro_rows_changed = id == SettingId::GyroMode
             && self.settings.is_on(id) != next.is_on(id);
+        let beer_rr_enabled = id == SettingId::RrRaw && v == value::ON;
         self.settings = next;
         if gyro_rows_changed {
             // Reject stale hit rectangles until the new list has been painted.
@@ -986,7 +996,28 @@ impl OverlayShell {
             self.undo = None;
             self.notify(ToastKind::SaveFailed(id), FAILED_SECONDS, t, host);
         } else if show_feedback && self.sheet_open {
-            self.notify(ToastKind::SettingSaved(id, when), 2.5, t, host);
+            let notice = if beer_rr_enabled {
+                ToastKind::BeerRrEnabled
+            } else {
+                ToastKind::SettingSaved(id, when)
+            };
+            self.notify(notice, if beer_rr_enabled { 4.0 } else { 2.5 }, t, host);
+        }
+        if beer_rr_enabled {
+            for prerequisite in [
+                SettingId::Upscaler,
+                SettingId::RayReconstruction,
+                SettingId::RtQuality,
+            ] {
+                if let Some(v) = host.current(prerequisite) {
+                    self.settings.set(prerequisite, v);
+                    let when = host.timing(prerequisite);
+                    self.effective[prerequisite.index()] = when;
+                    if when != When::Start {
+                        self.restart.mark_applied(prerequisite, v);
+                    }
+                }
+            }
         }
         self.refresh_linked(id, live, host);
         self.refresh_preset(id, host);
@@ -1044,13 +1075,13 @@ impl OverlayShell {
         }
     }
 
-    fn preset_step(&self, delta: i32, wrap: bool) -> u8 {
-        let is_offered = |v: &u8| {
+    fn preset_step(&self, delta: i32, wrap: bool) -> u16 {
+        let is_offered = |v: &u16| {
             usize::from(*v).checked_sub(usize::from(value::PRESET_FIRST_SAVED)).is_none_or(|i| self.saved_presets[i].is_some())
         };
-        let mut offered = [0u8; crate::settings::PRESET_CHOICES.len()];
+        let mut offered = [0u16; crate::settings::PRESET_CHOICES.len()];
         let mut n = 0;
-        for v in (0..offered.len() as u8).filter(is_offered) {
+        for v in (0..offered.len() as u16).filter(is_offered) {
             offered[n] = v;
             n += 1;
         }
@@ -1060,7 +1091,7 @@ impl OverlayShell {
         offered[at as usize]
     }
 
-    fn edit(&mut self, id: SettingId, v: u8, t: f64, host: &mut dyn OverlayHost) {
+    fn edit(&mut self, id: SettingId, v: u16, t: f64, host: &mut dyn OverlayHost) {
         if let Ok(true) = self.write(id, v, true, t, host) {
             self.undo = None;
         }
@@ -1607,6 +1638,13 @@ impl OverlayShell {
     pub fn view(&self) -> View {
         let t = self.now;
         let pending = self.pending_restart();
+        let mut spark = [0.0; SPARK_FRAMES];
+        let spark_n = if self.settings.get(SettingId::PerfOverlayStyle) == value::PERF_STYLE_CLASSIC
+        {
+            self.telemetry.spark(&mut spark)
+        } else {
+            0
+        };
         View {
             t,
             reduce_motion: self.reduce_motion(),
@@ -1638,6 +1676,8 @@ impl OverlayShell {
             searching: self.typing,
             pending,
             banner: self.restart_banner_visible(),
+            spark,
+            spark_n,
             hud_vis: if self.hud_hidden || self.prewarm_only { 0.0 } else { self.hud_vis.value(t).clamp(0.0, 1.0) },
             hud_morph: self.hud_morph.value(t),
             stats: self.telemetry.stats(),
@@ -1953,6 +1993,46 @@ mod tests {
     }
 
     #[test]
+    fn beer_rr_shows_the_combo_and_preserves_an_existing_rt_mode() {
+        for (initial, selected) in [
+            (value::RT_STOCK, value::RT_CRISP),
+            (value::RT_MAX, value::RT_MAX),
+        ] {
+            let mut r = Rig::new(Rig::quiet_boot().with(SettingId::RtQuality, initial));
+            r.open_settled();
+            r.focus(SettingId::RrRaw);
+            r.host.holds.extend([
+                (SettingId::Upscaler, value::UPSCALER_DLSS_RR),
+                (SettingId::RayReconstruction, value::ON),
+                (SettingId::RtQuality, selected),
+            ]);
+
+            for expected in [value::ON, value::OFF] {
+                r.key(if expected == value::ON {
+                    Key::Right
+                } else {
+                    Key::Left
+                });
+                let settings = r.shell.settings();
+                assert_eq!(settings.get(SettingId::RrRaw), expected);
+                assert_eq!(settings.get(SettingId::Upscaler), value::UPSCALER_DLSS_RR);
+                assert_eq!(settings.get(SettingId::RayReconstruction), value::ON);
+                assert_eq!(settings.get(SettingId::RtQuality), selected);
+                if expected == value::ON {
+                    assert_eq!(r.host.toasts.last(), Some(&ToastKind::BeerRrEnabled));
+                }
+            }
+            assert_eq!(
+                r.host.persisted,
+                [
+                    (SettingId::RrRaw, value::ON),
+                    (SettingId::RrRaw, value::OFF)
+                ],
+            );
+        }
+    }
+
+    #[test]
     fn search_reaches_raw_engine_fields_once_raw_engine_tweaks_is_on() {
         let mut r = Rig::new(Rig::quiet_boot().with(SettingId::RawTweaks, value::ON));
         r.open_settled();
@@ -2096,7 +2176,7 @@ mod tests {
     #[test]
     fn arrows_cycle_choices_and_stop_at_both_slider_ends() {
         for id in [SettingId::Refresh, SettingId::Sharpening] {
-            let last = id.spec().options.len() as u8 - 1;
+            let last = id.spec().options.len() as u16 - 1;
             for (start, key, wrapped) in [(0, Key::Left, last), (last, Key::Right, 0)] {
                 let mut r = Rig::new(Rig::quiet_boot().with(id, start));
                 r.open_settled();

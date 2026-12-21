@@ -628,7 +628,7 @@ pub(super) fn check_texture(
     Ok(())
 }
 
-fn title_view(
+pub(super) fn title_view(
     resource: &ID3D12Resource,
     extent: [u32; 2],
     desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,

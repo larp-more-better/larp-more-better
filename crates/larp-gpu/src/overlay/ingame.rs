@@ -59,6 +59,7 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 // Settings callbacks may already hold STATE through the F10 input path.
 static REQUESTED_HUD: AtomicU8 = AtomicU8::new(u8::MAX);
 static REQUESTED_HUD_HIDDEN: AtomicU8 = AtomicU8::new(u8::MAX);
+static REQUESTED_HUD_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
 static ACHIEVEMENT_PENDING: AtomicBool = AtomicBool::new(false);
 static REQUESTED_OPEN_ACHIEVEMENTS: AtomicBool = AtomicBool::new(false);
 
@@ -284,6 +285,7 @@ pub fn install(host: Box<dyn OverlayHost + Send>, saved: Settings, bench: bool) 
             v => v != 0,
         };
         o.shell.set_hud_hidden(hidden);
+        drain_requested_hud_style(o);
     }
     INSTALLED.store(true, Release);
     publish(state.as_ref());
@@ -329,6 +331,7 @@ pub fn route(ev: InputEvent) -> Option<Routed> {
     let o = state.as_mut()?;
     let routed = o.shell.handle(ev, &mut *o.host);
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -353,6 +356,7 @@ pub fn route_pointer(x: f32, y: f32, client: (f32, f32), down: Option<bool>) -> 
     }
     let routed = o.shell.handle(InputEvent { t: now(), kind }, &mut *o.host);
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -366,6 +370,7 @@ pub fn route_wheel(notches: i8) -> Option<Routed> {
     let o = state.as_mut()?;
     let routed = o.shell.handle(InputEvent { t: now(), kind: InputKind::Wheel { notches } }, &mut *o.host);
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     Some(routed)
 }
@@ -388,7 +393,10 @@ pub(crate) fn bundle_view() -> Option<(Settings, DisplayInfo, PerfStats)> {
     let state = lock();
     let o = state.as_ref()?;
     let display = o.host.current_display_info();
-    let running = o.shell.running_settings(&*o.host).with(SettingId::Hdr, u8::from(display.hdr));
+    let running = o
+        .shell
+        .running_settings(&*o.host)
+        .with(SettingId::Hdr, u16::from(display.hdr));
     Some((running, display, o.shell.telemetry().stats()))
 }
 
@@ -398,6 +406,7 @@ pub fn tick() -> Replays {
     if !TICK_ACTIVE.load(Acquire)
         && REQUESTED_HUD.load(Acquire) == u8::MAX
         && REQUESTED_HUD_HIDDEN.load(Acquire) == u8::MAX
+        && REQUESTED_HUD_STYLE.load(Acquire) == u8::MAX
         && !crate::hdrshot::notice_pending()
         && !ACHIEVEMENT_PENDING.load(Acquire)
         && !REQUESTED_OPEN_ACHIEVEMENTS.load(Acquire)
@@ -411,9 +420,10 @@ pub fn tick() -> Replays {
     let t = now();
     let mode = REQUESTED_HUD.swap(u8::MAX, Acquire);
     if mode != u8::MAX {
-        o.shell.set_hud_mode(mode, t);
+        o.shell.set_hud_mode(u16::from(mode), t);
     }
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     let _ = ACHIEVEMENT_PENDING.swap(false, Acquire);
     if REQUESTED_OPEN_ACHIEVEMENTS.swap(false, Acquire)
         && usable()
@@ -423,6 +433,7 @@ pub fn tick() -> Replays {
     }
     let mut replays = o.shell.tick(t, &mut *o.host);
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     if replays.is_empty() {
         replays = std::mem::take(&mut o.queued);
     }
@@ -458,6 +469,7 @@ pub(super) fn cycle_hud() -> bool {
         o.shell.handle(InputEvent { t, kind }, &mut *o.host);
     }
     drain_requested_hud_hidden(o);
+    drain_requested_hud_style(o);
     publish(state.as_ref());
     true
 }
@@ -470,6 +482,19 @@ fn drain_requested_hud_hidden(o: &mut Ingame) -> bool {
     } else {
         false
     }
+}
+
+pub(super) fn set_hud_style(style: u8) {
+    REQUESTED_HUD_STYLE.store(style, Release);
+}
+
+fn drain_requested_hud_style(o: &mut Ingame) -> bool {
+    let style = REQUESTED_HUD_STYLE.swap(u8::MAX, Acquire);
+    if style == u8::MAX {
+        return false;
+    }
+    o.shell.set_perf_overlay_style(u16::from(style));
+    true
 }
 
 pub(super) fn hide_hud(hidden: bool) {
@@ -613,7 +638,11 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
         missed_prewarm();
         return None;
     };
-    if !WANTED.load(Acquire) && !prewarm && REQUESTED_HUD_HIDDEN.load(Acquire) == u8::MAX {
+    if !WANTED.load(Acquire)
+        && !prewarm
+        && REQUESTED_HUD_HIDDEN.load(Acquire) == u8::MAX
+        && REQUESTED_HUD_STYLE.load(Acquire) == u8::MAX
+    {
         return None;
     }
     let mut state = lock();
@@ -627,7 +656,9 @@ pub(crate) fn record(host: &Host, list: &ID3D12GraphicsCommandList, back: BackBu
         }
         return None;
     }
-    if drain_requested_hud_hidden(o) {
+    let hidden_changed = drain_requested_hud_hidden(o);
+    let style_changed = drain_requested_hud_style(o);
+    if hidden_changed || style_changed {
         publish(Some(&*o));
     }
     let target = Target { queue, hdr: back.hdr, back: back.resource, rtv, width: back.width, height: back.height, state: back.state };

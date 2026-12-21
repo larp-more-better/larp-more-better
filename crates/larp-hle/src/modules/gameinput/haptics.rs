@@ -857,6 +857,15 @@ pub(super) fn reset_for_test() {
     ACTIVE.store(false, Ordering::Release);
 }
 
+#[cfg(windows)]
+fn ps5_feel_enabled(
+    mode: super::playstation::Mode,
+    setting: Option<&str>,
+    sony_present: impl FnOnce() -> bool,
+) -> bool {
+    mode != super::playstation::Mode::Off && super::feel::wanted(setting, sony_present)
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -870,13 +879,29 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
     ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
-    if setting != HapticsSetting::ForceOn && super::playstation::mode() == super::playstation::Mode::Off {
-        return;
-    }
     if yields_to_mod() {
         tracing::info!(
             "haptics: dualsense-ps5.dll is in the mods; its haptics, pad speaker and PS5 feel are used instead of ours"
         );
+        return;
+    }
+    let mut sony_at_boot = None;
+    let mut sony_present = || *sony_at_boot.get_or_insert_with(super::playstation::present);
+    let pad_mode = super::playstation::mode();
+    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut sony_present);
+    let feel = if ps5_feel {
+        // SAFETY: the title is mapped and has yet to start.
+        unsafe { super::feel::install(base, size) }
+    } else {
+        super::feel::Placed::default()
+    };
+    tracing::info!(
+        ps5_gain = feel.gain,
+        engine_haptics = feel.engine,
+        shake_levels = feel.shake,
+        "haptics: DualSense PS5 feel"
+    );
+    if setting != HapticsSetting::ForceOn && pad_mode == super::playstation::Mode::Off {
         return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
@@ -920,21 +945,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    let feel = if super::feel::wanted(std::env::var("LARP_DS_PS5_FEEL").ok().as_deref()) {
-        let placed = unsafe { super::feel::install(base, size) };
-        tracing::info!(
-            ps5_gain = placed.gain,
-            engine_haptics = placed.engine,
-            shake_levels = placed.shake,
-            "haptics: PS5 feel (LARP_DS_PS5_FEEL=0 keeps the Xbox build's)"
-        );
-        Some(placed)
-    } else {
-        None
-    };
-    BAND.store(feel.is_some(), Ordering::Relaxed);
+    BAND.store(ps5_feel, Ordering::Relaxed);
     GAIN.store(
-        gain_from_env(feel.is_some_and(|placed| placed.gain)).to_bits(),
+        gain_from_env(feel.gain).to_bits(),
         Ordering::Relaxed,
     );
     let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
@@ -976,7 +989,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && super::playstation::present()) {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && sony_present()) {
         start_player();
     } else {
         tracing::info!(
@@ -1783,6 +1796,17 @@ mod tests {
             assert_eq!(ENABLED.load(Ordering::Acquire), on);
         }
         set_haptics(old);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dualsense_off_disables_even_explicit_ps5_feel() {
+        use super::super::playstation::Mode;
+
+        assert!(!super::ps5_feel_enabled(Mode::Off, Some("1"), || panic!("no pad probe while disabled")));
+        assert!(super::ps5_feel_enabled(Mode::Auto, Some("1"), || false));
+        assert!(super::ps5_feel_enabled(Mode::Auto, None, || true));
+        assert!(!super::ps5_feel_enabled(Mode::Auto, None, || false));
     }
 
     #[test]

@@ -17,9 +17,9 @@ pub(super) struct Store {
     values: Option<BTreeMap<String, String>>,
     pub(super) preset: Option<super::overlay::Preset>,
     pub(super) canon_doc: std::cell::OnceCell<larp_settings_core::toml::LmbDoc>,
-    pub(super) canon_edits: BTreeMap<usize, u8>,
+    pub(super) canon_edits: BTreeMap<usize, u16>,
     pub(super) templates: std::cell::OnceCell<Vec<larp_settings_core::presets::Preset>>,
-    pub(super) template: Option<u8>,
+    pub(super) template: Option<u16>,
     pub(super) raw_tweaks: bool,
 }
 
