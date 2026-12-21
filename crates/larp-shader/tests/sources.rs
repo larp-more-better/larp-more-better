@@ -181,7 +181,8 @@ fn translator_digests_match_the_normalized_sources_on_disk() {
     let scoped: Vec<&str> = larp_shader::SCOPED_DIGESTS.iter().map(|(n, _)| *n).collect();
     assert_eq!(scoped, larp_shader::scoped_sources());
     for (name, digest) in larp_shader::SCOPED_DIGESTS {
-        let input = normalize::digest_input(normalize::SCOPED_DOMAIN, [(*name, files[*name].as_str())]);
+        let core = larp_shader::sources().iter().map(|&n| (n, files[n].as_str()));
+        let input = normalize::scoped_input(name, &files[*name], core);
         assert_eq!(blake3::hash(&input).as_bytes(), digest, "{name}");
     }
 }
@@ -338,4 +339,28 @@ fn tracing_log_edits_leave_shader_cache_digest_unchanged() {
         "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 1; }",
         "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 2; }"
     ));
+}
+
+#[test]
+fn window_hooks_rekey_only_the_window_scope() {
+    fn keys(source: &str, module: &str) -> (Vec<u8>, Vec<u8>) {
+        let core = [("emit/lower.rs", source)];
+        (
+            normalize::digest_input(normalize::TRANSLATOR_DOMAIN, core),
+            normalize::scoped_input("emit/window_rooms.rs", module, core),
+        )
+    }
+    let source = "common();\n// BEGIN window shader scope\nwindow();\n// END window shader scope\n";
+    let (global, local) = keys(source, "fn window() {}");
+    let (plain, _) = keys("common();", "fn window() {}");
+    assert_eq!(global, plain);
+    let (same, edited) = keys(&source.replace("window()", "changed()"), "fn window() {}");
+    assert_eq!(global, same);
+    assert_ne!(local, edited);
+    let (same, edited) = keys(source, "fn window() { new_rule(); }");
+    assert_eq!(global, same);
+    assert_ne!(local, edited);
+    let (edited, same) = keys(&source.replace("common()", "other()"), "fn window() {}");
+    assert_ne!(global, edited);
+    assert_eq!(local, same);
 }

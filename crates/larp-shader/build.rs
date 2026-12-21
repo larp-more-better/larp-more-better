@@ -99,6 +99,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/sites/sun_shadows.rs",
     "emit/sun_alpha.rs",
     "emit/sun_rr.rs",
+    "emit/window_rooms.rs",
 ];
 
 const DATA_SOURCES: &[&str] = &[
@@ -263,9 +264,8 @@ fn emit_translator_digest() {
     out.push_str("#[doc = \"Digest of each scoped source ([`scoped_sources`]), fed only for the programs it can apply to.\"]\npub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[");
     for &name in SCOPED_SOURCES {
         let text = read_listed(&src, name);
-        let digest = blake3::hash(&normalize::digest_input(
-            normalize::SCOPED_DOMAIN,
-            [(name, text.as_str())],
+        let digest = blake3::hash(&normalize::scoped_input(
+            name, &text, core.iter().map(|(n, t)| (*n, t.as_str())),
         ));
         write!(out, "({name:?}, {}),", byte_array(digest.as_bytes())).unwrap();
     }

@@ -2899,6 +2899,36 @@ pub(crate) fn compute_uav(list: &HostList) {
     );
 }
 
+/// The first lane of a visible wave atomically reserves slots in the
+/// draw arguments. Order the counter reset and depth pyramid before it.
+pub(crate) fn prepare_window_cull(list: &HostList) {
+    flush(list);
+    list.mark_work();
+    record(
+        &list.list7,
+        &[Global {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        }],
+        &[],
+    );
+}
+
+/// Window culling publishes both the visible-instance list and indirect draw
+/// counts. Finish the UAV stores before either graphics consumer can read them.
+pub(crate) fn finish_window_cull(list: &HostList) {
+    flush(list);
+    list.mark_work();
+    record(
+        &list.list7,
+        &[Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+        }],
+        &[],
+    );
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {

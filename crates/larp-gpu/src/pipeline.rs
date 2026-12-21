@@ -134,10 +134,11 @@ fn shader_hashed(
             } else {
                 (false, false)
             };
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull: crate::cullfirst::of_container(stage, bytes) || crate::cullfirst::window_draw(&hash),
+                hash,
                 shadow: crate::cullfirst::shadow_container(bytes),
                 flicker_foliage,
                 flicker_transform,

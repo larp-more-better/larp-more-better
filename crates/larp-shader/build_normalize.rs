@@ -369,6 +369,49 @@ pub fn normalized_without_tracing(text: &str) -> Vec<u8> {
     encode_tokens(without_tracing(code_tokens(text)))
 }
 
+// Shared translator sources contain a few window-only hooks. Partition the
+// hooks into the same cache dependency as their module. Changes outside the
+// delimiters still invalidate the whole translator.
+fn split_windows(text: &str) -> (String, String) {
+    let (mut shared, mut windows) = (String::new(), String::new());
+    let mut inside = false;
+    for line in text.lines() {
+        match line.trim() {
+            "// BEGIN window shader scope" => {
+                assert!(!inside, "nested window scope");
+                inside = true;
+            }
+            "// END window shader scope" => {
+                assert!(inside, "unmatched window scope");
+                inside = false;
+            }
+            _ => {
+                let out = if inside { &mut windows } else { &mut shared };
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    assert!(!inside, "unterminated window scope");
+    (shared, windows)
+}
+
+pub fn scoped_input<'a>(
+    name: &str, text: &str, core: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<u8> {
+    let mut out = digest_input(SCOPED_DOMAIN, [(name, text)]);
+    if name == "emit/window_rooms.rs" {
+        for (path, source) in core {
+            let (_, hooks) = split_windows(source);
+            if !hooks.is_empty() {
+                push(&mut out, path.as_bytes());
+                push(&mut out, &normalized(&hooks));
+            }
+        }
+    }
+    out
+}
+
 pub fn digest_input<'a>(
     domain: &[u8],
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -377,7 +420,11 @@ pub fn digest_input<'a>(
     push(&mut out, domain);
     for (path, text) in files {
         push(&mut out, path.as_bytes());
-        push(&mut out, &normalized(text));
+        if domain == TRANSLATOR_DOMAIN && text.contains("// BEGIN window shader scope") {
+            push(&mut out, &normalized(&split_windows(text).0));
+        } else {
+            push(&mut out, &normalized(text));
+        }
     }
     out
 }
