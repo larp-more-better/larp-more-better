@@ -1412,6 +1412,10 @@ impl HostPipeline {
         self.stages.iter().filter_map(|stage| u64::from_str_radix(&stage.shader.hash, 16).ok())
     }
 
+    pub(crate) fn amd_rr_program(&self) -> Option<u32> {
+        self.stages.first().and_then(|stage| stage.shader.amd_rr_program)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).

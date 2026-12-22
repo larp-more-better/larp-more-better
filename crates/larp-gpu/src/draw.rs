@@ -8543,6 +8543,20 @@ impl State {
             };
             !provenance.accesses_resources
         });
+        if crate::ffx_rr::enabled() && x != 0 && y != 0 && z != 0 {
+            let ran = match p.amd_rr_program() {
+                Some(crate::ffx_rr::REFLECTIONS) => crate::ffx_rr::record_reflections(list, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                Some(crate::ffx_rr::DIFFUSE) => crate::ffx_rr::record_diffuse(list, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                _ => false,
+            };
+            if ran {
+                self.host_heaps = [0; 2];
+                self.host_view_heap_id = 0;
+                self.bind_cache[0].valid = false;
+                self.bind_cache[1].valid = false;
+                self.sent.invalidate_all();
+            }
+        }
         let bound = self.bind_with_dispatch_scope(list, p, true, resource_free);
         if !self.post_bind_vignette_cb(list, p, true, bound) {
             note_dropped();
@@ -8647,6 +8661,17 @@ impl State {
         self.local_dispatched += 1;
         if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
             self.raw_dispatched(list, p);
+        }
+        if crate::ffx_rr::enabled()
+            && x != 0 && y != 0 && z != 0
+            && p.amd_rr_program() == Some(crate::ffx_rr::DISTANT_SHADOWS)
+            && crate::ffx_rr::record_shadows(list, &|slot, dwords| self.raw_view(true, slot, dwords))
+        {
+            self.host_heaps = [0; 2];
+            self.host_view_heap_id = 0;
+            self.bind_cache[0].valid = false;
+            self.bind_cache[1].valid = false;
+            self.sent.invalidate_all();
         }
     }
 
@@ -13995,6 +14020,20 @@ impl State {
             why("no host signature");
             return dropped(Reason::NoHostSignature);
         }
+        if kind == DISPATCH && crate::ffx_rr::enabled() {
+            let ran = match p.amd_rr_program() {
+                Some(crate::ffx_rr::REFLECTIONS) => crate::ffx_rr::record_reflections(list, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                Some(crate::ffx_rr::DIFFUSE) => crate::ffx_rr::record_diffuse(list, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                _ => false,
+            };
+            if ran {
+                self.host_heaps = [0; 2];
+                self.host_view_heap_id = 0;
+                self.bind_cache[0].valid = false;
+                self.bind_cache[1].valid = false;
+                self.sent.invalidate_all();
+            }
+        }
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
             let records = water::Records { address: arguments, bytes: len, buffer_start };
             self.water_arguments(p, &records, args.span())
@@ -14309,6 +14348,17 @@ impl State {
         }
         if gather.after {
             crate::barriers::sync_wait(list);
+        }
+        if kind == DISPATCH
+            && crate::ffx_rr::enabled()
+            && p.amd_rr_program() == Some(crate::ffx_rr::DISTANT_SHADOWS)
+            && crate::ffx_rr::record_shadows(list, &|slot, dwords| self.raw_view(true, slot, dwords))
+        {
+            self.host_heaps = [0; 2];
+            self.host_view_heap_id = 0;
+            self.bind_cache[0].valid = false;
+            self.bind_cache[1].valid = false;
+            self.sent.invalidate_all();
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

@@ -718,9 +718,18 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
         }
         Link::RayReconstruction => {
             let o = opt(s, UPSCALER)?;
-            match rr_text(s, v)? {
-                Some(text) => set_pick(s, o, Some(text)),
-                None => Ok(takes(s.opts[o].when(s.live))),
+            let text = chosen(&s.opts[o]);
+            let is_fsr = text.is_some_and(|t| t.eq_ignore_ascii_case("fsr"))
+                || (text.is_none() && upscaler_index(larp_gpu::dlss::effective_upscaler()) == Some(1));
+            if is_fsr {
+                larp_gpu::ffx_rr::set_enabled(v == value::ON);
+                s.store.edited.insert("ray_reconstruction");
+                Ok(Takes::Now)
+            } else {
+                match rr_text(s, v)? {
+                    Some(text) => set_pick(s, o, Some(text)),
+                    None => Ok(takes(s.opts[o].when(s.live))),
+                }
             }
         }
         Link::Kept { key, values, takes, .. } => {
@@ -929,9 +938,15 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
         }
         Link::RayReconstruction => {
             let text = chosen(&s.opts[opt(s, UPSCALER).ok()?]);
-            Some(u16::from(
-                text.is_some_and(|t| t.eq_ignore_ascii_case(DLSS_RR)),
-            ))
+            let is_fsr = text.is_some_and(|t| t.eq_ignore_ascii_case("fsr"))
+                || (text.is_none() && upscaler_index(larp_gpu::dlss::effective_upscaler()) == Some(1));
+            if is_fsr {
+                Some(u16::from(larp_gpu::ffx_rr::enabled()))
+            } else {
+                Some(u16::from(
+                    text.is_some_and(|t| t.eq_ignore_ascii_case(DLSS_RR)),
+                ))
+            }
         }
         Link::MotionBlur => shown_blur(s),
         Link::Start { key, picks } => shown_start(s, key, picks),
@@ -1105,7 +1120,15 @@ pub(super) fn lock_reason(s: &State, id: SettingId) -> Option<LockReason> {
         Link::Kept { var, .. } => var.and_then(by_var),
         Link::Opt { key, .. } => by_env(key),
         Link::MotionBlur => by_env(MOTION_BLUR).or_else(|| by_env(MOTION_BLUR_SCALE)),
-        Link::Upscaler | Link::RayReconstruction => by_env(UPSCALER),
+        Link::Upscaler => by_env(UPSCALER),
+        Link::RayReconstruction => {
+            let is_fsr = opt(s, UPSCALER)
+                .ok()
+                .and_then(|o| chosen(&s.opts[o]))
+                .map(|t| t.eq_ignore_ascii_case("fsr"))
+                .unwrap_or_else(|| upscaler_index(larp_gpu::dlss::effective_upscaler()) == Some(1));
+            if is_fsr { None } else { by_env(UPSCALER) }
+        }
         Link::KbmEnabled => (crate::modules::gameinput::mouse::controls_mode() == crate::modules::gameinput::mouse::ControlsMode::Pad).then_some(LockReason::Launch),
         Link::KeyboardDriving => None,
         Link::Start { key, .. } => start_row(key).ok().and_then(|(_, row)| extra::variable(row)).and_then(by_var),

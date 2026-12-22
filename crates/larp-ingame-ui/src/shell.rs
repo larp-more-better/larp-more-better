@@ -2267,7 +2267,7 @@ mod tests {
     fn auto_fix_repairs_flashes_and_undo_restores_through_the_host() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1);
+            .with(SettingId::Upscaler, 2);
         let mut r = Rig::new(boot);
         r.key(Key::F10);
         assert_eq!(r.shell.truth().first().map(|(f, _)| f), Some(Feature::RayReconstruction));
@@ -2282,7 +2282,7 @@ mod tests {
         assert!(r.shell.flash_level(SettingId::Upscaler) < 0.3);
         r.key(Key::X);
         assert_eq!(r.shell.truth().first().map(|(f, _)| f), Some(Feature::RayReconstruction));
-        assert_eq!(r.host.undone, vec![vec![(SettingId::Upscaler, 1)]]);
+        assert_eq!(r.host.undone, vec![vec![(SettingId::Upscaler, 2)]]);
         assert_eq!(r.host.toasts, vec![ToastKind::AutoFixed, ToastKind::Undone]);
         assert!(!r.shell.undo_available());
     }
@@ -2291,7 +2291,7 @@ mod tests {
     fn auto_fix_clears_every_blocked_feature_in_one_press() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1)
+            .with(SettingId::Upscaler, 2)
             .with(SettingId::Hdr, value::ON);
         let mut r = Rig::new(boot);
         r.host.caps = Some(SystemCaps { hdr_capable: false, ..crate::showcase::rtx_50_caps() });
@@ -2328,7 +2328,7 @@ mod tests {
     fn without_a_host_pipeline_no_feature_is_flagged() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1);
+            .with(SettingId::Upscaler, 2);
         let mut r = Rig::new(boot);
         r.host.no_pipeline = true;
         r.key(Key::F10);
@@ -2341,7 +2341,7 @@ mod tests {
     fn a_locked_row_keeps_its_feature_flagged_but_offers_no_fix() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1)
+            .with(SettingId::Upscaler, 2)
             .with(SettingId::Reflex, 0);
         let mut r = Rig::new(boot);
         r.host.caps = Some(SystemCaps { gpu_vendor: GpuVendor::Amd, nvidia_arch: NvidiaArch::None, ..crate::showcase::rtx_50_caps() });
@@ -2383,7 +2383,7 @@ mod tests {
     fn closing_the_sheet_hides_undo_and_x_reaches_the_game() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1);
+            .with(SettingId::Upscaler, 2);
         let mut r = Rig::new(boot);
         r.key(Key::F10);
         r.key(Key::X);
@@ -2476,7 +2476,7 @@ mod tests {
     fn a_failed_auto_fix_keeps_the_conflict_and_offers_no_undo() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1);
+            .with(SettingId::Upscaler, 2);
         let mut r = Rig::new(boot);
         r.host.fail_apply = Some(SettingId::Upscaler);
         r.key(Key::F10);
@@ -3425,7 +3425,7 @@ mod tests {
     fn rows_that_overflow_scroll_to_keep_the_focused_one_whole() {
         let boot = Rig::quiet_boot()
             .with(SettingId::RayReconstruction, value::ON)
-            .with(SettingId::Upscaler, 1);
+            .with(SettingId::Upscaler, 2);
         let mut r = Rig::new(boot);
         r.open_settled();
         assert!(!r.shell.truth().is_empty());

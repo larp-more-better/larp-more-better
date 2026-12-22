@@ -748,8 +748,8 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         options: OFF_ON,
         default: 0,
         blurb: [
-            "Uses NVIDIA's AI to clean up ray-traced light and reflections.",
-            "Needs DLSS as the upscaler.",
+            "Cleans up ray-traced light and reflections with AI.",
+            "Works with DLSS (NVIDIA) or FSR (AMD RDNA 4).",
         ],
     },
     SettingSpec {

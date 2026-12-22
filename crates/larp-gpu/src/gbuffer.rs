@@ -87,7 +87,7 @@ pub(crate) fn watch(on: bool) {
 
 /// Whether render target binds are to be shown to [`targets_bound`].
 pub(crate) fn watching() -> bool {
-    WATCHING.load(Relaxed)
+    WATCHING.load(Relaxed) || crate::ffx_rr::enabled()
 }
 
 /// The last G-buffer bound: the title resources in the guide slots, whether
@@ -177,6 +177,23 @@ pub(crate) fn clear() {
         target.store(0, Relaxed);
     }
     seen.clear();
+}
+
+/// Returns `[base, normal_gloss, specular, motion]` host D3D12 textures for AMD Ray Regeneration.
+pub(crate) fn latest_for_amd_rr(
+    size: [u32; 2],
+) -> Option<[windows::Win32::Graphics::Direct3D12::ID3D12Resource; 4]> {
+    let now = crate::frame::current();
+    let all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let chosen = all
+        .iter()
+        .filter(|s| s.size == size && now.saturating_sub(s.frame) <= FRESH_FRAMES)
+        .max_by_key(|s| s.frame)?;
+    let base = crate::resource::host_resource(chosen.slots[0] as This)?;
+    let normal = crate::resource::host_resource(chosen.slots[1] as This)?;
+    let specular = crate::resource::host_resource(chosen.slots[2] as This)?;
+    let motion = crate::resource::host_resource(chosen.vectors as This)?;
+    Some([base.clone(), normal.clone(), specular.clone(), motion.clone()])
 }
 
 fn pairs(seen: (usize, usize), dispatch: (usize, usize)) -> bool {

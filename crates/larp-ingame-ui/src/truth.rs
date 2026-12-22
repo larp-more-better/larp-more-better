@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn the_card_fix_is_the_core_fix_mapped_onto_a_row() {
-        let s = Settings::defaults().with(SettingId::RayReconstruction, value::ON).with(SettingId::Upscaler, 1);
+        let s = Settings::defaults().with(SettingId::RayReconstruction, value::ON).with(SettingId::Upscaler, 2);
         let truth = Truth::resolve(&s, &base(rtx_50_caps()), &IdSet::default());
         assert_eq!(truth.first().map(|(f, _)| f), Some(Feature::RayReconstruction));
         assert_eq!(truth.first_fix(), Some((SettingId::Upscaler, value::UPSCALER_DLSS)));

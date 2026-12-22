@@ -61,6 +61,111 @@ pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 
+// AMD FidelityFX Ray Regeneration / Denoiser (`ffx_denoiser.h`).
+pub const DENOISER_VERSION: u32 = (1 << 22) | (2 << 12) | 1;
+pub const CREATE_DENOISER: u64 = 0x0005_0001;
+pub const DISPATCH_DENOISER: u64 = 0x0005_0041;
+pub const DISPATCH_DENOISER_AMBIENT_OCCLUSION: u64 = 0x0005_0043;
+pub const DISPATCH_DENOISER_INDIRECT_DIFFUSE: u64 = 0x0005_0047;
+pub const DISPATCH_DENOISER_INDIRECT_SPECULAR: u64 = 0x0005_0048;
+
+pub const DENOISER_SIGNAL_AMBIENT_OCCLUSION: u32 = 1 << 0;
+pub const DENOISER_SIGNAL_INDIRECT_DIFFUSE: u32 = 1 << 4;
+pub const DENOISER_SIGNAL_INDIRECT_SPECULAR: u32 = 1 << 5;
+
+pub const DENOISER_DISPATCH_RESET: u32 = 1 << 0;
+pub const DENOISER_DISPATCH_NON_ENCODED_ALBEDO: u32 = 1 << 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Dimensions2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FloatCoords2D {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FloatCoords3D {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FloatBounds {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CreateContextDescDenoiser {
+    pub header: Header,
+    pub version: u32,
+    pub max_render_size: Dimensions2D,
+    pub signal_flags: u32,
+    pub checkerboard_signal_flags: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DenoiserSignal {
+    pub input: Resource,
+    pub output: Resource,
+    pub checkerboard_origin: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchDescDenoiser {
+    pub header: Header,
+    pub command_list: *mut c_void,
+    pub linear_depth: Resource,
+    pub motion_vectors: Resource,
+    pub normals: Resource,
+    pub specular_albedo: Resource,
+    pub diffuse_albedo: Resource,
+    pub motion_vector_scale: FloatCoords3D,
+    pub jitter_offsets: FloatCoords2D,
+    pub camera_position_delta: FloatCoords3D,
+    pub view: [[f32; 4]; 4],
+    pub projection: [[f32; 4]; 4],
+    pub linear_depth_bounds: FloatBounds,
+    pub render_size: Dimensions2D,
+    pub frame_index: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchDescDenoiserIndirectSpecular {
+    pub header: Header,
+    pub signal: DenoiserSignal,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchDescDenoiserIndirectDiffuse {
+    pub header: Header,
+    pub signal: DenoiserSignal,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DispatchDescDenoiserAmbientOcclusion {
+    pub header: Header,
+    pub signal: DenoiserSignal,
+}
+
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
@@ -304,10 +409,62 @@ impl Library {
 }
 
 static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static DENOISER_API: OnceLock<Api> = OnceLock::new();
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
+}
+
+/// The AMD FidelityFX Denoiser runtime (`amd_fidelityfx_denoiser_dx12.dll`), once [`prepare_denoiser`] loaded it.
+pub fn denoiser_api() -> Option<&'static Api> {
+    DENOISER_API.get()
+}
+
+/// Loads `amd_fidelityfx_denoiser_dx12.dll` directly from `LARP_FSR_PATH` or `<exe_dir>\fsr\`.
+pub fn prepare_denoiser() -> Result<String, String> {
+    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    ANSWER.get_or_init(load_denoiser).clone()
+}
+
+fn load_denoiser() -> Result<String, String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    crate::host::host().ok_or("no host D3D12 device")?;
+    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    let folder = match named("LARP_FSR_PATH") {
+        Some(folder) => folder,
+        None => beside_exe("fsr")?,
+    };
+    let path = format!(r"{}\amd_fidelityfx_denoiser_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    if !std::path::Path::new(&path).is_file() {
+        return Err(format!("no {path}"));
+    }
+    let w = wide(&path);
+    // SAFETY: terminated path; altered search path resolves sibling DLLs.
+    let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if module.is_null() {
+        return Err(format!("{path} could not be loaded"));
+    }
+    let module = module as usize;
+    let (create, destroy, configure, query, dispatch) = (
+        export(module, c"ffxCreateContext")?,
+        export(module, c"ffxDestroyContext")?,
+        export(module, c"ffxConfigure")?,
+        export(module, c"ffxQuery")?,
+        export(module, c"ffxDispatch")?,
+    );
+    // SAFETY: exported by amd_fidelityfx_denoiser_dx12.dll with standard ffx_api signatures.
+    let api = unsafe {
+        Api {
+            create: std::mem::transmute::<usize, Create>(create),
+            destroy: std::mem::transmute::<usize, Destroy>(destroy),
+            configure: std::mem::transmute::<usize, Configure>(configure),
+            query: std::mem::transmute::<usize, Query>(query),
+            dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
+        }
+    };
+    let _ = DENOISER_API.set(api);
+    Ok(format!("FidelityFX Denoiser {path}"))
 }
 
 /// Whether the host device is removed. The runtime is then not called: its

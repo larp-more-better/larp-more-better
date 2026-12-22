@@ -1029,7 +1029,8 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
         FeatureTruth::resolved(upscale_token, upscale_token, None)
     };
     let dlss = upscaler.effective == "dlss";
-    let mut ray_reconstruction = if intent.ray_reconstruction && !dlss {
+    let fsr = upscaler.effective == "fsr";
+    let mut ray_reconstruction = if intent.ray_reconstruction && !dlss && !fsr {
         let fix = if caps.rtx() {
             intent.fix(UPSCALER, FixPatch::SetUpscaler(Upscaler::Dlss))
         } else {
@@ -1038,7 +1039,7 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
         .or_else(|| intent.fix(&RR[..1], FixPatch::SetRayReconstruction(false)));
         FeatureTruth::blocked(
             "on",
-            "Select DLSS upscaling or turn off Ray Reconstruction",
+            "Select DLSS or FSR upscaling, or turn off Ray Reconstruction",
             fix,
         )
     } else {

@@ -241,6 +241,7 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                                     assert!(
                                         pipeline.ray_reconstruction.effective == "off"
                                             || pipeline.upscaler.effective == "dlss"
+                                            || pipeline.upscaler.effective == "fsr"
                                     );
                                     assert!(
                                         pipeline.dlss5_nr.effective == "off"
@@ -539,6 +540,10 @@ fn neural_rendering_model_folders_and_env_override_receipts() {
     intent.upscaler = Upscaler::Fsr;
     intent.ray_reconstruction = true;
     intent.overridden_keys.insert("LARP_UPSCALER".into());
+    let fsr_pipeline = resolve_pipeline(&intent, &caps);
+    assert_eq!(fsr_pipeline.ray_reconstruction.effective, "on");
+
+    intent.upscaler = Upscaler::Off;
     let pipeline = resolve_pipeline(&intent, &caps);
     assert_eq!(
         pipeline.upscaler.status,

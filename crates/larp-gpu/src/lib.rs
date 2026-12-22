@@ -83,6 +83,7 @@ pub mod dof;
 pub mod mfg;
 pub mod slfg;
 pub mod ffx;
+pub mod ffx_rr;
 pub mod fsr;
 mod fsrfg;
 pub mod xess;

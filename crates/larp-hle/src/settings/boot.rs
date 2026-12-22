@@ -382,6 +382,9 @@ pub fn pipeline_env(
     if changed(&effective.upscaler) {
         env.push(("LARP_UPSCALER", effective.upscaler.effective.clone()));
     }
+    if effective.upscaler.effective == "fsr" && effective.ray_reconstruction.effective == "on" {
+        env.push(("LARP_AMD_RR", "1".to_owned()));
+    }
     let generating = effective.fg_multiplier.factor() > 1;
     let generator = match effective.fg_backend {
         FgBackend::DlssStreamline => Some(("dlss", Some("streamline"))),

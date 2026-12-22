@@ -378,7 +378,7 @@ pub fn states(spec: OutputSpec) -> Result<Vec<(&'static str, OverlayShell)>, Pac
 
     let boot = Settings::defaults()
         .with(SettingId::RayReconstruction, value::ON)
-        .with(SettingId::Upscaler, 1)
+        .with(SettingId::Upscaler, 2)
         .with(SettingId::PerfHud, value::HUD_COMPACT)
         .with(SettingId::BootHint, value::OFF);
     let mut b = Driver::new(boot);
