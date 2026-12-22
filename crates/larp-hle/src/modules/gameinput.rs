@@ -29,6 +29,7 @@ mod feedback;
 mod feel;
 pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
+mod follow;
 mod overlay;
 mod haptics;
 
@@ -473,6 +474,55 @@ fn maps_keys() -> bool {
         ACTIVITY.any_recent(now()),
         HOST_PAD_USED.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Two pads the test sets, and the motor speeds the host was given.
+    struct Pads(Arc<Mutex<[Option<PadState>; PADS]>>, Arc<Mutex<Vec<(usize, u16, u16)>>>);
+
+    impl Source for Pads {
+        fn pad(&mut self, slot: usize) -> Option<PadState> { lock(&self.0)[slot] }
+        fn keys(&mut self) -> Vec<KeyState> { Vec::new() }
+        fn rumbler(&self) -> Rumbler {
+            let sent = self.1.clone();
+            Box::new(move |slot, low, high| lock(&sent).push((slot, low, high)))
+        }
+    }
+
+    fn title_reads(hub: &'static Hub, slot: usize) -> Option<PadState> {
+        let mut out = std::ptr::null();
+        current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[slot], &mut out);
+        let state = hub.state();
+        let pad = state.slots[slot].history.back().and_then(|r| match r.value {
+            Value::Pad(p) => Some(p),
+            _ => None,
+        });
+        drop(state);
+        pad
+    }
+
+    #[test]
+    fn the_pad_in_use_reaches_the_slot_the_title_reads_and_gets_its_rumble() {
+        let (pads, sent) = (Arc::new(Mutex::new([None; PADS])), Arc::new(Mutex::new(Vec::new())));
+        let pressed = PadState { buttons: Y, ..Default::default() };
+        *lock(&pads) = [Some(PadState::default()), Some(PadState::default()), None, None];
+        let hub = Hub::new(Box::new(Pads(pads.clone(), sent.clone())));
+        hub.poll();
+        title_reads(hub, 0);
+        lock(&pads)[1] = Some(pressed);
+        hub.poll();
+        assert_eq!(title_reads(hub, 0).map(|p| p.buttons & Y), Some(Y));
+
+        let mut seen = [Feedback::current(); PADS];
+        let (mut levels, mut targets) = ([(0, 0); PADS], [0, 1, 2, 3]);
+        hub.rumble[0].store(Feedback::current().motors(0x1111, 0x2222).0, Ordering::Relaxed);
+        hub.rumble(&mut seen, &mut levels, &mut targets);
+        assert_eq!(lock(&sent).last(), Some(&(1, 0x1111, 0x2222)));
+    }
 }
 
 #[cfg(test)]
@@ -941,6 +991,7 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    routing: Mutex<Routing>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
@@ -964,6 +1015,16 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// How recently the title must have named a pad slot to count as reading it,
+/// in microseconds: a few of its frames.
+const READ_WINDOW_US: u64 = 200_000;
+
+static PAD_FOLLOWS_USE: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var_os("LARP_PAD_FOLLOWS_USE").is_none() || larp_core::switch::on("LARP_PAD_FOLLOWS_USE");
+    tracing::info!(on, "input: the title's pad follows the pad in use (LARP_PAD_FOLLOWS_USE)");
+    on
+});
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -980,6 +1041,11 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
+            routing: Mutex::new(Routing {
+                follow: follow::Follow::new(*PAD_FOLLOWS_USE),
+                read_at: [None; PADS],
+                read: None,
+            }),
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
@@ -1018,9 +1084,11 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut seen = [Feedback::current(); PADS];
+            let mut sent = [(0, 0); PADS];
+            let mut targets: [usize; PADS] = std::array::from_fn(|slot| slot);
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut seen);
+                hub.rumble(&mut seen, &mut sent, &mut targets);
             }
         });
         hub
@@ -1029,14 +1097,28 @@ impl Hub {
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad; on a feedback mute edge sends one explicit
     /// `(0, 0)` stop to every slot even if the title stops calling `SetRumble`.
-    fn rumble(&self, seen: &mut [Feedback; PADS]) {
+    /// The levels go to the pad play is on (`follow`). `sent`: the levels last
+    /// set per title device; `targets`: the host slot each went to. A pad play
+    /// left is stopped, the one it moved to gets them.
+    fn rumble(&self, seen: &mut [Feedback; PADS], sent: &mut [(u16, u16); PADS], targets: &mut [usize; PADS]) {
         let now = Feedback::current();
+        let on: [usize; PADS] = {
+            let routing = lock(&self.routing);
+            std::array::from_fn(|slot| routing.follow.rumble_target(slot))
+        };
         for (slot, wanted) in self.rumble.iter().enumerate() {
+            let moved = on[slot] != targets[slot];
+            if moved {
+                (lock(&self.rumbler))(targets[slot], 0, 0);
+                targets[slot] = on[slot];
+            }
             let req = Motors(wanted.swap(0, Ordering::Relaxed));
             if req.needs_send(&mut seen[slot], now) {
-                let (low, high) = req.speeds();
-                (lock(&self.rumbler))(slot, low, high);
+                sent[slot] = req.speeds();
+            } else if !moved {
+                continue;
             }
+            (lock(&self.rumbler))(targets[slot], sent[slot].0, sent[slot].1);
         }
     }
 
@@ -1140,6 +1222,11 @@ impl Hub {
         let menu_enter = isolated && larp_gpu::menu_accept_window() && host_menu_enter_pressed();
         let truekeys = !isolated && mouse::truekeys_active();
         let mnk_disabled = mouse::live_disabled_by_user();
+        let pads = if isolated {
+            pads
+        } else {
+            lock(&self.routing).as_the_title_sees(pads, now())
+        };
         let events = self.state().poll_with_mode(
             &self.devices,
             pads,
@@ -1205,6 +1292,39 @@ fn host_menu_enter_pressed() -> bool {
 #[cfg(not(windows))]
 fn host_menu_enter_pressed() -> bool {
     false
+}
+
+/// Which host pad the title gets in the slot it reads.
+struct Routing {
+    follow: follow::Follow,
+    /// Per pad slot: when the title last named it in a reading call.
+    read_at: [Option<u64>; PADS],
+    /// The one pad slot the title reads; `None` before it names one and
+    /// while it reads several.
+    read: Option<usize>,
+}
+
+impl Routing {
+    /// The host's pads as the title is to see them: the pad in use in
+    /// the slot the title reads.
+    fn as_the_title_sees(
+        &mut self,
+        pads: [Option<PadState>; PADS],
+        now: u64,
+    ) -> [Option<PadState>; PADS] {
+        self.note_read(now);
+        self.follow.route(pads, self.read, now, follow::DWELL_US).pads
+    }
+
+    /// [`Routing::read`] from the slots the title named lately: a title that
+    /// polls every pad for a while after one arrives reads several.
+    fn note_read(&mut self, now: u64) {
+        let read = follow::slot_read(&self.read_at, self.read, now, READ_WINDOW_US);
+        if read != self.read {
+            tracing::info!(slot = ?read, before = ?self.read, "input: the pad slot the title reads (none: several)");
+            self.read = read;
+        }
+    }
 }
 
 impl State {
@@ -1525,7 +1645,11 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     larp_gpu::reflex::input_sampled();
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
+    let index = hub.index(device);
+    stats::call(stats::Call::Current, index);
+    if let Some(i) = index.filter(|&i| i < PADS) {
+        lock(&hub.routing).read_at[i] = Some(now());
+    }
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
@@ -1539,7 +1663,7 @@ extern "system" fn current_reading(
             .filter_map(newest)
             .max_by_key(|r| r.timestamp)
     } else {
-        match hub.index(device) {
+        match index {
             None => return fail(out, E_INVALIDARG),
             Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
             Some(i) => newest(i),
