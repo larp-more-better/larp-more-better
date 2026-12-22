@@ -29,6 +29,7 @@ mod feedback;
 mod feel;
 pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
+mod grace;
 mod overlay;
 mod haptics;
 
@@ -473,6 +474,46 @@ fn maps_keys() -> bool {
         ACTIVITY.any_recent(now()),
         HOST_PAD_USED.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Pads the test sets.
+    struct Pads(Arc<Mutex<[Option<PadState>; PADS]>>);
+
+    impl Source for Pads {
+        fn pad(&mut self, slot: usize) -> Option<PadState> { lock(&self.0)[slot] }
+        fn keys(&mut self) -> Vec<KeyState> { Vec::new() }
+        fn rumbler(&self) -> Rumbler { Box::new(|_, _, _| {}) }
+    }
+
+    fn title_reads(hub: &'static Hub, slot: usize) -> Option<PadState> {
+        let mut out = std::ptr::null();
+        current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[slot], &mut out);
+        let state = hub.state();
+        let pad = state.slots[slot].history.back().and_then(|r| match r.value {
+            Value::Pad(p) => Some(p),
+            _ => None,
+        });
+        drop(state);
+        pad
+    }
+
+    #[test]
+    fn a_pad_that_drops_stays_connected_at_rest_for_the_title() {
+        let pads = Arc::new(Mutex::new([None; PADS]));
+        lock(&pads)[0] = Some(PadState { buttons: Y, ..Default::default() });
+        let hub = Hub::new(Box::new(Pads(pads.clone())));
+        hub.poll();
+        assert!(hub.state().slots[0].connected);
+        lock(&pads)[0] = None;
+        hub.poll();
+        assert!(hub.state().slots[0].connected);
+        assert_eq!(title_reads(hub, 0).map(|p| p.buttons), Some(0));
+    }
 }
 
 #[cfg(test)]
@@ -941,6 +982,8 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// Keeps a dropped pad connected for the title; taken by the poll alone.
+    grace: Mutex<grace::Grace>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
@@ -964,6 +1007,12 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+static PAD_GRACE_US: LazyLock<u64> = LazyLock::new(|| {
+    let grace = grace::grace_us(std::env::var("LARP_PAD_RECONNECT_GRACE_MS").ok().as_deref());
+    tracing::info!(grace_ms = grace / 1000, "input: a pad that drops stays connected for the title this long (LARP_PAD_RECONNECT_GRACE_MS)");
+    grace
+});
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -980,6 +1029,7 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
+            grace: Default::default(),
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
@@ -1134,12 +1184,22 @@ impl Hub {
         if larp_gpu::framewarp::wanted() {
             select_late_stick(&pads, blocked);
         }
-        let replaced = self.state().disconnect_replaced(&self.devices, connections);
+        let (replaced, connected) = {
+            let mut state = self.state();
+            let replaced = state.disconnect_replaced(&self.devices, connections);
+            (replaced, std::array::from_fn::<_, PADS, _>(|slot| state.slots[slot].connected))
+        };
         self.deliver(replaced);
         let isolated = script::host_input_isolated();
         let menu_enter = isolated && larp_gpu::menu_accept_window() && host_menu_enter_pressed();
         let truekeys = !isolated && mouse::truekeys_active();
         let mnk_disabled = mouse::live_disabled_by_user();
+        if !isolated {
+            let (mut grace, now) = (lock(&self.grace), now());
+            for (slot, pad) in pads.iter_mut().enumerate() {
+                *pad = grace.hold(slot, *pad, connected[slot], now, *PAD_GRACE_US);
+            }
+        }
         let events = self.state().poll_with_mode(
             &self.devices,
             pads,
