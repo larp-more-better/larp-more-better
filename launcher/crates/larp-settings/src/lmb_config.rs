@@ -2441,7 +2441,7 @@ mod tests {
     #[test]
     fn roundtrip_and_windows_paths() {
         let mut cfg = LmbConfig::default();
-        cfg.meta.game_dir = r"D:\Games\ExampleGame\Content".into();
+        cfg.meta.game_dir = r"D:\Games\GTA6\Content".into();
         cfg.meta.cache_dir = r"E:\Cache\v07".into();
         cfg.meta.setup_done = true;
         cfg.addons.ultimate_edition = true;
@@ -2450,7 +2450,7 @@ mod tests {
         cfg.controls.bindings.insert("Y".into(), "F".into());
 
         let text = cfg.serialize();
-        assert!(text.contains(r"game_dir = 'D:\Games\ExampleGame\Content'"));
+        assert!(text.contains(r"game_dir = 'D:\Games\GTA6\Content'"));
         assert!(text.contains(r"cache_dir = 'E:\Cache\v07'"));
         assert!(text.contains("movies = \"intro\""));
 
