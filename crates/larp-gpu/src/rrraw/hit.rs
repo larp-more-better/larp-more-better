@@ -238,6 +238,15 @@ enum Slot {
     Lost(u64),
 }
 
+fn reserve_mismatch_slot(slots: &mut [Slot]) -> Option<usize> {
+    let (index, state) = slots
+        .iter_mut()
+        .enumerate()
+        .find(|(_, slot)| matches!(slot, Slot::Free))?;
+    *state = Slot::Recording(None);
+    Some(index)
+}
+
 pub(super) struct MismatchRing {
     output: ID3D12Resource,
     readback: ID3D12Resource,
@@ -270,15 +279,15 @@ impl MismatchRing {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn acquire(&self) -> Result<MismatchSlot<'_>, &'static str> {
+        self.try_acquire().ok_or("raw reflection stamp readback ring is full")
+    }
+
+    pub(super) fn try_acquire(&self) -> Option<MismatchSlot<'_>> {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let (index, state) = slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| matches!(s, Slot::Free))
-            .ok_or("raw reflection stamp readback ring is full")?;
-        *state = Slot::Recording(None);
-        Ok(MismatchSlot {
+        let index = reserve_mismatch_slot(&mut slots[..])?;
+        Some(MismatchSlot {
             ring: self,
             index,
             submitted: false,
@@ -762,6 +771,18 @@ pub(super) mod tests {
             clock: buffer(device).unwrap(),
             routes: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn rrraw_stamp_ring_pressure_preserves_owned_slots() {
+        let mut slots = [Slot::Free; MISMATCH_SLOTS];
+        for index in 0..MISMATCH_SLOTS {
+            assert_eq!(reserve_mismatch_slot(&mut slots), Some(index));
+        }
+        assert_eq!(reserve_mismatch_slot(&mut slots), None);
+        assert!(slots.iter().all(|slot| matches!(slot, Slot::Recording(None))));
+        slots[3] = Slot::Free;
+        assert_eq!(reserve_mismatch_slot(&mut slots), Some(3));
     }
 
     #[test]

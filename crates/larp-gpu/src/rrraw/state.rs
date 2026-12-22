@@ -1030,12 +1030,16 @@ pub(crate) fn boot_refused(frame: BootFrame, why: &'static str) {
 pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool, submitted: bool) {
     let mut beer = beer();
     let frame = if submitted { submitted_boot_frame(&mut beer, frame) } else { frame };
-    if let Some(work) = beer.work(frame) {
-        work.hit = hit;
-        work.reconstructed = reconstructed;
-    }
-    if !(hit && reconstructed) && frame.generation == beer.generation {
-        beer.reset_pending = true;
+    beer.note_evaluation(frame, hit, reconstructed);
+}
+
+impl Beer {
+    fn note_evaluation(&mut self, frame: BootFrame, hit: bool, reconstructed: bool) {
+        // The upscaler tracks gaps in its own history.
+        if let Some(work) = self.work(frame) {
+            work.hit = hit;
+            work.reconstructed = reconstructed;
+        }
     }
 }
 
@@ -2879,6 +2883,20 @@ mod tests {
         work.completed.siblings = program_bit(OPAQUE) | program_bit(MATERIAL);
         assert!(!work.raw());
         assert!(beer.completed_stamp(frame.id, true).unwrap().raw());
+    }
+
+    #[test]
+    fn rr_raw_beer_missed_evaluations_do_not_request_a_reset() {
+        let mut beer = Beer::new();
+        assert!(std::mem::take(&mut beer.reset_pending));
+        let frame = beer.frame(1, Knobs::BOOT);
+        for _ in 0..8 {
+            beer.note_evaluation(frame, false, false);
+            assert!(!beer.reset_pending);
+        }
+        beer.note_evaluation(frame, true, true);
+        assert!(beer.work(frame).unwrap().evaluated());
+        assert!(!beer.reset_pending);
     }
 
     #[test]
