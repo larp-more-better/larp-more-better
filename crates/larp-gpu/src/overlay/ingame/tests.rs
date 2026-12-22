@@ -434,6 +434,47 @@ fn open_settled(rig: &mut Rig) {
 }
 
 #[test]
+fn zh_cn_draws_menu_and_hud_glyphs_with_an_installed_font() {
+    if run_in_child("zh_cn_draws_menu_and_hud_glyphs_with_an_installed_font") {
+        return;
+    }
+    // Keep the process-global locale isolated from other overlay tests.
+    larp_core::i18n::initialize(Some("zh-CN"));
+    let mut probe = TextSystem::new();
+    probe.set_simplified_chinese(true);
+    if !probe.simplified_chinese() {
+        eprintln!("skip: no usable Simplified Chinese font");
+        return;
+    }
+    let host = crate::host::host().expect("the glyph proof needs a D3D12 device");
+    let mut rig = Rig::new(host);
+    assert!(install(Box::new(RecordingHost::default()), quiet_saved(), false));
+    set_pause(GamePauseState::Playing);
+    let _ = tick();
+    open_settled(&mut rig);
+
+    let (drew, menu) = rig.present();
+    assert!(drew);
+    {
+        let state = lock();
+        let text = state.as_ref().unwrap().text.as_ref().unwrap();
+        assert!(text.simplified_chinese());
+        assert!(text.missing_glyphs("画面设置光线重建显存低帧").is_empty());
+    }
+    rig.assert_glyphs(&menu, "zh-CN F10");
+    let before = atlas_pixels();
+
+    press(Key::F9);
+    press(Key::F9);
+    feed_frames(40, Duration::from_millis(7));
+    std::thread::sleep(Duration::from_millis(500));
+    let (drew, hud) = rig.present();
+    assert!(drew);
+    rig.assert_glyphs(&hud, "zh-CN F9");
+    rig.assert_new_glyphs(&hud, &before, "zh-CN F9");
+}
+
+#[test]
 fn glyphs_reach_the_screen_on_first_open_after_new_digits_and_on_another_tab() {
     if run_in_child("glyphs_reach_the_screen_on_first_open_after_new_digits_and_on_another_tab") {
         return;

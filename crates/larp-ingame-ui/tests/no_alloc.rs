@@ -79,8 +79,23 @@ fn pushing_frame_samples_never_allocates() {
 
 #[test]
 fn steady_state_frames_never_allocate_in_any_showcase_state() {
-    let spec = OutputSpec::new(3840, 2160, 1);
+    check_steady_state(TextSystem::new());
+}
+
+#[test]
+fn zh_cn_frames_do_not_allocate_once_warm() {
     let mut text = TextSystem::new();
+    text.set_simplified_chinese(true);
+    if text.simplified_chinese() {
+        check_steady_state(text);
+    } else {
+        // A machine without usable CJK faces must keep the English UI.
+        assert!(text.missing_glyphs("Graphics").is_empty());
+    }
+}
+
+fn check_steady_state(mut text: TextSystem) {
+    let spec = OutputSpec::new(3840, 2160, 1);
     let mut packet = FramePacket::with_capacity();
     let mut host = NullHost;
     for (name, mut shell) in states(spec).unwrap() {

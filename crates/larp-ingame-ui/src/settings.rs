@@ -3238,7 +3238,9 @@ impl Rows {
         let mut ids = [SettingId::Upscaler; MAX_ROWS];
         let mut len = 0;
         for s in &CATALOG {
-            let labelled = !wanted.is_empty() && s.label.to_lowercase().contains(&wanted);
+            let labelled = !wanted.is_empty()
+                && (s.label.to_lowercase().contains(&wanted)
+                    || (!wanted.is_ascii() && larp_ui::zh_cn::caption(s.label).contains(&wanted)));
             let renodx = s.id.game_key().is_some_and(|key| {
                 key.starts_with("hdr_") && matches!(wanted.as_str(), "renodx" | "lut" | "grade")
             });
@@ -3266,6 +3268,24 @@ impl Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zh_cn_keeps_both_search_terms_and_translates_the_catalog() {
+        use larp_ui::zh_cn::caption;
+        for q in ["光线重建", "ray reconstruction"] {
+            assert!(Rows::search(q, true).as_slice().contains(&SettingId::RayReconstruction));
+        }
+        for field in &CATALOG {
+            if field.label != "NVIDIA Reflex" {
+                assert_ne!(caption(field.label), field.label);
+            }
+            for line in field.blurb {
+                if !line.is_empty() {
+                    assert_ne!(caption(line), line);
+                }
+            }
+        }
+    }
 
     #[test]
     fn catalog_is_indexed_by_id() {

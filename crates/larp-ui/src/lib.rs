@@ -10,6 +10,7 @@ pub mod shade;
 pub mod text;
 pub mod theme;
 pub mod views;
+pub mod zh_cn;
 
 #[cfg(feature = "soft")]
 pub mod soft;

@@ -134,6 +134,7 @@ impl GlyphAtlas {
 
 pub struct TextSystem {
     fonts: [Font; 2],
+    simplified: bool,
     cache: HashMap<(Weight, u32, char), AtlasGlyph>,
     atlas: GlyphAtlas,
     overflowed: bool,
@@ -164,6 +165,7 @@ impl TextSystem {
         };
         Self {
             fonts: [load(INTER_REGULAR), load(INTER_SEMIBOLD)],
+            simplified: false,
             cache: HashMap::with_capacity(1024),
             atlas: GlyphAtlas::new(),
             overflowed: false,
@@ -202,8 +204,36 @@ impl TextSystem {
         }
     }
 
+    /// Scope localization to the running overlay, keeping other UI surfaces intact.
+    pub fn set_simplified_chinese(&mut self, active: bool) {
+        if self.simplified == active {
+            return;
+        }
+        if active && (crate::zh_cn::system_face(Weight::Regular).is_none()
+            || crate::zh_cn::system_face(Weight::Semibold).is_none())
+        {
+            return;
+        }
+        self.simplified = active;
+        self.start_generation();
+    }
+
+    pub fn simplified_chinese(&self) -> bool {
+        self.simplified
+    }
+
+    fn face_for(&self, weight: Weight, c: char) -> &Font {
+        let face = self.font(weight);
+        if self.simplified && !c.is_ascii() && face.lookup_glyph_index(c) == 0
+            && let Some(system) = crate::zh_cn::system_face(weight)
+        {
+            return system;
+        }
+        face
+    }
+
     pub fn has_glyph(&self, weight: Weight, c: char) -> bool {
-        c == ' ' || self.font(weight).lookup_glyph_index(c) != 0
+        c == ' ' || self.face_for(weight, c).lookup_glyph_index(c) != 0
     }
 
     pub fn missing_glyphs(&self, text: &str) -> Vec<char> {
@@ -231,7 +261,7 @@ impl TextSystem {
         if let Some(g) = self.cache.get(&key) {
             return *g;
         }
-        let (metrics, coverage) = self.font(weight).rasterize(c, key.1 as f32 / 4.0);
+        let (metrics, coverage) = self.face_for(weight, c).rasterize(c, key.1 as f32 / 4.0);
         if metrics.width == 0 || metrics.height == 0 {
             let g = AtlasGlyph {
                 uv: [0; 4],
@@ -277,6 +307,9 @@ impl TextSystem {
     }
 
     fn kern(&self, weight: Weight, px: f32, a: char, b: char) -> f32 {
+        if self.simplified && (!a.is_ascii() || !b.is_ascii()) {
+            return 0.0;
+        }
         self.font(weight).horizontal_kern(a, b, px).unwrap_or(0.0)
     }
 
@@ -294,6 +327,13 @@ impl TextSystem {
         baseline: f32,
         mut emit: impl FnMut(PlacedGlyph),
     ) -> f32 {
+        let mut line;
+        let text = if self.simplified {
+            line = crate::zh_cn::Scratch::new();
+            line.render(text)
+        } else {
+            text
+        };
         let tab = if tabular {
             self.tabular_advance(weight, px)
         } else {

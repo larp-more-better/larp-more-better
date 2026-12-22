@@ -235,7 +235,13 @@ fn adopt_headings(shell: &mut OverlayShell) -> Option<TextSystem> {
     if larp_core::i18n::language().starts_with("en") {
         return None;
     }
-    let text = TextSystem::new();
+    let mut text = TextSystem::new();
+    let simplified = larp_core::i18n::language() == "zh-CN";
+    text.set_simplified_chinese(simplified);
+    if text.simplified_chinese() && heading_drawable(&text, "画面设置") {
+        shell.set_prewarm_titles("正在编译渲染管线", "正在载入管线缓存");
+        return Some(text);
+    }
     let compiling = larp_core::i18n::text("overlay.compiling_pipelines");
     let loading = larp_core::i18n::text("overlay.loading_pipelines");
     if heading_drawable(&text, compiling) && heading_drawable(&text, loading) {
@@ -868,6 +874,10 @@ impl Ingame {
         let spec = OutputSpec::new(target.width, target.height, d.epoch);
         self.revision += 1;
         let text = self.text.get_or_insert_with(TextSystem::new);
+        text.set_simplified_chinese(larp_core::i18n::language() == "zh-CN");
+        if text.simplified_chinese() && text.overflowed() {
+            text.start_generation();
+        }
         let packet = self.packet.get_or_insert_with(FramePacket::with_capacity);
         let mask = self.shell.build(packet, text, spec, self.revision).map_err(Fault::Packet)?;
         if mask == 0 {
