@@ -2051,12 +2051,36 @@ fn list_shards(root: &Path, name: &str, shards: &mut Vec<PathBuf>) -> io::Result
     Ok(())
 }
 
+/// Attempts/delay for removing a merged shard, mirroring the settings
+/// inbox IO retry (`crates/larp-hle/src/settings/inbox.rs`).
+const REMOVE_RETRY_ATTEMPTS: usize = 10;
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn is_transient_io_err(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn remove_shard(path: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    faults::check_remove(path)?;
-    match std::fs::remove_file(path) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
+    // A scanner or indexer briefly holding the shard must not fail the
+    // merge: one transient sharing violation here would roll the merge
+    // back and leave the store read-only for the whole session (#330).
+    // Retry briefly, then fail exactly as before.
+    let mut attempt = 0;
+    loop {
+        #[cfg(test)]
+        let injected = faults::check_remove(path);
+        #[cfg(not(test))]
+        let injected: io::Result<()> = Ok(());
+        match injected.and_then(|()| std::fs::remove_file(path)) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_transient_io_err(&err) && attempt + 1 < REMOVE_RETRY_ATTEMPTS => {
+                attempt += 1;
+                thread::sleep(REMOVE_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -2460,7 +2484,8 @@ mod faults {
         static MERGE_PEAK: Cell<usize> = const { Cell::new(0) };
         static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
         static LISTING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        static REMOVE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        // Path plus remaining injected failures; `None` fails forever.
+        static REMOVE: RefCell<Option<(PathBuf, Option<usize>)>> = const { RefCell::new(None) };
         static UNPUBLISHED: RefCell<Option<Box<dyn FnMut(&Path)>>> = const { RefCell::new(None) };
     }
 
@@ -2469,7 +2494,11 @@ mod faults {
     }
 
     pub(super) fn fail_removes_of(path: &Path) {
-        REMOVE.with(|r| *r.borrow_mut() = Some(path.to_path_buf()));
+        REMOVE.with(|r| *r.borrow_mut() = Some((path.to_path_buf(), None)));
+    }
+
+    pub(super) fn fail_removes_of_times(path: &Path, times: usize) {
+        REMOVE.with(|r| *r.borrow_mut() = Some((path.to_path_buf(), Some(times))));
     }
 
     pub(super) fn on_shard_unpublished(look: impl FnMut(&Path) + 'static) {
@@ -2484,7 +2513,21 @@ mod faults {
     }
 
     pub(super) fn check_remove(path: &Path) -> io::Result<()> {
-        if REMOVE.with(|r| r.borrow().as_deref() == Some(path)) {
+        let fail = REMOVE.with(|r| {
+            let mut remove = r.borrow_mut();
+            match remove.as_mut() {
+                Some((target, remaining)) if target == path => match remaining {
+                    None => true,
+                    Some(0) => false,
+                    Some(left) => {
+                        *left -= 1;
+                        true
+                    }
+                },
+                _ => false,
+            }
+        });
+        if fail {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected remove failure"));
         }
         Ok(())
@@ -3951,6 +3994,39 @@ mod tests {
             assert!(!store.is_read_only());
             assert!(store.get(&key(7)).is_none());
         }
+    }
+
+    #[test]
+    fn a_shard_remove_that_recovers_after_transient_failures_still_merges() {
+        faults::clear();
+        let dir = TempDir::new("shard-unlink-retry");
+        let sc = scope("shard-unlink-retry");
+        let shard = {
+            let mut shard = PackfileShardWriter::create_tagged(&dir.0, "blobs", sc, "a").unwrap();
+            shard.append(key(7), b"put-in-a").unwrap();
+            shard.finish().unwrap()
+        };
+
+        // A scanner/indexer briefly holding the shard: the first few
+        // removes fail with a sharing violation, then it lets go. The
+        // merge must complete and the store must stay writable (#330).
+        faults::fail_removes_of_times(&shard, 3);
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        faults::clear();
+        assert!(!store.is_read_only());
+        assert!(!store.open_stats().unlink_failed);
+        assert_eq!(store.open_stats().merged_shards, 1);
+        assert_eq!(store.open_stats().kept_shards, 0);
+        assert!(!shard.exists());
+        assert_eq!(store.get(&key(7)).unwrap(), b"put-in-a");
+        store.put(key(8), b"after".to_vec()).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        assert!(!store.is_read_only());
+        assert_eq!(store.get(&key(7)).unwrap(), b"put-in-a");
+        assert_eq!(store.get(&key(8)).unwrap(), b"after");
     }
 
     #[test]
