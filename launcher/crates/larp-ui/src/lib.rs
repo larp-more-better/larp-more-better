@@ -2,6 +2,7 @@ pub mod backdrop;
 pub mod blur;
 pub mod contrast;
 pub mod hits;
+pub mod i18n;
 pub mod motion;
 pub mod primitives;
 pub mod raster;

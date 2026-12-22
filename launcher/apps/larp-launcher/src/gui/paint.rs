@@ -46,7 +46,9 @@ pub(super) fn label(p: &mut Painter, s: &str, x: f32, y: f32, size: f32, c: Rgba
     p.text(s, x, y, ty(size), c, false);
 }
 pub(super) fn fit(p: &mut Painter, s: &str, w: f32, size: f32) -> String {
-    let mut t = s.chars().take(150).collect::<String>();
+    // Translate before truncating: a truncated English string no longer matches
+    // the catalog, and width checks must use the rendered (Chinese) glyphs.
+    let mut t = tr(s).chars().take(150).collect::<String>();
     if p.measure(&t, ty(size), false) > w {
         while p.measure(&t, ty(size), false) > w - 22. && !t.is_empty() {
             t.pop();
@@ -240,16 +242,23 @@ impl AppState {
         }
         let size = if id == PLAY { 25. } else { 16. };
         let t = fit(p, s, r.w - 16., size);
+        let text_center = r.x + r.w * 0.5 + if id == PLAY { 12. } else { 0. };
         p.text_center(
             &t,
-            r.x + r.w * 0.5 + if id == PLAY { 12. } else { 0. },
+            text_center,
             r.y + r.h * 0.5 + size * 0.35,
             ty(size),
             if hot || active { DARK } else { WHITE },
         );
         if id == PLAY {
+            let tw = p.measure(&t, ty(size), false);
             p.shape(
-                Rect::new(r.x + r.w * 0.5 - 53., r.y + r.h * 0.5 - 10., 17., 20.),
+                Rect::new(
+                    text_center - tw * 0.5 - 27.,
+                    r.y + r.h * 0.5 - 10.,
+                    17.,
+                    20.,
+                ),
                 Shape::TriangleRight,
                 DARK,
             );
@@ -403,16 +412,16 @@ impl AppState {
                     bar_frac = Some(snap.fraction());
                     let s = snap.summary();
                     if s.is_empty() {
-                        format!("{}…", t.label)
+                        format!("{}…", tr(t.label))
                     } else {
                         s
                     }
                 } else {
                     let n = t.progress.load(Ordering::Relaxed);
                     if n == 0 {
-                        format!("{}…", t.label)
+                        format!("{}…", tr(t.label))
                     } else {
-                        format!("{} · {n}", t.label)
+                        format!("{} · {n}", tr(t.label))
                     }
                 }
             } else {

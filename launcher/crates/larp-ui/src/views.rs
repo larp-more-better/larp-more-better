@@ -308,6 +308,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn measure(&mut self, s: &str, token: TypeToken, tabular: bool) -> f32 {
+        let s = crate::i18n::tr(s);
         let px = self.text_px(token);
         self.text.measure(s, weight(token), px, tabular) / self.s
     }
@@ -321,6 +322,7 @@ impl<'a> Painter<'a> {
         color: Rgba,
         tabular: bool,
     ) -> f32 {
+        let s = crate::i18n::tr(s);
         let px = self.text_px(token);
         let clip = self.clip();
         let (ox, oy) = (self.tx(x).round(), self.ty(baseline).round());
@@ -374,21 +376,89 @@ impl<'a> Painter<'a> {
         token: TypeToken,
         mut line: impl FnMut(&mut Self, &str, usize),
     ) -> usize {
-        let mut start = 0usize;
-        let mut end = 0usize;
-        let mut n = 0usize;
-        for (i, word) in s.split(' ').enumerate() {
-            let word_start = s[end..].find(word).map_or(end, |o| end + o);
-            let word_end = word_start + word.len();
-            if i > 0 && self.measure(&s[start..word_end], token, false) > max_w {
+        if !s.chars().any(crate::i18n::is_wide) {
+            let mut start = 0usize;
+            let mut end = 0usize;
+            let mut n = 0usize;
+            for (i, word) in s.split(' ').enumerate() {
+                let word_start = s[end..].find(word).map_or(end, |o| end + o);
+                let word_end = word_start + word.len();
+                if i > 0 && self.measure(&s[start..word_end], token, false) > max_w {
+                    line(self, &s[start..end], n);
+                    n += 1;
+                    start = word_start;
+                }
+                end = word_end;
+            }
+            if end > start {
                 line(self, &s[start..end], n);
                 n += 1;
-                start = word_start;
             }
-            end = word_end;
+            return n;
         }
-        if end > start {
-            line(self, &s[start..end], n);
+        // CJK text has no spaces between words: break after wide characters
+        // and spaces, but never start a line with closing punctuation.
+        let mut n = 0usize;
+        let mut line_start = 0usize;
+        let mut break_at: Option<usize> = None;
+        let mut chars = s.char_indices().peekable();
+        while let Some((idx, c)) = chars.next() {
+            let end = idx + c.len_utf8();
+            let next = chars.peek().map(|&(_, next)| next);
+            let breakable = c == ' '
+                || (crate::i18n::is_wide(c)
+                    && !matches!(c, '（' | '《' | '「' | '『' | '【' | '〈' | '“' | '‘')
+                    && !next.is_some_and(|next| {
+                        matches!(
+                            next,
+                            '，' | '。'
+                                | '、'
+                                | '；'
+                                | '：'
+                                | '！'
+                                | '？'
+                                | '）'
+                                | '》'
+                                | '」'
+                                | '』'
+                                | '】'
+                                | '〉'
+                                | '”'
+                                | '’'
+                                | '…'
+                                | '—'
+                                | ','
+                                | '.'
+                                | ';'
+                                | ':'
+                                | '!'
+                                | '?'
+                                | ')'
+                                | '%'
+                        )
+                    }));
+            if idx > line_start
+                && self.measure(&s[line_start..end], token, false) > max_w
+                && let Some(cut) = break_at.filter(|&cut| cut > line_start && cut <= end)
+            {
+                let piece = s[line_start..cut].trim_end();
+                if !piece.is_empty() {
+                    line(self, piece, n);
+                    n += 1;
+                }
+                line_start = cut;
+                while let Some(space) = s[line_start..].chars().next().filter(|&c| c == ' ') {
+                    line_start += space.len_utf8();
+                }
+                break_at = None;
+            }
+            if breakable && end > line_start {
+                break_at = Some(end);
+            }
+        }
+        let tail = s[line_start..].trim_end();
+        if !tail.is_empty() {
+            line(self, tail, n);
             n += 1;
         }
         n
@@ -403,6 +473,7 @@ impl<'a> Painter<'a> {
         token: TypeToken,
         color: Rgba,
     ) -> f32 {
+        let s = crate::i18n::tr(s);
         let n = self.wrap_lines(s, max_w, token, |p, l, i| {
             p.text(l, x, baseline + i as f32 * token.line, token, color, false);
         });
@@ -410,6 +481,7 @@ impl<'a> Painter<'a> {
     }
 
     pub fn wrapped_height(&mut self, s: &str, max_w: f32, token: TypeToken) -> f32 {
+        let s = crate::i18n::tr(s);
         let n = self.wrap_lines(s, max_w, token, |_, _, _| {});
         n as f32 * token.line
     }
@@ -2263,5 +2335,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(packet.atlas_generation(), g0 + 1);
+    }
+
+    #[test]
+    fn cjk_text_wraps_between_characters_and_keeps_punctuation_off_line_start() {
+        let mut text = TextSystem::new();
+        if text.missing_glyphs("中文字符，。").len() > 0 {
+            return;
+        }
+        let mut packet = FramePacket::with_capacity();
+        packet.reset(OutputSpec::new(640, 360, 1), 1);
+        let mut p = Painter::new(&mut packet, &mut text);
+        p.begin_slot(SLOT_MIDDLE);
+        let token = TypeToken {
+            size: 16.0,
+            line: 24.0,
+            semibold: false,
+        };
+        let width = p.measure("中文字符", token, false) * 2.0;
+        let source = "这是一个很长的中文句子，用来确认换行正确，并且标点不会出现在行首。";
+        let mut lines = Vec::new();
+        p.wrap_lines(source, width, token, |_, line, _| {
+            lines.push(line.to_string());
+        });
+        assert!(lines.len() >= 3, "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.starts_with(['，', '。', '、', '；', '：']),
+                "{line:?}"
+            );
+            assert!(p.measure(line, token, false) <= width + 1.0, "{line:?}");
+        }
     }
 }

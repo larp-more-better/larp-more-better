@@ -127,28 +127,68 @@ fn generate_ico() -> Vec<u8> {
     ico
 }
 
+/// Returns `rc.exe` paths from installed Windows SDKs. `rc.exe` lives in the
+/// Windows Kits `bin/<version>/x64` folder and is not on `PATH` in a plain
+/// shell, so a build outside a Visual Studio developer prompt silently lost
+/// its icon, manifest and version resource.
+fn windows_sdk_rc_tools() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let roots = [
+        env::var_os("WindowsSdkDir").map(PathBuf::from),
+        env::var_os("ProgramFiles(x86)")
+            .map(|p| PathBuf::from(p).join("Windows Kits").join("10")),
+        env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Windows Kits").join("10")),
+    ];
+    for root in roots.into_iter().flatten() {
+        let bin = root.join("bin");
+        let Ok(entries) = fs::read_dir(&bin) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        // Newest SDK first.
+        versions.sort();
+        for version in versions.into_iter().rev() {
+            for arch in ["x64", "x86", "arm64"] {
+                let rc = version.join(arch).join("rc.exe");
+                if rc.is_file() {
+                    found.push(rc);
+                    break;
+                }
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
 fn compile_rc(out_dir: &Path, rc_path: &Path, res_path: &Path) -> Option<PathBuf> {
-    // Try llvm-rc (Linux cross-compile via xwin) or rc.exe (native Windows MSVC)
-    for (tool, args) in [
-        (
-            "llvm-rc",
+    // Try llvm-rc (Linux cross-compile via xwin or an LLVM toolchain), then rc.exe
+    // from PATH, then rc.exe from the installed Windows SDK.
+    let mut tools: Vec<(PathBuf, bool)> =
+        vec![(PathBuf::from("llvm-rc"), true), (PathBuf::from("rc.exe"), false)];
+    tools.extend(windows_sdk_rc_tools().into_iter().map(|rc| (rc, false)));
+    for (tool, llvm) in tools {
+        let args = if llvm {
             vec![
                 "/FO".to_string(),
                 res_path.to_string_lossy().into_owned(),
                 rc_path.to_string_lossy().into_owned(),
-            ],
-        ),
-        (
-            "rc.exe",
+            ]
+        } else {
             vec![
                 "/nologo".to_string(),
                 "/fo".to_string(),
                 res_path.to_string_lossy().into_owned(),
                 rc_path.to_string_lossy().into_owned(),
-            ],
-        ),
-    ] {
-        let ok = Command::new(tool)
+            ]
+        };
+        let _ = fs::remove_file(res_path);
+        let ok = Command::new(&tool)
             .current_dir(out_dir)
             .args(&args)
             .status()

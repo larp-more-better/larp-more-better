@@ -17,6 +17,7 @@ use larp_settings_core::{
 };
 use larp_ui::{
     hits::{HitMap, Part},
+    i18n::{tf, tr},
     motion::Spring,
     primitives::{FramePacket, OutputSpec, Rect, SLOT_MIDDLE, Shape},
     raster::Image,
@@ -535,7 +536,7 @@ impl AppState {
         let verified = discover::verify(&root);
         let (release, banner) = match verified {
             Ok(r) => (Some(r), None),
-            Err(e) => (None, Some(format!("Read only · {e:#}"))),
+            Err(e) => (None, Some(tf("Read only · {0}", &[&format!("{e:#}")]))),
         };
         let version = release
             .as_ref()
@@ -1812,9 +1813,9 @@ impl AppState {
         };
         match job {
             Job::Cleaned(bytes) => self.toast(
-                format!(
-                    "Freed {} from old v0.5 shader cache",
-                    legacy_cache::readable(bytes)
+                tf(
+                    "Freed {0} from old v0.5 shader cache",
+                    &[&legacy_cache::readable(bytes)],
                 ),
                 None,
             ),
@@ -2947,7 +2948,7 @@ impl AppState {
                                 format!(
                                     "{} {}",
                                     entry.name,
-                                    if on { "enabled" } else { "disabled" }
+                                    tr(if on { "enabled" } else { "disabled" })
                                 ),
                                 None,
                             );
@@ -2959,7 +2960,7 @@ impl AppState {
                         self.refresh_mods();
                         self.recheck();
                         self.toast(
-                            format!("{} {}", entry.name, if on { "enabled" } else { "disabled" }),
+                            format!("{} {}", entry.name, tr(if on { "enabled" } else { "disabled" })),
                             None,
                         );
                     }

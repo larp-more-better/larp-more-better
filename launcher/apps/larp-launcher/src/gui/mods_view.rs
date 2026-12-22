@@ -598,8 +598,8 @@ impl AppState {
                 label(p, &name_fit, ir.x + 18., ir.y + 32., 18., WHITE);
                 let meta = format!(
                     "{} · {} · {}",
-                    sel.kind.pill(),
-                    if sel.enabled { "Enabled" } else { "Disabled" },
+                    tr(sel.kind.pill()),
+                    tr(if sel.enabled { "Enabled" } else { "Disabled" }),
                     legacy_cache::readable(sel.size_bytes)
                 );
                 let meta_fit = fit(p, &meta, SIDE_W - 36., 16.5);
@@ -611,7 +611,7 @@ impl AppState {
                     16.5,
                     if sel.enabled { CYAN } else { SUB },
                 );
-                let loc = format!("Folder: {}  ({})", sel.display_dir, sel.loader);
+                let loc = tf("Folder: {0}  ({1})", &[&sel.display_dir, &sel.loader]);
                 let loc_fit = fit(p, &loc, SIDE_W - 36., 16.5);
                 label(p, &loc_fit, ir.x + 18., ir.y + 84., 16.5, SUB);
                 if rem_h >= 168. {

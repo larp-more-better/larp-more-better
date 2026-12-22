@@ -32,9 +32,14 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Interface, w},
+    core::{HSTRING, Interface, PCWSTR, w},
 };
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+
+/// Localised UTF-16 string for Win32 dialogs and window titles.
+fn tr_wide(text: &str) -> HSTRING {
+    HSTRING::from(larp_ui::i18n::tr(text))
+}
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const RTV: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -513,10 +518,11 @@ impl Surface {
                 (r.right - r.left).min(area.right - area.left),
                 (r.bottom - r.top).min(area.bottom - area.top),
             );
+            let window_title = tr_wide("LMB Launcher");
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("LMB Launcher"),
+                PCWSTR(window_title.as_ptr()),
                 WS_OVERLAPPEDWINDOW,
                 area.left + (area.right - area.left - width) / 2,
                 area.top + (area.bottom - area.top - height) / 2,
@@ -827,94 +833,104 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
         match effect? {
             Action::None => {}
             Action::Pick => {
-                if let Some(dir) = folder(hwnd, w!("Select game folder"))
+                let title = tr_wide("Select game folder");
+                if let Some(dir) = folder(hwnd, PCWSTR(title.as_ptr()))
                     .context("Could not open folder picker")?
                 {
                     a.choose(dir)?;
                 }
             }
             Action::PickCache => {
-                if let Some(dir) = folder(hwnd, w!("Select shader cache folder"))
+                let title = tr_wide("Select shader cache folder");
+                if let Some(dir) = folder(hwnd, PCWSTR(title.as_ptr()))
                     .context("Could not open folder picker")?
                 {
                     a.choose_cache_dir(dir)?;
                 }
             }
             Action::PickSave => {
-                if let Some(dir) = folder(hwnd, w!("Select a folder with saves"))
+                let title = tr_wide("Select a folder with saves");
+                if let Some(dir) = folder(hwnd, PCWSTR(title.as_ptr()))
                     .context("Could not open folder picker")?
                 {
                     a.import_saves_from(dir)?;
                 }
             }
             Action::PickModFiles => {
+                let names = [tr_wide("Supported Mods"), tr_wide("All Files")];
                 let filters = [
                     COMDLG_FILTERSPEC {
-                        pszName: w!("Supported Mods"),
+                        pszName: PCWSTR(names[0].as_ptr()),
                         pszSpec: w!(
                             "*.zip;*.luau;*.lua;*.asi;*.dll;*.addon64;*.addon;*.ini;*.zdr;*.ztd;*.zft;*.zcd;*.zdd;*.zbn;*.zmap;*.ztyp;*.zmt;*.mrf;*.meta;*.ymt;*.pso"
                         ),
                     },
                     COMDLG_FILTERSPEC {
-                        pszName: w!("All Files"),
+                        pszName: PCWSTR(names[1].as_ptr()),
                         pszSpec: w!("*.*"),
                     },
                 ];
-                let files = pick_files(
-                    hwnd,
-                    w!("Select mod files or .zip archives"),
-                    true,
-                    &filters,
-                )
-                .context("Could not open mod file picker")?;
+                let title = tr_wide("Select mod files or .zip archives");
+                let files = pick_files(hwnd, PCWSTR(title.as_ptr()), true, &filters)
+                    .context("Could not open mod file picker")?;
                 if !files.is_empty() {
                     a.import_mods(files)?;
                 }
             }
             Action::PickViseZip => {
+                let names = [tr_wide("VISE Runner Bundle (.zip)")];
                 let filters = [COMDLG_FILTERSPEC {
-                    pszName: w!("VISE Runner Bundle (.zip)"),
+                    pszName: PCWSTR(names[0].as_ptr()),
                     pszSpec: w!("*.zip"),
                 }];
-                let files = pick_files(hwnd, w!("Select VISE Runner Bundle .zip"), false, &filters)
+                let title = tr_wide("Select VISE Runner Bundle .zip");
+                let files = pick_files(hwnd, PCWSTR(title.as_ptr()), false, &filters)
                     .context("Could not open VISE archive picker")?;
                 if let Some(zip_path) = files.into_iter().next() {
                     a.install_vise_zip(zip_path)?;
                 }
             }
             Action::PickMfgUnlocker => {
+                let names = [
+                    tr_wide("MFG Unlocker (*.dll;*.zip)"),
+                    tr_wide("DLL files (*.dll)"),
+                    tr_wide("ZIP archives (*.zip)"),
+                ];
                 let filters = [
                     COMDLG_FILTERSPEC {
-                        pszName: w!("MFG Unlocker (*.dll;*.zip)"),
+                        pszName: PCWSTR(names[0].as_ptr()),
                         pszSpec: w!("*.dll;*.zip"),
                     },
                     COMDLG_FILTERSPEC {
-                        pszName: w!("DLL files (*.dll)"),
+                        pszName: PCWSTR(names[1].as_ptr()),
                         pszSpec: w!("*.dll"),
                     },
                     COMDLG_FILTERSPEC {
-                        pszName: w!("ZIP archives (*.zip)"),
+                        pszName: PCWSTR(names[2].as_ptr()),
                         pszSpec: w!("*.zip"),
                     },
                 ];
-                let files = pick_files(hwnd, w!("Select MFG Unlocker DLL or ZIP"), false, &filters)
+                let title = tr_wide("Select MFG Unlocker DLL or ZIP");
+                let files = pick_files(hwnd, PCWSTR(title.as_ptr()), false, &filters)
                     .context("Could not open the MFG Unlocker file picker")?;
                 if let Some(path) = files.into_iter().next() {
                     a.install_mfg_unlocker_file(path)?;
                 }
             }
             Action::PickPresetImport => {
+                let names = [tr_wide("LMB Presets (.toml)"), tr_wide("All Files")];
                 let filters = [
                     COMDLG_FILTERSPEC {
-                        pszName: w!("LMB Presets (.toml)"),
+                        pszName: PCWSTR(names[0].as_ptr()),
                         pszSpec: w!("*.toml"),
                     },
                     COMDLG_FILTERSPEC {
-                        pszName: w!("All Files"),
+                        pszName: PCWSTR(names[1].as_ptr()),
                         pszSpec: w!("*.*"),
                     },
                 ];
-                let files = pick_files(hwnd, w!("Import preset (.toml)"), false, &filters)
+                let title = tr_wide("Import preset (.toml)");
+                let files = pick_files(hwnd, PCWSTR(title.as_ptr()), false, &filters)
                     .context("Could not open preset picker")?;
                 if let Some(preset_path) = files.into_iter().next() {
                     a.import_preset_file(preset_path)?;
@@ -1069,8 +1085,10 @@ impl View {
             return;
         }
         self.app.log(&format!("Paint failed: {reason}"));
-        self.app
-            .toast(format!("Could not draw window · {reason}"), None);
+        self.app.toast(
+            larp_ui::i18n::tf("Could not draw window · {0}", &[&reason]),
+            None,
+        );
         self.last_error = Some(reason);
     }
 }

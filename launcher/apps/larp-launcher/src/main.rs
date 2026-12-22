@@ -12,7 +12,7 @@ use std::{env, fs, path::Path, process::ExitCode};
 struct GameStart;
 impl std::fmt::Display for GameStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Failed to launch the game process")
+        f.write_str(larp_ui::i18n::tr("Failed to launch the game process"))
     }
 }
 
@@ -250,7 +250,21 @@ fn report_test(root: &Path) -> Result<()> {
 fn run() -> Result<()> {
     let exe = env::current_exe()?;
     let root = exe.parent().context("launcher path")?;
-    let owned: Vec<_> = env::args().skip(1).collect();
+    let mut owned: Vec<_> = env::args().skip(1).collect();
+    let mut lang: Option<String> = None;
+    let mut i = 0;
+    while i < owned.len() {
+        if owned[i] == "--lang" && i + 1 < owned.len() {
+            lang = Some(owned.remove(i + 1));
+            owned.remove(i);
+        } else if let Some(tag) = owned[i].strip_prefix("--lang=") {
+            lang = Some(tag.to_string());
+            owned.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    larp_ui::i18n::init(lang.as_deref());
     let refs: Vec<_> = owned.iter().map(String::as_str).collect();
     #[cfg(windows)]
     if let ["--finish-update", pid] = refs.as_slice() {
@@ -403,11 +417,15 @@ fn main() -> ExitCode {
             eprintln!("{e:#}");
             if env::args_os().nth(1).is_none_or(|s| s == "--play") {
                 let message = if env::args_os().nth(1).is_some() || e.is::<GameStart>() {
-                    format!(
-                        "Could not start the game.\n\n{e:#}\n\nSee logs/play.log.err for details."
+                    larp_ui::i18n::tf(
+                        "Could not start the game.\n\n{0}\n\nSee logs/play.log.err for details.",
+                        &[&format!("{e:#}")],
                     )
                 } else {
-                    format!("Could not open LMB Launcher.\n\n{e:#}")
+                    larp_ui::i18n::tf(
+                        "Could not open LMB Launcher.\n\n{0}",
+                        &[&format!("{e:#}")],
+                    )
                 };
                 if let Ok(path) = env::current_exe()
                     && let Some(root) = path.parent()
@@ -418,13 +436,14 @@ fn main() -> ExitCode {
                 if env::var_os("LMB_LAUNCHER_PARENT").is_none() {
                     use windows::{
                         Win32::UI::WindowsAndMessaging::*,
-                        core::{HSTRING, w},
+                        core::{HSTRING, PCWSTR},
                     };
                     unsafe {
+                        let title = HSTRING::from(larp_ui::i18n::tr("LMB Launcher"));
                         let _ = MessageBoxW(
                             None,
                             &HSTRING::from(message),
-                            w!("LMB Launcher"),
+                            PCWSTR(title.as_ptr()),
                             MB_OK | MB_ICONERROR,
                         );
                     }

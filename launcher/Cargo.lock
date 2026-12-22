@@ -449,6 +449,7 @@ dependencies = [
  "bytemuck",
  "fontdue",
  "png",
+ "serde_json",
  "sha2",
 ]
 
