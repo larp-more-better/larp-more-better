@@ -391,6 +391,11 @@ fn build_opus(compiler: Compiler, out_dir: &Path) {
         .join("third-party")
         .join("opus-1.5.2");
     let root = root.canonicalize().unwrap_or(root);
+    let root = root
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(PathBuf::from)
+        .unwrap_or(root);
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),
