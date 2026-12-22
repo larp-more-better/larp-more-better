@@ -114,6 +114,9 @@ fn about(key: &str) -> &'static str {
         "rt_gi_ultra" => {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
         }
+        "cable_aa" => {
+            "Keeps overhead power and phone cables sharp under DLSS, FSR, XeSS and fast camera motion by scaling Phone-Wire AA to output resolution and removing deferred checkerboard stippling."
+        }
         _ => "",
     }
 }

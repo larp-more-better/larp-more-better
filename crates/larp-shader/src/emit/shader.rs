@@ -359,6 +359,14 @@ pub const USER_ZERO: u32 = 0x10a;
 pub const USER_PROMO_DELTAS: u32 = 0x10b;
 /// `RootType::Other` code of the user-data words carrying packed 12-bit `space2` row deltas, two per word.
 pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
+/// `RootType::Other` code of a user-data dword the host sets: IEEE-754 `f32`
+/// bits of the upscaler-aware cable AA multiplier (`output_height / render_height`
+/// when an external upscaler scales below native, else `1.0`).
+pub const USER_CABLE_AA_SCALE: u32 = 0x10d;
+/// `RootType::Other` code of a user-data dword the host sets: IEEE-754 `f32`
+/// bits of the stochastic IGN dither scale (`0.0..=1.0`) for deferred cable
+/// pixel shaders (`1.0` keeps the title's original checkerboard dither).
+pub const USER_CABLE_AA_DITHER: u32 = 0x10e;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

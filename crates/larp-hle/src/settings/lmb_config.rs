@@ -2145,7 +2145,7 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             let Some(def) = super::SETTINGS.iter().find(|def| def.key == key) else { continue };
             if matches!(def.target, super::Target::FrameGeneration | super::Target::FrameGenerator
                 | super::Target::Upscaler | super::Target::UpscalerScale | super::Target::RrScale
-                | super::Target::RrPreset | super::Target::Reflex | super::Target::Sharpening)
+                | super::Target::RrPreset | super::Target::Reflex | super::Target::Sharpening | super::Target::CableAa)
                 && let Some(var) = def.env
                 && super::env_value(def, &value).is_some()
             {

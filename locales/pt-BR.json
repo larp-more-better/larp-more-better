@@ -413,6 +413,8 @@
         "setting.tree_tessellation_enabled.label": "Tesselação de árvores",
         "setting.upscaler.about": "Upscaling da imagem: NVIDIA DLSS ou AMD FSR (FSR 4 quando disponível, senão FSR 3.1), em vez do upscaler do jogo.",
         "setting.upscaler.label": "Upscaler",
+        "setting.upscaler_cable_aa.about": "Antialiasing para fios e cabos aéreos adaptado ao upscaler: mantém a espessura nativa fina, elimina o pontilhado xadrez de 50% nos fios próximos/médios e preserva o afinamento natural à distância. off mantém o jogo original.",
+        "setting.upscaler_cable_aa.label": "Antialiasing de fios",
         "setting.upscaler_mode.about": "Escala de renderização com DLSS/FSR: qualidade 0,667; balanceado 0,58; desempenho 0,5; ultra desempenho 0,333.",
         "setting.upscaler_mode.label": "Modo do upscaler",
         "setting.upscaler_sharpening.about": "Nitidez após upscaling: RCAS no FSR, NVIDIA Image Scaling no DLSS e nenhuma no upscaler do jogo.",

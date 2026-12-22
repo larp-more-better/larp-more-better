@@ -359,6 +359,10 @@ fn link(id: SettingId) -> Link {
             key: MOTION_BLUR_SCALE,
             picks: &["0.25", "0.5", "0.75", "1", "1.5", "2"],
         },
+        SettingId::CableAa => Link::Opt {
+            key: "upscaler_cable_aa",
+            picks: &["off", "on"],
+        },
     }
 }
 

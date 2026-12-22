@@ -1835,6 +1835,18 @@ fn apply_live_or_reset_setting(
             Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or(Some(lower))),
             Err(err) => SettingResult::bad(key, raw, err),
         },
+        CoreId::CableAa => {
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(b) => b,
+                Err(res) => return res,
+            };
+            let pick = if on { "on" } else { "off" };
+            match apply_opt_setting(s, def, "upscaler_cable_aa", Some(pick), persist) {
+                Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
+                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or_else(|| Some(bool_str(on)))),
+                Err(err) => SettingResult::bad(key, raw, err),
+            }
+        }
         CoreId::TextureBias => {
             sampler::set_nvidia_curve(false);
             match apply_opt_setting(s, def, "texture_bias", Some(&lower), persist) {

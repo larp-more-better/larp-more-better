@@ -417,6 +417,8 @@
         "setting.tree_tessellation_enabled.label": "Tessellation arbres",
         "setting.upscaler.about": "Mise à l'échelle : NVIDIA DLSS ou AMD FSR (FSR 4 si disponible, sinon FSR 3.1) au lieu de celui du jeu.",
         "setting.upscaler.label": "Upscaler",
+        "setting.upscaler_cable_aa.about": "Adapte la largeur et l'opacité minimale des câbles aériens selon l'upscaler pour éviter qu'ils ne disparaissent à basse échelle de rendu.",
+        "setting.upscaler_cable_aa.label": "Anticrénelage des câbles",
         "setting.upscaler_mode.about": "Échelle de rendu avec DLSS/FSR : qualité 0,667, équilibré 0,58, performance 0,5, ultra perf. 0,333.",
         "setting.upscaler_mode.label": "Mode upscaler",
         "setting.upscaler_sharpening.about": "Netteté de l'image mise à l'échelle : RCAS pour FSR, NVIDIA Image Scaling pour DLSS, aucune pour l'upscaler du jeu.",

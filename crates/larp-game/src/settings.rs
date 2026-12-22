@@ -61,6 +61,9 @@ pub enum Target {
     /// Upscaler mip LOD bias softening in levels (`larp_gpu::sampler::set_upscaler_bias`):
     /// negative = auto by render scale, 0.0..=2.0 = manual offset.
     TextureBias,
+    /// Upscaler-aware anti-aliasing for overhead cables and wires
+    /// (`larp_gpu::dlss`): 0 off (stock), 1 on.
+    CableAa,
     /// Native HDR tone mapping & grading (`larp_gpu::tonemap`, `b13 space50`).
     HdrTonemap { field: u8 },
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
@@ -93,6 +96,7 @@ impl Target {
             Target::RrScale => Some("as Upscaler mode"),
             Target::RrPreset => Some("F"),
             Target::Sharpening => Some("off"),
+            Target::CableAa => Some("on"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -125,6 +129,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::CableAa
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -406,6 +411,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "upscaler_cable_aa",
+        page: Page::Picture,
+        label: "Cable anti-aliasing",
+        about: "Upscaler-aware anti-aliasing for overhead cables and wires: keeps native wire thinness while removing the 50% checkerboard dither under DLSS, FSR, DittoSR, or native resolution. off leaves the title unchanged.",
+        target: Target::CableAa,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_CABLE_AA"),
     },
     Setting {
         key: "hud_placement",

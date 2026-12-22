@@ -417,6 +417,8 @@
         "setting.tree_tessellation_enabled.label": "Baum-Tessellation",
         "setting.upscaler.about": "Bild-Upscaling: NVIDIA DLSS oder AMD FSR (FSR 4 wo verfügbar, sonst FSR 3.1) statt des eigenen Upscalers (aus).",
         "setting.upscaler.label": "Upscaler",
+        "setting.upscaler_cable_aa.about": "Passt die Breite und Deckkraft von Strom-/Telefonleitungen an den Upscaler an (DLSS/FSR), damit sie nicht zu transparent wirken.",
+        "setting.upscaler_cable_aa.label": "Kabel-Kantenglättung",
         "setting.upscaler_mode.about": "Rendergröße bei DLSS/FSR relativ zur Ausgabe: Qualität 0,667, Ausgewogen 0,58, Leistung 0,5, Ultra-Leistung 0,333.",
         "setting.upscaler_mode.label": "Upscaler-Modus",
         "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: FSR-eigenes RCAS, NVIDIA Image Scaling bei DLSS, keine beim Titel-Upscaler.",

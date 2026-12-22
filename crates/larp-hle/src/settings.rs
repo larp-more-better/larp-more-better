@@ -806,6 +806,11 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::CableAa => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -1094,6 +1099,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RrScale => larp_gpu::dlss::ask_rr_scale(value),
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(1.0) >= 0.5),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -1861,6 +1867,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::CableAa
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1913,6 +1920,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::CableAa
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -3279,5 +3287,24 @@ mod tests {
         assert_eq!(opts[1].wanted, parse(tonemap, "aces").unwrap(), "saved F10 tonemap wins over launcher env");
         assert_eq!(opts[2].wanted, None, "off-grid peak nits passes exact startup float without snapping");
         assert_eq!(opts[3].wanted, parse(gamma, "2.2").unwrap(), "gamma 2.2 maps to choice 1.0, not 2.2");
+    }
+
+    #[test]
+    fn upscaler_cable_aa_env_takes_modes() {
+        use super::{SETTINGS, Target, env_value};
+        let def = SETTINGS.iter().find(|s| s.target == Target::CableAa).expect("upscaler_cable_aa exists");
+        for (raw, expected) in [
+            ("off", 0.0),
+            ("0", 0.0),
+            ("false", 0.0),
+            ("no", 0.0),
+            (" On ", 1.0),
+            ("1", 1.0),
+            ("TRUE", 1.0),
+            ("yes", 1.0),
+        ] {
+            assert_eq!(env_value(def, raw), Some(expected), "raw={raw:?}");
+        }
+        assert_eq!(env_value(def, "invalid"), None);
     }
 }

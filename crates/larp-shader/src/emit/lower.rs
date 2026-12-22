@@ -16275,7 +16275,23 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb, guard),
+                    "v_mul_legacy_f32" => {
+                        let m = self.legacy_mul(inst, a, bb, guard);
+                        if super::by_hash::current_lowering().cable_aa.is_some_and(|ca| {
+                            let off = inst.machine.offset;
+                            off == ca.mul_cur || off == ca.mul_prev || off == ca.mul_cov
+                        }) {
+                            let w = self.host_word(
+                                RootType::Other(super::shader::USER_CABLE_AA_SCALE),
+                                0,
+                                0,
+                            );
+                            let k = self.as_float(w);
+                            self.s.m.bin(c, Bin::Mul, m, k)
+                        } else {
+                            m
+                        }
+                    }
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -16554,7 +16570,28 @@ impl<'a> Lower<'a> {
                 };
                 let mut r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    22 => {
+                        let fr = self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF));
+                        if super::by_hash::current_lowering()
+                            .cable_aa_dither
+                            .is_some_and(|off| inst.machine.offset == off)
+                        {
+                            let w = self.host_word(
+                                RootType::Other(super::shader::USER_CABLE_AA_DITHER),
+                                0,
+                                0,
+                            );
+                            let d = self.as_float(w);
+                            let one = self.s.m.f32(1.0f32.to_bits());
+                            let eps = self.s.m.f32(0.004f32.to_bits());
+                            let inv_d = self.s.m.bin(c, Bin::Sub, one, d);
+                            let bias = self.s.m.bin(c, Bin::Mul, inv_d, eps);
+                            let scaled = self.s.m.bin(c, Bin::Mul, fr, d);
+                            self.s.m.bin(c, Bin::Add, scaled, bias)
+                        } else {
+                            fr
+                        }
+                    }
                     _ => self.unary(op, a),
                 };
                 if self.decal_finite_math >= 1 && matches!(op, 24 | 25) {
