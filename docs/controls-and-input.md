@@ -80,6 +80,7 @@ Connect the controller over USB or Bluetooth and start from `larp-launcher.exe` 
 - Native HID supports adaptive triggers, the R2 throttle notch, rumble and the dynamic light bar. Use a fixed color or `off` with `LARP_DS_LIGHTBAR` in `env.ini`.
 - On USB DualSense, the `PadHaptics` mix goes to the actuators and the `Pad` group goes to the controller speaker (#132). The `LARP_HAPTICS_GAIN_DB` default is 8 dB. Use `LARP_DS_HAPTICS=0` to disable DualSense audio output or `LARP_DS_SPEAKER=0` to silence the speaker.
 - SDL handles general gamepad input when its bundled library loads. Title-driven adaptive triggers and light-bar effects use the native HID path. To select that path for PlayStation pads, point `LARP_SDL_PATH` at an empty directory in `env.ini`. The active input path is logged in `logs\play.log`.
+- **Pad shortcuts (PS button layer)**: with a PlayStation pad on the native HID path, hold **PS** and press a button to run a shortcut; the mute button works on its own. The game never gets PS or mute, nor a shortcut's button while it is held (a button already held for the game when PS goes down stays the game's). A line at the top of the screen lists the shortcuts while PS is held. Built in: PS + Circle and mute switch first person (as `F7`). Change them or add keys, for example a mod's menu key, in `Larp\pad-shortcuts.ini` ([`pad-shortcuts.example.ini`](pad-shortcuts.example.ini)): one `PS+<button> = <first_person or a key> | <label>` per line. A key shortcut holds its key as long as the button is held, and only while the game window is in front. Lines that can't be read are named in `play.log` (`pad shortcuts:`).
 
 ---
 
@@ -109,5 +110,5 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
 
 1. Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `plugin.dll`) into `Larp\mods\`.
-3. **Shared Trainer Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared trainer memory page (`0x5A52_4F58_0000`) so navigating the trainer menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
+3. **Shared Trainer Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared trainer memory page (`0x5A52_4F58_0000`) so navigating the trainer menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically. Every host pad's buttons are published there (without a pad shortcut's buttons), so a mod menu can be driven by a PlayStation pad too.
 4. Set `LARP_NO_MODS=1` in `env.ini` if you want to temporarily boot with all mods disabled.

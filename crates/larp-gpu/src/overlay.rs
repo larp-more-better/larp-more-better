@@ -145,15 +145,18 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and the
+/// pad shortcuts' hint, also there ([`show_hint`]), with a slot of its own
+/// so neither takes the other's panel away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Hint = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Hint];
 
 fn recorded(shown: impl Fn(Place) -> bool, ingame_usable: bool) -> impl Iterator<Item = Place> {
     PLACES.into_iter().filter(move |&place| (place != Place::Corner || !ingame_usable) && shown(place))
@@ -178,7 +181,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -247,6 +250,16 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows the pad shortcuts' hint in the middle of the top from the next present on.
+pub fn show_hint(panel: Panel) {
+    put(Place::Hint, panel);
+}
+
+/// Shows no pad shortcuts' hint from the next present on.
+pub fn hide_hint() {
+    take_away(Place::Hint);
 }
 
 /// Whether a panel is to be drawn.
@@ -1022,7 +1035,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1093,7 +1106,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Hint => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1158,7 +1171,7 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Top | Place::Hint => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1228,7 +1241,7 @@ mod tests {
     #[test]
     fn the_classic_hud_is_suppressed_when_the_in_game_overlay_owns_the_corner() {
         assert_eq!(recorded(|_| true, false).collect::<Vec<_>>(), PLACES, "Classic records every shown panel");
-        assert_eq!(recorded(|_| true, true).collect::<Vec<_>>(), [Place::Middle, Place::Top], "Quick takes the corner before either pass records");
+        assert_eq!(recorded(|_| true, true).collect::<Vec<_>>(), [Place::Middle, Place::Top, Place::Hint], "Quick takes the corner before either pass records");
         assert_eq!(recorded(|place| place == Place::Corner, false).collect::<Vec<_>>(), [Place::Corner]);
         assert!(recorded(|place| place == Place::Corner, true).next().is_none());
         assert!(recorded(|_| false, false).next().is_none(), "a hidden panel is never recorded");

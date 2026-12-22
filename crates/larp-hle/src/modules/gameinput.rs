@@ -39,6 +39,7 @@ mod playstation;
 mod ps5_trigger;
 pub(super) mod script;
 mod sdl;
+mod shortcuts;
 mod stats;
 mod touchpad;
 mod pad_camera;
@@ -722,9 +723,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 #[inline(never)]
-fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
+fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>, first_person: bool) -> bool {
     overlay::frame(pads, keys);
-    crate::settings::first_person_key(first_person_held(keys));
+    crate::settings::first_person_key(first_person || first_person_held(keys));
     larp_gpu::overlay::ingame::is_open()
 }
 
@@ -1050,7 +1051,7 @@ impl Hub {
         stats::poll_begins();
         let touch_enabled = touchpad::enabled();
         let camera_bind = pad_camera::binding();
-        let (mut pads, connections, keys, fingers, grips) = {
+        let (mut pads, connections, keys, fingers, grips, first_person) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1060,13 +1061,14 @@ impl Hub {
                 connections[slot] = Some(source.connection(slot));
                 Some(pad)
             });
-            // `LARP_TRAINER=1`: publish host pad buttons to the trainer shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
-            let held_by_trainer = menu_share::exchange(all_buttons);
-            if held_by_trainer != 0 {
-                for pad in pads.iter_mut().flatten() {
-                    pad.buttons &= !held_by_trainer;
-                }
+            let shortcut = shortcuts::poll(all_buttons);
+            // `LARP_TRAINER=1`: publish host pad buttons to the trainer shared page and hold menu buttons while open.
+            // Without the shortcuts' buttons: those are not presses for a mod's menu.
+            let held_by_trainer = menu_share::exchange(all_buttons & !shortcut.withhold);
+            let withheld = held_by_trainer | shortcut.withhold;
+            for pad in pads.iter_mut().flatten() {
+                pad.buttons &= !withheld;
             }
             let typed = Instant::now();
             let keys = source.keys();
@@ -1084,7 +1086,7 @@ impl Hub {
             let grips = std::array::from_fn(|slot| {
                 if camera_bind == pad_camera::Bind::SteamGrip { source.grips(slot) } else { 0 }
             });
-            (pads, connections, keys, fingers, grips)
+            (pads, connections, keys, fingers, grips, shortcut.first_person)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1092,7 +1094,7 @@ impl Hub {
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
         let raw_pads = pads;
-        let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        let blocked = overlay_input(&mut pads, &mut keys, first_person) || larp_gpu::pipeline::holding_input();
         if touch_enabled {
             let touch = touchpad::contact(connections, fingers);
             if let Some(touch) = touch {
@@ -2320,7 +2322,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
