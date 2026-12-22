@@ -5201,8 +5201,9 @@ fn inputs_gap() -> bool {
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
 struct PresentViews {
-    /// View passed to Frame Generation (projection-only by default, or the
-    /// title's real camera when `LARP_FG_CAMERA=real`).
+    /// View passed to Frame Generation (projection-only by default, the
+    /// title's real camera when `LARP_FG_CAMERA=real`, or the GPU-synced
+    /// camera when `synced`, which falls back to the title's camera on a miss).
     fg_view: View,
     /// True iff `fg_view` came from the title's real camera record.
     has_real_camera: bool,
@@ -5239,7 +5240,10 @@ impl FgCameraMode {
     fn view(self, gpu: Option<View>, cpu: impl FnOnce() -> Option<View>) -> Option<View> {
         match self {
             Self::Projection => None,
-            Self::Synced => gpu,
+            // A missed GPU camera capture falls back to the title's CPU camera:
+            // a projection fallback would change the camera kind and reset the
+            // generator's history, which shows as pacing hitches even at high FPS.
+            Self::Synced => gpu.or_else(cpu),
             Self::Real => cpu(),
         }
     }
@@ -5481,7 +5485,14 @@ mod camera_math_tests {
         }
         assert!(View::synced(&camera, planes, 1.0, render, true, [0.25, 0.0]).is_none());
 
-        let missing = select_present_views(Some(previous), None, || Some(projection), FgCameraMode::Synced).unwrap();
+        // A missed GPU capture keeps the title's camera and history instead of
+        // dropping to projection and resetting the generator.
+        let missed = select_present_views(Some(previous), None, || Some(projection), FgCameraMode::Synced).unwrap();
+        assert!(missed.has_real_camera);
+        assert_eq!(missed.fg_view.axes(), previous.axes());
+        assert!(super::eligible_streamline_earlier(Some((current, true)), missed.has_real_camera, false).is_some());
+        // Only with neither camera does projection bring the single reset.
+        let missing = select_present_views(None, None, || Some(projection), FgCameraMode::Synced).unwrap();
         assert!(!missing.has_real_camera);
         assert_eq!(missing.fg_view.axes(), projection.axes());
         let earlier = super::eligible_streamline_earlier(Some((current, true)), missing.has_real_camera, false);
