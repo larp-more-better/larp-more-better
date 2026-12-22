@@ -810,6 +810,10 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        Target::ColorFilter => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.strip_suffix('%').unwrap_or(t).trim().parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v)),
+        },
         Target::TextureBias => match text.trim() {
             t if ["auto", "nvidia", "nyquist", "soft"].iter().any(|curve| t.eq_ignore_ascii_case(curve)) => Some(-1.0),
             t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v)),
@@ -1095,6 +1099,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::ColorFilter => larp_gpu::planes::ask_color_filter(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -1864,6 +1869,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1916,6 +1922,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

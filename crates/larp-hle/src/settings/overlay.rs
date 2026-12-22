@@ -327,6 +327,7 @@ fn link(id: SettingId) -> Link {
         | SettingId::RrRaw => Link::Canon,
         SettingId::RrPreset
         | SettingId::Exposure
+        | SettingId::ColorFilter
         | SettingId::HudPlacement
         | SettingId::HudScale
         | SettingId::VramLimit

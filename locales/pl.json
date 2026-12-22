@@ -245,6 +245,8 @@
         "setting.async_compute_enabled.label": "Obliczenia asynchroniczne",
         "setting.bvh_quality.about": "Jakość struktur ray tracingu.",
         "setting.bvh_quality.label": "Struktury ray tracingu",
+        "setting.color_filter.about": "Zmniejsza żółty odcień obrazu. 0% nic nie zmienia; 100% daje najsilniejszą korektę.",
+        "setting.color_filter.label": "Filtr koloru",
         "setting.damage_models_enabled.about": "Modele zniszczeń pojazdów i obiektów.",
         "setting.damage_models_enabled.label": "Modele zniszczeń",
         "setting.decal_quality.about": "Jakość decali (naklejek na powierzchniach).",

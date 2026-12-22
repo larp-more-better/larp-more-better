@@ -245,6 +245,8 @@
         "setting.async_compute_enabled.label": "Computação assíncrona",
         "setting.bvh_quality.about": "Qualidade das estruturas de ray tracing.",
         "setting.bvh_quality.label": "Qualidade de estruturas RT",
+        "setting.color_filter.about": "Reduz o tom amarelado da imagem. 0% não muda nada; 100% aplica a correção mais forte.",
+        "setting.color_filter.label": "Filtro de cor",
         "setting.damage_models_enabled.about": "Modelos de dano de veículos e objetos.",
         "setting.damage_models_enabled.label": "Modelos de dano",
         "setting.decal_quality.about": "Qualidade dos decalques.",

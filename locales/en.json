@@ -248,6 +248,8 @@
         "setting.async_compute_enabled.label": "Asynchronous compute",
         "setting.bvh_quality.about": "Quality of the ray-tracing structures.",
         "setting.bvh_quality.label": "Ray-tracing structure quality",
+        "setting.color_filter.about": "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.",
+        "setting.color_filter.label": "Colour filter",
         "setting.damage_models_enabled.about": "Damage models of vehicles and objects.",
         "setting.damage_models_enabled.label": "Damage models",
         "setting.decal_quality.about": "Quality of decals.",

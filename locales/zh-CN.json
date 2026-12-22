@@ -249,6 +249,8 @@
         "setting.async_compute_enabled.label": "异步计算",
         "setting.bvh_quality.about": "光线追踪加速结构的品质。",
         "setting.bvh_quality.label": "光追结构品质",
+        "setting.color_filter.about": "减轻画面的偏黄色调。0% 保持不变；100% 校正最强。",
+        "setting.color_filter.label": "颜色滤镜",
         "setting.damage_models_enabled.about": "载具和物体的损毁模型。",
         "setting.damage_models_enabled.label": "损毁模型",
         "setting.decal_quality.about": "贴花品质。",

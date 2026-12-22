@@ -249,6 +249,8 @@
         "setting.async_compute_enabled.label": "Calcul asynchrone",
         "setting.bvh_quality.about": "Qualité des structures de ray tracing.",
         "setting.bvh_quality.label": "Structure ray tracing",
+        "setting.color_filter.about": "Réduit la dominante jaune de l'image. 0 % ne change rien ; 100 % applique la correction la plus forte.",
+        "setting.color_filter.label": "Filtre de couleur",
         "setting.damage_models_enabled.about": "Modèles de dégâts des véhicules et objets.",
         "setting.damage_models_enabled.label": "Modèles de dégâts",
         "setting.decal_quality.about": "Qualité des décalcomanies.",

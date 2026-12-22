@@ -1758,6 +1758,9 @@ pub(crate) struct PreparedPresent {
 /// Every tagged texture is in its exact declared `D3D12_RESOURCE_STATES` on
 /// `copy.list` before `slSetTagForFrame` records its immediate copy commands,
 /// and is pinned via `copy.hold(...)` until `copy`'s GPU fence completes.
+///
+/// `adjust` is the host where the back buffer has a colour adjustment that the
+/// HUD-less copy still lacks (`crate::planes::adjusted`).
 #[inline(never)]
 pub(crate) fn tag_on_list(
     frame: u64,
@@ -1765,6 +1768,7 @@ pub(crate) fn tag_on_list(
     shown: &ID3D12Resource,
     swap_chain: &IDXGISwapChain3,
     copy: &crate::host::HostList,
+    adjust: Option<&crate::host::Host>,
 ) -> Option<PreparedPresent> {
     if !live() {
         return None;
@@ -1790,7 +1794,16 @@ pub(crate) fn tag_on_list(
     let hudless_with_fmt = crate::hudless::presented(shown).and_then(|color| {
         // SAFETY: the captured texture remains live through this tag.
         let desc = unsafe { color.GetDesc() };
-        ([desc.Width as u32, desc.Height] == size).then_some((color, desc.Format.0))
+        if [desc.Width as u32, desc.Height] != size {
+            return None;
+        }
+        let color = match adjust {
+            // Nothing is generated from this present: not worth a draw.
+            Some(_) if wanted == 0 || frame == 0 => return None,
+            Some(host) => crate::planes::adjusted(host, copy, &color)?,
+            None => color,
+        };
+        Some((color, desc.Format.0))
     });
     let hudless_fmt = hudless_with_fmt.as_ref().map(|(_, fmt)| *fmt);
     let hudless = hudless_with_fmt.map(|(color, _)| color);

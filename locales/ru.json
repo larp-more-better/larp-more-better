@@ -248,6 +248,8 @@
     "setting.async_compute_enabled.label": "Асинхронные вычисления",
     "setting.bvh_quality.about": "Качество и детализация BVH-структур трассировки лучей.",
     "setting.bvh_quality.label": "Качество структур RT (BVH)",
+    "setting.color_filter.about": "Уменьшает жёлтый оттенок изображения. 0% — без изменений; 100% — самая сильная коррекция.",
+    "setting.color_filter.label": "Цветовой фильтр",
     "setting.damage_models_enabled.about": "Модели повреждений транспорта и объектов.",
     "setting.damage_models_enabled.label": "Модели повреждений",
     "setting.decal_quality.about": "Качество декалей (следы, граффити, выбоины).",

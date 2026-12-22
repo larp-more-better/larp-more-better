@@ -249,6 +249,8 @@
         "setting.async_compute_enabled.label": "Asynchrones Compute",
         "setting.bvh_quality.about": "Qualität der Raytracing-Strukturen.",
         "setting.bvh_quality.label": "Raytracing-Struktur",
+        "setting.color_filter.about": "Verringert den Gelbstich im Bild. 0 % lässt es unverändert; 100 % korrigiert am stärksten.",
+        "setting.color_filter.label": "Farbfilter",
         "setting.damage_models_enabled.about": "Schadensmodelle von Fahrzeugen und Objekten.",
         "setting.damage_models_enabled.label": "Schadensmodelle",
         "setting.decal_quality.about": "Qualität von Decals.",

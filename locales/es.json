@@ -247,6 +247,8 @@
         "setting.async_compute_enabled.label": "Cómputo asíncrono",
         "setting.bvh_quality.about": "Calidad de las estructuras de trazado de rayos.",
         "setting.bvh_quality.label": "Calidad de estructuras de trazado",
+        "setting.color_filter.about": "Reduce el tono amarillo de la imagen. 0 % no la cambia; 100 % es la corrección más fuerte.",
+        "setting.color_filter.label": "Filtro de color",
         "setting.damage_models_enabled.about": "Modelos de daños de vehículos y objetos.",
         "setting.damage_models_enabled.label": "Modelos de daños",
         "setting.decal_quality.about": "Calidad de las calcomanías.",

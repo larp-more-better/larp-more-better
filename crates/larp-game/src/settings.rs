@@ -45,6 +45,9 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// Live reduction of the picture's yellow cast (`larp_gpu::planes`), in
+    /// percent: 0 to 100.
+    ColorFilter,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -94,6 +97,7 @@ impl Target {
             Target::RrPreset => Some("F"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::ColorFilter => Some("0%"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -128,6 +132,7 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::ColorFilter
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -450,6 +455,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Colour filter",
+        about: "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.",
+        target: Target::ColorFilter,
+        choices: &[c("0%", 0.0), c("25%", 25.0), c("50%", 50.0), c("75%", 75.0), c("100%", 100.0)],
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER"),
     },
     Setting {
         key: "frame_generation",

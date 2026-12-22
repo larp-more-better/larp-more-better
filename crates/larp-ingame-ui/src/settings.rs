@@ -93,6 +93,7 @@ pub enum SettingId {
     Refresh,
     Hdr,
     Exposure,
+    ColorFilter,
     HdrPeak,
     Sharpening,
     TextureDetail,
@@ -283,7 +284,7 @@ pub enum SettingId {
     MotionBlurScale,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 204;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -302,6 +303,7 @@ impl SettingId {
         SettingId::Refresh,
         SettingId::Hdr,
         SettingId::Exposure,
+        SettingId::ColorFilter,
         SettingId::HdrPeak,
         SettingId::Sharpening,
         SettingId::TextureDetail,
@@ -509,6 +511,7 @@ impl SettingId {
         match self {
             Self::RrPreset => Some("rr_preset"),
             Self::Exposure => Some("exposure"),
+            Self::ColorFilter => Some("color_filter"),
             Self::HudPlacement => Some("hud_placement"),
             Self::HudScale => Some("hud_scale"),
             Self::VramLimit => Some("vram_limit"),
@@ -898,6 +901,14 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         "Exposure (EV)",
         "Brightens or darkens the finished picture.",
         "Zero keeps the original brightness."
+    ),
+    game_row!(
+        ColorFilter,
+        DisplayHdr,
+        Slider,
+        "Colour Filter",
+        "Reduces the yellow cast in the picture.",
+        "0% leaves it unchanged; 100% is the strongest."
     ),
     SettingSpec {
         id: SettingId::HdrPeak,

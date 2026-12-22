@@ -248,6 +248,8 @@
         "setting.async_compute_enabled.label": "非同步運算",
         "setting.bvh_quality.about": "光線追蹤加速結構的品質。",
         "setting.bvh_quality.label": "光追結構品質",
+        "setting.color_filter.about": "減輕畫面的偏黃色調。0% 保持不變；100% 校正最強。",
+        "setting.color_filter.label": "色彩濾鏡",
         "setting.damage_models_enabled.about": "載具與物件的損毀模型。",
         "setting.damage_models_enabled.label": "損毀模型",
         "setting.decal_quality.about": "貼花品質。",

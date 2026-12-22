@@ -246,6 +246,8 @@
         "setting.async_compute_enabled.label": "Eşzamansız hesaplama",
         "setting.bvh_quality.about": "Işın izleme yapılarının kalitesi.",
         "setting.bvh_quality.label": "Işın izleme yapısı",
+        "setting.color_filter.about": "Görüntüdeki sarı tonu azaltır. %0 değiştirmez; %100 en güçlü düzeltmeyi uygular.",
+        "setting.color_filter.label": "Renk filtresi",
         "setting.damage_models_enabled.about": "Araç ve nesnelerin hasar modelleri.",
         "setting.damage_models_enabled.label": "Hasar modelleri",
         "setting.decal_quality.about": "Çıkartma (decal) kalitesi.",

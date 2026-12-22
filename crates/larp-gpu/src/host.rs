@@ -23811,9 +23811,9 @@ impl Host {
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
         // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
+        // colour adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
-            && !crate::planes::exposure_active()
+            && !crate::planes::adjusts_scene()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -24013,12 +24013,19 @@ impl Host {
                     }
                 }
             }
-            let plane_hudless =
+            let adjusts = !whole && crate::planes::adjusts_scene();
+            let mut plane_hudless =
                 if streamline && whole && !over.is_empty() { crate::hudless::copy_presented(copy, texture) } else { 0 };
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    // Copied with the adjustment in it, as the back buffer has it.
+                    if streamline && adjusts && !over.is_empty() && crate::hudless::wanted() {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        plane_hudless = crate::hudless::copy_presented_from(copy, texture, &back);
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    }
                     if xefg {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
@@ -24142,7 +24149,9 @@ impl Host {
             // open command list before submission on the native `DIRECT` queue.
             crate::hudless::submitted(plane_hudless);
             let sl_prepared = if streamline {
-                crate::slfg::tag_on_list(crate::reflex::presenting(), [width, height], &shown.texture, &p.swap_chain, copy)
+                // The copy the title's own list took of the scene lacks the adjustment.
+                let adjust = (adjusts && over.is_empty()).then_some(self);
+                crate::slfg::tag_on_list(crate::reflex::presenting(), [width, height], &shown.texture, &p.swap_chain, copy, adjust)
             } else {
                 None
             };

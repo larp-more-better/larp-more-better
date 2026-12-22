@@ -26,7 +26,7 @@
 //! same picture.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -40,6 +40,7 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
     float bar_u_scale;
+    float yellow_cut;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,6 +62,14 @@ float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 srgb_to_linear(float3 v) {
+    v = saturate(v);
+    return lerp(v / 12.92, pow((v + 0.055) / 1.055, 2.4), step(0.04045, v));
+}
+float3 linear_to_srgb(float3 v) {
+    v = saturate(v);
+    return lerp(v * 12.92, 1.055 * pow(max(v, 1e-8), 1.0 / 2.4) - 0.055, step(0.0031308, v));
 }
 // Area-filter fetch: bilinear when upscaling/1:1, exact texel-coverage box
 // integral when downscaling (e.g. 3840x2160 HUD plane over 1440p/1080p) so thin UI text never shimmers.
@@ -120,6 +129,18 @@ float4 texel(Corner c) : SV_Target {
         col.a = alpha;
         return col;
     }
+    if (yellow_cut > 0.0) {
+        bool hdr = (flags & 1u) != 0u;
+        float3 rgb = hdr ? pq_to_linear(col.rgb) : srgb_to_linear(col.rgb);
+        // Only the excess red and green share over blue is the cast. The blue
+        // lift stops at 30% of its own light, so saturated yellows stay yellow.
+        float lift = yellow_cut * clamp(min(rgb.r, rgb.g) - rgb.b, 0.0, 0.30 * rgb.b);
+        if (lift > 0.0) {
+            // Take the added luminance (BT.2020 or BT.709 blue) back out.
+            rgb += lift * (float3(0.0, 0.0, 1.0) - (hdr ? 0.0593 : 0.0722));
+            col.rgb = hdr ? linear_to_pq(rgb) : linear_to_srgb(rgb);
+        }
+    }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
@@ -151,6 +172,27 @@ pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
 }
 
+/// How much of the picture's yellow cast is taken out (`LARP_COLOR_FILTER`,
+/// 0 to 100 percent, 0 = off).
+static COLOR_FILTER: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the live yellow cast reduction in percent (clamped to `0..=100`, 0 = off).
+pub fn ask_color_filter(percent: f64) {
+    let clamped = if percent.is_finite() { percent.clamp(0.0, 100.0).round() as u32 } else { 0 };
+    COLOR_FILTER.store(clamped, Ordering::Relaxed);
+}
+
+/// Current yellow cast reduction in percent.
+pub fn color_filter_percent() -> u32 {
+    COLOR_FILTER.load(Ordering::Relaxed)
+}
+
+/// Whether the scene has to be drawn through [`record`], not copied, because
+/// its colours change: exposure or the colour filter.
+pub(crate) fn adjusts_scene() -> bool {
+    exposure_active() || color_filter_percent() != 0
+}
+
 /// Status string for the F10 settings menu.
 pub fn exposure_status() -> String {
     let ev = exposure_ev();
@@ -166,6 +208,9 @@ pub fn exposure_status() -> String {
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
+
+/// The 32-bit values of the shader's `Params`.
+const CONSTANTS: usize = 5;
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
@@ -221,7 +266,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: CONSTANTS as u32,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -456,6 +501,42 @@ pub(crate) fn record(
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let colours = Colours::asked(blend, crate::hdr::hdr_active());
+    draw(pass, &host.device, list, &pipeline, host.rtv(0, Some(back), None), size, plane, viewed, blend, colours);
+    true
+}
+
+/// What a draw does to its plane's colours.
+#[derive(Clone, Copy)]
+struct Colours {
+    exposure_mul: f32,
+    yellow_cut: f32,
+    hdr: bool,
+}
+
+impl Colours {
+    /// The settings' changes to the scene; none to the interface over it (`blend`).
+    fn asked(blend: bool, hdr: bool) -> Colours {
+        if blend {
+            return Colours { exposure_mul: 1.0, yellow_cut: 0.0, hdr };
+        }
+        Colours { exposure_mul: exposure_ev().exp2(), yellow_cut: color_filter_percent() as f32 / 100.0, hdr }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    pass: &Pass,
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &ID3D12PipelineState,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    colours: Colours,
+) {
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -467,18 +548,16 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+        device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
+        list.SetPipelineState(pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let Colours { exposure_mul, yellow_cut, hdr } = colours;
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = if hdr && blend {
             2
@@ -503,7 +582,8 @@ pub(crate) fn record(
             bar_u_scale = interface_u_scale(size, source);
             vp = interface_viewport(vp, size, source);
         }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        let constants: [u32; CONSTANTS] =
+            [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits(), yellow_cut.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -514,8 +594,62 @@ pub(crate) fn record(
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
-    true
 }
+
+/// The texture [`adjusted`] draws into. Every use is on the graphics queue
+/// and ends in the list that made it, so one is enough.
+static ADJUSTED: Mutex<Option<Arc<ID3D12Resource>>> = Mutex::new(None);
+
+/// `source` (a copy of the scene, at rest in `COPY_DEST`) with the colour
+/// changes [`record`] makes to the scene it shows, drawn on `copy`. Frame
+/// generation compares its colour without the interface with the back
+/// buffer, and would take an adjustment only one of them has for interface.
+/// The result rests in `COPY_DEST` as well; `None` if it could not be drawn.
+pub(crate) fn adjusted(
+    host: &crate::host::Host,
+    copy: &crate::host::HostList,
+    source: &Arc<ID3D12Resource>,
+) -> Option<Arc<ID3D12Resource>> {
+    let rest = D3D12_RESOURCE_STATE_COPY_DEST;
+    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let render = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    // SAFETY: a live texture.
+    let desc = unsafe { source.GetDesc() };
+    let fits = |t: &Arc<ID3D12Resource>| {
+        // SAFETY: a live texture.
+        let made = unsafe { t.GetDesc() };
+        (made.Width, made.Height, made.Format) == (desc.Width, desc.Height, desc.Format)
+    };
+    let mut slot = ADJUSTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.as_ref().is_some_and(fits) {
+        let ours = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Alignment: 0, ..desc };
+        *slot = crate::dlssfg::texture(&ours, rest).map(Arc::new);
+    }
+    let target = slot.clone()?;
+    let list = &copy.list;
+    // SAFETY: an open list; both textures are in `COPY_DEST` between uses.
+    unsafe {
+        list.ResourceBarrier(&[
+            crate::host::transition(source, rest, read),
+            crate::host::transition(&target, rest, render),
+        ]);
+    }
+    let size = [desc.Width as u32, desc.Height];
+    let drawn = record(host, list, &target, size, desc.Format, source, desc.Format, false);
+    // SAFETY: as above; the draw leaves both states as they are.
+    unsafe {
+        list.ResourceBarrier(&[
+            crate::host::transition(source, read, rest),
+            crate::host::transition(&target, render, rest),
+        ]);
+    }
+    copy.hold(Box::new((source.clone(), target.clone())));
+    drawn.then_some(target)
+}
+
+#[cfg(all(test, windows))]
+#[path = "planes/pixel_tests.rs"]
+mod pixel_tests;
 
 #[cfg(test)]
 mod tests {
@@ -623,6 +757,18 @@ mod tests {
         assert!(SOURCE.contains("bar_u_scale"));
         assert!(!crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap().is_empty());
         assert!(!crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_colour_filter_is_off_by_default_and_clamped() {
+        assert_eq!(color_filter_percent(), 0);
+        for (asked, got) in [(50.0, 50), (100.0, 100), (250.0, 100), (-5.0, 0), (f64::NAN, 0)] {
+            ask_color_filter(asked);
+            assert_eq!(color_filter_percent(), got, "{asked}");
+            assert_eq!(adjusts_scene(), got != 0, "{asked}");
+            assert_eq!(Colours::asked(false, false).yellow_cut, got as f32 / 100.0, "{asked}");
+            assert_eq!(Colours::asked(true, false).yellow_cut, 0.0, "the interface keeps its colours");
+        }
     }
 
     #[test]
