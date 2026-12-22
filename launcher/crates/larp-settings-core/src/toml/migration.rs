@@ -36,6 +36,7 @@ const RAW_BLOCK: &str = "raw_block";
 const ALIASES: &[(&str, &str, &str, &str)] = &[
     ("graphics", "graphics_preset", "meta", "profile"),
     ("graphics", "upscaler_sharpening", "graphics", "sharpening"),
+    ("graphics", "upscaler_cable_aa", "graphics", "cable_aa"),
     (
         "graphics",
         "shadow_soft_shadows",

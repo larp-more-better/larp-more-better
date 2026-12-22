@@ -11,6 +11,7 @@ const LATENCY_KEYS: [&str; 2] = ["reflex", "frame_warp"];
 
 const GAME_ALIASES: &[(&str, &str, &str)] = &[
     ("upscaler_sharpening", "graphics", "sharpening"),
+    ("upscaler_cable_aa", "graphics", "cable_aa"),
     ("shadow_soft_shadows", "graphics", "soft_shadows"),
 ];
 

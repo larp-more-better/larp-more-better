@@ -281,9 +281,10 @@ pub enum SettingId {
     HdrGradeHueCorrection,
     HdrRenodxUpgrade,
     MotionBlurScale,
+    CableAa,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 204;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -490,6 +491,7 @@ impl SettingId {
         SettingId::HdrGradeHueCorrection,
         SettingId::HdrRenodxUpgrade,
         SettingId::MotionBlurScale,
+        SettingId::CableAa,
     ];
 
     pub const fn index(self) -> usize {
@@ -2990,6 +2992,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         default: 3,
         blurb: [
             "Scales motion blur shutter length when Motion Blur is on.",
+            "Changes apply straight away.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::CableAa,
+        label: "Cable Anti-Aliasing",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: [
+            "Removes checkerboard stippling on overhead wires.",
             "Changes apply straight away.",
         ],
     },

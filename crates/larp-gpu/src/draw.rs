@@ -6019,11 +6019,18 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE,
-            USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO,
+            USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE, USER_GROUP_BASE, USER_MEMORY_BASE,
+            USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO,
         };
         if let Some(word) = crate::rr_sun::word(kind) {
             return word;
+        }
+        if kind == USER_CABLE_AA_SCALE {
+            return crate::dlss::cable_aa_words().0;
+        }
+        if kind == USER_CABLE_AA_DITHER {
+            return crate::dlss::cable_aa_words().1;
         }
         if kind == USER_PROMO_DELTAS {
             return self.promo_deltas;
@@ -7020,6 +7027,12 @@ impl State {
                 }
                 UserDataStep::QuadMask { index } => {
                     values[index as usize] = self.quad_bits;
+                }
+                UserDataStep::CableAaScale { index } => {
+                    values[index as usize] = crate::dlss::cable_aa_words().0;
+                }
+                UserDataStep::CableAaDither { index } => {
+                    values[index as usize] = crate::dlss::cable_aa_words().1;
                 }
                 UserDataStep::MemoryBase { index } => {
                     values[index as usize] = memory.map_or(0, |m| m.base);
@@ -17299,9 +17312,9 @@ mod bind_plan_tests {
     use super::*;
     use crate::pipeline::host::{Plan, UnlistedRootType, UserDataStep};
     use larp_shader::emit::{
-        HostShader, StoreKind, StoreProvenance, USER_GROUP_BASE, USER_MEMORY_BASE,
-        USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
-        USER_VIEW_BIAS, USER_ZERO, UserData, sites,
+        HostShader, StoreKind, StoreProvenance, USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE,
+        USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE,
+        USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, UserData, sites,
     };
 
     fn make_translated(
@@ -17372,6 +17385,9 @@ mod bind_plan_tests {
         for k in 0..u32::from(sites::RTAS_VIEWS) {
             entries.push(ud(16 + k, 1, RootType::Other(sites::USER_RTAS + k), k * 8));
         }
+        let next = 16 + u32::from(sites::RTAS_VIEWS);
+        entries.push(ud(next, 0, RootType::Other(USER_CABLE_AA_SCALE), 0));
+        entries.push(ud(next + 1, 0, RootType::Other(USER_CABLE_AA_DITHER), 0));
 
         let provenance = StoreProvenance {
             store_flags: StoreProvenance::STORES_ROOT_UAV | StoreProvenance::STORES_FIXED_TABLE_BUF,
@@ -17408,6 +17424,9 @@ mod bind_plan_tests {
         for k in 0..u32::from(sites::RTAS_VIEWS) {
             expected.push(UserDataStep::Zero { index: 16 + k });
         }
+        let next = 16 + u32::from(sites::RTAS_VIEWS);
+        expected.push(UserDataStep::CableAaScale { index: next });
+        expected.push(UserDataStep::CableAaDither { index: next + 1 });
         assert_eq!(plan.user_data_steps, expected);
     }
 
@@ -17454,8 +17473,10 @@ mod bind_plan_tests {
             ud(28, 2, RootType::ResourceHeap, 0),
             ud(29, 2, RootType::SamplerHeap, 0),
         ];
-        // Include another constant at the end to verify ordering.
-        entries.push(ud(30, 0, RootType::Constants, 1));
+        // Include CableAa host words and another constant at the end to verify ordering.
+        entries.push(ud(30, 0, RootType::Other(USER_CABLE_AA_SCALE), 0));
+        entries.push(ud(31, 0, RootType::Other(USER_CABLE_AA_DITHER), 0));
+        entries.push(ud(32, 0, RootType::Constants, 1));
 
         let translated = make_translated(entries, false, false, true, Vec::new(), StoreProvenance::no_stores());
         let plan = Plan::of(&translated);
@@ -17479,8 +17500,8 @@ mod bind_plan_tests {
                 state.promo_deltas_wide = [0x1020_3040, 0x5060_7080, 0x90A0_B0C0, 0xD0E0_F001];
                 state.quad_bits = 0x000F_0F0F;
 
-                let mut legacy_values = [0xCAFE_BABEu32; 32];
-                let mut plan_values = [0xCAFE_BABEu32; 32];
+                let mut legacy_values = [0xCAFE_BABEu32; 34];
+                let mut plan_values = [0xCAFE_BABEu32; 34];
                 state.fill_user_data_legacy(compute, &translated.host.user_data, &made, memory.as_ref(), &mut legacy_values);
                 state.fill_user_data_plan(compute, &plan.user_data_steps, &made, memory.as_ref(), &mut plan_values);
 
@@ -17500,8 +17521,10 @@ mod bind_plan_tests {
                 assert_eq!(plan_values[17], 0x000F_0F0F);
                 assert_eq!(plan_values[18], memory.as_ref().map_or(0, |m| m.base));
                 assert_eq!(plan_values[21], 0);
-                assert_eq!(plan_values[30], 0x2222_0002);
-                assert_eq!(plan_values[31], 0xCAFE_BABE);
+                assert_eq!(plan_values[30], crate::dlss::cable_aa_words().0);
+                assert_eq!(plan_values[31], crate::dlss::cable_aa_words().1);
+                assert_eq!(plan_values[32], 0x2222_0002);
+                assert_eq!(plan_values[33], 0xCAFE_BABE);
             }
         }
     }

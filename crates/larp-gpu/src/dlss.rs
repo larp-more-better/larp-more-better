@@ -111,6 +111,9 @@ static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(0);
 static ASKED_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 static TAKEN_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 
+/// Upscaler-aware cable anti-aliasing toggle (default on).
+static CABLE_AA: AtomicBool = AtomicBool::new(true);
+
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
@@ -332,6 +335,55 @@ pub fn ask_scale(scale: f64) {
     if ASKED_SCALE.swap(bits, Relaxed) != bits {
         crate::sampler::render_scale_changed();
     }
+}
+
+/// Enables or disables upscaler-aware cable anti-aliasing; takes effect
+/// immediately on the next frame draw.
+pub fn ask_cable_aa(enabled: bool) {
+    let prev = CABLE_AA.swap(enabled, Relaxed);
+    if prev != enabled {
+        tracing::info!(enabled, "cable_aa: toggled live");
+    }
+}
+
+fn cable_aa_factors(enabled: bool, inv_scale: f32) -> (f32, f32) {
+    if !enabled {
+        return (1.0, 1.0);
+    }
+    let scale = if inv_scale.is_finite() && inv_scale > 1.001 { inv_scale } else { 1.0 };
+    // Native cable thickness with upscaler-aware coverage/skirt + suppressed
+    // 50% IGN checkerboard on foreground/midground wires while preserving
+    // natural distance fade below 0.50 alpha.
+    (scale, 0.50)
+}
+
+/// Live `(scale_bits, dither_bits)` injected via `USER_CABLE_AA_*` root
+/// constants into main-camera cable mesh and deferred pixel shaders.
+pub(crate) fn cable_aa_words() -> (u32, u32) {
+    let enabled = CABLE_AA.load(Relaxed);
+    let (rh, oh, inv_scale) = if !on() {
+        (0, 0, 1.0)
+    } else {
+        let rh = SIZES[1].load(Relaxed);
+        let oh = SIZES[3].load(Relaxed);
+        let inv = if rh > 0 && oh > rh {
+            (oh as f32 / rh as f32).clamp(1.0, 4.0)
+        } else {
+            let s = current_render_scale();
+            if s.is_finite() && s > 0.0 && s < 1.0 {
+                (1.0 / s).clamp(1.0, 4.0)
+            } else {
+                1.0
+            }
+        };
+        (rh, oh, inv)
+    };
+    let (scale, dither) = cable_aa_factors(enabled, inv_scale);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(enabled, render_h = rh, output_h = oh, inv_scale, scale, dither, "cable_aa: first cable draw bound");
+    }
+    (scale.to_bits(), dither.to_bits())
 }
 
 /// The effective render scale, including the lighting cap (`crate::sampler` auto mip bias).
@@ -707,6 +759,11 @@ pub fn resetting() {
     BOOT_RESET_PENDING.store(false, Relaxed);
     let asked = asked_for();
     let next_upscaler = upscaler_of(asked);
+    if next_upscaler == OWN {
+        for s in &SIZES {
+            s.store(0, Relaxed);
+        }
+    }
     if crate::rrraw::state::boot_mode() && next_upscaler != DLSS_RR {
         crate::host::fail(format_args!("Beer RR raw lost its DLSS RR backend at frame reset"));
     }
@@ -4831,6 +4888,19 @@ mod tests {
         assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
         assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
         assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+    }
+
+    #[test]
+    fn cable_aa_factors_match_upscaler_modes_and_ratios() {
+        use super::cable_aa_factors;
+        for inv in [1.0, 1.0005, f32::NAN, f32::INFINITY] {
+            assert_eq!(cable_aa_factors(false, inv), (1.0, 1.0));
+            assert_eq!(cable_aa_factors(true, inv), (1.0, 0.50));
+        }
+        for inv in [1.5_f32, 1.724, 2.0, 3.0] {
+            assert_eq!(cable_aa_factors(false, inv), (1.0, 1.0));
+            assert_eq!(cable_aa_factors(true, inv), (inv, 0.50));
+        }
     }
 
     #[test]

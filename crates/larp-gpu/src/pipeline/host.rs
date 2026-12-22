@@ -580,6 +580,10 @@ pub(crate) enum UserDataStep {
     PromoDeltasWide { index: u32, dword: u32 },
     /// `RootType::Other(USER_QUAD_MASK)`: active quad sample mask.
     QuadMask { index: u32 },
+    /// `RootType::Other(USER_CABLE_AA_SCALE)`: upscaler-aware cable AA scale.
+    CableAaScale { index: u32 },
+    /// `RootType::Other(USER_CABLE_AA_DITHER)`: deferred cable IGN dither scale.
+    CableAaDither { index: u32 },
     /// `RootType::Other(USER_MEMORY_BASE)`: host base index of title-memory directory.
     MemoryBase { index: u32 },
     /// `RootType::Other(USER_VIEW_ADDRESS)`: low 32 bits of view title address.
@@ -600,8 +604,9 @@ impl UserDataStep {
     pub(crate) fn from_user_data(u: &larp_shader::emit::UserData) -> Self {
         use larp_shader::RootType;
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE,
-            USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, sites,
+            USER_CABLE_AA_DITHER, USER_CABLE_AA_SCALE, USER_GROUP_BASE, USER_MEMORY_BASE,
+            USER_PROMO_DELTAS, USER_PROMO_DELTAS_WIDE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO, sites,
         };
         let index = u.index;
         match u.root {
@@ -618,6 +623,8 @@ impl UserDataStep {
                 USER_PROMO_DELTAS => Self::PromoDeltas { index },
                 USER_PROMO_DELTAS_WIDE => Self::PromoDeltasWide { index, dword: u.dword },
                 USER_QUAD_MASK => Self::QuadMask { index },
+                USER_CABLE_AA_SCALE => Self::CableAaScale { index },
+                USER_CABLE_AA_DITHER => Self::CableAaDither { index },
                 USER_MEMORY_BASE => Self::MemoryBase { index },
                 USER_VIEW_ADDRESS => Self::ViewAddressLo { index, slot: u.slot, dword: u.dword },
                 k if k == USER_VIEW_ADDRESS + 1 => Self::ViewAddressHi { index, slot: u.slot, dword: u.dword },
