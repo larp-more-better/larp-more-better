@@ -37,9 +37,34 @@ use crate::emit::wave::{Op, Shape};
 /// The most values one exchange gives ([`width`]).
 const WIDTH_MOST: u32 = 16;
 
+/// Bits 0 and 1 conservatively cover the two whole banks. Bit 2 refines
+/// bank 0: its selected pair may still be read. Every prefix covering it
+/// and every use of that pair alone sets BOTH bits 0 and 2. Thus unions at
+/// joins and subset checks at back edges preserve both facts independently.
+const BOTH_BANKS: u8 = 0b011;
+const JOIN_PAIR: u8 = 0b100;
+
+fn pending_mask(bank: u32, used: u32, pair: Option<u32>) -> u8 {
+    if bank == 0 && pair.is_some_and(|p| used > p) {
+        1 | JOIN_PAIR
+    } else {
+        1 << bank
+    }
+}
+
+/// A scalar exchange writes [2p, 2p+2) for 0 < p < width. If JOIN_PAIR is
+/// clear, every pending prefix of bank 0 ends by 2p. Bank 1 starts at
+/// 2*width. Never borrow from an open batch, which can grow. The normal
+/// post-store group sync and both cross-half loads remain in place.
+fn borrow_pair(pending: u8, open: bool, count: usize) -> bool {
+    pending == BOTH_BANKS && !open && count == 1
+}
+
 /// The banks and the exchanges made ahead ([`Lower::xs`]).
 #[derive(Default)]
 pub(super) struct Exchanges {
+    /// Refine the bank-0 pending state only for a full, split console wave.
+    pub(super) join_pair: Option<u32>,
     /// The values of one bank: two dwords each (`Lower::exchange_values`).
     pub(super) width: u32,
     /// Per IR block: the ways in (`LaneExit`s, which `Lower::exit` lowers).
@@ -101,6 +126,7 @@ pub(super) fn console_wave_uniform(
     st: &Structured,
     all: &[bool],
     waterfall: &[Value],
+    left: &[crate::ir::Left],
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -117,13 +143,69 @@ pub(super) fn console_wave_uniform(
         .iter()
         .map(|secs| secs.iter().flat_map(|(&start, sec)| start + 1..sec.end).collect())
         .collect();
-    let reads_uniform = |inst: &Inst, same: &HashSet<Value>| -> bool {
+    // For unguarded VGPR-writing instructions (`Valu` non-RMW, `buffer_load` non-d16, `image_*`
+    // non-d16), the IR records the destination VGPR's previous value in `inst.reads` solely for
+    // EXEC-masked preservation (`kept`). When unguarded (all lanes active), that old VGPR is
+    // unconditionally overwritten and must not block uniformity propagation.
+    let reads_uniform = |inst: &Inst, same: &HashSet<Value>, ignore_kept_vgpr: bool| -> bool {
+        let name = inst.name();
+        let in_vrange = |reg_n: u8, reg: u8, dwords: u8| -> bool {
+            let n = u16::from(reg_n);
+            let lo = u16::from(reg);
+            n >= lo && n < lo + u16::from(dwords)
+        };
+        let is_src_vgpr = |reg_n: u8| -> bool {
+            match &inst.fields {
+                Fields::Valu(vf) => {
+                    if crate::ir::keeps_dst_bits(name)
+                        || vf.sdwa.is_some()
+                        || vf.dpp.is_some()
+                        || name.contains("writelane")
+                    {
+                        return true;
+                    }
+                    let rmw_dst = name.contains("fmac") || name.contains("mac_") || name.contains("dot");
+                    if rmw_dst
+                        && matches!(
+                            vf.dst,
+                            Some(Operand::Vector { reg, dwords, .. }) if in_vrange(reg_n, reg, dwords)
+                        )
+                    {
+                        return true;
+                    }
+                    vf.src.iter().any(|op| {
+                        matches!(
+                            *op,
+                            Operand::Vector { reg, dwords, .. } if in_vrange(reg_n, reg, dwords)
+                        )
+                    })
+                }
+                Fields::Buffer { addr, offen, idxen, .. } => {
+                    if name.ends_with("_d16") || name.ends_with("_d16_hi") {
+                        return true;
+                    }
+                    (*offen || *idxen)
+                        && matches!(*addr, Operand::Vector { reg, dwords, .. } if in_vrange(reg_n, reg, dwords))
+                }
+                Fields::Image { addr, .. } => {
+                    if name.ends_with("_d16") || name.ends_with("_d16_hi") {
+                        return true;
+                    }
+                    addr.iter().any(|op| matches!(*op, Operand::Vector { reg, dwords, .. } if in_vrange(reg_n, reg, dwords)))
+                }
+                _ => true,
+            }
+        };
         inst.reads.iter().all(|&(r, v)| {
             if is_exec(r) {
                 return true;
             }
-            if is_mask(v) {
-                return same.contains(&v);
+            if ignore_kept_vgpr
+                && let Reg::V(rn) = r
+                && inst.writes.iter().any(|w| w.0 == r)
+                && !is_src_vgpr(rn)
+            {
+                return true;
             }
             same.contains(&v)
         })
@@ -166,28 +248,38 @@ pub(super) fn console_wave_uniform(
                     }
                     continue;
                 }
-                if !unguarded {
-                    continue;
-                }
                 let name = inst.name();
+                // On RDNA2, scalar ALU (`Sop`) and scalar memory loads (`Smem`) write SGPRs
+                // unconditionally regardless of EXEC. Only skip `Smem` inside a stripped-skip
+                // region where `open_span` can skip loads for an inactive host half-wave.
                 match &inst.fields {
                     Fields::Sop { .. } => {
                         let touches_mask = inst.writes.iter().any(|&(r, w)| is_exec(r) || is_mask(w))
                             || inst.reads.iter().any(|&(r, v)| is_exec(r) || is_mask(v))
                             || super::reads_mask_as_data(st, inst);
-                        if !touches_mask && reads_uniform(inst, &same) {
+                        if !touches_mask && reads_uniform(inst, &same, false) {
                             same.extend(inst.writes.iter().map(|w| w.1));
                         }
+                        continue;
                     }
                     Fields::Smem { .. } => {
-                        if !name.contains("atomic")
+                        let skippable = left.iter().any(|l| l.region[b]);
+                        if (!skippable || unguarded)
+                            && !name.contains("atomic")
                             && !name.contains("store")
                             && !name.contains("time")
-                            && reads_uniform(inst, &same)
+                            && reads_uniform(inst, &same, false)
                         {
                             same.extend(inst.writes.iter().map(|w| w.1));
                         }
+                        continue;
                     }
+                    _ => {}
+                }
+                if !unguarded {
+                    continue;
+                }
+                match &inst.fields {
                     Fields::Valu(v) => {
                         let plain = v.dpp.is_none() && v.sdwa.is_none();
                         if plain && name == "v_readfirstlane_b32" {
@@ -224,7 +316,7 @@ pub(super) fn console_wave_uniform(
                                 Operand::Scalar { code, .. } if matches!(code, 106 | 107 | 124 | 125 | 126 | 127)
                             ) || matches!(*op, Operand::Const(251..=254) | Operand::Attr { .. })
                         });
-                        if !bad_const && reads_uniform(inst, &same) {
+                        if !bad_const && reads_uniform(inst, &same, true) {
                             same.extend(inst.writes.iter().filter(|w| !is_exec(w.0) && !is_mask(w.1) && w.0 != Reg::Scc).map(|w| w.1));
                         }
                     }
@@ -232,7 +324,7 @@ pub(super) fn console_wave_uniform(
                         if name.starts_with("buffer_load")
                             && !name.contains("lds")
                             && !name.contains("atomic")
-                            && reads_uniform(inst, &same)
+                            && reads_uniform(inst, &same, true)
                         {
                             same.extend(inst.writes.iter().map(|w| w.1));
                         }
@@ -246,7 +338,7 @@ pub(super) fn console_wave_uniform(
                                 | "image_sample_l"
                                 | "image_sample_lz_o"
                                 | "image_get_resinfo"
-                        ) && reads_uniform(inst, &same)
+                        ) && reads_uniform(inst, &same, true)
                         {
                             same.extend(inst.writes.iter().map(|w| w.1));
                         }
@@ -263,6 +355,10 @@ pub(super) fn console_wave_uniform(
 }
 
 impl Exchanges {
+    fn pending(&self, bank: u32, used: u32) -> u8 {
+        pending_mask(bank, used, self.join_pair)
+    }
+
     pub(super) fn new(st: &Structured, width: u32) -> Self {
         let n = st.exits.len();
         let mut preds = vec![Vec::new(); n];
@@ -366,30 +462,51 @@ impl Lower<'_> {
     }
 
     /// The first dword of the exchange dwords an exchange at `at` stores to
-    /// ([`Self::exchange_values`]; `pair`: [`Self::exchange_pair`]), and the bank it leaves
+    /// ([`Self::exchange_values`]; `pair`: [`Self::exchange_pair`]), and the mask it leaves
     /// pending: `None` for one that keeps its second meeting. A bank not pending is taken; with
-    /// both pending the group meets first. An exchange placed in an earlier DXIL block keeps
+    /// both pending, borrow a free pair or meet first. An exchange in an earlier block keeps
     /// both meetings and takes bank 0, meeting before its store too unless that block is the
     /// end of an IR block lowered with nothing pending there.
-    pub(super) fn exchange_bank(&mut self, at: usize, pair: V) -> (V, Option<u32>) {
+    pub(super) fn exchange_bank(&mut self, at: usize, pair: V, count: Option<usize>) -> (V, Option<u8>) {
         if !self.xbanks {
             return (pair, None);
         }
         if at != self.cur {
             let b = self.ir_block(at);
+            let is_tail = b != self.cur_ir && self.tail[b] == Some(at);
             let pending = match self.xs.end.get(b).copied().flatten() {
-                Some(e) if b != self.cur_ir && self.tail[b] == Some(at) => e,
+                Some(e) if is_tail => e,
                 _ => 3,
             };
-            if pending != 0 {
+            let bank = if pending & BOTH_BANKS == BOTH_BANKS {
                 self.group_sync(at);
+                0
+            } else if pending & 1 == 0 {
+                0
+            } else {
+                1
+            };
+            if is_tail && let Some(e) = self.xs.end.get_mut(b) {
+                // `exchange_done` with `None` emits a post-barrier at `at`, clearing both banks.
+                *e = Some(0);
             }
-            return (pair, None);
+            let k = self.s.m.i32(2 * self.xs.width * bank);
+            let base = self.s.m.bin(at, Bin::Add, pair, k);
+            return (base, None);
+        }
+        // A guarded readlane store may have no writer. Only borrow for a
+        // complete exchange, where each half unconditionally writes its word.
+        if let Some(p) = self.xs.join_pair
+            && borrow_pair(self.xpending, self.xs.open.is_some(), count.unwrap_or(0))
+        {
+            let k = self.s.m.i32(2 * p);
+            let base = self.s.m.bin(at, Bin::Add, pair, k);
+            return (base, (!self.xclosing).then_some(1 | JOIN_PAIR));
         }
         let bank = self.free_bank();
         let k = self.s.m.i32(2 * self.xs.width * bank);
         let base = self.s.m.bin(at, Bin::Add, pair, k);
-        (base, (!self.xclosing).then_some(bank))
+        (base, (!self.xclosing).then_some(self.xs.pending(bank, count.unwrap_or(1) as u32)))
     }
 
     /// A bank neither pending nor gathering an open exchange, where the lowering stands; the
@@ -397,7 +514,7 @@ impl Lower<'_> {
     fn free_bank(&mut self) -> u32 {
         let open = self.xs.open.as_ref().map_or(0, |o| 1 << o.bank);
         let busy = self.xpending | open;
-        if busy == 3 {
+        if busy & BOTH_BANKS == BOTH_BANKS {
             let c = self.cur;
             self.group_sync(c);
         }
@@ -415,9 +532,9 @@ impl Lower<'_> {
     }
 
     /// After an exchange's loads at `at`: its bank pending, or the second meeting.
-    pub(super) fn exchange_done(&mut self, at: usize, bank: Option<u32>) {
-        match bank {
-            Some(b) => self.xpending = 1 << b,
+    pub(super) fn exchange_done(&mut self, at: usize, pending: Option<u8>) {
+        match pending {
+            Some(mask) => self.xpending = mask,
             None => self.group_sync(at),
         }
     }
@@ -532,8 +649,37 @@ impl Lower<'_> {
         !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
     }
 
+    pub(super) fn scan_through_lds_past_aborting_loops(&mut self) {
+        let st = self.x.st;
+        let jump_latched = |h: usize| {
+            (0..st.exits.len())
+                .any(|q| self.rpo[q] != usize::MAX && self.rpo[h] <= self.rpo[q] && matches!(st.exits[q], LaneExit::Jump(t) if t == h))
+        };
+        let aborts = self.counters.keys().any(|&h| jump_latched(h) && !self.folds.values().flatten().any(|&(folded, _)| folded == h));
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let Some((slot @ None, width, _)) = &mut self.scan else { return };
+        if !aborts {
+            return;
+        }
+        let scratch = group.next_multiple_of(*width);
+        if self.s.lds_global().is_none() && self.s.lds_dwords.saturating_add(scratch) <= 8192 {
+            *slot = Some(self.s.lds_dwords);
+            self.s.lds_dwords += scratch;
+        } else {
+            self.scan = None;
+        }
+    }
+
+    pub(super) fn scan_meets(&mut self) {
+        self.close_span();
+        let c = self.cur;
+        if self.scan_met != Some(c) {
+            self.group_sync(c);
+        }
+    }
+
     pub(super) fn lds_reduction(&mut self, op: Op, x: V, prefix: Option<bool>, ident: u32) -> V {
-        let (slot, width) = self.scan.as_ref().map(|&(slot, width, _)| (slot, width)).expect("scans");
+        let (slot, width) = self.scan.as_ref().and_then(|&(slot, width, _)| Some((slot?, width))).expect("scans");
         self.close_span();
         let thread = self.console_thread();
         let c = self.cur;
@@ -639,7 +785,6 @@ impl Lower<'_> {
             && self.all_lanes(b)
             && self.span.is_none()
             && !self.unguarded
-            && self.left.is_empty()
     }
 
     /// Whether `v` is lowered already, as a dword.
@@ -740,11 +885,12 @@ impl Lower<'_> {
             }
         }
         self.xs.waiting.clear();
+        let mask = self.xs.pending(open.bank, open.used + extra.len() as u32);
         if meets || self.xclosing {
             // (the meeting just made frees every other bank)
-            self.exchange_done(c, (!self.xclosing).then_some(open.bank));
+            self.exchange_done(c, (!self.xclosing).then_some(mask));
         } else {
-            self.xpending |= 1 << open.bank;
+            self.xpending |= mask;
         }
         got.split_off(open.used as usize)
     }
@@ -938,5 +1084,244 @@ impl Lower<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod exchange_bank_tests {
+    use super::{BOTH_BANKS, JOIN_PAIR, borrow_pair, pending_mask};
+
+    #[test]
+    fn join_may_borrow_only_a_disjoint_scalar_pair() {
+        for width in [2, 4, 8, 16] {
+            for p in 1..width {
+                for used in 1..=width {
+                    let left = pending_mask(0, used, Some(p));
+                    let right = pending_mask(1, width, Some(p));
+                    let pending = left | right;
+                    let disjoint = 2 * used <= 2 * p && 2 * p + 2 <= 2 * width;
+                    assert_eq!(borrow_pair(pending, false, 1), disjoint);
+                    assert!(!borrow_pair(pending, true, 1));
+                    assert!(!borrow_pair(pending, false, 2));
+                    assert!(!borrow_pair(pending, false, 0));
+                }
+            }
+        }
+        assert_eq!(pending_mask(0, 16, None), 1);
+    }
+
+    #[test]
+    fn pending_tail_survives_a_join_and_forces_a_back_edge_meeting() {
+        let entry = BOTH_BANKS;
+        let back = 1 | JOIN_PAIR;
+        assert_ne!(back & !entry, 0);
+        assert!(!borrow_pair(entry | back, false, 1));
+        assert!(!borrow_pair(0, false, 1));
+    }
+}
+
+#[cfg(test)]
+mod scan_model_tests {
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Add,
+        FAdd,
+        UMin,
+        UMax,
+        SMin,
+        SMax,
+        FMin,
+        FMax,
+        And,
+        Or,
+        Xor,
+    }
+
+    const OPS: [Op; 11] =
+        [Op::Add, Op::FAdd, Op::UMin, Op::UMax, Op::SMin, Op::SMax, Op::FMin, Op::FMax, Op::And, Op::Or, Op::Xor];
+
+    fn ident(op: Op) -> u32 {
+        match op {
+            Op::Add | Op::Or | Op::Xor | Op::UMax => 0,
+            Op::FAdd => 0f32.to_bits(),
+            Op::UMin | Op::And => u32::MAX,
+            Op::SMin => i32::MAX as u32,
+            Op::SMax => i32::MIN as u32,
+            Op::FMin => f32::INFINITY.to_bits(),
+            Op::FMax => f32::NEG_INFINITY.to_bits(),
+        }
+    }
+
+    fn join(op: Op, a: u32, b: u32) -> u32 {
+        let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+        match op {
+            Op::Add => a.wrapping_add(b),
+            Op::FAdd => (fa + fb).to_bits(),
+            Op::UMin => a.min(b),
+            Op::UMax => a.max(b),
+            Op::SMin => (a as i32).min(b as i32) as u32,
+            Op::SMax => (a as i32).max(b as i32) as u32,
+            Op::FMin => fa.min(fb).to_bits(),
+            Op::FMax => fa.max(fb).to_bits(),
+            Op::And => a & b,
+            Op::Or => a | b,
+            Op::Xor => a ^ b,
+        }
+    }
+
+    fn tree(op: Op, mut parts: Vec<u32>) -> u32 {
+        while parts.len() > 1 {
+            parts = parts.chunks(2).map(|two| if two.len() == 2 { join(op, two[0], two[1]) } else { two[0] }).collect();
+        }
+        parts[0]
+    }
+
+    fn through_lds(op: Op, x: &[u32], width: usize, thread: usize, prefix: Option<bool>) -> u32 {
+        let (first, lane) = (thread & !(width - 1), thread & (width - 1));
+        let parts = (0..width)
+            .map(|k| {
+                let kept = match prefix {
+                    Some(true) => lane >= k,
+                    Some(false) => lane > k,
+                    None => true,
+                };
+                if kept && first + k < x.len() { x[first + k] } else { ident(op) }
+            })
+            .collect();
+        tree(op, parts)
+    }
+
+    fn host_wave(op: Op, lanes: &[u32], lane: usize, prefix: Option<bool>) -> u32 {
+        let upto = match prefix {
+            Some(true) => lane + 1,
+            Some(false) => lane,
+            None => lanes.len(),
+        };
+        lanes[..upto].iter().fold(ident(op), |acc, &v| join(op, acc, v))
+    }
+
+    fn through_host(op: Op, x: &[u32], width: usize, thread: usize, prefix: Option<bool>) -> u32 {
+        let first = thread & !(width - 1);
+        let end = (first + width).min(x.len());
+        if width == 32 {
+            return host_wave(op, &x[first..end], thread - first, prefix);
+        }
+        let mid = (first + 32).min(end);
+        let (lower, upper) = (&x[first..mid], &x[mid..end]);
+        let gives = |half: &[u32]| host_wave(op, half, 0, None);
+        let (lo, hi) = (gives(lower), if upper.is_empty() { ident(op) } else { gives(upper) });
+        let in_upper = thread >= first + 32;
+        match prefix {
+            Some(_) if in_upper => join(op, host_wave(op, upper, thread - mid, prefix), lo),
+            Some(_) => host_wave(op, lower, thread - first, prefix),
+            None => join(op, lo, hi),
+        }
+    }
+
+    fn values(op: Op, n: usize, seed: u32) -> Vec<u32> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                match op {
+                    Op::FAdd | Op::FMin | Op::FMax => (((s >> 8) & 0xfff) as f32 - 2048.0).to_bits(),
+                    _ => s,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r1_p1_1_console_wave_uniform_checks_vgpr_ranges_and_partial_dst() {
+        // VOP1: v_mov_b32 v2, s0 (uniform); v_lshrrev_b64 v[2:3], 16, v[2:3] (v3 is divergent entry VGPR!)
+        // VOP1: v_cvt_f16_f32 v0, s0 (keeps high 16 bits of divergent v0!)
+        // VOP3: v_writelane_b32 v1, s0, 0 (keeps other lanes of divergent v1!)
+        let vop1 = |op: u32, vdst: u32, src0: u32| 0x7E00_0000 | (vdst << 17) | (op << 9) | (src0 & 0x1FF);
+        let words: [u32; 8] = [
+            vop1(0x01, 2, 0), // v_mov_b32 v2, s0 (uniform)
+            // v_lshrrev_b64 v[2:3], 16, v[2:3]: VOP3 op 0x300, vdst=2, src0=128+16=144, src1=256+2=258
+            0xD400_0000 | (0x300 << 16) | 2,
+            144 | (258 << 9),
+            // v_cvt_f16_f32 v0, s0 (keeps_dst_bits on divergent v0)
+            vop1(0x0A, 0, 0),
+            // v_writelane_b32 v1, s0, s1: VOP3 op 0x361, vdst=1, src0=s0(0), src1=s1(1)
+            0xD400_0000 | (0x361 << 16) | 1,
+            0 | (1 << 9),
+            // v_mov_b32 v4, s0 (uniform control)
+            vop1(0x01, 4, 0),
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).expect("IR");
+        let st = crate::structure::structure(&p).expect("structure");
+        let all = vec![true; p.blocks.len()];
+        let uniform = super::console_wave_uniform(&p, &st, &all, &[], &[]);
+        let insts = &p.blocks[0].insts;
+        assert_eq!(insts[0].name(), "v_mov_b32");
+        assert!(uniform.contains(&insts[0].write(crate::ir::Reg::V(2)).unwrap()));
+        assert_eq!(insts[1].name(), "v_lshrrev_b64");
+        assert!(
+            !uniform.contains(&insts[1].write(crate::ir::Reg::V(2)).unwrap()),
+            "v_lshrrev_b64 reading divergent v3 in v[2:3] must not be marked uniform"
+        );
+        assert!(
+            !uniform.contains(&insts[1].write(crate::ir::Reg::V(3)).unwrap()),
+            "v_lshrrev_b64 high dword must not be marked uniform"
+        );
+        assert_eq!(insts[2].name(), "v_cvt_f16_f32");
+        assert!(
+            !uniform.contains(&insts[2].write(crate::ir::Reg::V(0)).unwrap()),
+            "keeps_dst_bits partial 16-bit write into divergent v0 must not be uniform"
+        );
+        assert_eq!(insts[3].name(), "v_writelane_b32");
+        assert!(
+            !uniform.contains(&insts[3].write(crate::ir::Reg::V(1)).unwrap()),
+            "v_writelane_b32 into divergent v1 must not be uniform"
+        );
+        assert_eq!(insts[4].name(), "v_mov_b32");
+        assert!(uniform.contains(&insts[4].write(crate::ir::Reg::V(4)).unwrap()));
+
+        // N1: v255 (reg + dwords == 256) must not overflow u8 in is_src_vgpr!
+        // v_fmac_f32 v255, s0, s1 (VOP3 op 0x12b, vdst=255, src0=s0, src1=s1) where v255 is entry VGPR.
+        let v255_words: [u32; 3] = [
+            0xD400_0000 | (0x12B << 16) | 255,
+            0 | (1 << 9),
+            0xBF81_0000,
+        ];
+        let v255_code: Vec<u8> = v255_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p255 = crate::ir::build(&v255_code, true, 256).expect("IR v255");
+        let st255 = crate::structure::structure(&p255).expect("structure v255");
+        let u255 = super::console_wave_uniform(&p255, &st255, &vec![true; p255.blocks.len()], &[], &[]);
+        assert_eq!(p255.blocks[0].insts[0].name(), "v_fmac_f32");
+        assert!(
+            !u255.contains(&p255.blocks[0].insts[0].write(crate::ir::Reg::V(255)).unwrap()),
+            "v_fmac_f32 on divergent v255 must not overflow u8 and mark v255 uniform"
+        );
+    }
+
+    #[test]
+    fn a_host_wave_scan_behind_a_meeting_gives_what_the_scan_through_lds_gives() {
+        for op in OPS {
+            let prefixes: &[Option<bool>] = match op {
+                Op::Add | Op::FAdd => &[None, Some(true), Some(false)],
+                _ => &[None],
+            };
+            for &prefix in prefixes {
+                for width in [32usize, 64] {
+                    for group in [1usize, 16, 31, 32, 33, 48, 64, 96, 128, 256] {
+                        for seed in 1..=8 {
+                            let x = values(op, group, seed);
+                            for thread in 0..group {
+                                let (lds, host) =
+                                    (through_lds(op, &x, width, thread, prefix), through_host(op, &x, width, thread, prefix));
+                                assert_eq!(lds, host, "{op:?} {prefix:?} width {width} group {group} thread {thread}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

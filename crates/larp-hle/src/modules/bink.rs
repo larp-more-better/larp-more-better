@@ -590,6 +590,27 @@ mod tests {
         assert_eq!(mode_from_env(None, Some("1"), None, Some("1")), Mode::Intro);
     }
 
+    #[test]
+    fn every_movies_setting_reaches_the_wrapper_as_the_launcher_means_it() {
+        use crate::settings::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
+        let startup_mode = |movies: &str| {
+            let doc = LmbDocument::parse(&format!("[graphics]\nmovies = \"{movies}\"\n"));
+            let changes = build_startup_plan(&doc, false).resolve(|_| false);
+            let var = |name: &str| {
+                changes.iter().find_map(|change| match change {
+                    StartupEnv::Menu(var, value) if *var == name => Some(value.clone()),
+                    _ => None,
+                })
+            };
+            let skip_bink = var("LARP_SKIP_BINK");
+            mode_from_env(skip_bink.as_deref().map(OsStr::new), var("LARP_SKIP_INTRO").as_deref(), None, None)
+        };
+        assert_eq!(startup_mode("all"), Mode::Off);
+        assert_eq!(startup_mode("intro"), Mode::Intro);
+        assert_eq!(startup_mode("once"), Mode::NotLooping);
+        assert_eq!(startup_mode("off"), Mode::All);
+    }
+
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
 

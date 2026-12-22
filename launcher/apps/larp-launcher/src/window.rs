@@ -1,7 +1,7 @@
 //! HWND and swap chain ownership ends before crossing the Play boundary.
-use crate::gui::{Action, AppState, Input};
+use crate::gui::{Action, AppState, CloseGate, Input};
 use anyhow::{Context, Result, ensure};
-use larp_launcher::{self as core, discover};
+use larp_launcher::{self as core, discover, updater::relaunch_launcher};
 use larp_ui::{
     primitives::{OutputSpec, SLOT_MIDDLE},
     raster::Image,
@@ -25,7 +25,12 @@ use windows::{
             Gdi::*,
         },
         System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{Common::COMDLG_FILTERSPEC, *},
+            WindowsAndMessaging::*,
+        },
     },
     core::{HSTRING, Interface, w},
 };
@@ -312,6 +317,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 LRESULT(1)
             }
+            WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                let live = msg == WM_ENTERSIZEMOVE;
+                if let Some(v) = VIEW.with_borrow(Weak::upgrade)
+                    && let Ok(mut v) = v.try_borrow_mut()
+                    && v.surface.hwnd == hwnd
+                {
+                    v.app.live_resize = live;
+                    if !live {
+                        v.render(true);
+                    }
+                }
+                send(Event::Dirty);
+                LRESULT(0)
+            }
             WM_SIZE => {
                 send(Event::Dirty);
                 let current = VIEW.with_borrow(Weak::upgrade);
@@ -334,7 +353,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_MOUSEWHEEL => {
                 let delta = (w.0 >> 16) as i16;
                 if delta != 0 {
-                    send(Event::Input(Input::Key(if delta > 0 { 38 } else { 40 })))
+                    send(Event::Input(Input::Wheel(delta as f32 / 120.)))
                 }
                 LRESULT(0)
             }
@@ -355,8 +374,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 send(Event::Input(Input::Search));
                 LRESULT(0)
             }
-            WM_KEYDOWN if matches!(w.0, 8 | 9 | 13 | 27 | 37..=40) => {
-                if w.0 != 13 || l.0 & (1 << 30) == 0 {
+            WM_DROPFILES => {
+                let hdrop = HDROP(w.0 as *mut _);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut paths = Vec::new();
+                for i in 0..count.min(64) {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 && len < 4096 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if got > 0 {
+                            paths.push(PathBuf::from(String::from_utf16_lossy(
+                                &buf[..got as usize],
+                            )));
+                        }
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    send(Event::Input(Input::DropFiles(paths)));
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN if matches!(w.0, 8 | 9 | 13 | 27 | 32 | 37..=40) => {
+                if !matches!(w.0, 13 | 32) || l.0 & (1 << 30) == 0 {
                     send(Event::Input(Input::Key(w.0 as u32)));
                 }
                 LRESULT(0)
@@ -392,13 +433,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             WM_GETMINMAXINFO => {
                 let info = &mut *(l.0 as *mut MINMAXINFO);
                 let scale = GetDpiForWindow(hwnd).max(96) as i32;
-                // Allow a larger client than the monitor (remote desktops can be
-                // 1024x768). Keep initial placement within the work area.
+                let area = work_area(Some(hwnd));
                 info.ptMaxTrackSize.x = info.ptMaxTrackSize.x.max(1400 * scale / 96);
                 info.ptMaxTrackSize.y = info.ptMaxTrackSize.y.max(920 * scale / 96);
                 info.ptMinTrackSize = POINT {
-                    x: (1024 * scale / 96).min(GetSystemMetrics(SM_CXSCREEN)),
-                    y: (680 * scale / 96).min(GetSystemMetrics(SM_CYSCREEN)),
+                    x: (1024 * scale / 96).min(area.right - area.left),
+                    y: (680 * scale / 96).min(area.bottom - area.top),
                 };
                 LRESULT(0)
             }
@@ -468,15 +508,20 @@ impl Surface {
                 WINDOW_EX_STYLE(0),
                 dpi as u32,
             )?;
+            let area = work_area(None);
+            let (width, height) = (
+                (r.right - r.left).min(area.right - area.left),
+                (r.bottom - r.top).min(area.bottom - area.top),
+            );
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class,
-                w!("Compatibility Launcher"),
+                w!("LMB Launcher"),
                 WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                (r.right - r.left).min(GetSystemMetrics(SM_CXSCREEN)),
-                (r.bottom - r.top).min(GetSystemMetrics(SM_CYSCREEN) - 48),
+                area.left + (area.right - area.left - width) / 2,
+                area.top + (area.bottom - area.top - height) / 2,
+                width,
+                height,
                 None,
                 None,
                 Some(instance),
@@ -489,6 +534,7 @@ impl Surface {
                 (&dark as *const i32).cast(),
                 4,
             );
+            DragAcceptFiles(hwnd, true);
             let _ = ShowWindow(hwnd, if smoke { SW_SHOWNOACTIVATE } else { SW_SHOW });
             let tier = match std::env::var("LARP_GUI_RENDERER").as_deref() {
                 Ok("warp") => 1,
@@ -522,6 +568,11 @@ impl Surface {
                 )
             })
             .unwrap_or_else(|| format!("soft DIB {}", self.errors))
+    }
+    fn transient(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<windows::core::Error>()
+            .is_some_and(|err| err.code() == DXGI_ERROR_WAIT_TIMEOUT)
+            || format!("{e:#}").contains("DXGI wait timeout")
     }
     fn gpu_failure(e: &anyhow::Error) -> bool {
         e.downcast_ref::<windows::core::Error>().is_some_and(|err| {
@@ -604,7 +655,7 @@ impl Surface {
                     }
                     return Ok(img);
                 }
-                Err(e) if !Self::gpu_failure(&e) => return Err(e),
+                Err(e) if Self::transient(&e) => return Err(e),
                 Err(e) => {
                     self.recover(a, &e);
                 }
@@ -662,18 +713,12 @@ impl Surface {
     }
 }
 
-fn executable(hwnd: HWND) -> Result<Option<PathBuf>> {
+fn folder(hwnd: HWND, title: windows::core::PCWSTR) -> Result<Option<PathBuf>> {
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-        dialog.SetTitle(w!("Select target executable"))?;
-        let spec = [windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
-            pszName: w!("Executables (*.exe)"),
-            pszSpec: w!("*.exe"),
-        }];
-        dialog.SetFileTypes(&spec)?;
-        dialog.SetDefaultExtension(w!("exe"))?;
+        dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+        dialog.SetTitle(title)?;
         if let Err(e) = dialog.Show(Some(hwnd)) {
             if e.code() == ERROR_CANCELLED.to_hresult() {
                 return Ok(None);
@@ -685,6 +730,85 @@ fn executable(hwnd: HWND) -> Result<Option<PathBuf>> {
         CoTaskMemFree(Some(name.0.cast()));
         Ok(Some(PathBuf::from(path?)))
     }
+}
+fn pick_files(
+    hwnd: HWND,
+    title: windows::core::PCWSTR,
+    multi: bool,
+    filters: &[COMDLG_FILTERSPEC],
+) -> Result<Vec<PathBuf>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let mut opts = FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+        if multi {
+            opts |= FOS_ALLOWMULTISELECT;
+        }
+        dialog.SetOptions(opts)?;
+        dialog.SetTitle(title)?;
+        if !filters.is_empty() {
+            dialog.SetFileTypes(filters)?;
+        }
+        if let Err(e) = dialog.Show(Some(hwnd)) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(Vec::new());
+            }
+            return Err(e.into());
+        }
+        let results = dialog.GetResults()?;
+        let count = results.GetCount()?;
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let item = results.GetItemAt(i)?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0.cast()));
+            out.push(PathBuf::from(path?));
+        }
+        Ok(out)
+    }
+}
+fn work_area(hwnd: Option<HWND>) -> RECT {
+    unsafe {
+        if let Some(hwnd) = hwnd {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return info.rcWork;
+            }
+        }
+        let mut area = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut area as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_err()
+            || area.right <= area.left
+            || area.bottom <= area.top
+        {
+            area = RECT {
+                left: 0,
+                top: 0,
+                right: GetSystemMetrics(SM_CXSCREEN),
+                bottom: GetSystemMetrics(SM_CYSCREEN),
+            };
+        }
+        area
+    }
+}
+fn shell_open(hwnd: HWND, target: &HSTRING, failure: &'static str) -> Result<()> {
+    unsafe {
+        ensure!(
+            ShellExecuteW(Some(hwnd), w!("open"), target, None, None, SW_SHOW).0 as usize > 32,
+            failure
+        );
+    }
+    Ok(())
 }
 fn motion() -> bool {
     let mut enabled = 1i32;
@@ -703,8 +827,97 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
         match effect? {
             Action::None => {}
             Action::Pick => {
-                if let Some(dir) = executable(hwnd).context("Could not open file picker")? {
+                if let Some(dir) = folder(hwnd, w!("Select game folder"))
+                    .context("Could not open folder picker")?
+                {
                     a.choose(dir)?;
+                }
+            }
+            Action::PickCache => {
+                if let Some(dir) = folder(hwnd, w!("Select shader cache folder"))
+                    .context("Could not open folder picker")?
+                {
+                    a.choose_cache_dir(dir)?;
+                }
+            }
+            Action::PickSave => {
+                if let Some(dir) = folder(hwnd, w!("Select a folder with saves"))
+                    .context("Could not open folder picker")?
+                {
+                    a.import_saves_from(dir)?;
+                }
+            }
+            Action::PickModFiles => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("Supported Mods"),
+                        pszSpec: w!(
+                            "*.zip;*.luau;*.lua;*.asi;*.dll;*.addon64;*.addon;*.ini;*.zdr;*.ztd;*.zft;*.zcd;*.zdd;*.zbn;*.zmap;*.ztyp;*.zmt;*.mrf;*.meta;*.ymt;*.pso"
+                        ),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("All Files"),
+                        pszSpec: w!("*.*"),
+                    },
+                ];
+                let files = pick_files(
+                    hwnd,
+                    w!("Select mod files or .zip archives"),
+                    true,
+                    &filters,
+                )
+                .context("Could not open mod file picker")?;
+                if !files.is_empty() {
+                    a.import_mods(files)?;
+                }
+            }
+            Action::PickViseZip => {
+                let filters = [COMDLG_FILTERSPEC {
+                    pszName: w!("VISE Runner Bundle (.zip)"),
+                    pszSpec: w!("*.zip"),
+                }];
+                let files = pick_files(hwnd, w!("Select VISE Runner Bundle .zip"), false, &filters)
+                    .context("Could not open VISE archive picker")?;
+                if let Some(zip_path) = files.into_iter().next() {
+                    a.install_vise_zip(zip_path)?;
+                }
+            }
+            Action::PickMfgUnlocker => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("MFG Unlocker (*.dll;*.zip)"),
+                        pszSpec: w!("*.dll;*.zip"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("DLL files (*.dll)"),
+                        pszSpec: w!("*.dll"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("ZIP archives (*.zip)"),
+                        pszSpec: w!("*.zip"),
+                    },
+                ];
+                let files = pick_files(hwnd, w!("Select MFG Unlocker DLL or ZIP"), false, &filters)
+                    .context("Could not open the MFG Unlocker file picker")?;
+                if let Some(path) = files.into_iter().next() {
+                    a.install_mfg_unlocker_file(path)?;
+                }
+            }
+            Action::PickPresetImport => {
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("LMB Presets (.toml)"),
+                        pszSpec: w!("*.toml"),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: w!("All Files"),
+                        pszSpec: w!("*.*"),
+                    },
+                ];
+                let files = pick_files(hwnd, w!("Import preset (.toml)"), false, &filters)
+                    .context("Could not open preset picker")?;
+                if let Some(preset_path) = files.into_iter().next() {
+                    a.import_preset_file(preset_path)?;
                 }
             }
             Action::Reveal(path) => {
@@ -714,61 +927,44 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     .spawn()
                     .context("Could not open the report folder")?;
             }
-            Action::OpenIni(path) => unsafe {
-                ensure!(
-                    ShellExecuteW(
-                        Some(hwnd),
-                        w!("open"),
-                        &HSTRING::from(path.as_path()),
-                        None,
-                        None,
-                        SW_SHOW
-                    )
-                    .0 as usize
-                        > 32,
-                    "Could not open the settings file"
-                );
-            },
-            Action::DeveloperMode => unsafe {
-                ensure!(
-                    ShellExecuteW(
-                        Some(hwnd),
-                        w!("open"),
-                        w!("ms-settings:developers"),
-                        None,
-                        None,
-                        SW_SHOW
-                    )
-                    .0 as usize
-                        > 32,
-                    "Could not open Windows Developer Mode settings"
-                );
-            },
-            Action::Draft(url) => unsafe {
-                ensure!(
-                    ShellExecuteW(
-                        Some(hwnd),
-                        w!("open"),
-                        &HSTRING::from(url),
-                        None,
-                        None,
-                        SW_SHOW
-                    )
-                    .0 as usize
-                        > 32,
-                    "Could not open your browser"
-                );
-            },
-            action => {
-                if action == Action::Quit {
-                    a.flush()?;
-                    a.closing();
-                } else {
-                    ensure!(!a.busy(), "Wait for the current operation");
-                    a.preflight()?;
-                }
-                return Ok(Some(action));
+            Action::Open(path) => shell_open(
+                hwnd,
+                &HSTRING::from(path.as_path()),
+                "Could not open the file or folder",
+            )?,
+            Action::DeveloperMode => shell_open(
+                hwnd,
+                &HSTRING::from("ms-settings:developers"),
+                "Could not open Windows Developer Mode settings",
+            )?,
+            Action::PagefileSettings => shell_open(
+                hwnd,
+                &HSTRING::from("SystemPropertiesPerformance.exe"),
+                "Could not open the Windows performance options",
+            )?,
+            Action::PowerSettings => shell_open(
+                hwnd,
+                &HSTRING::from("ms-settings:powersleep"),
+                "Could not open Windows Power settings",
+            )?,
+            Action::Draft(url) => {
+                shell_open(hwnd, &HSTRING::from(url), "Could not open your browser")?
             }
+            Action::Hide => unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            },
+            Action::Restore => unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            },
+            Action::Play => {
+                ensure!(!a.busy(), "Wait for the current operation");
+                a.preflight()?;
+                let child = handoff(a.root(), &a.hw).context(crate::GameStart)?;
+                a.begin_launch(Box::new(child));
+            }
+            Action::Restart(exe) => return Ok(Some(Action::Restart(exe))),
+            Action::Quit => return Ok(Some(Action::Quit)),
         }
         Ok(None)
     })();
@@ -785,19 +981,19 @@ struct View {
     app: AppState,
     surface: Surface,
     spec: OutputSpec,
-    retry: Option<Instant>,
-    closing: bool,
+    last_error: Option<String>,
+    exit: CloseGate,
 }
 impl View {
     fn dispatch(&mut self, event: Event) -> Option<Action> {
-        if self.closing {
+        if self.exit.closing() {
             return None;
         }
         let a = &mut self.app;
         let effect = match event {
             Event::Input(i) => a.input(i),
             Event::Activated => {
-                a.refresh_developer_mode();
+                a.activated();
                 return None;
             }
             Event::Settings => {
@@ -816,19 +1012,13 @@ impl View {
         self.finish(effect)
     }
     fn finish(&mut self, effect: Result<Action>) -> Option<Action> {
-        let act = handle(&mut self.app, self.surface.hwnd, effect);
-        if act == Some(Action::Quit) && self.app.busy() {
-            self.closing = true;
-            self.app.toast("Finishing operation…".into(), None);
-            return None;
-        }
-        act
+        let act = handle(&mut self.app, self.surface.hwnd, effect)?;
+        self.exit
+            .request(&mut self.app, act, relaunch_launcher)
+            .then_some(Action::Quit)
     }
     fn render(&mut self, dirty: bool) -> bool {
         let hwnd = self.surface.hwnd;
-        if self.retry.is_some_and(|t| Instant::now() < t) {
-            return false;
-        }
         let frame = (|| -> Result<bool> {
             let mut r = RECT::default();
             unsafe {
@@ -852,7 +1042,7 @@ impl View {
             if size != (self.spec.width, self.spec.height) {
                 self.spec = self.spec.resized(size.0, size.1);
             }
-            if dirty || self.retry.is_some() || self.app.tick() {
+            if dirty || self.app.tick() {
                 self.app.paint(self.spec)?;
                 self.surface.draw(&mut self.app, false)?;
             }
@@ -860,7 +1050,7 @@ impl View {
         })();
         match frame {
             Ok(visible) => {
-                self.retry = None;
+                self.last_error = None;
                 visible
             }
             Err(e) => {
@@ -872,12 +1062,16 @@ impl View {
     fn paint_error(&mut self, e: anyhow::Error) {
         if Surface::gpu_failure(&e) {
             self.surface.recover(&mut self.app, &e);
-        } else {
-            self.app.log(&format!("Paint retry: {e:#}"));
+            return;
         }
+        let reason = format!("{e:#}");
+        if self.last_error.as_deref() == Some(reason.as_str()) {
+            return;
+        }
+        self.app.log(&format!("Paint failed: {reason}"));
         self.app
-            .toast(format!("Could not draw window · {e:#}"), None);
-        self.retry = Some(Instant::now() + Duration::from_millis(250));
+            .toast(format!("Could not draw window · {reason}"), None);
+        self.last_error = Some(reason);
     }
 }
 fn buttons(state: &XINPUT_STATE) -> u16 {
@@ -894,7 +1088,7 @@ fn buttons(state: &XINPUT_STATE) -> u16 {
             1
         }
 }
-fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
+fn interact(root: &Path) -> Result<()> {
     let mut app = AppState::open(root, core::state_dir()?.join("art"), false)?;
     app.os_reduce = motion();
     QUEUE.with_borrow_mut(VecDeque::clear);
@@ -904,15 +1098,15 @@ fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
         app,
         surface,
         spec: OutputSpec::new(0, 0, 0),
-        retry: None,
-        closing: false,
+        last_error: None,
+        exit: CloseGate::default(),
     }));
     VIEW.with_borrow_mut(|v| *v = Rc::downgrade(&state));
     let mut pad = 0u16;
     let mut next_pad = Instant::now();
     let mut repeat = next_pad;
     let mut dirty = true;
-    let action = unsafe {
+    unsafe {
         'events: loop {
             let mut msg = MSG::default();
             for _ in 0..64 {
@@ -929,13 +1123,13 @@ fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
             let mut v = state.borrow_mut();
             while let Some(event) = QUEUE.with_borrow_mut(VecDeque::pop_front) {
                 dirty = true;
-                if let Some(action) = v.dispatch(event) {
-                    break 'events action;
+                if v.dispatch(event).is_some() {
+                    break 'events;
                 }
             }
             let now = Instant::now();
             let active = GetForegroundWindow() == hwnd;
-            if active && now >= next_pad && !v.closing {
+            if active && now >= next_pad && !v.exit.closing() {
                 let mut input = XINPUT_STATE::default();
                 let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
                 let b = if connected { buttons(&input) } else { 0 };
@@ -947,27 +1141,27 @@ fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
                     repeat = now + Duration::from_millis(105)
                 }
                 pad = b;
-                for bit in [1, 2, 4, 8, 256, 512, 4096, 8192] {
+                for bit in [1, 2, 4, 8, 256, 512, 4096, 8192, 16384, 32768] {
                     if pressed & bit != 0 {
-                        if let Some(action) = v.dispatch(Event::Input(Input::Pad(bit))) {
-                            break 'events action;
+                        if v.dispatch(Event::Input(Input::Pad(bit))).is_some() {
+                            break 'events;
                         }
                         dirty = true;
                     }
                 }
                 next_pad = now + Duration::from_millis(if connected { 24 } else { 900 });
             }
+            dirty |= v.app.check_game_owner();
             if v.app.polling() {
                 let effect = v.app.poll();
-                if !v.closing
-                    && let Some(action) = v.finish(effect)
-                {
-                    break 'events action;
+                if !v.exit.closing() && v.finish(effect).is_some() {
+                    break 'events;
                 }
                 dirty = true;
             }
-            if v.closing && !v.app.busy() {
-                break 'events Action::Quit;
+            let view = &mut *v;
+            if view.exit.settle(&mut view.app, relaunch_launcher) {
+                break 'events;
             }
             let visible = v.render(dirty);
             dirty = false;
@@ -992,6 +1186,7 @@ fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
             } else {
                 u32::MAX
             };
+            wait = wait.min(750);
             if active {
                 wait = wait.min(
                     next_pad
@@ -1005,17 +1200,17 @@ fn interact(root: &Path) -> Result<(Action, discover::Hardware)> {
                 MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
-    };
+    }
     VIEW.with_borrow_mut(|v| *v = Weak::new());
-    let hw = state.borrow().app.hw.clone();
     drop(state);
-    Ok((action, hw))
+    Ok(())
 }
 fn handoff(root: &Path, hw: &discover::Hardware) -> Result<std::process::Child> {
     let exe = std::env::current_exe()?;
     Ok(std::process::Command::new(exe)
         .args(["--play", "--hardware"])
         .arg(serde_json::to_string(hw)?)
+        .env("LMB_LAUNCHER_PARENT", "1")
         .current_dir(root)
         .spawn()?)
 }
@@ -1025,12 +1220,7 @@ pub fn run(root: &Path) -> Result<()> {
     }
     let result = interact(root);
     unsafe { CoUninitialize() }
-    let (action, hw) = result?;
-    if action == Action::Play {
-        let child = handoff(root, &hw).context(crate::GameStart)?;
-        drop(child);
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -1059,8 +1249,8 @@ mod tests {
             app,
             surface,
             spec: OutputSpec::new(0, 0, 0),
-            retry: None,
-            closing: false,
+            last_error: None,
+            exit: CloseGate::default(),
         };
         QUEUE.with_borrow_mut(VecDeque::clear);
         unsafe {
@@ -1072,6 +1262,7 @@ mod tests {
                 (WM_MOUSELEAVE, 0),
                 (WM_CAPTURECHANGED, 0),
                 (WM_KILLFOCUS, 0),
+                (WM_SETFOCUS, 0),
                 (WM_CHAR, 0xd83d),
                 (WM_CHAR, 0xde80),
             ] {
@@ -1087,7 +1278,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::Input(Input::Key(38))))
+                .any(|e| matches!(e, Event::Input(Input::Wheel(1.))))
         );
         assert_eq!(
             events
@@ -1103,6 +1294,7 @@ mod tests {
                 .count(),
             3
         );
+        assert!(events.iter().any(|e| matches!(e, Event::Activated)));
         for e in events {
             assert!(v.dispatch(e).is_none())
         }
@@ -1116,10 +1308,22 @@ mod tests {
             v.paint_error(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET).into());
             assert_eq!(v.surface.tier, expected);
         }
-        v.paint_error(anyhow::anyhow!("Paint failed"));
+        v.paint_error(anyhow::anyhow!("Rejected UI packet"));
+        v.paint_error(anyhow::anyhow!("Rejected UI packet"));
         v.paint_error(anyhow::anyhow!("DXGI wait timeout"));
         assert!(v.app.tick() && v.surface.tier == 1);
-        assert!(fs::read_to_string(tmp.path().join("logs/launcher.log"))?.contains("Paint failed"));
+        let log = fs::read_to_string(tmp.path().join("logs/launcher.log"))?;
+        assert_eq!(log.matches("Paint failed: Rejected UI packet").count(), 1);
+        let shared = Rc::new(RefCell::new(v));
+        VIEW.with_borrow_mut(|w| *w = Rc::downgrade(&shared));
+        unsafe { SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None) };
+        assert!(shared.borrow().app.live_resize);
+        unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None) };
+        assert!(!shared.borrow().app.live_resize);
+        VIEW.with_borrow_mut(|w| *w = Weak::new());
+        let mut v = Rc::into_inner(shared).unwrap().into_inner();
+        let area = work_area(Some(hwnd));
+        assert!(area.right > area.left && area.bottom > area.top);
         assert_eq!(v.dispatch(Event::Close), Some(Action::Quit));
         Ok(())
     }
@@ -1128,6 +1332,13 @@ mod tests {
         assert!(!Surface::gpu_failure(&anyhow::anyhow!(
             "Rejected UI packet"
         )));
+        assert!(Surface::transient(&anyhow::anyhow!("DXGI wait timeout")));
+        assert!(!Surface::transient(&anyhow::anyhow!(
+            "CreateSwapChainForHwnd failed"
+        )));
+        assert!(!Surface::transient(
+            &windows::core::Error::from(E_NOINTERFACE).into()
+        ));
         assert!(!Surface::gpu_failure(
             &windows::core::Error::from(DXGI_ERROR_WAIT_TIMEOUT).into()
         ));
@@ -1148,13 +1359,21 @@ mod tests {
         if marker.exists() {
             fs::remove_file(&marker)?;
         }
-        let mut gui = std::process::Command::new(root.join("larp-launcher.exe"))
-            .current_dir(&root)
-            .env("LARP_TEST_REMOVE", "old")
-            .env("LARP_TEXTURE_BIAS", "0.75")
-            .env("LARP_CORES", "title")
-            .env("LARP_UNKNOWN_PARENT", "old")
-            .spawn()?;
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+            }
+        }
+        let mut gui = KillOnDrop(
+            std::process::Command::new(root.join("larp-launcher.exe"))
+                .current_dir(&root)
+                .env("LARP_TEST_REMOVE", "old")
+                .env("LARP_TEXTURE_BIAS", "0.75")
+                .env("LARP_CORES", "title")
+                .env("LARP_UNKNOWN_PARENT", "old")
+                .spawn()?,
+        );
         let start = Instant::now();
         let window = loop {
             ensure!(start.elapsed().as_secs() < 15, "No launcher window");
@@ -1163,7 +1382,7 @@ mod tests {
                 unsafe {
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 }
-                if pid == gui.id() {
+                if pid == gui.0.id() {
                     break hwnd;
                 }
             }
@@ -1217,28 +1436,29 @@ mod tests {
                 PostMessageW(Some(window), msg, WPARAM(0), LPARAM((354 << 16) | 158))?;
             }
         }
-        while gui.try_wait()?.is_none() {
-            if start.elapsed().as_secs() > 24 {
-                unsafe {
-                    let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                anyhow::bail!("GUI failed to hand off")
-            }
-            sleep(Duration::from_millis(25))
-        }
-        ensure!(gui.wait()?.success());
         let mut sys = sysinfo::System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let supervisor = sys
-            .processes()
-            .values()
-            .find(|p| {
-                p.parent().is_some_and(|id| id.as_u32() == gui.id())
+        let supervisor = loop {
+            ensure!(
+                gui.0.try_wait()?.is_none(),
+                "GUI exited instead of supervising the launch"
+            );
+            ensure!(start.elapsed().as_secs() < 24, "GUI failed to hand off");
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            let child = sys.processes().values().find(|p| {
+                p.parent().is_some_and(|id| id.as_u32() == gui.0.id())
                     && p.name().eq_ignore_ascii_case("larp-launcher.exe")
-            })
-            .context("missing --play child")?;
+            });
+            if let Some(child) = child {
+                break child.pid().as_u32();
+            }
+            sleep(Duration::from_millis(25));
+        };
         while !marker.is_file() {
             ensure!(start.elapsed().as_secs() < 30, "mock game never started");
+            ensure!(
+                gui.0.try_wait()?.is_none(),
+                "GUI exited before the game started"
+            );
             sleep(Duration::from_millis(25));
         }
         sleep(Duration::from_millis(350));
@@ -1249,7 +1469,7 @@ mod tests {
             let p = OpenProcess(
                 PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SYNCHRONIZE,
                 false,
-                supervisor.pid().as_u32(),
+                supervisor,
             )?;
             let mut modules = [HMODULE::default(); 1024];
             let mut bytes = 0;
@@ -1308,13 +1528,29 @@ mod tests {
             GetExitCodeProcess(p, &mut code)?;
             CloseHandle(p)?;
             println!(
-                "GUI {} exited, --play {} modules={} forbidden={forbidden:?} working_set={rss} CPU_100ns={delta} elapsed=1500ms exit={code}",
-                gui.id(),
-                supervisor.pid(),
+                "GUI {} supervising, --play {supervisor} modules={} forbidden={forbidden:?} working_set={rss} CPU_100ns={delta} elapsed=1500ms exit={code}",
+                gui.0.id(),
                 bytes as usize / size_of::<HMODULE>()
             );
             ensure!(forbidden.is_empty() && rss <= 3 * 1024 * 1024 && delta == 0 && code == 37);
         }
+        sleep(Duration::from_millis(500));
+        ensure!(
+            gui.0.try_wait()?.is_none() && unsafe { IsWindow(Some(window)) }.as_bool(),
+            "GUI did not outlive the game"
+        );
+        let closing = Instant::now();
+        while gui.0.try_wait()?.is_none() {
+            ensure!(
+                closing.elapsed().as_secs() < 10,
+                "GUI ignored Close after the game exited"
+            );
+            unsafe {
+                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            sleep(Duration::from_millis(250));
+        }
+        ensure!(gui.0.wait()?.success());
         Ok(())
     }
 }

@@ -1,8 +1,8 @@
 Third-party software in this package
 
-The larp-more-better project is GPL-3.0-or-later. It builds on larp-frontier (https://git.gtahub.st/cuddlyblanket/larp-frontier),
-which is also GPL-3.0-or-later and is built on that codebase, with some additional bugfixes from other people as well
-(CuddlyBlanket, moistman7, CREDITS.md).
+larp itself (bin\larp.exe, bin\larp-znver5.exe, bin\shader_tune_table.json, the built-in shader translator, the launcher scripts) is
+licensed under the GNU GPL v3 or later (GPL-3.0-or-later), built upon upstream open-source
+Xbox Series / GDK compatibility-layer work under GPL-3.0-or-later.
 The files below are their makers' and are included as their licences allow for redistribution with an
 application. Each is the maker's unmodified file, pinned by SHA-256 in SHA256SUMS.txt.
 

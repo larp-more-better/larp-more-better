@@ -477,10 +477,11 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
             zero(&p, bytes);
         }
         if crate::host::references(&p.resource) != 1 {
-            tracing::error!("LARP_COPY_SLABS: piece still referenced at hand-out; retiring from stock");
-            // This piece never rejoins the free list, so its heap cannot
-            // pass the all-pieces-free check.
-            std::mem::forget(p);
+            tracing::error!("LARP_COPY_SLABS: piece still referenced at hand-out; re-parking until refs drop");
+            // Re-park instead of `mem::forget` so the COM ref and its 4 MiB heap
+            // can be reclaimed safely once external references finish.
+            s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).parked.push(p);
+            nudge(s);
             continue;
         }
         break Some(p);

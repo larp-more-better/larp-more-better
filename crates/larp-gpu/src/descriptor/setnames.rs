@@ -25,15 +25,28 @@
 //! handles keep their shapes.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 use super::View;
 
+static ON_STATE: AtomicU8 = AtomicU8::new(0);
+
 /// Whether the ring names views (`LARP_VIEW_SHAPES`, on unless `0`, `off`,
 /// `false` or `no`).
+#[inline(always)]
 pub(super) fn on() -> bool {
+    match ON_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_on(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = !std::env::var("LARP_VIEW_SHAPES")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
         tracing::info!(
@@ -42,7 +55,9 @@ pub(super) fn on() -> bool {
              again after {AGE} idle frames) instead of a shape kept for the run (LARP_VIEW_SHAPES)"
         );
         on
-    })
+    });
+    ON_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// The shape number reserved for records named by the ring (never given to
@@ -78,7 +93,17 @@ static GIVEN: AtomicU64 = AtomicU64::new(0);
 static FULL: AtomicU64 = AtomicU64::new(0);
 static GONE: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
 fn page(n: usize) -> &'static [Slot] {
+    if let Some(p) = PAGES[n].get() {
+        return p;
+    }
+    page_init(n)
+}
+
+#[cold]
+#[inline(never)]
+fn page_init(n: usize) -> &'static [Slot] {
     PAGES[n].get_or_init(|| {
         (0..PAGE)
             .map(|_| Slot { seq: AtomicU64::new(0), used: AtomicU64::new(0), words: [const { AtomicU32::new(0) }; WORDS] })

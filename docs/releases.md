@@ -1,20 +1,19 @@
-# v0.6.3 downloads, upgrades and verification
+# v0.6.0 downloads and upgrades
 
-larp-more-better-v0.6.3-universal.zip is a single archive on github, as well as split across 3 volumes on the release page as .zip.001, .zip.002 and .zip.003.
+Download `larp-more-better-v0.6.0-universal.zip` from [Releases](https://github.com/larp-more-better/larp-more-better/releases/tag/v0.6.0). This Windows x64 package includes the desktop launcher and both engine builds. It requires a legally obtained Xbox Series (GDK) title directory.
 
-This would be for anyone upgrading from v0.6.0, v0.6.1 or v0.6.2 to v0.6.3. You have to extract the files to a new folder or delete bin\shader-replace\ from your old folder so that it doesn't use the old translation files from v0.5.3.
-
-When the game first launches it will recompile shaders and cache them in cache-v06. This is either in %LOCALAPPDATA%\larp-epoch3-frontier\cache-v06\ or install directory\cache-v06.
-
-Get-FileHash verifies the archive against larp-more-better-v0.6.3-SHA256SUMS.txt, BUILD.txt has a pinned engine commit e605cbd and [CREDITS.md](../CREDITS.md) gives the lineage of larp-frontier as well as the commands used to build it.
-
-| Release file | SHA-256 |
+| Release file | Contents |
 |---|---|
-| `larp-more-better-v0.6.3-universal.zip` | `eee480e0a40017ea2a8523c6638ce36a11c5576791c55975e8ad9da1ddc24048` |
-| `larp-more-better-v0.6.3-universal.zip.001` | `1aa6b516457a222eeda72642c0e471c248084ae6406dabecc04ab589ba5595f2` |
-| `larp-more-better-v0.6.3-universal.zip.002` | `c68d5eb5cda2ca7c1793b493c4bca2939506f22758df59b30c321aafa196552a` |
-| `larp-more-better-v0.6.3-universal.zip.003` | `5e748aa20d5475be36af2fdf666ed2e7bb45b94f6f7f416bc8fff34b7c1653d4` |
+| `larp-more-better-v0.6.0-universal.zip` | Desktop launcher, `launcher.cmd`, `bin\larp.exe` (x86-64-v3), `bin\larp-znver5.exe` (Zen 5), runtime libraries and replacement shaders |
+| `larp-more-better-v0.6.0-source-<commit>.zip` | Corresponding GPL-3.0-or-later source |
+| `larp-more-better-v0.6.0-SHA256SUMS.txt` | SHA-256 hashes of release assets |
 
-```powershell
-Get-FileHash .\larp-more-better-v0.6.3-universal.zip -Algorithm SHA256
-```
+## Upgrading from v0.5.x
+
+Extract into a fresh folder. Copy `data\`, `game-dir.txt`, `options.ini`, `bindings.ini` and `env.ini` from the old install. Start `larp-launcher.exe` or `launcher.cmd`.
+
+The old `cache-w5-experimental\` is incompatible with v0.6.0. The first launch creates `cache-v06\` and fills the new four-file shader and pipeline packs. The shared cache lives under `%LOCALAPPDATA%\larp-epoch3-frontier\cache-v06\`, with a fallback under the install folder. Later launches reuse that cache. Compiled pipeline entries are scoped to the adapter and driver.
+
+## Verifying a download
+
+Run `Get-FileHash .\larp-more-better-v0.6.0-universal.zip -Algorithm SHA256` and compare it with the published checksums. Inside the zip, `BUILD.txt` identifies the engine commit and `SHA256SUMS.txt` lists the packaged file hashes.

@@ -46,6 +46,11 @@ impl Hags {
     }
 }
 
+/// Whether Windows is set to run hardware-accelerated GPU scheduling, read before any device exists.
+pub fn scheduling_requested() -> bool {
+    matches!(resolve(None, crate::tdr::dword("HwSchMode"), windows_build()), Hags::SetOn | Hags::Windows11Default)
+}
+
 fn resolve(running: Option<bool>, mode: Option<u32>, build: u32) -> Hags {
     match (running, mode) {
         (Some(true), _) => Hags::Running,

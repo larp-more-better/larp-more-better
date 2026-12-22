@@ -7,7 +7,7 @@ use larp_shader::emit;
 
 static LISTINGS: AtomicUsize = AtomicUsize::new(0);
 
-const SORTS: [(&str, u32, u32); 2] = [("a1bf269d5b19f025", 640, 937), ("b1317a69b11072be", 640, 896)];
+const SORTS: [(&str, u32, u32, u32); 2] = [("a1bf269d5b19f025", 640, 681, 937), ("b1317a69b11072be", 640, 640, 896)];
 
 fn on_an_nvidia_windows_wave32_host() {
     emit::set_host_max_wave(32);
@@ -25,13 +25,13 @@ fn corpus() -> PathBuf {
     PathBuf::from(std::env::var_os("LARP_TEST_LDS_RACE_DIR").expect("LARP_TEST_LDS_RACE_DIR"))
 }
 
-fn translated(container: &Path) -> Vec<u8> {
+fn translated(container: &Path, fast_scan: bool) -> Vec<u8> {
     let bytes = std::fs::read(container).expect("read container");
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
             on_an_nvidia_windows_wave32_host();
-            emit::translate(&bytes).expect("translate").dxil
+            emit::with_f1_fast_scan(fast_scan, || emit::translate(&bytes).expect("translate").dxil)
         })
         .expect("spawn")
         .join()
@@ -39,7 +39,14 @@ fn translated(container: &Path) -> Vec<u8> {
 }
 
 fn listing(hash: &str) -> String {
-    let dxil = translated(&corpus().join(format!("{hash}.dxbc")));
+    listing_with(hash, true)
+}
+
+fn listing_with(hash: &str, fast_scan: bool) -> String {
+    disassembled(hash, translated(&corpus().join(format!("{hash}.dxbc")), fast_scan))
+}
+
+fn disassembled(hash: &str, dxil: Vec<u8>) -> String {
     let unique = LISTINGS.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("larp-sort-ray-tiles-{hash}-{}-{unique}.dxil", std::process::id()));
     std::fs::write(&path, dxil).expect("write emitted DXIL");
@@ -111,9 +118,101 @@ fn uses<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
 
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
-fn the_sorts_scan_their_histograms_through_lds_after_the_lane_loops() {
-    for (hash, _, dwords) in SORTS {
+fn the_sorts_scan_their_histograms_with_host_wave_operations_behind_a_meeting() {
+    for (hash, _, dwords, _) in SORTS {
         let text = listing(hash);
+        let (scans, unmet) = host_scans(&text);
+        assert!(scans > 0, "{hash}: no host scan");
+        assert_eq!(unmet, 0, "{hash}: a scan no meeting stands before");
+        assert!(text.contains(&format!("@lds = external addrspace(3) global [{dwords} x i32]")), "{hash}: LDS size");
+    }
+}
+
+fn host_scans(text: &str) -> (usize, usize) {
+    let mut met = false;
+    let (mut scans, mut unmet) = (0, 0);
+    for line in text.lines() {
+        if line.starts_with("; <label>:") {
+            met = false;
+        } else if line.contains("call void @dx.op.barrier(i32 80, i32 ") {
+            met = true;
+        } else if line.contains("call ")
+            && ["@dx.op.wavePrefixOp", "@dx.op.waveActiveOp", "@dx.op.waveActiveBit"].iter().any(|op| line.contains(op))
+        {
+            scans += 1;
+            unmet += usize::from(!met);
+        }
+    }
+    (scans, unmet)
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn a_host_scan_after_a_lane_loop_stands_behind_a_meeting_of_its_own_block() {
+    for hash in ["1f1fbd86759b3da2", "0f9382de73901605", "926c46bab3b86bd6"] {
+        let (through_lds, elsewhere) = host_scans(&listing_with(hash, false));
+        let (scans, unmet) = host_scans(&listing(hash));
+        assert!(scans > through_lds, "{hash}: no scan left LDS");
+        assert_eq!(unmet, elsewhere, "{hash}: a scan after a lane loop without a meeting before it");
+    }
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn the_stand_in_triangle_is_made_only_off_the_path_that_reads_the_copied_one() {
+    let text = listing("6d7fe7745ab9c6d8");
+    let (mut stand_ins, mut with_the_hit) = (0, 0);
+    for block in text.split("; <label>:") {
+        let directions = block.matches("@dx.op.rayQuery_StateVector.f32(i32 212,").count();
+        stand_ins += directions;
+        if directions > 0 && block.contains("@dx.op.rayQuery_StateScalar.i32(i32 184,") {
+            with_the_hit += 1;
+        }
+    }
+    assert!(stand_ins > 0, "no stand-in triangle");
+    assert_eq!(with_the_hit, 0, "a stand-in triangle made before the hit is known");
+    assert!(text.matches("@dx.op.rayQuery_StateScalar.i32(i32 209,").count() <= 7, "a geometry read twice in a query");
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn the_first_thread_fills_the_classification_table_in_a_few_blocks() {
+    let hash = "b8f3f7979d6bbc50";
+    let dxil = |fixed: bool| {
+        let bytes = std::fs::read(corpus().join(format!("{hash}.dxbc"))).expect("read container");
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                on_an_nvidia_windows_wave32_host();
+                emit::with_fixed_lds_stores(fixed, || emit::translate(&bytes).expect("translate").dxil)
+            })
+            .expect("spawn")
+            .join()
+            .expect("translate thread")
+    };
+    let (gathered, apart) = (disassembled(hash, dxil(true)), disassembled(hash, dxil(false)));
+    let (blocks, stores) = (|t: &str| t.matches("; <label>:").count(), |t: &str| t.matches("store i32 ").count());
+    assert_eq!(stores(&gathered), stores(&apart), "{hash}: a store lost or made");
+    assert!(blocks(&apart) > 1500, "{hash}: its stores were not one branch each");
+    assert!(blocks(&gathered) < 60, "{hash}: {} blocks", blocks(&gathered));
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn a_scan_past_a_loop_whose_limit_is_folded_leaves_lds() {
+    let hash = "7168dd781ca7efb9";
+    let (fast, through_lds) = (listing(hash), listing_with(hash, false));
+    assert!(fast.contains("@lds = external addrspace(3) global [161 x i32]"), "{hash}: LDS size");
+    assert!(through_lds.contains("@lds = external addrspace(3) global [225 x i32]"), "{hash}: LDS size through LDS");
+    assert!(fast.contains("call i32 @dx.op.waveActiveOp"), "{hash}: no host wave scan");
+    assert!(!through_lds.contains("@dx.op.waveActiveOp"), "{hash}: wave scan through LDS");
+}
+
+#[test]
+#[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
+fn the_sorts_scan_their_histograms_through_lds_when_asked() {
+    for (hash, _, _, dwords) in SORTS {
+        let text = listing_with(hash, false);
         let calls: Vec<&str> = text
             .lines()
             .filter(|l| l.contains("call ") && (l.contains("@dx.op.wavePrefixOp") || l.contains("@dx.op.waveActiveOp")))
@@ -127,7 +226,7 @@ fn the_sorts_scan_their_histograms_through_lds_after_the_lane_loops() {
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
 fn the_sorts_loop_limits_leave_through_the_loops_exits() {
-    for (hash, _, _) in SORTS {
+    for (hash, _, _, _) in SORTS {
         let text = listing(hash);
         let defs = definitions(&text);
         let limits: Vec<&str> = defs
@@ -148,7 +247,7 @@ fn the_sorts_loop_limits_leave_through_the_loops_exits() {
 #[test]
 #[ignore = "requires LARP_TEST_LDS_RACE_DIR with the title's containers and dxc on PATH"]
 fn the_sorts_group_indexed_lds_stays_inside_the_titles_dwords() {
-    for (hash, title, _) in SORTS {
+    for (hash, title, _, _) in SORTS {
         let text = listing(hash);
         let defs = definitions(&text);
         let derived = group_derived(&defs, title);

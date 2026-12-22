@@ -304,3 +304,38 @@ fn finds_test_only_modules_beside_and_below_their_parent() {
     assert_eq!(test_only_modules("lib.rs", decl), ["tests.rs", "more.rs"]);
     assert!(test_only_modules("ir.rs", "#[cfg(test)]\nmod tests {\n}\n").is_empty());
 }
+
+#[test]
+fn a_tune_table_entries_edit_leaves_the_translator_digest() {
+    let files = all_sources();
+    let data = "emit/by_hash/tune_table_entries.rs";
+    assert!(larp_shader::data_sources().contains(&data));
+    let mut edited = files.clone();
+    let text = edited.get_mut(data).unwrap();
+    *text = text.replacen("&[", "&[\n    (0x0123_4567_89ab_cdef, TUNE_NO_PRESSURE_HOIST),", 1);
+    assert_ne!(edited[data], files[data]);
+    assert_eq!(translator_digest(&edited), larp_shader::TRANSLATOR_DIGEST);
+}
+
+#[test]
+fn tracing_log_edits_leave_shader_cache_digest_unchanged() {
+    let same = |a: &str, b: &str| {
+        normalize::normalized_without_tracing(a) == normalize::normalized_without_tracing(b)
+    };
+    assert!(same(
+        "fn open(x: u32) { tracing::info!(x, \"old log message\"); let y = x + 1; }",
+        "fn open(x: u32) { tracing::warn!(val = %x, \"rewritten message {x}\"); let y = x + 1; }"
+    ));
+    assert!(same(
+        "fn open(x: u32) { let y = x + 1; }",
+        "fn open(x: u32) { tracing::debug!(x, \"added log\"); let y = x + 1; }"
+    ));
+    assert!(same(
+        "match r { Ok(v) => v, Err(e) => { tracing::warn!(error = %e, \"msg a\"); return; } }",
+        "match r { Ok(v) => v, Err(e) => { tracing::error!(\"msg b\"); return; } }"
+    ));
+    assert!(!same(
+        "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 1; }",
+        "fn open(x: u32) { tracing::info!(\"msg\"); let y = x + 2; }"
+    ));
+}

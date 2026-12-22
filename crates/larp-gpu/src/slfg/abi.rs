@@ -143,6 +143,81 @@ pub const RENDER_SUBMIT_START: u32 = 2;
 pub const RENDER_SUBMIT_END: u32 = 3;
 pub const PRESENT_START: u32 = 4;
 pub const PRESENT_END: u32 = 5;
+pub const INPUT_SAMPLE: u32 = 6;
+
+// `sl::DLSSGStatus` bitflags (`DlssgState::status`).
+pub const DLSSG_STATUS_OK: u32 = 0;
+pub const DLSSG_FAIL_OUTPUT_RESOLUTION_TOO_LOW: u32 = 1 << 0;
+pub const DLSSG_FAIL_REFLEX_NOT_DETECTED_AT_RUNTIME: u32 = 1 << 1;
+pub const DLSSG_FAIL_HDR_FORMAT_NOT_SUPPORTED: u32 = 1 << 2;
+pub const DLSSG_FAIL_COMMON_CONSTANTS_INVALID: u32 = 1 << 3;
+pub const DLSSG_FAIL_GET_CURRENT_BACK_BUFFER_INDEX_NOT_CALLED: u32 = 1 << 4;
+
+/// Concrete `DXGI_FORMAT` values populated on `DlssgOptions` so Streamline
+/// never relies on `DXGI_FORMAT_UNKNOWN` (`0`) across SDR <-> HDR10 PQ transitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DlssgFormats {
+    pub color: u32,
+    pub mvec: u32,
+    pub depth: u32,
+    pub hudless: u32,
+    pub ui: u32,
+}
+
+impl DlssgFormats {
+    pub fn apply(self, options: &mut DlssgOptions) {
+        options.color_buffer_format = self.color;
+        options.mvec_buffer_format = self.mvec;
+        options.depth_buffer_format = self.depth;
+        options.hud_less_buffer_format = self.hudless;
+        options.ui_buffer_format = self.ui;
+    }
+}
+
+/// Live QPC timestamp (ticks) for input/latency report initialization.
+#[inline]
+pub fn live_qpc_ticks() -> u64 {
+    let mut ticks: i64 = 0;
+    // SAFETY: `ticks` is valid stack storage for `QueryPerformanceCounter`.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut ticks);
+    }
+    ticks.max(1) as u64
+}
+
+/// Formats `DlssgState::status` bitflags (`0` => `"ok"`, else exact enum names + hex).
+pub fn dlssg_status_text(status: u32) -> String {
+    if status == DLSSG_STATUS_OK {
+        return "ok".to_owned();
+    }
+    const FLAGS: [(u32, &str); 5] = [
+        (DLSSG_FAIL_OUTPUT_RESOLUTION_TOO_LOW, "eFailOutputResolutionTooLow"),
+        (DLSSG_FAIL_REFLEX_NOT_DETECTED_AT_RUNTIME, "eFailReflexNotDetectedAtRuntime"),
+        (DLSSG_FAIL_HDR_FORMAT_NOT_SUPPORTED, "eFailHDRFormatNotSupported"),
+        (DLSSG_FAIL_COMMON_CONSTANTS_INVALID, "eFailCommonConstantsInvalid"),
+        (
+            DLSSG_FAIL_GET_CURRENT_BACK_BUFFER_INDEX_NOT_CALLED,
+            "eFailGetCurrentBackBufferIndexNotCalled",
+        ),
+    ];
+    let mut names = Vec::new();
+    let mut known = 0u32;
+    for (bit, name) in FLAGS {
+        if (status & bit) != 0 {
+            names.push(name);
+            known |= bit;
+        }
+    }
+    if names.is_empty() || (status & !known) != 0 {
+        if names.is_empty() {
+            format!("0x{status:x}")
+        } else {
+            format!("{}(0x{status:x})", names.join("|"))
+        }
+    } else {
+        format!("{}(0x{status:x})", names.join("|"))
+    }
+}
 
 /// `sl::Preferences` (version 1).
 #[repr(C)]
@@ -208,6 +283,35 @@ impl Resource {
             array_layers: 0,
             gpu_virtual_address: 0,
             flags: 0,
+            usage: 0,
+            internal_flags: 0,
+            reserved: 0,
+        }
+    }
+
+    /// A 2D D3D12 texture in legacy state `state`, with full descriptor metadata
+    /// populated for `ONLY_VALID_NOW` copy tagging.
+    pub fn from_d3d12_texture(
+        texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+    ) -> Self {
+        use windows::core::Interface;
+        // SAFETY: `texture` is a live D3D12 resource.
+        let desc = unsafe { texture.GetDesc() };
+        Resource {
+            base: BaseStructure::new(RESOURCE, 1),
+            kind: RESOURCE_TEX2D,
+            native: texture.as_raw(),
+            memory: std::ptr::null_mut(),
+            view: std::ptr::null_mut(),
+            state,
+            width: desc.Width as u32,
+            height: desc.Height,
+            native_format: desc.Format.0 as u32,
+            mip_levels: u32::from(desc.MipLevels),
+            array_layers: u32::from(desc.DepthOrArraySize),
+            gpu_virtual_address: 0,
+            flags: desc.Flags.0 as u32,
             usage: 0,
             internal_flags: 0,
             reserved: 0,
@@ -576,7 +680,7 @@ impl Default for ReflexReport {
         Self {
             base: BaseStructure::new(REFLEX_REPORT, 1),
             frame_id: 0,
-            input_sample_time: 0,
+            input_sample_time: crate::reflex::input_sample_qpc(),
             sim_start_time: 0,
             sim_end_time: 0,
             render_submit_start_time: 0,
@@ -731,6 +835,33 @@ pub fn result_name(code: i32) -> &'static str {
     usize::try_from(code).ok().and_then(|i| NAMES.get(i)).copied().unwrap_or("unknown result")
 }
 
+/// Unified 1 Hz FG truth snapshot mirrored across `ngx`, `streamline`, and `skodar`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FgStateSnapshot<'a> {
+    pub backend: &'a str,
+    pub req_mult: u32,
+    pub eff_mult: u32,
+    pub presented_per_real: f64,
+    pub status: &'a str,
+    pub vram_est_mib: u64,
+    pub tag_drops: u64,
+    pub watchdog_rearms: u64,
+}
+
+pub fn format_fg_state_line(s: &FgStateSnapshot<'_>) -> String {
+    format!(
+        "fg_state backend={} req_mult={} eff_mult={} presented_per_real={:.2} status={} vram_est_mib={} tag_drops={} watchdog_rearms={}",
+        s.backend,
+        s.req_mult,
+        s.eff_mult,
+        s.presented_per_real,
+        s.status,
+        s.vram_est_mib,
+        s.tag_drops,
+        s.watchdog_rearms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,5 +932,51 @@ mod tests {
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");
+    }
+
+    #[test]
+    fn reflex_report_populates_live_qpc_input_sample_time_and_formats_apply() {
+        let report = ReflexReport::default();
+        assert!(report.input_sample_time > 0, "input_sample_time must read live QPC ticks instead of 0");
+        let mut opts = DlssgOptions::new(DLSSG_ON);
+        let fmts = DlssgFormats { color: 24, mvec: 54, depth: 40, hudless: 24, ui: 28 };
+        fmts.apply(&mut opts);
+        assert_eq!(
+            (
+                opts.color_buffer_format,
+                opts.mvec_buffer_format,
+                opts.depth_buffer_format,
+                opts.hud_less_buffer_format,
+                opts.ui_buffer_format,
+            ),
+            (24, 54, 40, 24, 28)
+        );
+    }
+
+    #[test]
+    fn dlssg_status_and_fg_state_line_format_deterministically() {
+        assert_eq!(dlssg_status_text(0), "ok");
+        assert_eq!(
+            dlssg_status_text(DLSSG_FAIL_HDR_FORMAT_NOT_SUPPORTED),
+            "eFailHDRFormatNotSupported(0x4)"
+        );
+        assert_eq!(
+            dlssg_status_text(DLSSG_FAIL_REFLEX_NOT_DETECTED_AT_RUNTIME | DLSSG_FAIL_COMMON_CONSTANTS_INVALID),
+            "eFailReflexNotDetectedAtRuntime|eFailCommonConstantsInvalid(0xa)"
+        );
+        let line = format_fg_state_line(&FgStateSnapshot {
+            backend: "streamline",
+            req_mult: 4,
+            eff_mult: 4,
+            presented_per_real: 3.984,
+            status: "ok",
+            vram_est_mib: 312,
+            tag_drops: 2,
+            watchdog_rearms: 1,
+        });
+        assert_eq!(
+            line,
+            "fg_state backend=streamline req_mult=4 eff_mult=4 presented_per_real=3.98 status=ok vram_est_mib=312 tag_drops=2 watchdog_rearms=1"
+        );
     }
 }

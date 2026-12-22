@@ -33,6 +33,7 @@ pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 type This = *const Object;
 
 static PROFILE: u8 = 0;
+static ACHIEVEMENTS: u8 = 0;
 static TEXT: u8 = 0;
 
 extern "system" fn profile_card_async(
@@ -47,6 +48,24 @@ extern "system" fn profile_card_async(
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
+}
+
+extern "system" fn achievements_async(
+    _: This,
+    block: *mut AsyncBlock,
+    _user: *const c_void,
+    title_id: u32,
+) -> HRESULT {
+    tracing::debug!(title_id, "XGameUiShowAchievementsAsync: opening achievements tab");
+    if crate::achievements::config().enabled {
+        larp_gpu::overlay::ingame::request_open_achievements();
+    }
+    xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK)
+}
+
+extern "system" fn achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const ACHIEVEMENTS).cast(), 0, none, none.cast())
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
@@ -258,8 +277,8 @@ static VTABLE: Methods<20> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    achievements_async as *const (),  // 0x48 achievements
+    achievements_result as *const (), // 0x50
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68

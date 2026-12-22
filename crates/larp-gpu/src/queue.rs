@@ -436,6 +436,20 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> Option<[u64; 2]> {
     None
 }
 
+/// Whether `drain_held` should ask `host::late_fence_met` for already-sent GPU
+/// fence marks on an unmet `Held::Wait`.
+///
+/// Steady-state drains (`all == false`) follow `LARP_NATIVE_FENCE_WAIT` (default
+/// OFF for Frontier runtime parity). Forced Present drains (`all == true`) are
+/// already going to pop and submit the consumer lists regardless, so consulting
+/// `late_fence_met` whenever `host::late()` is active is strictly deadlock-free
+/// (`fence_marks` only returns marks `<= sent`) and preserves GPU-side
+/// cross-queue ordering instead of silently dropping unmet waits.
+#[inline]
+fn resolve_held_fence_wait(native_flag: bool, all: bool, late: bool) -> bool {
+    (native_flag || all) && late
+}
+
 #[inline(never)]
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
@@ -456,7 +470,11 @@ fn drain_held(all: bool) {
                 let met = match held.first_mut() {
                     None => break,
                     Some(Held::Wait(fence, value, fallback, _)) if crate::fence::value(fence.as_this()) < *value => {
-                        let native = crate::perf_flags::native_fence_wait() && crate::host::late();
+                        let native = resolve_held_fence_wait(
+                            crate::perf_flags::native_fence_wait(),
+                            all,
+                            crate::host::late(),
+                        );
                         match native.then(|| crate::host::late_fence_met(fence.as_this(), *value, fallback)).flatten() {
                             None if !all => break,
                             met => met,
@@ -477,9 +495,22 @@ fn drain_held(all: bool) {
                     }
                 }
                 match held.remove(0) {
-                    Held::Wait(_, _, fallback, started) => {
+                    Held::Wait(fence, value, fallback, started) => {
                         crate::host::slow_submit::record_held_wait(queue.kind, started);
                         crate::host::count_fence_wait(met.is_some(), fallback);
+                        if all && met.is_none() && crate::fence::value(fence.as_this()) < value {
+                            static SEEN: AtomicU64 = AtomicU64::new(0);
+                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    queue = format_args!("{q:#x}"),
+                                    fence = format_args!("{:#x}", fence.as_this() as usize),
+                                    want = value,
+                                    at = crate::fence::value(fence.as_this()),
+                                    ?fallback,
+                                    "queues: a fence wait was not met at a present; the queue runs on"
+                                );
+                            }
+                        }
                     }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
@@ -813,6 +844,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose calls are written down: wait for their translated back lists.
+        let made;
+        let lists = if crate::list::thin_on() {
+            let graphics = this.is_null() || crate::queues::for_kind(queue(this).kind) == crate::queues::GRAPHICS;
+            made = crate::list::thin_submitted(lists, graphics);
+            &made[..]
+        } else {
+            lists
+        };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -822,18 +862,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            if let Some(ahead) = crate::heapahead::before(lists) {
+            let ahead = crate::heapahead::before(lists);
+            if !ahead.is_empty() {
+                let order = vec![0; ahead.len()];
                 let mut held = lock(&queue(this).held);
                 if held.can_submit_directly() && crate::host::late() {
                     drop(held);
                     host.execute_late(
-                        vec![ahead],
-                        vec![0],
+                        ahead,
+                        order,
                         crate::queues::for_kind(queue(this).kind),
                         [0; 2],
                     );
                 } else {
-                    held.items.push(Held::Run(vec![ahead], vec![0]));
+                    held.items.push(Held::Run(ahead, order));
                     drop(held);
                     let mut waiting = lock(&WAITING);
                     if !waiting.contains(&(this as usize)) {
@@ -1115,6 +1157,11 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn record_present_for_test() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The plane the others are laid over: the first in the HDR10 colour space
 /// that has a resource, else the first plane.
 ///
@@ -1181,6 +1228,11 @@ extern "system" fn present(
     // still held a submission at a present" (once).
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::hot_swap::poll_present(frame);
+    crate::flicker::present(frame);
+    if crate::flicker::enabled() {
+        crate::flicker_indirect::poll_mesh();
+    }
     if frame == 1 {
         larp_core::large_pages::log_guest_startup();
     }
@@ -1570,5 +1622,17 @@ mod tests {
             true,
             crate::perf_flags::fast_value_watch
         ));
+    }
+
+    #[test]
+    fn present_forced_drain_resolves_submitted_fence_marks_even_when_native_flag_off() {
+        // Steady-state drain respects LARP_NATIVE_FENCE_WAIT (default OFF).
+        assert!(!resolve_held_fence_wait(false, false, true));
+        assert!(resolve_held_fence_wait(true, false, true));
+        assert!(!resolve_held_fence_wait(true, false, false));
+        // Forced Present drain (all=true) always resolves already-sent GPU fence marks when late=true.
+        assert!(resolve_held_fence_wait(false, true, true));
+        assert!(resolve_held_fence_wait(true, true, true));
+        assert!(!resolve_held_fence_wait(false, true, false));
     }
 }

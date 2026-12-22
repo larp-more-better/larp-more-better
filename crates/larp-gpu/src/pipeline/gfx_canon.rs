@@ -2,8 +2,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::{
-    FLAT_TABLE_SPACE, HostShader, PROMO_CBV_SPACE, PromoCbv, ROOT_CBV_SPACE, SLOT_SHIFTS,
-    SLOT_STRIDES, SLOT_TABLES, USER_DATA_SPACE,
+    FLAT_TABLE_SPACE, HostShader, MAX_STATIC_SRVS_PS, MAX_STATIC_UAVS, PROMO_CBV_SPACE, PromoCbv,
+    ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, STATIC_VIEW_SPACE, StaticView,
+    USER_DATA_SPACE,
 };
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -50,7 +51,7 @@ const _: () = assert!(VS_DWORDS == 28 && VS_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS)
 const _: () = assert!(MS_PARAMS == 8 && VS_PARAMS == 9);
 
 pub(crate) const PS_S23_USER_DATA_MAX: u32 = 4;
-pub(crate) const PS_S23_PROMO_SLOTS: u32 = 2;
+pub(crate) const PS_S23_PROMO_SLOTS: u32 = 4;
 pub(crate) const MS_S23_FLAT_SLOTS: u32 = 3;
 pub(crate) const VS_S23_FLAT_SLOTS: u32 = 2;
 
@@ -59,19 +60,21 @@ pub(crate) const MS_S23_DWORDS: u32 = MS_USER_DATA_MAX
     + 2 * TABLE_DWORDS
     + 2 * ROOT_VIEW_DWORDS
     + MS_TITLE_VIEWS.len() as u32 * ROOT_VIEW_DWORDS
-    + (MS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS) * ROOT_VIEW_DWORDS;
+    + (MS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS) * ROOT_VIEW_DWORDS
+    + TABLE_DWORDS;
 pub(crate) const VS_S23_DWORDS: u32 = VS_USER_DATA_MAX
     + PS_S23_USER_DATA_MAX
     + 2 * TABLE_DWORDS
     + 2 * ROOT_VIEW_DWORDS
     + VS_TITLE_VIEWS.len() as u32 * ROOT_VIEW_DWORDS
-    + (VS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS) * ROOT_VIEW_DWORDS;
-pub(crate) const MS_S23_PARAMS: u32 = MS_PARAMS + MS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS;
-pub(crate) const VS_S23_PARAMS: u32 = VS_PARAMS + VS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS;
+    + (VS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS) * ROOT_VIEW_DWORDS
+    + TABLE_DWORDS;
+pub(crate) const MS_S23_PARAMS: u32 = MS_PARAMS + MS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS + 1;
+pub(crate) const VS_S23_PARAMS: u32 = VS_PARAMS + VS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS + 1;
 
-const _: () = assert!(MS_S23_DWORDS == 28 && MS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(VS_S23_DWORDS == 32 && VS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(MS_S23_PARAMS == 13 && VS_S23_PARAMS == 13);
+const _: () = assert!(MS_S23_DWORDS == 33 && MS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(VS_S23_DWORDS == 37 && VS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(MS_S23_PARAMS == 16 && VS_S23_PARAMS == 16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GfxCanonKind {
@@ -165,8 +168,16 @@ impl GfxCanonKind {
         self.ps_flat_base()..self.ps_promo_base() + self.ps_promo_slots()
     }
 
+    pub(crate) const fn ps_static_views_param(self) -> Option<u32> {
+        if self.s23() {
+            Some(self.ps_promo_base() + self.ps_promo_slots())
+        } else {
+            None
+        }
+    }
+
     pub(crate) const fn params(self) -> u32 {
-        self.ps_promo_base() + self.ps_promo_slots()
+        self.ps_promo_base() + self.ps_promo_slots() + if self.s23() { 1 } else { 0 }
     }
 
     pub(crate) const fn dwords(self) -> u32 {
@@ -186,6 +197,7 @@ pub(crate) enum GfxCanonRefusal {
     RootCbv,
     FlatCbv,
     PromoCbv,
+    StaticViews,
     RootUav,
     UserData,
     RootSrv,
@@ -197,6 +209,8 @@ pub(crate) struct MappedStage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     pub(crate) flat_tables: Vec<(u8, u32)>,
     pub(crate) promo_cbvs: Vec<(PromoCbv, u32)>,
+    pub(crate) static_views: Vec<StaticView>,
+    pub(crate) static_views_param: Option<u32>,
     pub(crate) unused_cbv_params: Vec<u32>,
 }
 
@@ -326,6 +340,24 @@ fn map_stage(
     {
         return Err(GfxCanonRefusal::FlatCbv);
     }
+    let (static_views, static_views_param) = if !t.static_views.is_empty() {
+        let Some(param) = pixel.then(|| kind.ps_static_views_param()).flatten() else {
+            return Err(GfxCanonRefusal::StaticViews);
+        };
+        if t.static_views.iter().any(|sv| {
+            usize::from(sv.reg)
+                >= if sv.uav {
+                    MAX_STATIC_UAVS
+                } else {
+                    MAX_STATIC_SRVS_PS
+                }
+        }) {
+            return Err(GfxCanonRefusal::StaticViews);
+        }
+        (t.static_views.clone(), Some(param))
+    } else {
+        (Vec::new(), None)
+    };
     if t.promo_cbvs.len() > promo_slots as usize
         || t.promo_cbvs.iter().any(|c| u32::from(c.reg) >= promo_slots)
     {
@@ -375,6 +407,8 @@ fn map_stage(
         root_srvs,
         flat_tables,
         promo_cbvs,
+        static_views,
+        static_views_param,
         unused_cbv_params: Vec::new(),
     })
 }
@@ -510,9 +544,52 @@ pub(crate) fn desc(
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
         );
     }
+    if kind.ps_static_views_param().is_some() {
+        push_ps_static_views_table(&mut params);
+    }
     debug_assert_eq!(params.len() as u32, kind.params());
     debug_assert_eq!(root_signature_dwords(&params), kind.dwords());
     (params, ranges)
+}
+
+static PS_STATIC_VIEWS_RANGES: [D3D12_DESCRIPTOR_RANGE1; 2] = [
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: MAX_STATIC_SRVS_PS as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: STATIC_VIEW_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE.0
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE.0,
+        ),
+        OffsetInDescriptorsFromTableStart: 0,
+    },
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: MAX_STATIC_UAVS as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: STATIC_VIEW_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE.0
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE.0,
+        ),
+        OffsetInDescriptorsFromTableStart: MAX_STATIC_SRVS_PS as u32,
+    },
+];
+
+/// Appends the 1-DW Pixel Shader `space4` static-views descriptor table
+/// (`t0..t63` SRVs at offset `0..64`, `u0..u15` UAVs at offset `64..80`).
+pub(crate) fn push_ps_static_views_table(params: &mut Vec<D3D12_ROOT_PARAMETER1>) {
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: PS_STATIC_VIEWS_RANGES.len() as u32,
+                pDescriptorRanges: PS_STATIC_VIEWS_RANGES.as_ptr(),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    });
 }
 
 fn push_root_cbv(
@@ -586,19 +663,60 @@ mod tests {
             slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         }
     }
 
     #[test]
-    fn dense_mesh_and_pixel_stages_share_the_28_dword_root() {
+    fn dense_mesh_and_pixel_stages_share_the_33_dword_root() {
         let ms = reading(HwStage::Ms, &[(0, 8), (1, 9), (2, 16), (3, 17)]);
         let ps = reading(HwStage::Ps, &[(0, 9), (1, 17), (2, 12)]);
         let mapped = try_map(&[(&ms, D3D12_SHADER_VISIBILITY_MESH, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], true)
             .expect("dense stages map onto the canonical root");
         assert_eq!(mapped.kind, GfxCanonKind::MeshS23);
-        assert_eq!(mapped.kind.dwords(), 28);
+        assert_eq!(mapped.kind.dwords(), MS_S23_DWORDS);
         assert_eq!(mapped.stages[0].user_data, Some((PARAM_UP_USER_DATA, 4)));
         assert_eq!(mapped.stages[1].user_data, Some((PARAM_PS_USER_DATA, 4)));
+        assert_eq!(mapped.stages[1].static_views_param, None);
+    }
+
+    #[test]
+    fn pixel_space4_and_4_promo_cbvs_map_onto_canonical_roots_and_non_pixel_refuses() {
+        let ms = reading(HwStage::Ms, &[(0, 8), (1, 9)]);
+        let vs = reading(HwStage::Vs, &[(0, 9), (1, 10), (2, 11)]);
+        let mut ps = reading(HwStage::Ps, &[(0, 9), (1, 17)]);
+        ps.promo_cbvs = (0..4)
+            .map(|reg| PromoCbv { table_slot: 0, entry_idx: u16::from(reg), reg, max_bytes: 256 })
+            .collect();
+        ps.static_views = (0..64u8)
+            .map(|reg| StaticView {
+                reg,
+                table_slot: 0,
+                entry_idx: u16::from(reg) + 8,
+                uav: false,
+                shape: 2,
+                comp_ty: 9,
+                comp_count: 4,
+            })
+            .collect();
+        for (up, vis, expected_kind) in [
+            (&ms, D3D12_SHADER_VISIBILITY_MESH, GfxCanonKind::MeshS23),
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX, GfxCanonKind::VertexS23),
+        ] {
+            let mapped = try_map(&[(up, vis, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], true)
+                .expect("PS with 64 space4 SRVs + 4 PS_S2 CBVs must fit canonical root");
+            assert_eq!(mapped.kind, expected_kind);
+            assert_eq!(mapped.stages[1].static_views.len(), 64);
+            assert_eq!(mapped.stages[1].static_views_param, expected_kind.ps_static_views_param());
+            assert_eq!(mapped.stages[1].promo_cbvs.len(), 4);
+        }
+        // Non-pixel stage with static_views must refuse cleanly with StaticViews (not FlatCbv).
+        let mut bad_vs = vs.clone();
+        bad_vs.static_views.push(ps.static_views[0]);
+        assert_eq!(
+            try_map(&[(&bad_vs, D3D12_SHADER_VISIBILITY_VERTEX, false)], true),
+            Err(GfxCanonRefusal::StaticViews)
+        );
     }
 
     #[test]
@@ -614,13 +732,13 @@ mod tests {
     }
 
     #[test]
-    fn dense_vertex_stages_fit_the_32_dword_root() {
+    fn dense_vertex_stages_fit_the_37_dword_root() {
         let vs = reading(HwStage::Vs, &[(0, 9), (1, 10), (2, 11), (3, 12), (4, 16), (5, 17)]);
         let ps = reading(HwStage::Ps, &[(0, 9), (1, 17)]);
         let mapped = try_map(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], true)
             .expect("dense stages map onto the canonical root");
         assert_eq!(mapped.kind, GfxCanonKind::VertexS23);
-        assert_eq!(mapped.kind.dwords(), 32);
+        assert_eq!(mapped.kind.dwords(), VS_S23_DWORDS);
         assert_eq!(mapped.stages[0].user_data, Some((PARAM_UP_USER_DATA, 8)));
     }
 
@@ -662,7 +780,10 @@ mod tests {
 
     #[test]
     fn canonical_s23_roots_fit_the_budget_with_one_shared_sampler_array() {
-        for (kind, max, unused) in [(GfxCanonKind::MeshS23, 28, 5), (GfxCanonKind::VertexS23, 32, 4)] {
+        for (kind, max, unused) in [
+            (GfxCanonKind::MeshS23, MS_S23_DWORDS, 7),
+            (GfxCanonKind::VertexS23, VS_S23_DWORDS, 6),
+        ] {
             let (params, ranges) = desc(kind, RootDataStatic::Off);
             assert_eq!(root_signature_dwords(&params), max);
             assert_eq!(ranges.len(), 2);

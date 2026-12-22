@@ -22,6 +22,7 @@
 
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 
 const DEFAULT_ONCE_POLL_SECS: u64 = 5;
 const ONCE_EMPTY_RETRY_SECS: u64 = 10;
@@ -31,6 +32,8 @@ const POST_WARMUP_LOOKS: u32 = 6;
 const DEFAULT_MAX_AGE_SECS: f64 = 95.0;
 const COMPILE_TRIM_EVERY: Duration = Duration::from_secs(10);
 const PIECE: usize = 64 << 20;
+const PAGE: usize = 4096;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrimMode {
@@ -399,6 +402,78 @@ fn log_exit(reason: &'static str, looks_done: u32, total_bytes_unlocked: u64) {
     );
 }
 
+fn needs_probe(views: &[(usize, usize)]) -> bool {
+    !views.iter().any(|&(_, len)| len >= 1 << 30)
+}
+
+fn compile_probe() -> windows::core::Result<()> {
+    use crate::host;
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_BYTECODE,
+        ID3D12PipelineState,
+    };
+    use windows::core::s;
+
+    let device = &host::host().ok_or_else(windows::core::Error::empty)?.device;
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u32;
+    let source = format!(
+        "RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}"
+    );
+    let code = host::compile(&source, s!("main"), s!("cs_5_1"))?;
+    let params = [host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)];
+    let root = host::root_signature_from_params(device, &params)?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root)),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: the root signature and shader bytes outlive the creation call.
+    let result = unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    result.map(drop)
+}
+
+fn probe() -> &'static str {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (send, recv) = channel();
+    let worker = std::thread::Builder::new().name("larp-cache-probe".into()).spawn(move || {
+        let _ = send.send(compile_probe().is_ok());
+    });
+    if worker.is_err() {
+        return "spawn failed";
+    }
+    match recv.recv_timeout(PROBE_TIMEOUT) {
+        Ok(true) => "compiled",
+        Ok(false) => "compile failed",
+        Err(RecvTimeoutError::Timeout) => "timed out",
+        Err(RecvTimeoutError::Disconnected) => "thread exited",
+    }
+}
+
+fn warm_probe() {
+    if !crate::perf_flags::dxcache_probe() || crate::host::host().is_none() {
+        return;
+    }
+    let Some(views) = find(&|| false) else {
+        return;
+    };
+    if !needs_probe(&views) {
+        return;
+    }
+    let started = Instant::now();
+    let status = probe();
+    tracing::info!(
+        status,
+        views = views.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "driver shader cache: startup compile probe (LARP_DXCACHE_PROBE)"
+    );
+}
+
 fn run(cfg: TrimConfig) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("driver cache trim");
     use windows_sys::Win32::System::Threading::{
@@ -408,6 +483,7 @@ fn run(cfg: TrimConfig) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     }
+    warm_probe();
     let is_past_cutoff = || past_gameplay_cutoff(cfg.max_age_secs);
 
     let mut done = Vec::new();
@@ -549,36 +625,29 @@ fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
 
 /// Finds mapped NVIDIA shader-cache views in the current process: `(base, len)`.
 fn find(stop: &dyn Fn() -> bool) -> Option<Vec<(usize, usize)>> {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
     let mut views = Vec::new();
     let mut at = 0usize;
-    let mut name = [0u16; 1024];
     loop {
         if stop() {
             return None;
         }
-        // SAFETY: plain out-buffer filled by VirtualQuery.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: valid out pointer of exact size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-            break;
-        }
-        let base = m.BaseAddress as usize;
-        if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
-            // SAFETY: querying current process into fixed UTF-16 buffer.
-            let n = unsafe {
-                K32GetMappedFileNameW(
-                    GetCurrentProcess(),
-                    base as *const _,
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                )
-            };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base, stop)?));
+        if let Some((end, file)) = allocation_info(at).and_then(|info| allocation_span(at, &info)) {
+            if file && mapped_path(at).is_some_and(|path| is_driver_cache(&path)) {
+                views.push((at, end - at));
             }
+            at = end;
+            continue;
+        }
+        let Some(m) = query(at) else {
+            break;
+        };
+        let base = m.BaseAddress as usize;
+        if m.Type == MEM_MAPPED
+            && m.AllocationBase as usize == base
+            && mapped_path(base).is_some_and(|path| is_driver_cache(&path))
+        {
+            views.push((base, view_len(base, stop)?));
         }
         match base.checked_add(m.RegionSize) {
             Some(next) if next > at => at = next,
@@ -586,6 +655,99 @@ fn find(stop: &dyn Fn() -> bool) -> Option<Vec<(usize, usize)>> {
         }
     }
     Some(views)
+}
+
+fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain out-buffer filled by VirtualQuery.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer of exact size.
+    (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+}
+
+fn mapped_path(at: usize) -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut name = [0u16; 1024];
+    // SAFETY: querying current process into fixed UTF-16 buffer.
+    let n = unsafe {
+        K32GetMappedFileNameW(GetCurrentProcess(), at as *const _, name.as_mut_ptr(), name.len() as u32)
+    };
+    (n > 0 && (n as usize) < name.len()).then(|| String::from_utf16_lossy(&name[..n as usize]))
+}
+
+fn allocation_info(at: usize) -> Option<WIN32_MEMORY_REGION_INFORMATION> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory::MemoryRegionInfo;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    type Query =
+        unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
+    static API: OnceLock<Option<Query>> = OnceLock::new();
+    let query = API.get_or_init(|| {
+        if crate::host::on_wine() {
+            return None;
+        }
+        // SAFETY: the memory API set resolves to an already loaded system module
+        // and the signature matches QueryVirtualMemoryInformation.
+        unsafe {
+            let module = GetModuleHandleA(c"api-ms-win-core-memory-l1-1-4.dll".as_ptr().cast());
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, c"QueryVirtualMemoryInformation".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(proc))
+        }
+    });
+    let query = query.as_ref()?;
+    let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+    // SAFETY: inspects our own address space into a sized out structure.
+    let ok = unsafe {
+        query(
+            GetCurrentProcess(),
+            at as *const _,
+            MemoryRegionInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of_val(&info),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(info)
+}
+
+const MAPPED_DATA_FILE: u32 = 1 << 1;
+
+fn region_flags(info: &WIN32_MEMORY_REGION_INFORMATION) -> u32 {
+    // SAFETY: the query initializes this union and every bit pattern is a valid u32.
+    unsafe { info.Anonymous.Flags }
+}
+
+fn allocation_span(at: usize, info: &WIN32_MEMORY_REGION_INFORMATION) -> Option<(usize, bool)> {
+    let end = at.checked_add(info.RegionSize)?;
+    if at == 0 || info.AllocationBase as usize != at || end <= at || !end.is_multiple_of(PAGE) {
+        return None;
+    }
+    Some((end, region_flags(info) & MAPPED_DATA_FILE != 0))
+}
+
+fn covers_piece(base: usize, len: usize, at: usize, last: usize, info: &WIN32_MEMORY_REGION_INFORMATION) -> bool {
+    region_flags(info) & MAPPED_DATA_FILE != 0
+        && info.AllocationBase as usize == base
+        && info.RegionSize == len
+        && base <= at
+        && at <= last
+        && base.checked_add(len).is_some_and(|end| last < end)
+}
+
+fn still_view(base: usize, len: usize, at: usize, last: usize) -> bool {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    if let Some(info) = allocation_info(at) {
+        return covers_piece(base, len, at, last, &info);
+    }
+    [at, last]
+        .into_iter()
+        .all(|addr| query(addr).is_some_and(|m| m.Type == MEM_MAPPED && m.AllocationBase as usize == base))
 }
 
 /// Computes the total byte length of the mapped view rooted at `base`.
@@ -636,6 +798,9 @@ fn take_out_checked(
             return TakeOutOutcome { completed: false, bytes_unlocked };
         }
         let n = PIECE.min(end - at);
+        if !still_view(base, len, at, at + n - 1) {
+            return TakeOutOutcome { completed: false, bytes_unlocked };
+        }
         // SAFETY: unlocked mapped view of our own process; VirtualUnlock returns
         // ERROR_NOT_LOCKED while moving clean pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
@@ -1014,7 +1179,8 @@ mod tests {
 
     #[test]
     fn takes_a_view_out_of_the_working_set_and_preserves_bytes() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             PAGE_READWRITE, UnmapViewOfFile,
@@ -1022,6 +1188,15 @@ mod tests {
         use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const LEN: usize = 8 << 20;
+        let path = std::env::temp_dir().join(format!("larp-dxcache-view-{}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(LEN as u64).unwrap();
         let query_resident = |base: usize| -> Option<usize> {
             let mut q: Vec<[usize; 2]> = (0..LEN / 4096).map(|i| [base + i * 4096, 0]).collect();
             // SAFETY: querying our own process into a sized array of 2-word entries.
@@ -1037,7 +1212,7 @@ mod tests {
         // SAFETY: section mapped, written, queried, unlocked, read, and unmapped within this test.
         unsafe {
             let section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
+                file.as_raw_handle(),
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,
@@ -1080,6 +1255,88 @@ mod tests {
             );
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
+        }
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn probes_only_until_a_gigabyte_view_is_mapped() {
+        assert!(needs_probe(&[]));
+        assert!(needs_probe(&[(PAGE, (1 << 30) - PAGE)]));
+        assert!(!needs_probe(&[(PAGE, 4 << 20), (1 << 32, 1 << 30)]));
+    }
+
+    #[test]
+    fn a_private_reservation_is_never_taken_for_a_cache_view() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let size = 32 * PAGE;
+        // SAFETY: reserves private pages and commits only the first one.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+        // SAFETY: the first page lies inside our reservation.
+        let committed = unsafe { VirtualAlloc(ptr, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        let span = allocation_info(base).and_then(|info| allocation_span(base, &info));
+        let interior = allocation_info(base + PAGE).and_then(|info| allocation_span(base + PAGE, &info));
+        let mistaken = still_view(base, size, base + PAGE, base + size - 1);
+        let taken = take_out_checked(base, size, Duration::ZERO, || false);
+        // SAFETY: releases the whole reservation by its original base.
+        unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+        assert_eq!(committed, ptr);
+        assert!(span.is_none_or(|(end, file)| end == base + size && !file));
+        assert_eq!(interior, None);
+        assert!(!mistaken);
+        assert_eq!(taken, TakeOutOutcome { completed: false, bytes_unlocked: 0 });
+    }
+
+    #[test]
+    fn rechecks_both_endpoints_and_identity_of_large_file_views() {
+        let base = 1usize << 36;
+        let len = 16usize << 30;
+        let end = base + len;
+        let mut info = WIN32_MEMORY_REGION_INFORMATION {
+            AllocationBase: base as *mut _,
+            RegionSize: len,
+            ..Default::default()
+        };
+        info.Anonymous.Flags = MAPPED_DATA_FILE;
+        assert!(covers_piece(base, len, base, end - 1, &info));
+        info.Anonymous.Flags = MAPPED_DATA_FILE | 0x80;
+        assert_eq!(allocation_span(base, &info), Some((end, true)));
+        assert_eq!(allocation_span(base + PAGE, &info), None);
+        assert_eq!(allocation_span(0, &info), None);
+        let mut fake = info;
+        fake.RegionSize = 0;
+        assert_eq!(allocation_span(base, &fake), None);
+        fake.RegionSize = usize::MAX;
+        assert_eq!(allocation_span(base, &fake), None);
+        fake.RegionSize = len - 1;
+        assert_eq!(allocation_span(base, &fake), None);
+        fake.RegionSize = len;
+        fake.Anonymous.Flags = 1;
+        assert_eq!(allocation_span(base, &fake), Some((end, false)));
+        for at in (base..end).step_by(PIECE) {
+            assert!(covers_piece(base, len, at, at + PIECE - 1, &info));
+        }
+        assert!(!covers_piece(base, len, base - PAGE, base, &info));
+        assert!(!covers_piece(base, len, end - PAGE, end, &info));
+        assert!(!covers_piece(base, len, end, end - 1, &info));
+        let at = base + PIECE;
+        let last = at + PIECE - 1;
+        info.AllocationBase = (base + PAGE) as *mut _;
+        assert!(!covers_piece(base, len, at, last, &info));
+        info.AllocationBase = base as *mut _;
+        for size in [len - PAGE, len + PAGE] {
+            info.RegionSize = size;
+            assert!(!covers_piece(base, len, at, last, &info));
+        }
+        info.RegionSize = len;
+        for flags in [0, 1, 4, 8, 16] {
+            info.Anonymous.Flags = flags;
+            assert!(!covers_piece(base, len, at, last, &info));
         }
     }
 }

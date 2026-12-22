@@ -396,7 +396,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "larp-launcher"
-version = "0.1.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -404,6 +404,7 @@ dependencies = [
  "fs2",
  "image",
  "larp-settings",
+ "larp-settings-core",
  "larp-ui",
  "larp-ui-d3d12",
  "percent-encoding",
@@ -428,6 +429,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
+ "larp-settings-core",
  "rust_decimal",
  "schemars",
  "semver",
@@ -435,6 +437,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "larp-settings-core"
+version = "0.1.0"
 
 [[package]]
 name = "larp-ui"

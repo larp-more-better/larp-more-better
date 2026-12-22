@@ -16,6 +16,7 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 larp-pipeline.workspace = true
 larp-recomp.workspace = true
+larp-weather.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
 mimalloc.workspace = true
@@ -38,6 +39,7 @@ diagnostics = [
     "larp-hle/diagnostics",
     "larp-loader/diagnostics",
     "larp-shader/diagnostics",
+    "larp-weather/diagnostics",
 ]
 # A Tracy profiler client (`larp-tracy`): zones, frame marks, plots and
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the

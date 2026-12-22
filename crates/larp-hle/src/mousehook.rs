@@ -371,6 +371,7 @@ fn warp_input() -> larp_gpu::framewarp::Input {
         time_us, mouse_us, mouse: [x, y], mouse_phase: phase, anchor: TICK_ANCHOR.read(),
         stick, stick_age_us: crate::modules::gameinput::late_stick_age(stick_us),
         gameplay, first_person: crate::firstperson::on(),
+        vehicle: gameplay && crate::vehicle::seat() != crate::vehicle::Seat::None,
     }
 }
 
@@ -647,6 +648,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
+    larp_gpu::reflex::input_sampled();
 
     if !mouse::mnk_enabled() || !mouse::mouse_captured() {
         clear_motion();
@@ -818,6 +820,14 @@ pub fn pause_state() -> larp_ingame_ui::GamePauseState {
             GamePauseState::Playing
         }
     }
+}
+
+pub(crate) fn sync_menu_fg_pause() {
+    use larp_ingame_ui::GamePauseState;
+    let pause = pause_state();
+    larp_gpu::qa_remote::set_pause_state(pause);
+    let in_menu = matches!(pause, GamePauseState::NativePauseMenu | GamePauseState::Frontend);
+    larp_gpu::slfg::set_menu_fg_pause(in_menu);
 }
 
 /// Whether any UI overlay, pause/shop menu, or weapon/item radial wheel is open.

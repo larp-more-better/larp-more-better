@@ -115,11 +115,28 @@ impl From<Looks> for Choice {
                 live: false,
             },
             Looks::Live(pick) => Self {
-                styles: vec![Style::KeyCaps, Style::PlayStation],
-                pick,
+                styles: vec![Style::KeyCaps, Style::PlayStation, Style::Steam],
+                pick: Box::new(move || live_style(MODE.load(Ordering::Relaxed), &pick)),
                 live: true,
             },
         }
+    }
+}
+
+// Catalog order: Auto, Xbox, PlayStation, Keyboard, Steam.
+static MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_mode(value: u8) {
+    MODE.store(value, Ordering::Relaxed);
+}
+
+fn live_style(mode: u8, auto: &dyn Fn() -> Option<Style>) -> Option<Style> {
+    match mode {
+        1 => None,
+        2 => Some(Style::PlayStation),
+        3 => Some(Style::KeyCaps),
+        4 => Some(Style::Steam),
+        _ => auto(),
     }
 }
 
@@ -144,6 +161,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Steam) => 3,
     }
 }
 
@@ -154,6 +172,7 @@ fn log_choice(style: Option<Style>) {
     match style {
         None => tracing::info!("prompts: the title loads the icon movie with its Xbox pictures"),
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
+        Some(Style::Steam) => tracing::info!("prompts: the title loads the icon movie with Steam glyphs"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
@@ -446,6 +465,7 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: key caps drawn into the icon movie"
                 ),
+                Style::Steam => tracing::info!(bytes = redrawn.len(), "prompts: Steam glyphs drawn into the icon movie"),
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
@@ -647,13 +667,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     }
 }
 
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; LOOK_MARKERS.len()] = [const { AtomicU64::new(0) }; LOOK_MARKERS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Steam) => 3,
     }
 }
 
@@ -888,6 +909,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Steam) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -905,10 +927,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Steam],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Steam),
                         _ => None,
                     }),
                     live: true,
@@ -1052,7 +1075,7 @@ mod tests {
             |movie: &[u8]| movie.windows(LIVE_PLATFORM.len()).any(|bytes| bytes == LIVE_PLATFORM);
 
         let fixed = copies(&icons, &[Style::PlayStation], false);
-        let live = copies(&icons, &[Style::KeyCaps, Style::PlayStation], true);
+        let live = copies(&icons, &[Style::KeyCaps, Style::PlayStation, Style::Steam], true);
 
         assert_eq!(
             fixed.iter().map(|&(look, _)| look).collect::<Vec<_>>(),
@@ -1061,8 +1084,20 @@ mod tests {
         assert!(!carries_live_icons(fixed[0].1));
         assert_eq!(
             live.iter().map(|&(look, _)| look).collect::<Vec<_>>(),
-            [None, Some(Style::KeyCaps), Some(Style::PlayStation)]
+            [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Steam)]
         );
         assert!(live.iter().all(|&(_, movie)| carries_live_icons(movie)));
+    }
+}
+
+#[cfg(test)]
+mod live_mode_tests {
+    use super::*;
+    #[test]
+    fn selection_switches_among_all_loaded_looks_and_back_to_auto() {
+        let styles = [Some(Style::Steam), None, Some(Style::PlayStation), Some(Style::KeyCaps), Some(Style::Steam)];
+        for (mode, expected) in styles.into_iter().enumerate() {
+            assert_eq!(live_style(mode as u8, &|| Some(Style::Steam)), expected);
+        }
     }
 }

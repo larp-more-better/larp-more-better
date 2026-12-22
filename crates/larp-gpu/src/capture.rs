@@ -306,20 +306,42 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 }
 
 /// Writes 8-bit RGB pixels (`w` x `h`, rows top first) as a PNG at `path` (used by `crate::hdrshot`).
-pub(crate) fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: Vec<u8>) {
-    match std::fs::write(path, png_bytes(w, h, &rgb)) {
-        Ok(()) => tracing::info!(path = %path.display(), "screenshot: saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot: not saved"),
+pub(crate) fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: Vec<u8>) -> std::io::Result<()> {
+    std::fs::write(path, png_bytes(w, h, &rgb))
+}
+
+#[inline]
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let a = i32::from(a);
+    let b = i32::from(b);
+    let c = i32::from(c);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
     }
 }
 
-/// `w` x `h` 8-bit RGB rows as a PNG file's bytes.
+/// `w` x `h` 8-bit RGB rows as a PNG file's bytes (PNG Filter Type 4: Paeth).
 pub(crate) fn png_bytes(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let row = w as usize * 3;
     let mut raw = Vec::with_capacity((row + 1) * h as usize);
     for y in 0..h as usize {
-        raw.push(0);
-        raw.extend_from_slice(&rgb[y * row..(y + 1) * row]);
+        let cur = &rgb[y * row..(y + 1) * row];
+        let prev = if y > 0 { Some(&rgb[(y - 1) * row..y * row]) } else { None };
+        raw.push(4); // Paeth filter
+        for i in 0..row {
+            let a = if i >= 3 { cur[i - 3] } else { 0 };
+            let b = prev.map_or(0, |p| p[i]);
+            let c = if i >= 3 { prev.map_or(0, |p| p[i - 3]) } else { 0 };
+            raw.push(cur[i].wrapping_sub(paeth(a, b, c)));
+        }
     }
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = Vec::new();
@@ -332,6 +354,131 @@ pub(crate) fn png_bytes(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     chunk(&mut png, b"IDAT", idat);
     chunk(&mut png, b"IEND", &[]);
     png
+}
+
+/// Encodes `w` x `h` 8-bit RGB rows as a WIC JPEG (default Q88) on Windows.
+/// Returns `None` on non-Windows or if WIC is unavailable so callers can fall back cleanly.
+#[cfg(windows)]
+pub(crate) fn jpeg_bytes(w: u32, h: u32, rgb: &[u8], quality: f32) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, IPropertyBag2};
+    use windows::Win32::System::Com::*;
+    use windows::core::{GUID, HRESULT, Interface};
+
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if w == 0 || h == 0 || rgb.len() < expected {
+        return None;
+    }
+
+    // Convert RGB24 -> BGR24 with 4-byte aligned stride (WIC JPEG universally supports 24bppBGR).
+    let raw_stride = w as usize * 3;
+    let stride = (raw_stride + 3) & !3;
+    let mut bgr = vec![0u8; stride * h as usize];
+    for y in 0..h as usize {
+        let src_row = &rgb[y * raw_stride..(y + 1) * raw_stride];
+        let dst_row = &mut bgr[y * stride..y * stride + raw_stride];
+        for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+        }
+    }
+
+    #[repr(C)]
+    struct RawPropBag2 {
+        dw_type: u32,
+        vt: u16,
+        cf_type: u16,
+        dw_hint: u32,
+        pstr_name: *mut u16,
+        clsid: GUID,
+    }
+
+    #[repr(C)]
+    struct RawVariantF32 {
+        vt: u16,
+        r1: u16,
+        r2: u16,
+        r3: u16,
+        flt: f32,
+        _pad: [u32; 3],
+    }
+
+    // SAFETY: COM objects created and used strictly on the caller worker thread.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mem_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null()).ok()?;
+        encoder.Initialize(&mem_stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        let mut props: Option<IPropertyBag2> = None;
+        encoder.CreateNewFrame(&mut frame, &mut props).ok()?;
+        let frame = frame?;
+        if let Some(bag) = props.as_ref() {
+            // Set ImageQuality = quality (VT_R4 = 4) via IPropertyBag2::Write (vtable slot 4).
+            let mut prop_name: Vec<u16> = "ImageQuality ".encode_utf16().collect();
+            let pb = RawPropBag2 {
+                dw_type: 0,
+                vt: 0,
+                cf_type: 0,
+                dw_hint: 0,
+                pstr_name: prop_name.as_mut_ptr(),
+                clsid: GUID::zeroed(),
+            };
+            let var = RawVariantF32 {
+                vt: 4, // VT_R4
+                r1: 0,
+                r2: 0,
+                r3: 0,
+                flt: quality.clamp(0.1, 1.0),
+                _pad: [0; 3],
+            };
+            type WriteFn = unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                u32,
+                *const RawPropBag2,
+                *const RawVariantF32,
+            ) -> HRESULT;
+            let raw = bag.as_raw();
+            let vtbl = *(raw as *const *const usize);
+            let write_fn: WriteFn = std::mem::transmute(*vtbl.add(4));
+            let _ = write_fn(raw, 1, &pb, &var);
+        }
+        frame.Initialize(props.as_ref()).ok()?;
+        frame.SetSize(w, h).ok()?;
+        let mut format = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut format).ok()?;
+        if format != GUID_WICPixelFormat24bppBGR {
+            return None;
+        }
+        frame.WritePixels(h, stride as u32, &bgr).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+
+        let mut stat = STATSTG::default();
+        mem_stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let len = usize::try_from(stat.cbSize).ok()?;
+        if len < 4 || len > (16 << 20) {
+            return None;
+        }
+        mem_stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = vec![0u8; len];
+        let mut read = 0u32;
+        let hr = mem_stream.Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read));
+        if hr.is_err() || read == 0 {
+            return None;
+        }
+        out.truncate(read as usize);
+        (out.len() >= 4 && out[0] == 0xFF && out[1] == 0xD8).then_some(out)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn jpeg_bytes(_w: u32, _h: u32, _rgb: &[u8], _quality: f32) -> Option<Vec<u8>> {
+    None
 }
 
 fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -362,6 +509,73 @@ pub(crate) fn read_back(
     texture: &ID3D12Resource,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     read_back_of(device, list, texture, 0)
+}
+
+/// Records a copy of `texture` (already in `COPY_SOURCE`) into a reusable readback slot
+/// (`Pool::Diagnostics`), allocating or growing the slot only if needed. Zero VRAM cost.
+pub(crate) fn read_back_into(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    reusable: &mut Option<(ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: a live texture; outputs for subresource 0.
+    unsafe {
+        let desc = texture.GetDesc();
+        device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+    }
+    if total == 0 {
+        return None;
+    }
+    let need_alloc = reusable.as_ref().is_none_or(|(_, cap)| *cap < total);
+    if need_alloc {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        let buffer = buffer?;
+        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        *reusable = Some((buffer, total));
+    }
+    let buffer = reusable.as_ref()?.0.clone();
+    // SAFETY: open list; live source texture in COPY_SOURCE and readback buffer in COPY_DEST.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    Some((buffer, footprint))
 }
 
 /// As [`read_back`], of subresource `sub` (the stencil plane of a

@@ -66,6 +66,17 @@ const FRAMES: u64 = 3;
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
+/// Max ready slots returned inline on a single title `defer` call. Keeps
+/// per-free work O(1) while still draining at 2x the free rate under
+/// sustained streaming storms (overflow above [`LIMIT`] bypasses this cap).
+const DEFER_DRAIN_CAP: usize = 2;
+
+/// Max ready slots returned per `Host::submit` `send` call. Spreads a
+/// burst of thousands of `+3 frame` frees smoothly across submissions
+/// instead of hitching a single frame (overflow above [`LIMIT`] bypasses
+/// this cap).
+const SEND_DRAIN_CAP: usize = 128;
+
 struct Waiting {
     slot: u64,
     /// The frame of the free.
@@ -98,7 +109,22 @@ impl Queue {
 
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
     /// entries whose wait is over (or that exceed `LIMIT`).
+    #[cfg(test)]
     fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        self.take_ready_bounded(frame, started, finished, usize::MAX)
+    }
+
+    /// Stamps newly eligible entries starting at `self.stamped` and drains up
+    /// to `max_normal` entries whose wait is over. Any backlog exceeding
+    /// [`LIMIT`] is drained immediately regardless of `max_normal` so the
+    /// title's view pool cannot starve.
+    fn take_ready_bounded(
+        &mut self,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        max_normal: usize,
+    ) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
@@ -116,7 +142,7 @@ impl Queue {
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if !over && (ready.len() >= max_normal || w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
@@ -201,7 +227,7 @@ pub fn defer(slot: u64) {
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
         let out = if push != 0 {
             let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
+            q.take_ready_bounded(frame, started, finished, DEFER_DRAIN_CAP)
         } else {
             (Vec::new(), 0, 0)
         };
@@ -230,7 +256,7 @@ pub(crate) fn send() {
         }
         let frame = crate::frame::current();
         let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
+        let out = q.take_ready_bounded(frame, started, finished, SEND_DRAIN_CAP);
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
         }
@@ -494,6 +520,53 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    fn take_ready_bounded_spreads_burst_and_bypasses_cap_over_limit() {
+        let mut q = Queue::new();
+        let burst = 2_800usize;
+        for i in 0..burst {
+            q.push(0x1000 + (i as u64) * 0x20, 1);
+        }
+        // Frame 1 + FRAMES (=4) stamps all 2,800 entries; once finished >= stamp,
+        // bounded calls drain strictly in FIFO order without exceeding the cap.
+        let (first_defer, early, _) = q.take_ready_bounded(4, 10, 10, DEFER_DRAIN_CAP);
+        assert_eq!(early, 0);
+        assert_eq!(first_defer.len(), DEFER_DRAIN_CAP);
+        assert_eq!(q.entries.len(), burst - DEFER_DRAIN_CAP);
+        assert_eq!(q.stamped, q.entries.len());
+
+        let (first_send, early, _) = q.take_ready_bounded(4, 10, 10, SEND_DRAIN_CAP);
+        assert_eq!(early, 0);
+        assert_eq!(first_send.len(), SEND_DRAIN_CAP);
+        assert_eq!(q.entries.len(), burst - DEFER_DRAIN_CAP - SEND_DRAIN_CAP);
+        assert_eq!(q.stamped, q.entries.len());
+
+        let mut drained = Vec::with_capacity(burst);
+        drained.extend(first_defer);
+        drained.extend(first_send);
+        while !q.entries.is_empty() {
+            let (batch, early, _) = q.take_ready_bounded(4, 10, 10, SEND_DRAIN_CAP);
+            assert_eq!(early, 0);
+            assert!(!batch.is_empty() && batch.len() <= SEND_DRAIN_CAP);
+            drained.extend(batch);
+            assert_eq!(q.stamped, q.entries.len());
+        }
+        assert_eq!(drained.len(), burst);
+        for (i, &slot) in drained.iter().enumerate() {
+            assert_eq!(slot, 0x1000 + (i as u64) * 0x20);
+        }
+
+        // Overflow above LIMIT bypasses the normal cap immediately so the pool cannot starve.
+        for i in 0..(LIMIT + 17) {
+            q.push(0x10_0000 + (i as u64) * 0x20, 10);
+        }
+        let (overflow, early, _) = q.take_ready_bounded(10, 20, 20, DEFER_DRAIN_CAP);
+        assert_eq!(overflow.len(), 17);
+        assert_eq!(early, 17);
+        assert_eq!(q.entries.len(), LIMIT);
+        assert_eq!(q.stamped, 0);
     }
 
     #[test]

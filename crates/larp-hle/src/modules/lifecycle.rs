@@ -492,22 +492,45 @@ pub fn before_exit(callback: extern "C" fn()) {
     let _ = BEFORE_EXIT.set(callback);
 }
 
+static EXIT_SUMMARIES: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+/// Registers a summary logged when the title exits, before the logs are flushed.
+pub fn log_at_exit(summary: fn()) {
+    let mut summaries = EXIT_SUMMARIES.lock().unwrap_or_else(|e| e.into_inner());
+    if !summaries.iter().any(|known| std::ptr::fn_addr_eq(*known, summary)) {
+        summaries.push(summary);
+    }
+}
+
 pub(crate) fn report_exit() {
+    let summaries = EXIT_SUMMARIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for summary in summaries {
+        summary();
+    }
     if let Some(callback) = BEFORE_EXIT.get() {
         callback();
     }
+    crate::settings::boot::release_lock();
 }
 
 fn end() {
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
+    // Stop live settings inbox poller and flush any coalesced settings writes before terminating.
+    crate::settings::inbox::stop();
+    if let Err(error) = crate::settings::lmb_config::flush_lmb_writes_sync() {
+        tracing::warn!(%error, "lifecycle: final lmb.toml flush failed");
+    }
+    crate::settings::boot::release_lock();
     // Drain async frame-meter reports before saving caches or flushing logs.
     larp_gpu::finish_meter_reports();
     // Restore Windows HDR state if hdrauto enabled it for this run.
     larp_gpu::hdrauto::restore();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    super::xgamesave::drain_on_exit();
     write_profile();
+    larp_gpu::nvtex_store::shutdown();
     report_exit();
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -709,5 +732,60 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod exit_summary_tests {
+    use super::*;
+
+    static REPORTS: Mutex<()> = Mutex::new(());
+    static SUMMARIES: AtomicUsize = AtomicUsize::new(0);
+    static LOGGED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    fn summary() {
+        SUMMARIES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn logged() -> Vec<&'static str> {
+        LOGGED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn log(name: &'static str) {
+        LOGGED.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+    }
+
+    fn first() {
+        log("first");
+    }
+
+    fn second() {
+        log("second");
+    }
+
+    fn third() {
+        log("third");
+    }
+
+    #[test]
+    fn every_registered_summary_is_logged_once_per_exit_report_in_the_order_registered() {
+        let _reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        log_at_exit(first);
+        log_at_exit(second);
+        log_at_exit(first);
+        log_at_exit(third);
+        report_exit();
+        assert_eq!(logged(), ["first", "second", "third"]);
+        report_exit();
+        assert_eq!(logged(), ["first", "second", "third", "first", "second", "third"]);
+    }
+
+    #[test]
+    fn the_registered_summary_is_logged_on_every_exit_report() {
+        let _reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        log_at_exit(summary);
+        let before = SUMMARIES.load(Ordering::SeqCst);
+        report_exit();
+        assert_eq!(SUMMARIES.load(Ordering::SeqCst), before + 1);
     }
 }

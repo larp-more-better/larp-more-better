@@ -316,27 +316,6 @@ fn rows() -> Vec<Row> {
     let starts = larp_hle::settings::start_rows();
     rows.extend(starts.into_iter().enumerate().map(|(i, s)| start_row(i, s)));
     rows.push(frame_cap_row(30));
-    rows.push(Row {
-        key: "overlay_style",
-        label: "overlay_style".to_owned(),
-        page: "start",
-        group: "look.tab.display",
-        order: 31,
-        tier: "simple",
-        surfaces: &["launcher", "f10"],
-        owner: "game",
-        ini: Some(Ini { file: "game_settings", section: larp_hle::settings::section_of(Page::Picture) }),
-        env: None,
-        codec: "literal",
-        lock_env: false,
-        domain: enum_domain(["quick", "classic"]),
-        default: "quick".into(),
-        when: "now",
-        reason: None,
-        preset: false,
-        rebuilds_shaders: false,
-        consumer: Consumer { scope: "game", route: "ui", test: "the_menu_style_is_kept_in_settings_ini_and_read_back_both_ways" },
-    });
     rows.sort_by_key(|r| r.key);
     rows
 }
@@ -410,7 +389,7 @@ mod tests {
         let rows = rows();
         let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
         let starts = larp_hle::settings::start_rows();
-        let standalone = ["frame_cap", "overlay_style"];
+        let standalone = ["frame_cap"];
         assert_eq!(keys.len(), SETTINGS.len() - NO_READER.len() + starts.len() + standalone.len());
         for s in SETTINGS {
             assert_eq!(keys.contains(&s.key), !NO_READER.contains(&s.key), "{}", s.key);
@@ -534,10 +513,6 @@ mod tests {
         assert_eq!((budget.get("env"), &budget["default"]), (None, &Json::Null));
         let Json::Map(domain) = &budget["domain"] else { panic!("domain") };
         assert!(!matches!(&domain["values"], Json::List(v) if v.contains(&Json::from(""))));
-        let style = row("overlay_style");
-        assert_eq!(style["domain"], enum_domain(["quick", "classic"]));
-        assert_eq!(style["default"], Json::from("quick"));
-        assert_eq!(style["surfaces"], texts(&["launcher", "f10"]));
         let shown = row("panel_shown");
         assert_eq!((shown.get("ini"), &shown["surfaces"]), (None, &texts(&["f10"])));
         let sens = row("sensitivity");

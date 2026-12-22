@@ -91,7 +91,79 @@ fn is_sdr8_format(format: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The shot key: an HDR screenshot over the next frames.
+static F11_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether F11 screenshot capture is enabled (on by default in both SDR and HDR;
+/// set `LARP_F11_SCREENSHOT=0` to leave F11 unbound).
+pub fn hotkey_enabled() -> bool {
+    !std::env::var("LARP_F11_SCREENSHOT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Edge-triggered F11 state shared between `gameinput` and the focused-window fallback poll
+/// so F11 never double-fires and is never swallowed by borderless/overlay input.
+pub fn key_state(held: bool) {
+    if !hotkey_enabled() {
+        return;
+    }
+    if F11_HELD.swap(held, Relaxed) != held && held {
+        key();
+    }
+}
+
+use larp_ingame_ui::{host::ScreenshotNotice, line::Line};
+
+static CAPTURE_ERROR: AtomicU8 = AtomicU8::new(0);
+static WRITE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITE_NOTICE: Mutex<Option<ScreenshotNotice>> = Mutex::new(None);
+
+const BAD_FORMAT: u8 = 1;
+const READBACK_FAILED: u8 = 2;
+const WRITER_UNAVAILABLE: u8 = 3;
+
+pub(crate) fn notice_pending() -> bool {
+    CAPTURE_ERROR.load(Relaxed) != 0 || WRITE_READY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn take_notice() -> Option<ScreenshotNotice> {
+    let error = match CAPTURE_ERROR.swap(0, Relaxed) {
+        BAD_FORMAT => Some("Unsupported frame format"),
+        READBACK_FAILED => Some("Could not read the frame"),
+        WRITER_UNAVAILABLE => Some("Screenshot writer could not start"),
+        _ => None,
+    };
+    if let Some(message) = error {
+        return Some(ScreenshotNotice::Failed(Line::format(format_args!("{message}"))));
+    }
+    if !WRITE_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let mut notice = WRITE_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    WRITE_READY.store(false, Relaxed);
+    notice.take()
+}
+
+fn screenshot_notice(path: &std::path::Path, result: std::io::Result<()>) -> ScreenshotNotice {
+    match result {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "screenshot: saved");
+            ScreenshotNotice::Saved(Line::format(format_args!("{}", path.display())))
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "screenshot: not saved");
+            ScreenshotNotice::Failed(Line::format(format_args!("{error}")))
+        }
+    }
+}
+
+fn publish_screenshot(notice: ScreenshotNotice) {
+    let mut latest = WRITE_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    *latest = Some(notice);
+    WRITE_READY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// The shot key: an SDR or HDR screenshot over the next frames.
 pub fn key() {
     if STAGE.load(Relaxed) != 0 {
         return;
@@ -134,28 +206,42 @@ fn calibration_next() {
 /// asked for after it waits for the next present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reads {
-    /// The present reads back at once, on a list waited for, never on one sent ahead.
+    /// Synchronous read-back (F11 HDR calibration or `LARP_CAPTURE`): steps FG aside and drains
+    /// `p.ahead`. NEVER set for `Ctrl+F12` bug bundles so FG and async flights stay 100% live!
     pub(crate) now: bool,
     /// The picture before the planes, for the calibration's scene.
     pub(crate) scene: bool,
-    /// The frame as shown, for the screenshot.
+    /// The frame as shown, for the synchronous F11 calibration screenshot.
     pub(crate) shot: bool,
-    /// The bug bundle request the frame as shown is read for; 0 for none.
+    /// Non-perturbing `Ctrl+F12` burst request id; 0 when idle.
     pub(crate) bundle_gen: u64,
+    /// Zero-based frame index inside the `Ctrl+F12` 8-frame burst (`0..8`).
+    pub(crate) bundle_slot: u32,
 }
 
 impl Reads {
-    /// Whether the frame as shown is read back.
+    /// Whether the frame as shown is read back synchronously (F11 calibration only).
     pub(crate) fn shown(self) -> bool {
-        self.shot || self.bundle_gen != 0
+        self.shot
+    }
+
+    /// Whether this present participates in an async, non-perturbing `Ctrl+F12` burst.
+    pub(crate) fn bundle_burst(self) -> bool {
+        self.bundle_gen != 0
     }
 }
 
 /// The read-back decision for a present at shot step `stage`, `wanted` when the frame is saved or
-/// listed; a present while `arm` is armed counts against it.
+/// listed; a present while `arm` is armed counts against it without ever setting `now = true`.
 pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> Reads {
-    let bundle_gen = arm.wants();
-    Reads { now: wanted || stage != 0 || bundle_gen != 0, scene: matches!(stage, 1 | 2 | 4), shot: stage == 3, bundle_gen }
+    let (bundle_gen, bundle_slot) = arm.wants_burst();
+    Reads {
+        now: wanted || stage != 0,
+        scene: matches!(stage, 1 | 2 | 4),
+        shot: stage == 3,
+        bundle_gen,
+        bundle_slot,
+    }
 }
 
 /// This present's read-back decision, `wanted` when the frame is saved or listed.
@@ -380,9 +466,18 @@ fn save(first: (u32, u32, Vec<f32>), second: (u32, u32, Vec<f32>), game_nits: f3
 
 // ---------------------------------------------------------------- the screenshot (the frame as shown)
 
-/// The folder screenshots go to: `LARP_SCREENSHOTS` (the install's `screenshots`).
+/// The folder screenshots go to: `LARP_SCREENSHOTS`, or `<install_root>\screenshots` beside `bin\larp.exe`.
 fn shots_folder() -> Option<std::path::PathBuf> {
-    non_empty_path(std::env::var_os("LARP_SCREENSHOTS"))
+    non_empty_path(std::env::var_os("LARP_SCREENSHOTS")).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        let bin = exe.parent()?;
+        let root = if bin.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+            bin.parent().unwrap_or(bin)
+        } else {
+            bin
+        };
+        Some(root.join("screenshots"))
+    })
 }
 
 /// `larp 2026-12-09 01-02-03` (UTC) for the file names.
@@ -438,7 +533,7 @@ pub(crate) fn readable(format: DXGI_FORMAT) -> bool {
     is_hdr10_format(format) || is_sdr8_format(format)
 }
 
-/// A frame read back as 8-bit sRGB RGB rows, shrunk by a whole factor to at most `max_width` wide:
+/// A frame read back as 8-bit sRGB RGB rows, downsampled to at most `max_width` wide:
 /// SDR as shown, HDR10 tone mapped as the screenshot's SDR picture is. `None` for any other format.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sdr_picture(
@@ -456,17 +551,23 @@ pub(crate) fn sdr_picture(
         return None;
     }
     let bgr = is_bgr8_format(format);
-    let k = width.div_ceil(max_width.max(1)).max(1);
-    let (w, h) = (width / k, height / k);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width.min(max_width.max(1));
+    let h = (height * w / width).max(1);
     let paper = paper.max(1.0);
     let white_ratio = (peak / paper).max(1.0);
     let mut out = Vec::with_capacity(w * h * 3);
     for y in 0..h {
+        let ys = y * height / h..(y + 1) * height / h;
         for x in 0..w {
             let mut sum = [0.0f32; 3];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let at = (y * k + dy) * pitch + (x * k + dx) * 4;
+            let xs = x * width / w..(x + 1) * width / w;
+            let samples = (xs.len() * ys.len()) as f32;
+            for sy in ys.clone() {
+                for sx in xs.clone() {
+                    let at = sy * pitch + sx * 4;
                     let p = &rows[at..at + 4];
                     let c = if hdr {
                         hdr10_nits(u32::from_le_bytes([p[0], p[1], p[2], p[3]]))
@@ -480,7 +581,7 @@ pub(crate) fn sdr_picture(
                     }
                 }
             }
-            let mean = sum.map(|v| v / (k * k) as f32);
+            let mean = sum.map(|v| v / samples);
             if hdr {
                 out.extend(sdr_from_nits(mean, paper, white_ratio));
             } else {
@@ -494,23 +595,18 @@ pub(crate) fn sdr_picture(
 /// Takes the frame as shown, read back at a present (the copy done): saved, and the calibration next.
 #[inline(never)]
 pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, reads: Reads) {
-    if reads.bundle_gen != 0 {
-        crate::bug_bundle::take_frame(reads.bundle_gen, buffer, footprint);
-    }
+    // `Ctrl+F12` bursts now use the async non-perturbing readback ring (`bug_bundle::submit_burst_frame`)
+    // instead of synchronous `take_final`. Keep this path strictly for F11 calibration screenshots.
     if !reads.shot {
         return;
     }
     calibration_next();
-    let Some(dir) = shots_folder() else {
-        tracing::warn!("screenshot: not taken; no folder (LARP_SCREENSHOTS)");
-        return;
-    };
     let f = footprint.Footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let hdr = is_hdr10_format(f.Format);
     let sdr8 = is_sdr8_format(f.Format);
     if !hdr && !sdr8 {
-        tracing::warn!(format = f.Format.0, "screenshot: not taken; a picture format not read");
+        CAPTURE_ERROR.store(BAD_FORMAT, Relaxed);
         return;
     }
     let bgr = is_bgr8_format(f.Format);
@@ -518,6 +614,7 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
     // SAFETY: the copy finished (the present's list is waited for when read back); the mapping spans the rows.
     let rows: Vec<u8> = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
+            CAPTURE_ERROR.store(READBACK_FAILED, Relaxed);
             return;
         }
         let v = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h).to_vec();
@@ -527,9 +624,17 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
     let values = crate::tonemap::constants();
     let paper = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
     let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(paper);
-    let _ = std::fs::create_dir_all(&dir);
-    let base = dir.join(stamp());
-    std::thread::spawn(move || {
+    if std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+        let Some(dir) = shots_folder() else {
+            publish_screenshot(ScreenshotNotice::Failed(Line::format(format_args!("No screenshot folder (LARP_SCREENSHOTS)"))));
+            return;
+        };
+        let base = dir.join(stamp());
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            publish_screenshot(screenshot_notice(&dir, Err(error)));
+            return;
+        }
+        let png_path = base.with_extension("png");
         let word = |x: usize, y: usize| {
             let at = y * pitch + x * 4;
             u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
@@ -542,7 +647,8 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
                     if bgr { png.extend([p[2], p[1], p[0]]) } else { png.extend_from_slice(p) }
                 }
             }
-            crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
+            let saved = crate::capture::write_png(&png_path, w as u32, h as u32, png);
+            publish_screenshot(screenshot_notice(&png_path, saved));
             return;
         }
         // HDR10: PQ BT.2020 to linear BT.709 nits; scRGB (1.0 = 80 nits) for the JPEG XR, and an SDR picture
@@ -559,12 +665,21 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
                 png.extend(sdr_from_nits(n, paper, wr));
             }
         }
-        crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
-        match write_jxr(&base.with_extension("jxr"), w as u32, h as u32, &scrgb) {
-            Ok(()) => tracing::info!(path = %base.with_extension("jxr").display(), "screenshot: saved in HDR (JPEG XR) and SDR (PNG)"),
-            Err(e) => tracing::warn!(error = %e, "screenshot: the HDR picture (JPEG XR) not saved; the SDR one (PNG) is"),
+        let png_result = crate::capture::write_png(&png_path, w as u32, h as u32, png);
+        let hdr_path = base.with_extension("jxr");
+        match write_jxr(&hdr_path, w as u32, h as u32, &scrgb) {
+            Ok(()) => {
+                let _ = screenshot_notice(&png_path, png_result);
+                publish_screenshot(screenshot_notice(&hdr_path, Ok(())));
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %hdr_path.display(), "screenshot: JPEG XR encoding failed");
+                publish_screenshot(screenshot_notice(&png_path, png_result));
+            }
         }
-    });
+    }).is_err() {
+        CAPTURE_ERROR.store(WRITER_UNAVAILABLE, Relaxed);
+    }
 }
 
 /// A half float of `v`, its sign kept (scRGB holds colours outside BT.709 as negatives).
@@ -620,6 +735,15 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn f11_accepts_both_sdr8_and_hdr10_formats() {
+        assert!(is_sdr8_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_sdr8_format(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(is_sdr8_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+        assert!(is_hdr10_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!is_sdr8_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+    }
+
+    #[test]
     fn hdr10_format_accepts_typeless_and_unorm() {
         assert!(is_hdr10_format(DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(is_hdr10_format(DXGI_FORMAT_R10G10B10A2_TYPELESS));
@@ -661,5 +785,25 @@ mod tests {
         assert_eq!(u32::from_le_bytes(lhdr[8..12].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(lhdr[12..16].try_into().unwrap()), 2);
         assert_eq!(lhdr.len(), 24 + 2 * 2 * 3 * 2 * 2);
+    }
+}
+
+#[cfg(test)]
+mod screenshot_notice_tests {
+    use super::*;
+
+    #[test]
+    fn writer_returns_the_path_or_error_to_input_tick() {
+        let path = std::path::Path::new("screenshots/test.png");
+        publish_screenshot(screenshot_notice(path, Ok(())));
+        assert!(notice_pending());
+        let Some(ScreenshotNotice::Saved(saved)) = take_notice() else { panic!("missing path") };
+        assert_eq!(saved.as_str(), "screenshots/test.png");
+        assert!(take_notice().is_none());
+
+        let notice = screenshot_notice(path, Err(std::io::Error::other("disk full")));
+        assert_eq!(notice, ScreenshotNotice::Failed(Line::format(format_args!("disk full"))));
+        CAPTURE_ERROR.store(READBACK_FAILED, Relaxed);
+        assert!(matches!(take_notice(), Some(ScreenshotNotice::Failed(_))));
     }
 }

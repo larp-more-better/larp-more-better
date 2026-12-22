@@ -3,6 +3,8 @@
 //! whose graph is not done, sleeping job workers are woken for the work queued in their pools,
 //! instead of leaving that work stranded until Windows schedules a previously-signaled worker.
 //!
+//! Set `LARP_JOIN_WAKE_LEAN=1` to omit timing and statistics in queued and all modes.
+//!
 //! Standalone, byte-verified join-wake module (
 //! `graphnodes.rs`'s `TaskGraph_WaitAndReset` entry hook).
 //!
@@ -119,6 +121,7 @@ const WAIT_THUNK_BYTES: [u8; 12] = [0xba, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0x
 // ---- state ----
 
 static MODE: AtomicU32 = AtomicU32::new(0);
+static LEAN: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -211,11 +214,14 @@ unsafe fn live_u32(addr: usize) -> u32 {
     unsafe { (*(addr as *const AtomicU32)).load(Relaxed) }
 }
 
-fn queued_from(cursors: &[(u32, u32)]) -> u32 {
-    cursors.iter().map(|&(push, pop)| push.wrapping_sub(pop)).filter(|&d| d <= 2048).sum()
+struct Header {
+    workers: usize,
+    queues: usize,
+    n: u32,
+    levels: usize,
 }
 
-fn state(i: usize) -> Option<PoolState> {
+fn header(i: usize) -> Option<Header> {
     if !POOLS_OK.load(Relaxed) || i > 3 {
         return None;
     }
@@ -230,23 +236,131 @@ fn state(i: usize) -> Option<PoolState> {
         if workers == 0 || queues == 0 || index as usize != i || !(1..=64).contains(&n) || !(0..16).contains(&levels) {
             return None;
         }
-        let busy = (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum();
-        let mut cursors = [(0u32, 0u32); 16];
-        for (l, c) in cursors.iter_mut().enumerate().take(levels as usize + 1) {
-            let q = queues + l * 0x6008;
-            *c = (live_u32(q), live_u32(q + 4));
+        Some(Header {
+            workers,
+            queues,
+            n,
+            levels: levels as usize + 1,
+        })
+    }
+}
+
+impl Header {
+    fn busy(&self) -> u32 {
+        (0..self.n as usize)
+            .map(|k| unsafe { live_u32(self.workers + k * 0x40 + 0x10) }.min(1))
+            .sum()
+    }
+
+    fn snapshot(&self, limit: impl FnOnce(u32) -> u32) -> PoolState {
+        let busy = self.busy();
+        let queued = queued_from(
+            (0..self.levels).map(|l| {
+                let q = self.queues + l * 0x6008;
+                unsafe { (live_u32(q), live_u32(q + 4)) }
+            }),
+            limit(self.n - busy),
+        );
+        PoolState {
+            n: self.n,
+            busy,
+            queued,
         }
-        Some(PoolState { n, busy, queued: queued_from(&cursors[..levels as usize + 1]) })
+    }
+}
+
+// Cursor distance includes reservations. The join policy deliberately
+// counts them, unlike the published-prefix check on the wake path.
+fn queued_from(cursors: impl Iterator<Item = (u32, u32)>, limit: u32) -> u32 {
+    if limit == 0 {
+        return 0;
+    }
+    let mut total = 0;
+    for (push, pop) in cursors {
+        let d = push.wrapping_sub(pop);
+        if d <= 2048 {
+            total += d;
+            if total >= limit {
+                return limit;
+            }
+        }
+    }
+    total
+}
+
+fn cursor_limit(m: Mode, lean: bool, i: usize, idle: u32) -> u32 {
+    match (lean, m, i) {
+        (false, _, _) => u32::MAX,
+        (_, Mode::Queued, 0) => idle + 64,
+        (_, Mode::Queued, _) => idle,
+        _ => 0,
     }
 }
 
 type WakeFn = unsafe extern "C" fn(u64, u32);
 
 fn title_wake(pool: usize, ask: u32) {
-    // SAFETY: `Job_PoolWakeWorkers` bytes were verified at install; `pool` was validated by `state()`.
+    // SAFETY: `Job_PoolWakeWorkers` bytes were verified at install; `pool` was validated by `header()`.
     unsafe {
         let f: WakeFn = std::mem::transmute::<usize, WakeFn>(BASE.load(Relaxed) + WAKE_WORKERS);
         f(pool as u64, ask);
+    }
+}
+
+fn lean_requested(mode: Mode, raw: Option<&str>) -> bool {
+    mode.wakes() && raw.map(str::trim) == Some("1")
+}
+
+fn thread_id() -> u32 {
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+fn cached_tid() -> u32 {
+    thread_local! { static OS_TID: u32 = thread_id(); }
+    OS_TID.try_with(|&tid| tid).unwrap_or_else(|_| thread_id())
+}
+
+fn eligible(
+    main: &AtomicU32,
+    ret_off: u64,
+    tid: impl FnOnce() -> u32,
+    identify: impl FnOnce(),
+) -> bool {
+    let learned = main.load(Relaxed);
+    if learned != 0 {
+        return learned == tid();
+    }
+    if ret_off != MAIN_JOIN_RET || main.compare_exchange(0, tid(), Relaxed, Relaxed).is_err() {
+        return false;
+    }
+    identify();
+    true
+}
+
+fn lean_wake() {
+    let m = mode();
+    let plan = std::panic::catch_unwind(|| pool_plan::<true>(m)).unwrap_or_default();
+    for (pool, ask) in plan {
+        if pool != 0 {
+            title_wake(pool, ask);
+        }
+    }
+}
+
+unsafe extern "C" fn lean_entered(regs: *mut Regs) {
+    let graph = unsafe { (*regs).rcx };
+    if graph == 0 || !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let ret_off = unsafe { (*regs).ret }.wrapping_sub(BASE.load(Relaxed) as u64);
+    // Even an empty world join identifies the main thread.
+    if !eligible(&MAIN_TID, ret_off, cached_tid, identify_main) {
+        return;
+    }
+    if unsafe { ((graph + 0x48) as *const u32).read_unaligned() } != 0
+        && unsafe { ((graph + 0xb0) as *const u32).read_unaligned() } != 0
+    {
+        lean_wake();
     }
 }
 
@@ -332,31 +446,46 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
         if OPEN.try_with(|o| o.get().0).unwrap_or(0) != 0 {
             C.nested.fetch_add(1, Relaxed);
         }
-        pool_plan(m)
+        pool_plan::<false>(m)
     })
     .unwrap_or([(0, 0); 3]);
     let woke = u64::from(run_plan(m, &plan, &C.wake_calls));
     let _ = OPEN.try_with(|o| o.set((graph, t, woke)));
 }
 
-fn pool_plan(m: Mode) -> [(usize, u32); 3] {
-    let mut plan = [(0usize, 0u32); 3];
-    let s: [Option<PoolState>; 2] = [state(0), state(1)];
-    for i in 0..2 {
-        if s[i].is_some() {
-            SEEN_MADE[i].store(true, Relaxed);
-        } else if SEEN_MADE[i].load(Relaxed) {
-            C.bad_pool.fetch_add(1, Relaxed);
+fn merge_spill(plan: &mut [(usize, u32); 3], link: usize, busy: u32, n: u32, excess: u32) -> u32 {
+    let ask = (busy + excess).min(n);
+    if ask > busy {
+        if plan[1].0 == link {
+            plan[1].1 = plan[1].1.max(ask);
+        } else {
+            plan[2] = (link, ask);
         }
     }
-    if s[0].is_some_and(|p| p.queued > 0) {
-        C.queued0.fetch_add(1, Relaxed);
-    }
-    if s.iter().flatten().any(|p| p.queued > 0) {
-        C.queued_any.fetch_add(1, Relaxed);
-    }
-    if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
-        C.could_help.fetch_add(1, Relaxed);
+    ask.saturating_sub(busy)
+}
+
+fn pool_plan<const LEAN_MODE: bool>(m: Mode) -> [(usize, u32); 3] {
+    let mut plan = [(0usize, 0u32); 3];
+    let s =
+        [0, 1].map(|i| header(i).map(|h| h.snapshot(|idle| cursor_limit(m, LEAN_MODE, i, idle))));
+    if !LEAN_MODE {
+        for i in 0..2 {
+            if s[i].is_some() {
+                SEEN_MADE[i].store(true, Relaxed);
+            } else if SEEN_MADE[i].load(Relaxed) {
+                C.bad_pool.fetch_add(1, Relaxed);
+            }
+        }
+        if s[0].is_some_and(|p| p.queued > 0) {
+            C.queued0.fetch_add(1, Relaxed);
+        }
+        if s.iter().flatten().any(|p| p.queued > 0) {
+            C.queued_any.fetch_add(1, Relaxed);
+        }
+        if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
+            C.could_help.fetch_add(1, Relaxed);
+        }
     }
     for i in 0..2 {
         if let Some(p) = s[i] {
@@ -366,10 +495,15 @@ fn pool_plan(m: Mode) -> [(usize, u32); 3] {
             };
             let wake = ask.saturating_sub(p.busy);
             if m == Mode::Report {
-                C.would_wake.fetch_add(u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)), Relaxed);
+                C.would_wake.fetch_add(
+                    u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)),
+                    Relaxed,
+                );
             } else if wake > 0 {
                 plan[i] = (pool_addr(i), ask);
-                C.woken[i].fetch_add(u64::from(wake), Relaxed);
+                if !LEAN_MODE {
+                    C.woken[i].fetch_add(u64::from(wake), Relaxed);
+                }
             }
         }
     }
@@ -378,29 +512,30 @@ fn pool_plan(m: Mode) -> [(usize, u32); 3] {
     {
         let excess = (p.busy + p.queued).saturating_sub(p.n);
         if excess > 0 {
-            // SAFETY: pool 0 verified by `state()`.
+            // SAFETY: pool 0 verified by `header()`.
             let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
             if link != 0 {
                 match (0..4).find(|&k| pool_addr(k) == link) {
                     Some(k) if k != 0 => {
-                        if let Some(q) = state(k) {
-                            let ask = (q.busy + excess).min(q.n);
-                            let wake = ask.saturating_sub(q.busy);
-                            if wake > 0 {
-                                if k == 1 && plan[1].0 != 0 {
-                                    plan[1].1 = plan[1].1.max(ask);
-                                } else {
-                                    plan[2] = (link, ask);
-                                }
+                        // Even a previously sampled pool needs fresh capacity for spill.
+                        if let Some(q) = header(k) {
+                            let wake = merge_spill(&mut plan, link, q.busy(), q.n, excess);
+                            if !LEAN_MODE && wake > 0 {
                                 C.woken_spill.fetch_add(u64::from(wake), Relaxed);
                             }
-                        } else {
+                        } else if !LEAN_MODE {
                             C.bad_pool.fetch_add(1, Relaxed);
                         }
                     }
                     Some(_) => {}
                     None => {
-                        C.bad_link.fetch_add(1, Relaxed);
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        if !WARNED.swap(true, Relaxed) {
+                            tracing::warn!("join wake: ignoring invalid spill pool link");
+                        }
+                        if !LEAN_MODE {
+                            C.bad_link.fetch_add(1, Relaxed);
+                        }
                     }
                 }
             }
@@ -451,6 +586,13 @@ pub unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
 }
 
 fn desc_entered() {
+    if LEAN.load(Relaxed) {
+        let main = MAIN_TID.load(Relaxed);
+        if main != 0 && main == cached_tid() {
+            lean_wake();
+        }
+        return;
+    }
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     if !acts_on(MAIN_TID.load(Relaxed), tid) {
         return;
@@ -458,7 +600,7 @@ fn desc_entered() {
     let m = mode();
     let plan: [(usize, u32); 3] = std::panic::catch_unwind(|| {
         C.desc_waits.fetch_add(1, Relaxed);
-        pool_plan(m)
+        pool_plan::<false>(m)
     })
     .unwrap_or([(0, 0); 3]);
     run_plan(m, &plan, &C.desc_wake_calls);
@@ -468,10 +610,28 @@ fn default_on(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
-unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
-    let body = unsafe { std::slice::from_raw_parts((base + DESC_WAIT_FN) as *const u8, DESC_WAIT_BODY.len()) };
-    let thunk = unsafe { std::slice::from_raw_parts((base + WAIT_THUNK) as *const u8, WAIT_THUNK_BYTES.len()) };
-    if body != DESC_WAIT_BODY || thunk != WAIT_THUNK_BYTES {
+/// Verify both the descriptor caller and the thunk before either hook owns the call.
+///
+/// # Safety
+/// The mapped image at `base` is readable for `size` bytes and idle.
+pub unsafe fn validate_descriptor_site(base: usize, size: usize) -> bool {
+    if base == 0 || base.checked_add(size).is_none() {
+        return false;
+    }
+    [
+        (DESC_WAIT_FN, &DESC_WAIT_BODY[..]),
+        (WAIT_THUNK, &WAIT_THUNK_BYTES[..]),
+    ]
+    .into_iter()
+    .all(|(off, expected)| {
+        off + expected.len() <= size
+            && unsafe { std::slice::from_raw_parts((base + off) as *const u8, expected.len()) }
+                == expected
+    })
+}
+
+unsafe fn install_desc_wait(base: usize, size: usize, hook: WaitThunk) {
+    if !unsafe { validate_descriptor_site(base, size) } {
         tracing::warn!("join wake: descriptor wait at 0x1405df640 did not match expected bytes; not placed");
         return;
     }
@@ -486,11 +646,16 @@ unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
 unsafe extern "C" fn ended(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let graph = unsafe { (*regs).rcx };
-    let Ok(open) = OPEN.try_with(Cell::get) else { return };
-    if open.0 == 0 || open.0 != graph {
+    let Ok(Some(open)) = OPEN.try_with(|o| {
+        let open = o.get();
+        if open.0 == 0 || open.0 != graph {
+            return None;
+        }
+        o.set((0, 0, 0));
+        Some(open)
+    }) else {
         return;
-    }
-    let _ = OPEN.try_with(|o| o.set((0, 0, 0)));
+    };
     let t = tsc();
     let _ = std::panic::catch_unwind(|| {
         let d = t.saturating_sub(open.1);
@@ -545,7 +710,12 @@ unsafe fn verify_pools(base: usize) -> bool {
 ///
 /// # Safety
 /// `base` is the mapped title image and no title code runs yet.
-pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<WaitThunk>) {
+pub unsafe fn install(
+    blake3_hex: &str,
+    base: usize,
+    size: usize,
+    trace_descriptor: Option<WaitThunk>,
+) {
     let mode = requested();
     if mode == Mode::Off {
         tracing::info!("join wake (LARP_JOIN_WAKE=0): disabled");
@@ -558,20 +728,31 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
     if !unsafe { verify_pools(base) } {
         return;
     }
-    if let Some(v) = std::env::var("LARP_JOIN_WAKE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        MARK_MS.store(v.clamp(1, 1000), Relaxed);
-    }
-    let (t0, i0) = (tsc(), Instant::now());
-    std::thread::sleep(Duration::from_millis(20));
-    let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
-    TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
+    let lean = lean_requested(mode, std::env::var("LARP_JOIN_WAKE_LEAN").ok().as_deref());
+    if !lean {
+        if let Some(v) = std::env::var("LARP_JOIN_WAKE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            MARK_MS.store(v.clamp(1, 1000), Relaxed);
+        }
+        let (t0, i0) = (tsc(), Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+        let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
+        TICKS_PER_MS.store(
+            ((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1),
+            Relaxed,
+        );
 
-    // SAFETY: bytes verified above; no title threads running yet.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
-        tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
-        return;
+        // SAFETY: bytes verified above; no title threads running yet.
+        if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+            tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");
+            return;
+        }
     }
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
+    let entry = if lean { lean_entered } else { wait_entered };
+    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, entry) }
+    {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
         return;
     }
@@ -584,14 +765,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
         },
         Relaxed,
     );
+    LEAN.store(lean, Relaxed);
     ACTIVE.store(true, Relaxed);
-    tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, mark {} ms): active on TaskGraph_WaitAndReset 0x145098940 (main thread only)",
-        mode.text(),
-        MARK_MS.load(Relaxed),
-    );
+    tracing::info!(mode = mode.text(), lean, mark_ms = ?(!lean).then(|| MARK_MS.load(Relaxed)),
+        "join wake: active on TaskGraph_WaitAndReset (main thread only)");
     if descriptor_wait_requested() {
-        unsafe { install_desc_wait(base, trace_descriptor.unwrap_or(desc_wait)) };
+        unsafe { install_desc_wait(base, size, trace_descriptor.unwrap_or(desc_wait)) };
     } else {
         tracing::info!("join wake (LARP_JOINWAKE_5DF640=0): descriptor wait hook disabled");
     }
@@ -600,6 +779,109 @@ pub unsafe fn install(blake3_hex: &str, base: usize, trace_descriptor: Option<Wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lean_requires_explicit_wake_mode_and_one() {
+        for m in [Mode::Off, Mode::Report, Mode::Queued, Mode::All] {
+            assert_eq!(lean_requested(m, Some("1")), m.wakes());
+            for raw in [None, Some("0"), Some("on"), Some("2")] {
+                assert!(!lean_requested(m, raw));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_identity_tracks_each_thread_and_late_learning() {
+        let main = AtomicU32::new(0);
+        assert!(!eligible(&main, 0, || unreachable!(), || unreachable!()));
+        assert_eq!(cached_tid(), thread_id());
+        assert!(!acts_on(main.load(Relaxed), cached_tid()));
+        let learned = Cell::new(false);
+        assert!(eligible(&main, MAIN_JOIN_RET, cached_tid, || learned.set(true)));
+        assert!(learned.get());
+        assert!(eligible(&main, 0, cached_tid, || unreachable!()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(cached_tid(), thread_id());
+                assert!(!eligible(
+                    &main,
+                    MAIN_JOIN_RET,
+                    cached_tid,
+                    || unreachable!()
+                ));
+            });
+        });
+    }
+
+    #[test]
+    fn lean_cursor_limits_preserve_capacity_and_spill() {
+        for idle in [0, 1, 8, 64] {
+            for i in 0..2 {
+                let never = std::iter::from_fn(|| panic!("unexpected cursor load"));
+                assert_eq!(
+                    queued_from(never, cursor_limit(Mode::All, true, i, idle)),
+                    0
+                );
+                let limit = cursor_limit(Mode::Queued, true, i, idle);
+                let reads = Cell::new(0);
+                let queues = [(1, u32::MAX), (0, 1), (2049, 0), (2048, 0), (10, 0)];
+                let full = queued_from(
+                    queues.into_iter(),
+                    cursor_limit(Mode::Queued, false, i, idle),
+                );
+                assert_eq!(full, 2060);
+                let lean = queued_from(
+                    queues.into_iter().inspect(|_| reads.set(reads.get() + 1)),
+                    limit,
+                );
+                assert_eq!(lean.min(idle), full.min(idle));
+                if i == 0 {
+                    assert_eq!(lean.saturating_sub(idle), 64);
+                }
+                assert_eq!(
+                    reads.get(),
+                    if limit == 0 {
+                        0
+                    } else if limit <= 2 {
+                        1
+                    } else {
+                        4
+                    }
+                );
+            }
+        }
+        let mut plan = [(10, 8), (20, 4), (0, 0)];
+        assert_eq!(merge_spill(&mut plan, 20, 1, 8, 2), 2);
+        assert_eq!(plan[1], (20, 4));
+        assert_eq!(merge_spill(&mut plan, 20, 6, 8, 64), 2);
+        assert_eq!(plan[1], (20, 8));
+        assert_eq!(merge_spill(&mut plan, 30, 2, 2, 1), 0);
+        assert_eq!(plan[2], (0, 0));
+        assert_eq!(merge_spill(&mut plan, 30, 0, 2, 1), 1);
+        assert_eq!(plan[2], (30, 1));
+    }
+
+    #[test]
+    fn descriptor_requires_whole_body_and_wait_thunk() {
+        let size = DESC_WAIT_FN + DESC_WAIT_BODY.len();
+        let mut image = vec![0u8; size];
+        image[DESC_WAIT_FN..].copy_from_slice(&DESC_WAIT_BODY);
+        image[WAIT_THUNK..WAIT_THUNK + WAIT_THUNK_BYTES.len()].copy_from_slice(&WAIT_THUNK_BYTES);
+        let base = image.as_ptr() as usize;
+        assert!(unsafe { validate_descriptor_site(base, size) });
+        assert!(!unsafe { validate_descriptor_site(base, size - 1) });
+        for off in [
+            DESC_WAIT_FN,
+            DESC_WAIT_CALL,
+            size - 1,
+            WAIT_THUNK,
+            WAIT_THUNK + 11,
+        ] {
+            image[off] ^= 1;
+            assert!(!unsafe { validate_descriptor_site(base, size) });
+            image[off] ^= 1;
+        }
+    }
 
     #[test]
     fn main_priority_defaults_to_above_normal_and_only_raises() {

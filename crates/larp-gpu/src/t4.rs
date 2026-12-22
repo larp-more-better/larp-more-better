@@ -1,17 +1,21 @@
 //! One P78 build flight bounded by the DIRECT submission that produced its inputs.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-pub(crate) fn enabled() -> bool {
+pub(crate) fn p78_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool_default_off(
         &ON,
         "LARP_T4_P78_BUILDS",
         "P78 builds on dedicated compute",
     )
+}
+
+pub(crate) fn enabled() -> bool {
+    p78_enabled() || crate::rt::async_blas::enabled()
 }
 
 /// Exact P78 preparation shaders from the P78 capture cohort. The four
@@ -52,6 +56,104 @@ pub(crate) fn first_join(rt: bool, unknown: bool, shared: bool, barrier: bool) -
     } else {
         None
     }
+}
+
+/// Join reason for a cross-submission `LARP_ASYNC_BLAS=1` compute flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum CrossJoinReason {
+    Consumer = 0,
+    UnknownPick = 1,
+    SharedResource = 2,
+    Barrier = 3,
+    SyncOrPresent = 4,
+    CompletedEarly = 5,
+}
+
+impl CrossJoinReason {
+    fn as_join(self) -> Join {
+        match self {
+            Self::Consumer => Join::Consumer,
+            Self::UnknownPick => Join::UnknownPick,
+            Self::SharedResource => Join::SharedResource,
+            Self::Barrier => Join::Barrier,
+            Self::SyncOrPresent | Self::CompletedEarly => Join::SubmissionEnd,
+        }
+    }
+}
+
+/// Pure hazard classifier for a subsequent `GRAPHICS` submission when a pure
+/// dynamic BLAS (`LARP_ASYNC_BLAS=1`) compute flight is still pending.
+///
+/// Unlike P78 (which can contain a TLAS build and joins on any `open_picks` or
+/// pure texture barrier), a pure dynamic BLAS build writes only private scratch
+/// and private host RTAS buffers, and reads only input vertex/index/transform
+/// buffers already completed on `GRAPHICS`. Therefore it must join only on:
+/// - RT consumers/writers (`rt_read || rt_write`),
+/// - shaders that may write buffers (`t4_unproven_shader`) or unmodelled steps,
+/// - shared resource overlap (`meet` `order || held`), or
+/// - non-texture barriers / split barriers / second T4 packets / BOP writes.
+pub(crate) fn cross_submit_join_reason(
+    rt: bool,
+    unknown: bool,
+    shared: bool,
+    barrier: bool,
+) -> Option<CrossJoinReason> {
+    if rt {
+        Some(CrossJoinReason::Consumer)
+    } else if unknown {
+        Some(CrossJoinReason::UnknownPick)
+    } else if shared {
+        Some(CrossJoinReason::SharedResource)
+    } else if barrier {
+        Some(CrossJoinReason::Barrier)
+    } else {
+        None
+    }
+}
+
+/// Whether a recorded `t4::Packet` whose intra-submission window is empty may
+/// launch as a cross-submission Async Compute flight (`LARP_ASYNC_BLAS=1`).
+///
+/// Requires:
+/// - `is_async_blas` (strictly pure dynamic BLAS packet under `LARP_ASYNC_BLAS=1`),
+/// - `packet_at + 1 == lists_len` (no trailing work in this submission after the packet),
+/// - no trailing group signal at or after `packet_at`,
+/// - no host compaction or card-compare tail in this submission, and
+/// - producer does not end with a bottom-of-pipe fence write.
+pub(crate) fn can_launch_cross_submit(
+    is_async_blas: bool,
+    packet_at: usize,
+    lists_len: usize,
+    has_trailing_ends: bool,
+    has_compaction: bool,
+    has_card: bool,
+    producer_ends_at_write: bool,
+) -> bool {
+    is_async_blas
+        && packet_at.checked_add(1) == Some(lists_len)
+        && !has_trailing_ends
+        && !has_compaction
+        && !has_card
+        && !producer_ends_at_write
+}
+
+/// Whether a queued `Flight` (with host queue fence `queue_fence` and optional
+/// cross-submission compute fence `t4_fence`) is ready to land on `relay_worker`.
+/// Returns `false` if either fence is incomplete or reports device removal (`u64::MAX`).
+pub(crate) fn flight_fence_ready(
+    queue_fence: u64,
+    queue_completed: u64,
+    t4_fence: u64,
+    t4_completed: u64,
+) -> bool {
+    if queue_completed == u64::MAX || queue_fence > queue_completed {
+        return false;
+    }
+    if t4_fence > 0 && (t4_completed == u64::MAX || t4_fence > t4_completed) {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,9 +206,20 @@ static RING_CHECKED: AtomicU64 = AtomicU64::new(0);
 static RING_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static REJECTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static JOINS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static EMPTY_WINDOW_REASONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CROSS_LAUNCHED: AtomicU64 = AtomicU64::new(0);
+static CROSS_OVERLAPPED_WINDOWS: AtomicU64 = AtomicU64::new(0);
+static CROSS_BESIDE_SUBS: AtomicU64 = AtomicU64::new(0);
+static CROSS_BESIDE_LISTS: AtomicU64 = AtomicU64::new(0);
+static CROSS_JOIN_REASONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub(crate) fn rejected(why: Reject) {
     REJECTS[why as usize].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn rejected_empty_window(reason: Join) {
+    REJECTS[Reject::EmptyWindow as usize].fetch_add(1, Relaxed);
+    EMPTY_WINDOW_REASONS[reason as usize].fetch_add(1, Relaxed);
 }
 
 pub(crate) fn window(reason: Join, beside: usize) {
@@ -115,10 +228,94 @@ pub(crate) fn window(reason: Join, beside: usize) {
     JOINS[reason as usize].fetch_add(1, Relaxed);
 }
 
+pub(crate) fn cross_launched() {
+    WINDOWS.fetch_add(1, Relaxed);
+    CROSS_LAUNCHED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn cross_beside(lists: usize) {
+    CROSS_BESIDE_SUBS.fetch_add(1, Relaxed);
+    CROSS_BESIDE_LISTS.fetch_add(lists as u64, Relaxed);
+    DIRECT_BESIDE.fetch_add(lists as u64, Relaxed);
+}
+
+pub(crate) fn cross_joined(reason: CrossJoinReason, beside_subs: u64) {
+    CROSS_JOIN_REASONS[reason as usize].fetch_add(1, Relaxed);
+    JOINS[reason.as_join() as usize].fetch_add(1, Relaxed);
+    if beside_subs > 0 || reason == CrossJoinReason::CompletedEarly {
+        CROSS_OVERLAPPED_WINDOWS.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn windows_count() -> u64 {
+    WINDOWS.load(Relaxed)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CrossSnapshot {
+    pub(crate) windows: u64,
+    pub(crate) direct_beside: u64,
+    pub(crate) cross_launched: u64,
+    pub(crate) cross_overlapped: u64,
+    pub(crate) cross_beside_subs: u64,
+    pub(crate) cross_beside_lists: u64,
+    pub(crate) cross_join_reasons: [u64; 6],
+    pub(crate) empty_window_reasons: [u64; 6],
+}
+
+#[cfg(test)]
+pub(crate) fn cross_snapshot() -> CrossSnapshot {
+    CrossSnapshot {
+        windows: WINDOWS.load(Relaxed),
+        direct_beside: DIRECT_BESIDE.load(Relaxed),
+        cross_launched: CROSS_LAUNCHED.load(Relaxed),
+        cross_overlapped: CROSS_OVERLAPPED_WINDOWS.load(Relaxed),
+        cross_beside_subs: CROSS_BESIDE_SUBS.load(Relaxed),
+        cross_beside_lists: CROSS_BESIDE_LISTS.load(Relaxed),
+        cross_join_reasons: CROSS_JOIN_REASONS.each_ref().map(|v| v.load(Relaxed)),
+        empty_window_reasons: EMPTY_WINDOW_REASONS.each_ref().map(|v| v.load(Relaxed)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn spares_len() -> usize {
+    SPARES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GfxOrderEvent {
+    T4CrossLaunch(u64),
+    GfxWaitT4(u64),
+    CardBeforeExecute,
+}
+
+#[cfg(test)]
+static ORDER_TRACE: Mutex<Vec<GfxOrderEvent>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn clear_order_trace() {
+    ORDER_TRACE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+pub(crate) fn record_order_event(ev: GfxOrderEvent) {
+    ORDER_TRACE.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
+}
+
+#[cfg(test)]
+pub(crate) fn order_trace() -> Vec<GfxOrderEvent> {
+    ORDER_TRACE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(crate) fn report() {
     if !enabled() {
         return;
     }
+    let compaction = crate::rt::compaction_rejects();
+    let async_blas = crate::rt::async_blas::snapshot_counters();
     tracing::info!(
         t4_windows = WINDOWS.load(Relaxed),
         t4_direct_beside = DIRECT_BESIDE.load(Relaxed),
@@ -127,13 +324,34 @@ pub(crate) fn report() {
         t4_ring_check_kind = "private resource provenance and range",
         t4_ring_mismatches = RING_MISMATCHES.load(Relaxed),
         t4_rejected_reasons = ?REJECTS.each_ref().map(|v| v.load(Relaxed)),
-        "P78 build flight counters"
+        t4_empty_window_reasons = ?EMPTY_WINDOW_REASONS.each_ref().map(|v| v.load(Relaxed)),
+        t4_cross_launched = CROSS_LAUNCHED.load(Relaxed),
+        t4_cross_overlapped_windows = CROSS_OVERLAPPED_WINDOWS.load(Relaxed),
+        t4_cross_beside_subs = CROSS_BESIDE_SUBS.load(Relaxed),
+        t4_cross_beside_lists = CROSS_BESIDE_LISTS.load(Relaxed),
+        t4_cross_join_reasons = ?CROSS_JOIN_REASONS.each_ref().map(|v| v.load(Relaxed)),
+        t4_compaction_jobs_title_dynamic = compaction[0],
+        t4_compaction_jobs_title_static = compaction[1],
+        t4_compaction_jobs_larp_own = compaction[2],
+        async_blas_eligible_batches = async_blas.eligible_batches,
+        async_blas_packets_recorded = async_blas.packets_recorded,
+        async_blas_builds_offloaded = async_blas.builds_offloaded,
+        async_blas_nvapi_builds_offloaded = async_blas.nvapi_builds_offloaded,
+        async_blas_reject_compaction = async_blas.reject_compaction,
+        async_blas_reject_posts = async_blas.reject_posts,
+        async_blas_reject_early_refused = async_blas.reject_early_refused,
+        async_blas_reject_nvapi = async_blas.reject_nvapi,
+        "P78 / async BLAS build flight counters"
     );
 }
 
 pub(crate) struct Queue {
     pub(crate) queue: ID3D12CommandQueue,
     pub(crate) fence: ID3D12Fence,
+    signalled: AtomicU64,
+    last_cross_fence: AtomicU64,
+    compute_waited: AtomicU64,
+    retired: Mutex<Vec<(u64, Arc<Packet>)>>,
 }
 
 impl Queue {
@@ -144,10 +362,112 @@ impl Queue {
                 Type: crate::queues::T4_COMPUTE_TYPE,
                 ..Default::default()
             })?;
+            let _ = crate::nvapi::notify_out_of_band_queue(&queue, crate::nvapi::OutOfBandQueue::Ignore);
             crate::host::name(&queue, || "T4 P78 compute queue".to_owned());
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-            Ok(Self { queue, fence })
+            Ok(Self {
+                queue,
+                fence,
+                signalled: AtomicU64::new(0),
+                last_cross_fence: AtomicU64::new(0),
+                compute_waited: AtomicU64::new(0),
+                retired: Mutex::new(Vec::new()),
+            })
         }
+    }
+
+    pub(crate) fn next_fence(&self) -> u64 {
+        self.signalled.fetch_add(1, Relaxed) + 1
+    }
+
+    pub(crate) fn note_cross_fence(&self, value: u64) {
+        self.last_cross_fence.fetch_max(value, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns a `t4_queue.fence` value that the title `COMPUTE` queue must wait on
+    /// if a cross-submission async BLAS flight is still executing on the GPU, even if
+    /// `GRAPHICS` already queued its own GPU wait and cleared `t4_pending`.
+    pub(crate) fn pending_for_compute_queue(&self) -> Option<u64> {
+        let last = self.last_cross_fence.load(std::sync::atomic::Ordering::Acquire);
+        if last == 0 || self.compute_waited.load(std::sync::atomic::Ordering::Acquire) >= last {
+            return None;
+        }
+        let done = self.completed_value();
+        if done != u64::MAX && done >= last {
+            self.compute_waited.fetch_max(last, std::sync::atomic::Ordering::Release);
+            return None;
+        }
+        Some(last)
+    }
+
+    pub(crate) fn mark_compute_waited(&self, value: u64) {
+        self.compute_waited.fetch_max(value, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn completed_value(&self) -> u64 {
+        // SAFETY: free-threaded query on a live D3D12 fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    /// Holds `packet` (compute command allocator + list + scratch buffer) until
+    /// `self.fence` completes `t4_fence` on the GPU, preventing premature return
+    /// to `SPARES` while `self.queue` is still executing `packet.compute`.
+    pub(crate) fn defer_retire(&self, t4_fence: u64, packet: Arc<Packet>) {
+        let done = self.completed_value();
+        if done != u64::MAX && done >= t4_fence {
+            drop(packet);
+            self.sweep_retired();
+            return;
+        }
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.push((t4_fence, packet));
+    }
+
+    /// Releases any retired cross-submission packets whose compute fence has completed.
+    pub(crate) fn sweep_retired(&self) {
+        let done = self.completed_value();
+        if done == u64::MAX {
+            return;
+        }
+        let mut ready = Vec::new();
+        {
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < retired.len() {
+                if retired[i].0 <= done {
+                    ready.push(retired.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(ready);
+    }
+
+    /// Blocks the calling CPU thread until `self.fence` reaches `target` (or device removal).
+    pub(crate) fn wait_cpu(&self, target: u64) {
+        let done = self.completed_value();
+        if done == u64::MAX || done >= target {
+            self.sweep_retired();
+            return;
+        }
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        // SAFETY: temporary Win32 event paired with a live D3D12 fence.
+        unsafe {
+            if let Ok(event) = CreateEventW(None, false, false, None) {
+                if self.fence.SetEventOnCompletion(target, event).is_ok() {
+                    let _ = WaitForSingleObject(event, INFINITE);
+                }
+                let _ = CloseHandle(event);
+            }
+        }
+        self.sweep_retired();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_len(&self) -> usize {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -177,6 +497,7 @@ pub(crate) struct Build<'a> {
     pub(crate) scratch_bytes: u64,
     pub(crate) result_bytes: u64,
     pub(crate) snapshot: Option<&'a Snapshot>,
+    pub(crate) nvapi_triangles: bool,
 }
 
 struct Recording {
@@ -196,13 +517,13 @@ impl Recording {
         }
     }
 
-    fn record(&self, builds: &[Build<'_>], scratch: &ID3D12Resource, offsets: &[u64]) -> windows::core::Result<ID3D12CommandList> {
+    fn record(&self, builds: &[Build<'_>], scratch: &ID3D12Resource, offsets: &[u64]) -> Result<ID3D12CommandList, Reject> {
         let mut batch = crate::rt::BuildBatch::default();
         // SAFETY: this pair only returns to the pool when the producer's
         // joined fence has retired. The producer also holds every build input.
         unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            self.allocator.Reset().map_err(|_| Reject::Allocation)?;
+            self.list.Reset(&self.allocator, None).map_err(|_| Reject::Allocation)?;
             let gpu = scratch.GetGPUVirtualAddress();
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -218,12 +539,19 @@ impl Recording {
                 {
                     crate::barriers::t4_order_builds(&self.list);
                 }
-                self.list.BuildRaytracingAccelerationStructure(&desc, None);
+                if build.nvapi_triangles {
+                    if !crate::nvapi::build_blas_ex(&self.list, &desc, None) {
+                        let _ = self.list.Close();
+                        return Err(Reject::BuildEffects);
+                    }
+                } else {
+                    self.list.BuildRaytracingAccelerationStructure(&desc, None);
+                }
             }
             crate::barriers::t4_order_builds(&self.list);
             self.list.ResourceBarrier(&[crate::host::transition(scratch, uav, common)]);
-            self.list.Close()?;
-            self.list.cast()
+            self.list.Close().map_err(|_| Reject::Allocation)?;
+            self.list.cast().map_err(|_| Reject::Allocation)
         }
     }
 }
@@ -241,6 +569,7 @@ static SPARES: Mutex<Vec<PacketMemory>> = Mutex::new(Vec::new());
 pub(crate) struct Packet {
     pub(crate) direct: ID3D12CommandList,
     pub(crate) compute: ID3D12CommandList,
+    pub(crate) is_async_blas: bool,
     memory: Option<PacketMemory>,
 }
 
@@ -257,7 +586,13 @@ impl Drop for Packet {
 }
 
 impl Packet {
+    #[cfg(test)]
     pub(crate) fn record(host: &crate::host::Host, builds: &[Build<'_>]) -> Result<Self, Reject> {
+        Self::record_kind(host, builds, false)
+    }
+
+    pub(crate) fn record_kind(host: &crate::host::Host, builds: &[Build<'_>], is_async_blas: bool) -> Result<Self, Reject> {
+        host.sweep_t4_retired();
         let mut scratch_bytes = 0u64;
         let mut offsets = Vec::with_capacity(builds.len());
         for build in builds {
@@ -293,9 +628,9 @@ impl Packet {
                 cap,
             },
         };
-        let direct = memory.direct.record(builds, &memory.scratch, &offsets).map_err(|_| Reject::Allocation)?;
-        let compute = memory.compute.record(builds, &memory.scratch, &offsets).map_err(|_| Reject::Allocation)?;
-        Ok(Self { direct, compute, memory: Some(memory) })
+        let direct = memory.direct.record(builds, &memory.scratch, &offsets)?;
+        let compute = memory.compute.record(builds, &memory.scratch, &offsets)?;
+        Ok(Self { direct, compute, is_async_blas, memory: Some(memory) })
     }
 }
 
@@ -455,8 +790,8 @@ mod tests {
             ..Default::default()
         });
         let packet = Packet::record(host, &[
-            Build { desc: &blas, scratch_bytes: blas_sizes.ScratchDataSizeInBytes, result_bytes: blas_sizes.ResultDataMaxSizeInBytes, snapshot: None },
-            Build { desc: &tlas, scratch_bytes: tlas_sizes.ScratchDataSizeInBytes, result_bytes: tlas_sizes.ResultDataMaxSizeInBytes, snapshot: Some(&snapshot) },
+            Build { desc: &blas, scratch_bytes: blas_sizes.ScratchDataSizeInBytes, result_bytes: blas_sizes.ResultDataMaxSizeInBytes, snapshot: None, nvapi_triangles: false },
+            Build { desc: &tlas, scratch_bytes: tlas_sizes.ScratchDataSizeInBytes, result_bytes: tlas_sizes.ResultDataMaxSizeInBytes, snapshot: Some(&snapshot), nvapi_triangles: false },
         ]).expect("record paired BLAS/TLAS packet");
         unsafe {
             assert_eq!(packet.direct.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -494,5 +829,39 @@ mod tests {
         assert!(!verifies_snapshot(4096, 256, 128, 4096, 3));
         assert!(!verifies_snapshot(4096, 256, 128, 4096 + 64, 2));
         assert!(!verifies_snapshot(4096, 64, 128, 4096, 2));
+    }
+
+    #[test]
+    fn cross_submit_launch_gate_and_negative_control_mutants() {
+        // Solo / tail async_blas packet with clean submission tail is eligible.
+        assert!(can_launch_cross_submit(true, 1, 2, false, false, false, false));
+        assert!(can_launch_cross_submit(true, 0, 1, false, false, false, false));
+
+        // Negative controls: every single guard must independently block cross-submit launch.
+        assert!(!can_launch_cross_submit(false, 1, 2, false, false, false, false));
+        assert!(!can_launch_cross_submit(true, 1, 3, false, false, false, false));
+        assert!(!can_launch_cross_submit(true, 1, 2, true, false, false, false));
+        assert!(!can_launch_cross_submit(true, 1, 2, false, true, false, false));
+        assert!(!can_launch_cross_submit(true, 1, 2, false, false, true, false));
+        assert!(!can_launch_cross_submit(true, 1, 2, false, false, false, true));
+    }
+
+    #[test]
+    fn cross_submit_join_classifier_and_flight_fence_gating() {
+        // Clean independent graphics submission overlaps without stalling Direct.
+        assert_eq!(cross_submit_join_reason(false, false, false, false), None);
+        // Precedence: Consumer > UnknownPick > SharedResource > Barrier.
+        assert_eq!(cross_submit_join_reason(true, true, true, true), Some(CrossJoinReason::Consumer));
+        assert_eq!(cross_submit_join_reason(false, true, true, true), Some(CrossJoinReason::UnknownPick));
+        assert_eq!(cross_submit_join_reason(false, false, true, true), Some(CrossJoinReason::SharedResource));
+        assert_eq!(cross_submit_join_reason(false, false, false, true), Some(CrossJoinReason::Barrier));
+
+        // Flight landing gate must wait for BOTH graphics fence AND cross-submit t4_fence.
+        assert!(flight_fence_ready(5, 5, 0, 0));
+        assert!(!flight_fence_ready(5, 4, 0, 0));
+        assert!(!flight_fence_ready(5, 5, 3, 2), "must not recycle producer before t4_fence completes");
+        assert!(flight_fence_ready(5, 5, 3, 3));
+        assert!(!flight_fence_ready(5, u64::MAX, 3, 3), "device removed on graphics fence");
+        assert!(!flight_fence_ready(5, 5, 3, u64::MAX), "device removed on t4 fence");
     }
 }

@@ -10,7 +10,7 @@ use windows::{
     core::{HSTRING, Interface},
 };
 
-const NAME: &str = "Compatibility Launcher.lnk";
+const NAME: &str = "LMB Launcher.lnk";
 
 pub(super) fn folder() -> Result<PathBuf> {
     unsafe {
@@ -27,8 +27,12 @@ fn link() -> Result<IShellLinkW> {
 
 pub(super) fn create(root: &Path, desktop: &Path) -> Result<()> {
     let root = core::resolved_root(root)?;
-    let target = core::inside(&root, Path::new("larp-launcher.exe"))?;
-    ensure!(target.is_file(), "Cannot find larp-launcher.exe");
+    let candidate = core::current_launcher_exe(&root);
+    let leaf = candidate
+        .file_name()
+        .context("Missing launcher executable name")?;
+    let target = core::inside(&root, Path::new(leaf))?;
+    ensure!(target.is_file(), "Cannot find launcher executable");
     let path = core::inside(desktop, Path::new(NAME))?;
     ensure!(!path.try_exists()?, "Desktop shortcut already exists");
     let tmp = tempfile::Builder::new()
@@ -70,7 +74,7 @@ fn desktop_shortcut_in_temp_folder() -> Result<()> {
         let mut dir = [0; 1024];
         unsafe {
             shortcut.cast::<IPersistFile>()?.Load(
-                &HSTRING::from(desktop.join("Compatibility Launcher.lnk").as_os_str()),
+                &HSTRING::from(desktop.join("LMB Launcher.lnk").as_os_str()),
                 STGM_READ,
             )?;
             shortcut.GetPath(&mut exe, std::ptr::null_mut(), 0)?;

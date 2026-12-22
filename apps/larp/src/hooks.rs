@@ -3,7 +3,9 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+mod tupdate_hle;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -447,6 +449,20 @@ mod ui_pool_tests {
     }
 
     #[test]
+    fn native_3840x1600_settings_cave_writes_the_full_output_size() {
+        let base = 0x1_4000_0000usize;
+        let mut output_store = vec![0x48, 0xb8];
+        output_store.extend_from_slice(&3840u32.to_le_bytes());
+        output_store.extend_from_slice(&1600u32.to_le_bytes());
+        output_store.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]);
+
+        for stage in [None, Some(base + 0x0800_0000)] {
+            let cave = settings_cave_bytes(base, (3840, 1600), (3840, 2160), stage).unwrap();
+            assert!(cave.windows(output_store.len()).any(|bytes| bytes == output_store));
+        }
+    }
+
+    #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (1440p)
@@ -458,6 +474,11 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 2160)), 150 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3840, 1600)), 114 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2400), (2560, 1600)), 104 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1600)), 98 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2400), (1920, 1200)), 90 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (1920, 1200)), 84 << 20);
     }
 }
 
@@ -618,7 +639,262 @@ unsafe fn range_allocator_node_check_patch(blake3_hex: &str, base: usize) {
     }
 }
 
+const FRAME_RING_MIN_PAGES: u32 = 32;
+/// Hard upper bound proved by the packed 32-bit per-context transient quota word
+/// (`0x49b0`, `0x31b90`, `0x4deb640`, `0x55cc030`, `0x57300`, `0x94460`, `0x2483f40`):
+/// `quota` (bits 0..7), `used` (bits 8..15), and `borrowed` (bits 16..23) are
+/// 8-bit unsigned fields. Keeping `page_count <= 255` guarantees
+/// `page_count - 4 <= 251` across all rank budgets and global borrow reserve.
+const FRAME_RING_MAX_PAGES: u32 = 255;
+const FRAME_RING_FALLBACK_PAGES: u32 = 32;
+const FRAME_RING_MIN_PAGE_KB: u32 = 64;
+const FRAME_RING_MAX_PAGE_KB: u32 = 4096;
+const FRAME_RING_FALLBACK_PAGE_BYTES: u32 = 256 * 1024;
+/// Joint transient pool cap (`256 MiB`): strictly below `u32::MAX` for
+/// `FUN_14247ac20`'s 32-bit `page_size * page_count`, keeps `FUN_141e86440`'s
+/// stack physical-page array under 64 KiB, and preserves process commit headroom.
+const FRAME_RING_MAX_POOL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameRingConfig {
+    pages: Option<u32>,
+    page_bytes: Option<u32>,
+    pages_clamped_from: Option<u32>,
+    page_kb_adjusted_from: Option<u32>,
+}
+
+struct FrameRingAt {
+    fr: larp_game::hooks::FrameRing,
+    base: usize,
+    cfg: FrameRingConfig,
+}
+
+static FRAME_RING_AT: std::sync::OnceLock<FrameRingAt> = std::sync::OnceLock::new();
+static FRAME_RING_INIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FRAME_RING_APPLIED: AtomicBool = AtomicBool::new(false);
+
+fn parse_frame_ring_pages(value: Option<&str>) -> Result<Option<(u32, Option<u32>)>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(None),
+        _ => match trimmed.parse::<u32>() {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                let clamped = n.clamp(FRAME_RING_MIN_PAGES, FRAME_RING_MAX_PAGES);
+                Ok(Some((clamped, (clamped != n).then_some(n))))
+            }
+            Err(_) => Err(format!("invalid LARP_FRAME_RING_PAGES={raw:?}")),
+        },
+    }
+}
+
+fn parse_frame_ring_page_kb(value: Option<&str>) -> Result<Option<(u32, Option<u32>)>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Ok(None),
+        _ => match trimmed.parse::<u32>() {
+            Ok(0) => Ok(None),
+            Ok(kb) => {
+                let clamped = kb.clamp(FRAME_RING_MIN_PAGE_KB, FRAME_RING_MAX_PAGE_KB);
+                let aligned_kb = ((clamped + 63) & !63).min(FRAME_RING_MAX_PAGE_KB);
+                Ok(Some((aligned_kb * 1024, (aligned_kb != kb).then_some(kb))))
+            }
+            Err(_) => Err(format!("invalid LARP_FRAME_RING_PAGE_KB={raw:?}")),
+        },
+    }
+}
+
+fn parse_frame_ring_config(
+    pages_env: Option<&str>,
+    page_kb_env: Option<&str>,
+) -> (Option<FrameRingConfig>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let (pages, pages_clamped_from) = match parse_frame_ring_pages(pages_env) {
+        Ok(Some((p, from))) => (Some(p), from),
+        Ok(None) => (None, None),
+        Err(e) => {
+            warnings.push(e);
+            (None, None)
+        }
+    };
+    let (page_bytes, page_kb_adjusted_from) = match parse_frame_ring_page_kb(page_kb_env) {
+        Ok(Some((b, from))) => (Some(b), from),
+        Ok(None) => (None, None),
+        Err(e) => {
+            warnings.push(e);
+            (None, None)
+        }
+    };
+    if pages.is_none() && page_bytes.is_none() {
+        (None, warnings)
+    } else {
+        (
+            Some(FrameRingConfig { pages, page_bytes, pages_clamped_from, page_kb_adjusted_from }),
+            warnings,
+        )
+    }
+}
+
+/// Resolves the final `(page_count, page_size_bytes, budget_capped)` pair from
+/// the title's boot values and user config, enforcing 8-bit `page_count <= 255`,
+/// 64 KiB `page_size` alignment, and the `256 MiB` total transient pool budget.
+fn resolve_frame_ring_values(stock_pages: u32, stock_page_bytes: u32, cfg: FrameRingConfig) -> (u32, u32, bool) {
+    let eff_pages = if stock_pages == 0 { FRAME_RING_FALLBACK_PAGES } else { stock_pages };
+    let eff_page_bytes = if stock_page_bytes == 0 {
+        FRAME_RING_FALLBACK_PAGE_BYTES
+    } else {
+        (stock_page_bytes.saturating_add(0xFFFF) & !0xFFFF).max(FRAME_RING_MIN_PAGE_KB * 1024)
+    };
+    let pages = cfg.pages.unwrap_or(eff_pages).clamp(FRAME_RING_MIN_PAGES, FRAME_RING_MAX_PAGES);
+    let mut page_bytes = cfg
+        .page_bytes
+        .unwrap_or(eff_page_bytes)
+        .saturating_add(0xFFFF)
+        & !0xFFFF;
+    page_bytes = page_bytes.max(FRAME_RING_MIN_PAGE_KB * 1024);
+
+    let mut budget_capped = false;
+    if u64::from(pages) * u64::from(page_bytes) > FRAME_RING_MAX_POOL_BYTES {
+        let max_per_page = (FRAME_RING_MAX_POOL_BYTES / u64::from(pages)) & !0xFFFF;
+        page_bytes = (max_per_page as u32).max(FRAME_RING_MIN_PAGE_KB * 1024);
+        budget_capped = true;
+    }
+    (pages, page_bytes, budget_capped)
+}
+
+/// Verifies both the `FUN_142478440` prologue bytes and the `0x2478465`
+/// `call 0x145caba60; mov eax, [page_size]` anchor bytes against the mapped image.
+fn frame_ring_site_matches(
+    fr: &larp_game::hooks::FrameRing,
+    prologue_bytes: &[u8],
+    anchor_bytes: &[u8],
+) -> bool {
+    if prologue_bytes != fr.graphics_init.entry || anchor_bytes != fr.anchor_bytes {
+        return false;
+    }
+    if anchor_bytes.len() < 11 || anchor_bytes[0] != 0xE8 || anchor_bytes[5..7] != [0x8B, 0x05] {
+        return false;
+    }
+    let disp = i32::from_le_bytes([anchor_bytes[7], anchor_bytes[8], anchor_bytes[9], anchor_bytes[10]]) as i64;
+    let target = fr.anchor_rva as i64 + anchor_bytes.len() as i64 + disp;
+    target == fr.page_size as i64
+}
+
+extern "system" fn frame_ring_graphics_init() -> u64 {
+    let orig: extern "system" fn() -> u64 =
+        unsafe { std::mem::transmute(FRAME_RING_INIT_ORIG.load(Ordering::Acquire)) };
+    if let Some(at) = FRAME_RING_AT.get()
+        && !FRAME_RING_APPLIED.swap(true, Ordering::AcqRel)
+    {
+        let size_ptr = (at.base + at.fr.page_size) as *mut u32;
+        let count_ptr = (at.base + at.fr.page_count) as *mut u32;
+        // SAFETY: `page_size` and `page_count` are aligned title globals written
+        // once before `FUN_142478440` and read inside it during single-threaded boot.
+        let (old_page_bytes, old_pages) = unsafe { (size_ptr.read_unaligned(), count_ptr.read_unaligned()) };
+        let (new_pages, new_page_bytes, budget_capped) =
+            resolve_frame_ring_values(old_pages, old_page_bytes, at.cfg);
+        unsafe {
+            size_ptr.write_unaligned(new_page_bytes);
+            count_ptr.write_unaligned(new_pages);
+        }
+        let old_mib = (u64::from(if old_pages == 0 { FRAME_RING_FALLBACK_PAGES } else { old_pages })
+            * u64::from(if old_page_bytes == 0 { FRAME_RING_FALLBACK_PAGE_BYTES } else { old_page_bytes }))
+            >> 20;
+        let new_mib = (u64::from(new_pages) * u64::from(new_page_bytes)) >> 20;
+        if budget_capped {
+            tracing::warn!(
+                "hook: frame_ring capped page_size to {} KiB so {} pages fit within {} MiB budget",
+                new_page_bytes >> 10,
+                new_pages,
+                FRAME_RING_MAX_POOL_BYTES >> 20,
+            );
+        }
+        tracing::info!(
+            "hook: frame_ring transient pool {}x{} KiB ({old_mib} MiB) -> {}x{} KiB ({new_mib} MiB)",
+            old_pages,
+            old_page_bytes >> 10,
+            new_pages,
+            new_page_bytes >> 10,
+        );
+    }
+    orig()
+}
+
+/// Installs the opt-in `LARP_FRAME_RING_PAGES` / `LARP_FRAME_RING_PAGE_KB`
+/// boot hook on `FUN_142478440` (`rdev_graphics_init_q`). Default is OFF
+/// (neither env set or both `0` -> no detour placed).
+pub fn frame_ring(blake3_hex: &str, base: usize) {
+    let pages_env = std::env::var("LARP_FRAME_RING_PAGES").ok();
+    let page_kb_env = std::env::var("LARP_FRAME_RING_PAGE_KB").ok();
+    let (cfg, warnings) = parse_frame_ring_config(pages_env.as_deref(), page_kb_env.as_deref());
+    for w in warnings {
+        tracing::warn!("hook: frame_ring ignoring {w}");
+    }
+    let Some(cfg) = cfg else {
+        return;
+    };
+    if let Some(orig) = cfg.pages_clamped_from {
+        tracing::warn!(
+            "hook: LARP_FRAME_RING_PAGES={orig} clamped to {} (8-bit packed transient quota ceiling is {FRAME_RING_MAX_PAGES}; floor is {FRAME_RING_MIN_PAGES})",
+            cfg.pages.unwrap_or(FRAME_RING_MAX_PAGES),
+        );
+    }
+    if let Some(orig) = cfg.page_kb_adjusted_from {
+        tracing::warn!(
+            "hook: LARP_FRAME_RING_PAGE_KB={orig} adjusted to {} KiB (64 KiB aligned, {FRAME_RING_MIN_PAGE_KB}..={FRAME_RING_MAX_PAGE_KB} KiB)",
+            cfg.page_bytes.unwrap_or(0) >> 10,
+        );
+    }
+    let Some(fr) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_ring) else {
+        tracing::warn!("hook: none for this build (frame_ring)");
+        return;
+    };
+    // SAFETY: title image is mapped at `base` and idle before title runs.
+    let prologue = unsafe { std::slice::from_raw_parts((base + fr.graphics_init.rva) as *const u8, fr.graphics_init.entry.len()) };
+    let anchor = unsafe { std::slice::from_raw_parts((base + fr.anchor_rva) as *const u8, fr.anchor_bytes.len()) };
+    if !frame_ring_site_matches(&fr, prologue, anchor) {
+        tracing::warn!(
+            "hook: frame_ring bytes at title+{:#x} / title+{:#x} do not match table; skipping",
+            fr.graphics_init.rva,
+            fr.anchor_rva,
+        );
+        return;
+    }
+    let _ = FRAME_RING_AT.set(FrameRingAt { fr, base, cfg });
+    // SAFETY: bytes verified above; no title threads run yet.
+    match unsafe {
+        larp_loader::detour(
+            base + fr.graphics_init.rva,
+            fr.graphics_init.entry,
+            fr.graphics_init.rip_relative,
+            frame_ring_graphics_init as *const () as usize,
+            &FRAME_RING_INIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: frame_ring armed on title+{:#x} (pages={:?}, page_kb={:?})",
+            fr.graphics_init.rva,
+            cfg.pages,
+            cfg.page_bytes.map(|b| b >> 10),
+        ),
+        Err(e) => tracing::warn!("hook: frame_ring detour at title+{:#x} failed: {e}", fr.graphics_init.rva),
+    }
+}
+
 pub fn capacities(blake3_hex: &str, base: usize) {
+    frame_ring(blake3_hex, base);
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
         return;
@@ -788,6 +1064,9 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
+    if larp_gpu::uma_harvest::on() {
+        larp_gpu::uma_harvest::ranges_published(&chunks);
+    }
     larp_hle::streamed::placed(pager_windows(), &chunks);
 }
 
@@ -1004,6 +1283,7 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         larp_hle::pager::not_reserved(size);
         return 0;
     }
+    larp_hle::pager::output_requested(larp_hle::settings::effective_resolution());
     larp_hle::pager::open(arena as usize, size);
     let pieces =
         larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);
@@ -1418,10 +1698,1245 @@ fn job_futex_enabled() -> bool {
     })
 }
 
-/// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
-/// `WakeByAddressSingle` on `[slot + 0x10]`. Count active workers first, then
-/// wake only slots successfully claimed with the remaining wake budget.
-extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+mod worker_events {
+    use super::{AtomicU32, AtomicU64, AtomicUsize, SYSDEP_WAIT_TIMEOUT_MS};
+    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    pub(super) const DEFAULT_HYBRID_SPIN_ITERS: u32 = 128;
+    const MAX_HYBRID_SPIN_ITERS: u32 = 65_536;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(super) enum WaitMode {
+        Address = 0,
+        Event = 1,
+        Hybrid = 2,
+    }
+
+    impl WaitMode {
+        #[inline]
+        fn from_raw(raw: u8) -> Self {
+            match raw {
+                1 => Self::Event,
+                2 => Self::Hybrid,
+                _ => Self::Address,
+            }
+        }
+    }
+
+    static MODE: AtomicU8 = AtomicU8::new(WaitMode::Address as u8);
+    static HYBRID_SPIN_ITERS: AtomicU32 = AtomicU32::new(DEFAULT_HYBRID_SPIN_ITERS);
+    static RECORDS: [Record; 256] = [const { Record::new() }; 256];
+    static WAIT_ERRORS: AtomicU64 = AtomicU64::new(0);
+    static SIGNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+    #[repr(align(64))]
+    struct Record {
+        key: AtomicUsize,
+        handle: AtomicUsize,
+        ticket: AtomicU64,
+        generation: AtomicU64,
+    }
+
+    impl Record {
+        const fn new() -> Self {
+            Self {
+                key: AtomicUsize::new(0),
+                handle: AtomicUsize::new(0),
+                ticket: AtomicU64::new(0),
+                generation: AtomicU64::new(0),
+            }
+        }
+
+        fn handle(&self) -> HANDLE {
+            self.handle.load(Relaxed) as HANDLE
+        }
+
+        // Only the worker owning this slot advances its generation.
+        fn next_nonzero(&self) -> u64 {
+            let t = self.generation.load(Relaxed).wrapping_add(1).max(1);
+            self.generation.store(t, Relaxed);
+            t
+        }
+    }
+
+    fn requested(raw: Option<&str>, known: bool, futex: bool, linked: bool) -> WaitMode {
+        let value = raw.unwrap_or_default().trim();
+        let wanted = if value.eq_ignore_ascii_case("0")
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("no")
+            || value.eq_ignore_ascii_case("address")
+            || value.eq_ignore_ascii_case("futex")
+            || value.eq_ignore_ascii_case("default")
+        {
+            return WaitMode::Address;
+        } else if value.is_empty()
+            || value.eq_ignore_ascii_case("event")
+            || value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("on")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+        {
+            Some(WaitMode::Event)
+        } else if value.eq_ignore_ascii_case("hybrid") {
+            Some(WaitMode::Hybrid)
+        } else {
+            None
+        };
+        let reason = match wanted {
+            Some(_) if !known => "unverified image",
+            Some(_) if !futex => "job futex disabled",
+            Some(_) if !linked => "linked recheck disabled",
+            Some(mode) => return mode,
+            None => "unknown mode",
+        };
+        tracing::warn!(
+            value = if value.is_empty() { "event (default)" } else { value },
+            reason,
+            "LARP_SYSDEP_WAIT_MODE: falling back to address waits"
+        );
+        WaitMode::Address
+    }
+
+    fn parse_spin_iters(raw: Option<&str>) -> u32 {
+        let Some(raw) = raw else {
+            return DEFAULT_HYBRID_SPIN_ITERS;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            return DEFAULT_HYBRID_SPIN_ITERS;
+        }
+        match value.parse::<u32>() {
+            Ok(n) if n > MAX_HYBRID_SPIN_ITERS => {
+                tracing::warn!(
+                    value,
+                    max = MAX_HYBRID_SPIN_ITERS,
+                    "LARP_SYSDEP_SPIN_ITERS exceeds cap, clamping"
+                );
+                MAX_HYBRID_SPIN_ITERS
+            }
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!(
+                    value,
+                    default = DEFAULT_HYBRID_SPIN_ITERS,
+                    "LARP_SYSDEP_SPIN_ITERS invalid, using default"
+                );
+                DEFAULT_HYBRID_SPIN_ITERS
+            }
+        }
+    }
+
+    fn prepare(
+        records: &[Record],
+        mut create: impl FnMut() -> HANDLE,
+        close: impl Fn(HANDLE),
+    ) -> bool {
+        for (i, record) in records.iter().enumerate() {
+            let handle = create();
+            if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                for prior in &records[..i] {
+                    close(prior.handle.swap(0, Relaxed) as HANDLE);
+                }
+                tracing::warn!(%error, "CreateEventW failed, using address waits");
+                return false;
+            }
+            record.handle.store(handle as usize, Relaxed);
+        }
+        true
+    }
+
+    fn create_event() -> HANDLE {
+        unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) }
+    }
+
+    pub(super) fn init(known: bool) {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let wanted = requested(
+                std::env::var("LARP_SYSDEP_WAIT_MODE").ok().as_deref(),
+                known,
+                super::job_futex_enabled(),
+                crate::thread_policy::linked_recheck_enabled(),
+            );
+            if wanted != WaitMode::Address
+                && prepare(&RECORDS, create_event, |handle| unsafe {
+                    CloseHandle(handle);
+                })
+            {
+                let spin_iters = if wanted == WaitMode::Hybrid {
+                    let iters = parse_spin_iters(
+                        std::env::var("LARP_SYSDEP_SPIN_ITERS").ok().as_deref(),
+                    );
+                    HYBRID_SPIN_ITERS.store(iters, Relaxed);
+                    iters
+                } else {
+                    0
+                };
+                // Published handles, spin budget, and keys stay valid even for a delayed sender.
+                MODE.store(wanted as u8, Release);
+                match wanted {
+                    WaitMode::Event => tracing::info!("SysDependency event waits enabled"),
+                    WaitMode::Hybrid => tracing::info!(
+                        spin_iters,
+                        "SysDependency hybrid spin-before-event waits enabled"
+                    ),
+                    WaitMode::Address => unreachable!(),
+                }
+            }
+        });
+    }
+
+    #[inline]
+    pub(super) fn mode() -> WaitMode {
+        WaitMode::from_raw(MODE.load(Acquire))
+    }
+
+    #[inline]
+    pub(super) fn active() -> bool {
+        mode() != WaitMode::Address
+    }
+
+    #[inline]
+    pub(super) fn hybrid_spin_iters() -> u32 {
+        HYBRID_SPIN_ITERS.load(Relaxed)
+    }
+
+    fn lookup(records: &[Record], slot: usize, insert: bool) -> Option<&Record> {
+        if slot == 0 {
+            return None;
+        }
+        let mask = records.len() - 1;
+        let start = (slot >> 6) & mask;
+        for i in 0..records.len() {
+            let r = &records[(start + i) & mask];
+            match r.key.load(SeqCst) {
+                0 if !insert => return None,
+                0 => match r.key.compare_exchange(0, slot, SeqCst, Relaxed) {
+                    Ok(_) => return Some(r),
+                    Err(key) if key == slot => return Some(r),
+                    _ => {}
+                },
+                key if key == slot => return Some(r),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn signal(r: &Record, a: &AtomicU32, set: impl FnOnce(HANDLE) -> i32) -> bool {
+        let t = r.ticket.load(SeqCst);
+        if t != 0 && a.load(SeqCst) == 1 && r.ticket.compare_exchange(t, 0, SeqCst, Relaxed).is_ok()
+        {
+            if set(r.handle()) == 0 {
+                let errors = SIGNAL_ERRORS.fetch_add(1, Relaxed) + 1;
+                tracing::error!(errors, "SysDependency SetEvent failed");
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    // Only the winner of the awake CAS may notify. A registered worker
+    // without an armed ticket (e.g. spinning in hybrid mode) observes the
+    // claim before entering the kernel, so both sides skip kernel syscalls.
+    pub(super) fn notify_claim(slot: usize, a: &AtomicU32) -> bool {
+        if active()
+            && let Some(r) = lookup(&RECORDS, slot, false)
+        {
+            return signal(r, a, |handle| unsafe { SetEvent(handle) });
+        }
+        unsafe { super::WakeByAddressSingle(a.as_ptr().cast()) };
+        true
+    }
+
+    pub(super) unsafe fn park_if_registered(slot: usize, a: &AtomicU32) -> bool {
+        let current = mode();
+        if current == WaitMode::Address {
+            return false;
+        }
+        let Some(r) = lookup(&RECORDS, slot, true) else {
+            return false;
+        };
+        let spin_iters = if current == WaitMode::Hybrid {
+            hybrid_spin_iters()
+        } else {
+            0
+        };
+        unsafe { event_park(slot, a, r, spin_iters, |handle, ms| WaitForSingleObject(handle, ms)) };
+        true
+    }
+
+    unsafe fn event_park(
+        slot: usize,
+        a: &AtomicU32,
+        r: &Record,
+        spin_iters: u32,
+        wait: impl FnMut(HANDLE, u32) -> u32,
+    ) {
+        unsafe { event_park_with_pause(slot, a, r, spin_iters, core::hint::spin_loop, wait) };
+    }
+
+    unsafe fn event_park_with_pause(
+        slot: usize,
+        a: &AtomicU32,
+        r: &Record,
+        spin_iters: u32,
+        mut pause: impl FnMut(),
+        mut wait: impl FnMut(HANDLE, u32) -> u32,
+    ) {
+        // Hybrid fast path: briefly poll `awake` in user space while `r.ticket`
+        // remains 0. A producer claiming `a` during this window sees `ticket == 0`
+        // and skips `SetEvent` completely (zero syscalls on both sides, zero
+        // writes to `Record`). Any claim racing with spin -> park is caught by
+        // the `SeqCst` ticket/awake Dekker handshake below.
+        if a.load(Acquire) != 0 {
+            return;
+        }
+        for _ in 0..spin_iters {
+            pause();
+            if a.load(Acquire) != 0 {
+                return;
+            }
+        }
+
+        let mut end: Option<Instant> = None;
+        loop {
+            // The ticket store and predicate load must be ordered against
+            // the producer's claim and ticket load on separate words.
+            r.ticket.store(r.next_nonzero(), SeqCst);
+            if a.load(SeqCst) != 0 {
+                r.ticket.store(0, SeqCst);
+                return;
+            }
+            if unsafe { crate::thread_policy::linked_job_waiting(slot) } {
+                a.store(1, SeqCst);
+                r.ticket.store(0, SeqCst);
+                crate::thread_policy::note_linked_recheck_hit();
+                return;
+            }
+            if a.load(SeqCst) != 0 {
+                r.ticket.store(0, SeqCst);
+                return;
+            }
+            let now = Instant::now();
+            let deadline = *end.get_or_insert_with(|| {
+                now + Duration::from_millis(SYSDEP_WAIT_TIMEOUT_MS.into())
+            });
+            let left = deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000) as u32;
+            let rc = if left == 0 {
+                WAIT_TIMEOUT
+            } else {
+                wait(r.handle(), left)
+            };
+            r.ticket.store(0, SeqCst);
+            if a.load(SeqCst) != 0 {
+                return;
+            }
+            if rc == WAIT_OBJECT_0 {
+                // A late sender left a token from an earlier park.
+                continue;
+            }
+            if rc != WAIT_TIMEOUT {
+                let errors = WAIT_ERRORS.fetch_add(1, Relaxed) + 1;
+                tracing::error!(errors, rc, "SysDependency event wait failed");
+            }
+            return;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::thread_policy::sysdep_fake::Worker;
+
+        #[test]
+        fn event_requires_verified_futex_and_linked_recheck() {
+            for raw in [
+                Some("0"),
+                Some("off"),
+                Some("OFF"),
+                Some("false"),
+                Some("no"),
+                Some("address"),
+                Some("ADDRESS"),
+                Some("futex"),
+                Some(" futex "),
+                Some("default"),
+                Some("DEFAULT"),
+                Some("unknown"),
+            ] {
+                assert_eq!(requested(raw, true, true, true), WaitMode::Address, "{raw:?}");
+            }
+            for raw in [None, Some(""), Some("  "), Some("event"), Some(" EVENT "), Some("1"), Some("on")] {
+                for flags in 0..8 {
+                    let expect = if flags == 7 { WaitMode::Event } else { WaitMode::Address };
+                    assert_eq!(
+                        requested(raw, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0),
+                        expect,
+                        "{raw:?} flags={flags}"
+                    );
+                }
+            }
+            for raw in [Some("hybrid"), Some(" HYBRID ")] {
+                for flags in 0..8 {
+                    let expect = if flags == 7 { WaitMode::Hybrid } else { WaitMode::Address };
+                    assert_eq!(
+                        requested(raw, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0),
+                        expect,
+                        "{raw:?} flags={flags}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn parse_hybrid_spin_iters_defaults_clamps_and_rejects_invalid() {
+            assert_eq!(parse_spin_iters(None), DEFAULT_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("")), DEFAULT_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("   ")), DEFAULT_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("0")), 0);
+            assert_eq!(parse_spin_iters(Some(" 64 ")), 64);
+            assert_eq!(parse_spin_iters(Some("256")), 256);
+            assert_eq!(parse_spin_iters(Some("65536")), MAX_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("999999")), MAX_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("-1")), DEFAULT_HYBRID_SPIN_ITERS);
+            assert_eq!(parse_spin_iters(Some("abc")), DEFAULT_HYBRID_SPIN_ITERS);
+        }
+
+        #[test]
+        fn collision_wrap_reuse_and_capacity() {
+            let table = [const { Record::new() }; 2];
+            assert!(lookup(&table, 0, true).is_none());
+            assert!(lookup(&table, 64, false).is_none());
+            for (slot, index) in [(64, 1), (192, 0), (64, 1)] {
+                assert!(std::ptr::eq(
+                    lookup(&table, slot, true).unwrap(),
+                    &table[index]
+                ));
+                assert!(std::ptr::eq(
+                    lookup(&table, slot, false).unwrap(),
+                    &table[index]
+                ));
+            }
+            assert!(lookup(&table, 320, true).is_none());
+            assert!(lookup(&table, 320, false).is_none());
+            table[1].generation.store(u64::MAX, Relaxed);
+            assert_eq!(table[1].next_nonzero(), 1);
+        }
+
+        #[test]
+        fn failed_creation_only_closes_unpublished_handles() {
+            let table = [const { Record::new() }; 4];
+            let mut n = 0;
+            let closed = std::cell::RefCell::new(vec![]);
+            assert!(!prepare(
+                &table,
+                || {
+                    n += 1;
+                    if n == 3 {
+                        std::ptr::null_mut()
+                    } else {
+                        n as HANDLE
+                    }
+                },
+                |h| closed.borrow_mut().push(h as usize)
+            ));
+            assert_eq!(*closed.borrow(), [1, 2]);
+            assert!(table.iter().all(|r| r.handle().is_null()));
+        }
+
+        #[test]
+        fn stale_token_rearms_and_timeout_preserves_concurrent_claim() {
+            let worker = Worker::of(None);
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let mut first = 0;
+            let mut calls = 0;
+            unsafe {
+                event_park(worker.at(), &a, &r, 0, |_, ms| {
+                    calls += 1;
+                    assert!((1..=50).contains(&ms));
+                    let t = r.ticket.load(SeqCst);
+                    assert_ne!(t, 0);
+                    if calls == 1 {
+                        first = t;
+                        return WAIT_OBJECT_0;
+                    }
+                    assert_ne!(first, t);
+                    a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                    WAIT_TIMEOUT
+                });
+            }
+            assert_eq!(calls, 2);
+            assert_eq!(a.load(SeqCst), 1);
+            assert_eq!(r.ticket.load(SeqCst), 0);
+            unsafe { event_park(worker.at(), &a, &r, 0, |_, _| unreachable!()) };
+            assert!(!signal(&r, &a, |_| unreachable!()));
+        }
+
+        #[test]
+        fn failed_calls_disarm_without_fabricating_claims() {
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let worker = Worker::of(None);
+            let before = WAIT_ERRORS.load(Relaxed);
+            unsafe { event_park(worker.at(), &a, &r, 0, |_, _| u32::MAX) };
+            assert!(WAIT_ERRORS.load(Relaxed) > before);
+            assert_eq!(a.load(SeqCst), 0);
+            assert_eq!(r.ticket.load(SeqCst), 0);
+            r.ticket.store(42, SeqCst);
+            a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+            let before = SIGNAL_ERRORS.load(Relaxed);
+            assert!(!signal(&r, &a, |_| 0));
+            assert!(SIGNAL_ERRORS.load(Relaxed) > before);
+            assert_eq!(r.ticket.load(SeqCst), 0);
+            assert_eq!(a.load(SeqCst), 1);
+        }
+
+        #[test]
+        fn real_auto_reset_token_and_single_deadline() {
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let worker = Worker::of(None);
+            let handle = create_event();
+            assert!(!handle.is_null());
+            r.handle.store(handle as usize, Relaxed);
+            let mut calls = 0;
+            let start = Instant::now();
+            unsafe {
+                assert_ne!(SetEvent(handle), 0);
+                event_park(worker.at(), &a, &r, 0, |h, ms| {
+                    calls += 1;
+                    WaitForSingleObject(h, ms)
+                });
+                assert_eq!(calls, 2);
+                assert!(start.elapsed() >= Duration::from_millis(35));
+                assert_eq!(a.load(SeqCst), 0);
+                std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (r, a) = (&r, &a);
+                    scope.spawn(move || {
+                        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                        assert!(signal(r, a, |h| SetEvent(h)));
+                        assert!(!signal(r, a, |_| unreachable!()));
+                    });
+                    event_park(worker.at(), a, r, 0, |h, ms| {
+                        tx.send(()).unwrap();
+                        let rc = WaitForSingleObject(h, ms);
+                        assert_eq!(rc, WAIT_OBJECT_0);
+                        rc
+                    });
+                });
+                assert_eq!(a.load(SeqCst), 1);
+                assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+                CloseHandle(handle);
+            }
+        }
+
+        #[test]
+        fn hybrid_single_waiter_wakes_during_spin_without_kernel_calls() {
+            // Mid-spin wake AND final-iteration boundary wake must both avoid
+            // SetEvent and WaitForSingleObject completely.
+            for (budget, wake_at) in [(128u32, 17u32), (32u32, 32u32)] {
+                let worker = Worker::of(None);
+                let r = Record::new();
+                let a = AtomicU32::new(0);
+                let mut spins = 0u32;
+                unsafe {
+                    event_park_with_pause(
+                        worker.at(),
+                        &a,
+                        &r,
+                        budget,
+                        || {
+                            spins += 1;
+                            if spins == wake_at {
+                                assert_eq!(r.ticket.load(SeqCst), 0);
+                                a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                                assert!(
+                                    !signal(&r, &a, |_| panic!("SetEvent must be skipped while spinning")),
+                                    "waker must skip SetEvent when ticket == 0"
+                                );
+                            }
+                        },
+                        |_, _| panic!("WaitForSingleObject must not be called on spin hit"),
+                    );
+                }
+                assert_eq!(spins, wake_at);
+                assert_eq!(a.load(SeqCst), 1);
+                assert_eq!(r.ticket.load(SeqCst), 0);
+                assert_eq!(r.generation.load(Relaxed), 0);
+            }
+        }
+
+        #[test]
+        fn hybrid_single_waiter_parks_on_event_after_spin_exhausts() {
+            let worker = Worker::of(None);
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let handle = create_event();
+            assert!(!handle.is_null());
+            r.handle.store(handle as usize, Relaxed);
+            let spins = AtomicU32::new(0);
+            unsafe {
+                std::thread::scope(|scope| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (r_ref, a_ref, spins_ref) = (&r, &a, &spins);
+                    let producer = scope.spawn(move || {
+                        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert_ne!(r_ref.ticket.load(SeqCst), 0);
+                        assert_eq!(spins_ref.load(Acquire), 32);
+                        a_ref.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                        assert!(signal(r_ref, a_ref, |h| SetEvent(h)));
+                    });
+                    event_park_with_pause(
+                        worker.at(),
+                        &a,
+                        &r,
+                        32,
+                        || {
+                            spins.fetch_add(1, Release);
+                            core::hint::spin_loop();
+                        },
+                        |h, ms| {
+                            assert!((1..=50).contains(&ms));
+                            tx.send(()).unwrap();
+                            let rc = WaitForSingleObject(h, 2_000);
+                            assert_eq!(rc, WAIT_OBJECT_0);
+                            rc
+                        },
+                    );
+                    producer.join().unwrap();
+                });
+                assert_eq!(spins.load(Acquire), 32);
+                assert_eq!(a.load(SeqCst), 1);
+                assert_eq!(r.ticket.load(SeqCst), 0);
+                assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+                CloseHandle(handle);
+            }
+        }
+
+        #[test]
+        fn hybrid_timeout_expiry_after_spin_preserves_awake_zero() {
+            let worker = Worker::of(None);
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let handle = create_event();
+            assert!(!handle.is_null());
+            r.handle.store(handle as usize, Relaxed);
+            let mut spins = 0u32;
+            let mut wait_calls = 0u32;
+            let start = Instant::now();
+            unsafe {
+                event_park_with_pause(
+                    worker.at(),
+                    &a,
+                    &r,
+                    16,
+                    || {
+                        spins += 1;
+                        core::hint::spin_loop();
+                    },
+                    |h, ms| {
+                        wait_calls += 1;
+                        assert!((1..=50).contains(&ms));
+                        WaitForSingleObject(h, ms)
+                    },
+                );
+                CloseHandle(handle);
+            }
+            assert_eq!(spins, 16);
+            assert_eq!(wait_calls, 1);
+            assert!(start.elapsed() >= Duration::from_millis(35));
+            assert_eq!(a.load(SeqCst), 0);
+            assert_eq!(r.ticket.load(SeqCst), 0);
+        }
+
+        #[test]
+        fn hybrid_multi_waiter_wake_one_wake_all_and_mixed_spin_park() {
+            use crate::thread_policy::{QueueWake, wake_exact_with_stats};
+            use std::sync::atomic::AtomicBool;
+
+            // Part 1: Wake-one vs wake-all across 4 parked workers.
+            let workers: Vec<Worker> = (0..4).map(|_| Worker::of(None)).collect();
+            let records = [const { Record::new() }; 4];
+            let handles: Vec<HANDLE> = (0..4)
+                .map(|i| {
+                    let h = create_event();
+                    assert!(!h.is_null());
+                    records[i].handle.store(h as usize, Relaxed);
+                    h
+                })
+                .collect();
+            let slots: Vec<usize> = workers.iter().map(Worker::at).collect();
+            let woke_count = AtomicU32::new(0);
+
+            std::thread::scope(|scope| {
+                for i in 0..4 {
+                    let slot = slots[i];
+                    let r = &records[i];
+                    let woke = &woke_count;
+                    scope.spawn(move || {
+                        let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                        unsafe {
+                            event_park(slot, a, r, 16, |h, ms| {
+                                assert!((1..=50).contains(&ms));
+                                let rc = WaitForSingleObject(h, 5_000);
+                                assert_eq!(rc, WAIT_OBJECT_0);
+                                rc
+                            });
+                        }
+                        assert_eq!(a.load(SeqCst), 1);
+                        woke.fetch_add(1, Release);
+                    });
+                }
+
+                let end = Instant::now() + Duration::from_secs(2);
+                while records.iter().any(|r| r.ticket.load(SeqCst) == 0) {
+                    assert!(Instant::now() < end, "all 4 workers must park");
+                    std::thread::yield_now();
+                }
+
+                let word = |i: usize| unsafe { &*((slots[i] + 0x10) as *const AtomicU32) };
+                let mut set_events = 0u32;
+                let stats1 = wake_exact_with_stats(
+                    4,
+                    1,
+                    QueueWake::Off,
+                    false,
+                    word,
+                    |i| {
+                        if signal(&records[i], word(i), |h| unsafe { SetEvent(h) }) {
+                            set_events += 1;
+                        }
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                assert_eq!(stats1.woken, 1);
+                assert_eq!(set_events, 1);
+
+                let end = Instant::now() + Duration::from_secs(2);
+                while woke_count.load(Acquire) < 1 {
+                    assert!(Instant::now() < end, "wake-one worker did not wake");
+                    std::thread::yield_now();
+                }
+                // Give the other 3 threads a brief beat; they must remain parked.
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(woke_count.load(Acquire), 1);
+                assert_eq!(records.iter().filter(|r| r.ticket.load(SeqCst) != 0).count(), 3);
+
+                // Wake-all wakes the remaining 3 parked workers.
+                let mut set_events_rest = 0u32;
+                let stats_all = wake_exact_with_stats(
+                    4,
+                    4,
+                    QueueWake::Off,
+                    false,
+                    word,
+                    |i| {
+                        if signal(&records[i], word(i), |h| unsafe { SetEvent(h) }) {
+                            set_events_rest += 1;
+                        }
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                assert_eq!(stats_all.woken, 3);
+                assert_eq!(set_events_rest, 3);
+            });
+            assert_eq!(woke_count.load(Acquire), 4);
+
+            // Part 2: Mixed wake-all (2 parked + 2 spinning) must emit exactly 2 SetEvents.
+            for w in &workers {
+                w.set_awake(0);
+            }
+            struct ReleaseOnDrop<'a>(&'a AtomicBool);
+            impl Drop for ReleaseOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Release);
+                }
+            }
+            let spinning_ready = AtomicU32::new(0);
+            let release_spin = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let _release_guard = ReleaseOnDrop(&release_spin);
+                for i in 0..4 {
+                    let slot = slots[i];
+                    let r = &records[i];
+                    let spinning_ready = &spinning_ready;
+                    let release_spin = &release_spin;
+                    scope.spawn(move || {
+                        let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                        if i < 2 {
+                            unsafe {
+                                event_park(slot, a, r, 0, |h, ms| {
+                                    assert!((1..=50).contains(&ms));
+                                    let rc = WaitForSingleObject(h, 5_000);
+                                    assert_eq!(rc, WAIT_OBJECT_0);
+                                    rc
+                                });
+                            }
+                        } else {
+                            let mut announced = false;
+                            unsafe {
+                                event_park_with_pause(
+                                    slot,
+                                    a,
+                                    r,
+                                    16,
+                                    || {
+                                        if !announced {
+                                            announced = true;
+                                            spinning_ready.fetch_add(1, Release);
+                                            while !release_spin.load(Acquire) && a.load(Acquire) == 0
+                                            {
+                                                std::thread::yield_now();
+                                            }
+                                        }
+                                    },
+                                    |_, _| panic!("spinning worker {i} must not park"),
+                                );
+                            }
+                        }
+                        assert_eq!(a.load(SeqCst), 1);
+                    });
+                }
+
+                let end = Instant::now() + Duration::from_secs(2);
+                while records[0].ticket.load(SeqCst) == 0
+                    || records[1].ticket.load(SeqCst) == 0
+                    || spinning_ready.load(Acquire) < 2
+                {
+                    assert!(Instant::now() < end, "mixed pool did not reach ready state");
+                    std::thread::yield_now();
+                }
+
+                let word = |i: usize| unsafe { &*((slots[i] + 0x10) as *const AtomicU32) };
+                let mut set_events = 0u32;
+                let stats = wake_exact_with_stats(
+                    4,
+                    4,
+                    QueueWake::Off,
+                    false,
+                    word,
+                    |i| {
+                        if signal(&records[i], word(i), |h| unsafe { SetEvent(h) }) {
+                            set_events += 1;
+                        }
+                    },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                release_spin.store(true, Release);
+                assert_eq!(stats.woken, 4);
+                assert_eq!(
+                    set_events, 2,
+                    "only the 2 parked workers should incur SetEvent; 2 spinning workers skip it"
+                );
+            });
+
+            for h in handles {
+                unsafe { CloseHandle(h) };
+            }
+        }
+
+        #[test]
+        fn hybrid_rapid_ping_pong_stress_zero_lost_wakeups() {
+            use crate::thread_policy::{QueueWake, wake_exact_with_stats};
+            use std::sync::atomic::AtomicBool;
+
+            struct AbortOnDrop<'a>(&'a AtomicBool);
+            impl Drop for AbortOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, SeqCst);
+                }
+            }
+
+            // Single-worker ping-pong across 0, 16, 128, and 512 spin budgets.
+            let worker = Worker::of(None);
+            let slot = worker.at();
+            let r = Record::new();
+            let handle = create_event();
+            assert!(!handle.is_null());
+            r.handle.store(handle as usize, Relaxed);
+
+            let budgets = [0u32, 16, 128, 512];
+            let rounds_per_budget = 400u32;
+            let total_rounds = budgets.len() as u32 * rounds_per_budget;
+            let waiter_round = AtomicU32::new(0);
+            let prod_round = AtomicU32::new(0);
+            let aborted = AtomicBool::new(false);
+            let set_events = AtomicU32::new(0);
+            let kernel_waits = AtomicU32::new(0);
+
+            std::thread::scope(|scope| {
+                let (r_ref, wr_ref, pr_ref, ab_ref, set_ref, waits_ref) = (
+                    &r,
+                    &waiter_round,
+                    &prod_round,
+                    &aborted,
+                    &set_events,
+                    &kernel_waits,
+                );
+                let producer = scope.spawn(move || {
+                    let _guard = AbortOnDrop(ab_ref);
+                    let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                    for round in 0..total_rounds {
+                        let expect = round + 1;
+                        while wr_ref.load(Acquire) < expect {
+                            if ab_ref.load(Acquire) {
+                                return;
+                            }
+                            core::hint::spin_loop();
+                        }
+                        match round % 4 {
+                            0 => {}
+                            1 => {
+                                for _ in 0..24 {
+                                    core::hint::spin_loop();
+                                }
+                            }
+                            2 => std::thread::yield_now(),
+                            _ => {
+                                let end = Instant::now() + Duration::from_secs(2);
+                                while r_ref.ticket.load(SeqCst) == 0 {
+                                    if ab_ref.load(Acquire) {
+                                        return;
+                                    }
+                                    assert!(
+                                        Instant::now() < end,
+                                        "waiter failed to park on round {round}"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                        a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                        if signal(r_ref, a, |h| unsafe { SetEvent(h) }) {
+                            set_ref.fetch_add(1, Relaxed);
+                        }
+                        pr_ref.store(expect, Release);
+                    }
+                });
+
+                {
+                    let _guard = AbortOnDrop(ab_ref);
+                    let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                    for round in 0..total_rounds {
+                        let spin_iters = budgets[(round / rounds_per_budget) as usize];
+                        let expect = round + 1;
+                        a.store(0, SeqCst);
+                        waiter_round.store(expect, Release);
+                        unsafe {
+                            event_park(slot, a, &r, spin_iters, |h, ms| {
+                                assert!((1..=50).contains(&ms));
+                                waits_ref.fetch_add(1, Relaxed);
+                                let rc = WaitForSingleObject(h, 5_000);
+                                assert_eq!(rc, WAIT_OBJECT_0, "lost wakeup on round {round}");
+                                rc
+                            });
+                        }
+                        assert_eq!(a.load(SeqCst), 1, "round {round} returned without claim");
+                        while prod_round.load(Acquire) < expect {
+                            if ab_ref.load(Acquire) {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
+                producer.join().unwrap();
+            });
+            assert!(set_events.load(Relaxed) > 0, "stress test must exercise kernel SetEvent wakes");
+            assert!(
+                set_events.load(Relaxed) < total_rounds,
+                "stress test must also exercise zero-syscall spin wakes"
+            );
+            assert!(kernel_waits.load(Relaxed) > 0);
+            unsafe { CloseHandle(handle) };
+
+            // 4-worker pool ping-pong exercising alternating wake-one and wake-all.
+            const N: usize = 4;
+            const POOL_ROUNDS: u32 = 150;
+            let workers: Vec<Worker> = (0..N).map(|_| Worker::of(None)).collect();
+            let slots: Vec<usize> = workers.iter().map(Worker::at).collect();
+            let records = [const { Record::new() }; N];
+            let handles: Vec<HANDLE> = (0..N)
+                .map(|i| {
+                    let h = create_event();
+                    assert!(!h.is_null());
+                    records[i].handle.store(h as usize, Relaxed);
+                    h
+                })
+                .collect();
+            let completed = [const { AtomicU32::new(0) }; N];
+            let stop = AtomicBool::new(false);
+
+            std::thread::scope(|scope| {
+                for i in 0..N {
+                    let slot = slots[i];
+                    let r = &records[i];
+                    let done = &completed[i];
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                        loop {
+                            a.store(0, SeqCst);
+                            if stop.load(SeqCst) {
+                                break;
+                            }
+                            unsafe {
+                                event_park(slot, a, r, 128, |h, ms| {
+                                    assert!((1..=50).contains(&ms));
+                                    let rc = WaitForSingleObject(h, 5_000);
+                                    assert_eq!(rc, WAIT_OBJECT_0, "pool worker {i} lost wakeup");
+                                    rc
+                                });
+                            }
+                            if stop.load(SeqCst) {
+                                break;
+                            }
+                            assert_eq!(a.load(SeqCst), 1);
+                            done.fetch_add(1, Release);
+                        }
+                    });
+                }
+
+                let word = |i: usize| unsafe { &*((slots[i] + 0x10) as *const AtomicU32) };
+                let mut step = 0u32;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while completed.iter().any(|c| c.load(Acquire) < POOL_ROUNDS) {
+                    assert!(Instant::now() < deadline, "pool stress timed out");
+                    let ask = if step % 3 == 0 { 4 } else { 1 };
+                    step = step.wrapping_add(1);
+                    let _ = wake_exact_with_stats(
+                        N,
+                        ask,
+                        QueueWake::Off,
+                        false,
+                        word,
+                        |i| {
+                            signal(&records[i], word(i), |h| unsafe { SetEvent(h) });
+                        },
+                        |_| unreachable!(),
+                    );
+                    if step % 8 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                stop.store(true, SeqCst);
+                for i in 0..N {
+                    let a = word(i);
+                    if a.compare_exchange(0, 1, SeqCst, Relaxed).is_ok() {
+                        signal(&records[i], a, |h| unsafe { SetEvent(h) });
+                    }
+                }
+            });
+
+            for h in handles {
+                unsafe { CloseHandle(h) };
+            }
+        }
+
+        #[test]
+        fn startup_wait_mode_uses_environment_and_real_pair() {
+            init(true);
+            let expected = requested(
+                std::env::var("LARP_SYSDEP_WAIT_MODE").ok().as_deref(),
+                true,
+                super::super::job_futex_enabled(),
+                crate::thread_policy::linked_recheck_enabled(),
+            );
+            let event = expected != WaitMode::Address;
+            assert_eq!(mode(), expected);
+            assert_eq!(active(), event);
+            if event {
+                assert!(RECORDS.iter().all(|r| !r.handle().is_null()));
+            }
+            let worker = Worker::of(None);
+            let slot = worker.at();
+            super::super::profiled_sysdep_wait(slot);
+            assert_eq!(worker.awake(), 0);
+            assert_eq!(lookup(&RECORDS, slot, false).is_some(), event);
+            if event {
+                let r = lookup(&RECORDS, slot, false).unwrap();
+                let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                std::thread::scope(|scope| {
+                    let sender = scope.spawn(|| {
+                        let end = Instant::now() + Duration::from_secs(2);
+                        while r.ticket.load(SeqCst) == 0 {
+                            assert!(Instant::now() < end);
+                            std::thread::yield_now();
+                        }
+                        a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                        notify_claim(slot, a);
+                    });
+                    super::super::profiled_sysdep_wait(slot);
+                    sender.join().unwrap();
+                });
+                assert_eq!(worker.awake(), 1);
+                assert_eq!(r.ticket.load(SeqCst), 0);
+            }
+        }
+
+        #[test]
+        fn startup_wait_mode_defaults_to_event_and_honors_opt_out() {
+            const CHILD: &str = "LARP_TEST_SYSDEP_WAIT_MODE_CHILD";
+            const EXPECT_SPIN: &str = "LARP_TEST_SYSDEP_EXPECT_SPIN";
+            if let Ok(expect) = std::env::var(CHILD) {
+                init(true);
+                let expected_mode = match expect.as_str() {
+                    "event" => WaitMode::Event,
+                    "hybrid" => WaitMode::Hybrid,
+                    _ => WaitMode::Address,
+                };
+                assert_eq!(
+                    mode(),
+                    expected_mode,
+                    "LARP_SYSDEP_WAIT_MODE={:?}",
+                    std::env::var("LARP_SYSDEP_WAIT_MODE").ok()
+                );
+                assert_eq!(active(), expected_mode != WaitMode::Address);
+                if let Ok(spin) = std::env::var(EXPECT_SPIN) {
+                    assert_eq!(hybrid_spin_iters(), spin.parse::<u32>().unwrap());
+                }
+                if expected_mode == WaitMode::Hybrid {
+                    let worker = Worker::of(None);
+                    let slot = worker.at();
+                    let a = unsafe { &*((slot + 0x10) as *const AtomicU32) };
+                    // Pre-register slot by waking immediately when awake == 1.
+                    worker.set_awake(1);
+                    super::super::sysdep_worker_wait(slot);
+                    let r = lookup(&RECORDS, slot, false)
+                        .expect("hybrid wait must register slot even on instant wake");
+                    assert_eq!(r.ticket.load(SeqCst), 0);
+                    // Now test a real park + wake through sysdep_worker_wait + notify_claim.
+                    worker.set_awake(0);
+                    std::thread::scope(|scope| {
+                        let sender = scope.spawn(|| {
+                            let end = Instant::now() + Duration::from_secs(2);
+                            while r.ticket.load(SeqCst) == 0 {
+                                assert!(Instant::now() < end);
+                                std::thread::yield_now();
+                            }
+                            a.compare_exchange(0, 1, SeqCst, Relaxed).unwrap();
+                            notify_claim(slot, a);
+                        });
+                        super::super::sysdep_worker_wait(slot);
+                        sender.join().unwrap();
+                    });
+                    assert_eq!(worker.awake(), 1);
+                    assert_eq!(r.ticket.load(SeqCst), 0);
+                }
+                return;
+            }
+            let cases: &[(Option<&str>, Option<&str>, &str, Option<&str>)] = &[
+                (None, None, "event", None),
+                (Some("event"), None, "event", None),
+                (Some("hybrid"), None, "hybrid", Some("128")),
+                (Some("HYBRID"), Some("256"), "hybrid", Some("256")),
+                (Some("hybrid"), Some("0"), "hybrid", Some("0")),
+                (Some("futex"), None, "address", None),
+                (Some("default"), None, "address", None),
+                (Some("address"), None, "address", None),
+                (Some("0"), None, "address", None),
+                (Some("off"), None, "address", None),
+            ];
+            for &(mode_env, spin_env, expect, expect_spin) in cases {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, expect)
+                    .env_remove(EXPECT_SPIN)
+                    .env_remove("LARP_SYSDEP_WAIT_MODE")
+                    .env_remove("LARP_SYSDEP_SPIN_ITERS")
+                    .env_remove("LARP_JOB_FUTEX")
+                    .env_remove("LARP_SYSDEP_LINKED_RECHECK");
+                if let Some(m) = mode_env {
+                    cmd.env("LARP_SYSDEP_WAIT_MODE", m);
+                }
+                if let Some(s) = spin_env {
+                    cmd.env("LARP_SYSDEP_SPIN_ITERS", s);
+                }
+                if let Some(es) = expect_spin {
+                    cmd.env(EXPECT_SPIN, es);
+                }
+                let out = cmd.output().unwrap();
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "mode={mode_env:?} spin={spin_env:?} out={out:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn fallback_handles_large_pools_and_minimum_ask() {
+            for event in [true, false] {
+                let words = [const { AtomicU32::new(0) }; 65];
+                words[0].store(1, SeqCst);
+                let mut calls = vec![];
+                for ask in [i32::MIN, 3] {
+                    super::super::fallback_wake(65, ask, event, |i| &words[i], |i| calls.push(i));
+                }
+                assert_eq!(calls, [1, 2]);
+            }
+        }
+    }
+}
+
+struct WakeCounters {
+    published: AtomicU64,
+    extras: AtomicU64,
+    failed: AtomicU64,
+    signals: AtomicU64,
+}
+
+fn note_wake_counts(stats: crate::thread_policy::WakeStats, signals: u64) {
+    static COUNTERS: WakeCounters = WakeCounters {
+        published: AtomicU64::new(0),
+        extras: AtomicU64::new(0),
+        failed: AtomicU64::new(0),
+        signals: AtomicU64::new(0),
+    };
+    use Ordering::Relaxed;
+    let c = &COUNTERS;
+    if stats.published != 0 {
+        c.published.fetch_add(stats.published as u64, Relaxed);
+    }
+    if stats.extra != 0 {
+        c.extras.fetch_add(stats.extra.into(), Relaxed);
+    }
+    if stats.failed != 0 {
+        c.failed.fetch_add(stats.failed.into(), Relaxed);
+    }
+    if signals != 0 {
+        let total = c.signals.fetch_add(signals, Relaxed) + signals;
+        if (total - signals) / 4096 != total / 4096 {
+            tracing::info!(
+                signals = total,
+                published = c.published.load(Relaxed),
+                extras = c.extras.load(Relaxed),
+                failed_cas = c.failed.load(Relaxed),
+                "SysDependency exact wakes on pool 0"
+            );
+        }
+    }
+}
+
+/// Wake only slots successfully claimed with the remaining wake budget.
+extern "system" fn sysdep_wake_workers(pool: usize, count: i32) {
     if !job_futex_enabled() || !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
         let orig: extern "system" fn(usize, i32) =
             unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
@@ -1438,46 +2953,86 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         if slots == 0 {
             return;
         }
-        if crate::thread_policy::exact_wake_enabled()
-            && crate::thread_policy::wake_exact(
+        let slot = |i: usize| slots + i * 0x40;
+        let word = |i| &*((slot(i) + 0x10) as *const AtomicU32);
+        if crate::thread_policy::exact_wake_enabled() && n <= 64 {
+            use crate::thread_policy::{self, QueueWake};
+            let policy = thread_policy::queue_wake();
+            let traced = crate::tupdate_trace::active();
+            let main = (traced || policy != QueueWake::Off)
+                && ((pool + 0x10) as *const u32).read_unaligned() == 0;
+            let mut signals = 0;
+            if let Some(stats) = thread_policy::wake_exact_with_stats(
                 n,
                 count,
-                |i| &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32),
-                |i| WakeByAddressSingle((slots + i * 0x40 + 0x10) as *const std::ffi::c_void),
-            )
-            .is_some()
-        {
-            return;
-        }
-        if count > n as i32 {
-            count = n as i32;
-        }
-        for i in 0..n {
-            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
-            count -= awake.load(Ordering::Acquire) as i32;
-        }
-        if count <= 0 {
-            return;
-        }
-        for i in 0..n {
-            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
-            if awake.load(Ordering::Relaxed) == 0
-                && awake
-                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-            {
-                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
-                count -= 1;
-                if count <= 0 {
-                    break;
+                if main { policy } else { QueueWake::Off },
+                traced && main,
+                word,
+                |i| signals += u64::from(worker_events::notify_claim(slot(i), word(i))),
+                |limit| thread_policy::published_prefix(pool, limit),
+            ) {
+                if main && stats.sleepers > 0 {
+                    note_wake_counts(stats, signals);
+                    if traced {
+                        let weight =
+                            (&*((pool + 0x1c) as *const AtomicU32)).load(Ordering::Relaxed);
+                        crate::tupdate_trace::note_wake(
+                            0,
+                            count,
+                            stats.awake,
+                            stats.sleepers,
+                            weight,
+                            stats.published != 0,
+                            stats.woken,
+                        );
+                    }
                 }
+                return;
             }
+        }
+        fallback_wake(n, count, worker_events::active(), word, |i| {
+            worker_events::notify_claim(slot(i), word(i));
+        });
+    }
+}
+
+fn fallback_wake<'a>(
+    n: usize,
+    ask: i32,
+    event: bool,
+    word: impl Fn(usize) -> &'a AtomicU32,
+    mut notify: impl FnMut(usize),
+) {
+    let mut need = i64::from(ask).min(n as i64);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    for i in 0..n {
+        need -= i64::from(word(i).load(if event {
+            Ordering::SeqCst
+        } else {
+            Ordering::Acquire
+        }));
+    }
+    for i in 0..n {
+        if need <= 0 {
+            break;
+        }
+        let a = word(i);
+        if a.load(if event {
+            Ordering::SeqCst
+        } else {
+            Ordering::Relaxed
+        }) == 0
+            && a.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            notify(i);
+            need -= 1;
         }
     }
 }
 
 /// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
-/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
+/// in `SysDependency` worker sleep with a phase-aware spin followed by a bounded park.
 extern "system" fn sysdep_worker_wait(slot: usize) {
     if !job_futex_enabled() {
         let base = SYSDEP_BASE.load(Ordering::Relaxed);
@@ -1490,11 +3045,20 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
     }
     unsafe {
         let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
-        for _ in 0..crate::thread_policy::sysdep_spin_iters() {
-            if awake.load(Ordering::Acquire) != 0 {
+        if worker_events::mode() == worker_events::WaitMode::Hybrid {
+            if worker_events::park_if_registered(slot, awake) {
                 return;
             }
-            std::hint::spin_loop();
+        } else {
+            for _ in 0..crate::thread_policy::sysdep_spin_iters() {
+                if awake.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            if worker_events::park_if_registered(slot, awake) {
+                return;
+            }
         }
         if crate::thread_policy::linked_recheck_enabled() && crate::thread_policy::linked_job_waiting(slot) {
             awake.store(1, Ordering::SeqCst);
@@ -1554,9 +3118,10 @@ fn install_phase_probe(base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: runs between Reflex's
+/// pre-tick sleep + `SimulationStart` and `tick_end` (`SimulationEnd` closes
+/// early at `frameheap_flip` before RAGE's `T_render` wait; `tick_end` only
+/// emits `SimulationEnd` on non-flip ticks via `SIM_OPEN`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
@@ -1578,7 +3143,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
-    larp_hle::dlss::render_frame_begins();
+    larp_hle::dlss::render_frame_begins(token);
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -1594,14 +3159,17 @@ extern "system" fn profiled_ingame_tick(state: usize) -> usize {
     crate::tupdate_trace::tick(|| ingame_ticking(state))
 }
 
-pub fn reflex(blake3_hex: &str, base: usize, trace_jobs: bool) {
+pub fn reflex(blake3_hex: &str, base: usize, trace_jobs: bool, known: bool) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     if larp_core::phase::enabled() || larp_core::flight::enabled() {
         install_phase_probe(base);
     }
+    worker_events::init(known && blake3_hex == RETAIL_BUILD);
     install_sysdep_futex(base, trace_jobs);
+    // SAFETY: the verified title image is mapped and its threads have not started.
+    unsafe { tupdate_hle::install(blake3_hex, base) };
     let tick = if trace_jobs { profiled_ingame_tick } else { ingame_ticking };
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), tick as *const () as usize, &INGAME_TICK, NO_TICK),
@@ -1774,10 +3342,15 @@ fn global_table_bound_with_mode(
             }
         };
         GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // Lists written down (`LARP_DEFER_LISTS`): the tables this rewrite writes
+        // are kept from draws being translated until it ends. Under `GLOBAL_TABLE_LOCK`:
+        // strictly one rewrite at a time acquires per-table locks (zero AB-BA risk).
+        let drained = larp_hle::thin_drain();
         let _inside = InsideGuard { entered: true };
         GLOBAL_TABLE_INSIDE.set(true);
         let result = original(context, block);
         drop(_inside);
+        drop(drained);
         drop(held);
         return result;
     }
@@ -1810,7 +3383,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    global_table_bound_with_mode(lock_shard_enabled(), index, context, block, original)
+    // Under `LARP_DEFER_LISTS=1`, serialize global-table rewrites via `GLOBAL_TABLE_LOCK`
+    // so `thin_drain()` acquires per-table write locks strictly one writer at a time.
+    let sharded = lock_shard_enabled() && !larp_hle::thin_on();
+    global_table_bound_with_mode(sharded, index, context, block, original)
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1898,8 +3474,15 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
+        let place = || unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) };
+        let placed = place().or_else(|e| {
+            if unsafe { larp_recomp::bridge::yield_to_host(base, f.rva) } { place() } else { Err(e) }
+        });
+        match placed {
+            Ok(()) => {
+                larp_recomp::bridge::host_owns(f.rva, original);
+                tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva)
+            }
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
     }
@@ -2258,11 +3841,16 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
     let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
+    if !larp_hle::rrtitle::route_picked(answered) {
+        tracing::error!(answered, "Beer RR raw lost the FidelityFX route and requires a restart");
+        std::process::exit(1);
+    }
     answered
 }
 
 /// The title's viewport records, as addresses ([`camera_source`]).
 static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
+static LAST_CAMERA: std::sync::Mutex<Option<larp_hle::dlssfg::Camera>> = std::sync::Mutex::new(None);
 
 /// The calling thread's block of the title's static thread-local data.
 /// The title's code reads it as slot 0 of the thread's TLS array (it was
@@ -2313,7 +3901,20 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
-        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+        let cam = larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect };
+        if let Ok(mut guard) = LAST_CAMERA.try_lock() {
+            *guard = Some(cam);
+        }
+        if larp_gpu::qa_remote::enabled() {
+            larp_gpu::qa_remote::publish_camera_pos(
+                cam.matrix[3][0],
+                cam.matrix[3][1],
+                cam.matrix[3][2],
+                cam.fov_degrees,
+                larp_core::flight::qpc_now(),
+            );
+        }
+        Some(cam)
     }
 }
 
@@ -2329,6 +3930,32 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
     true
+}
+
+/// Returns the most recently observed title camera (for `state/spawn_spot.json`), falling back
+/// to a volatile read of viewport slot 0 if `camera()` has not run on an upscaler thread yet.
+pub fn latest_camera() -> Option<larp_hle::dlssfg::Camera> {
+    if let Some(cam) = *LAST_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Some(cam);
+    }
+    let &(v, base, _) = VIEWPORTS.get()?;
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: mapped title viewport table slot 0 read-only volatile load.
+    unsafe {
+        let index = ((base + v.index[0]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
+        let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        if ![near, far, fov_degrees, aspect].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+    }
 }
 
 /// The FidelityFX object's render size as it was.
@@ -2601,8 +4228,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure
+/// asks for at that band (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2627,7 +4254,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -2724,6 +4351,92 @@ extern "system" fn rain_height_range_read() -> usize {
 /// frame's depth into heights with the range that depth was drawn with,
 /// not with what the next tick has made of it (`larp_hle::rainrange`).
 /// Call before the title runs.
+/// Whether `LARP_AIM_VIGNETTE` (with fallback to `LARP_VIGNETTE`) keeps the aiming/high-speed
+/// spotmeter vignette enabled.
+///
+/// Precedence:
+/// 1. Explicit non-empty `LARP_AIM_VIGNETTE` (`0`/`off`/`false`/`no` -> disabled, else enabled).
+/// 2. Otherwise, if `LARP_VIGNETTE` is `0`/`off`/`false`/`no`, aim & speed vignette is also disabled
+///    so turning "Vignette (Dark Edges)" off removes all three edge-darkening paths unless the
+///    user explicitly sets `LARP_AIM_VIGNETTE=1`.
+/// 3. Enabled by default.
+fn aim_vignette_enabled(aim_value: Option<&str>, vignette_value: Option<&str>) -> bool {
+    let is_off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    if let Some(v) = aim_value.map(str::trim).filter(|v| !v.is_empty()) {
+        return !is_off(v);
+    }
+    if let Some(v) = vignette_value.map(str::trim).filter(|v| !v.is_empty()) {
+        return !is_off(v);
+    }
+    true
+}
+
+/// Validates both spotmeter guards before patching either `jne rel8` -> `jmp rel8`,
+/// and rolls back the first patch atomically if the second patch fails.
+fn apply_aim_vignette_patches<FRead, FPatch>(
+    p: &larp_game::hooks::AimVignette,
+    base: usize,
+    mut read_guard: FRead,
+    mut patch_bytes: FPatch,
+) -> Result<[usize; 2], String>
+where
+    FRead: FnMut(usize, usize) -> Vec<u8>,
+    FPatch: FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+{
+    for (rva, bytes) in p.guards {
+        let found = read_guard(base + rva, bytes.len());
+        if found.as_slice() != bytes {
+            return Err(format!("title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"));
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    patch_bytes(base + aim, &jne(a), &jmp(a))?;
+    if let Err(err) = patch_bytes(base + fast, &jne(f), &jmp(f)) {
+        let _ = patch_bytes(base + aim, &jmp(a), &jne(a));
+        return Err(err);
+    }
+    Ok([aim, fast])
+}
+
+/// Leaves out the darker edge vignette when aiming or moving fast in the image at `base`
+/// when `LARP_AIM_VIGNETTE=0` (or `LARP_VIGNETTE=0` unless `LARP_AIM_VIGNETTE=1`), if this build
+/// has an `AimVignette` entry: both `jne rel8` guards are checked before either is rewritten to
+/// `jmp rel8`, with atomic rollback on second-patch failure. Startup-only; call before the title runs.
+///
+/// Community spotmeter vignette patch (GPL-3.0-or-later).
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    let aim_env = std::env::var("LARP_AIM_VIGNETTE").ok();
+    let vig_env = std::env::var("LARP_VIGNETTE").ok();
+    if aim_vignette_enabled(aim_env.as_deref(), vig_env.as_deref()) {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): disabled setting does nothing");
+        return;
+    };
+    let done = apply_aim_vignette_patches(
+        p,
+        base,
+        |addr, len| {
+            // SAFETY: verified exact build image mapped at `base`; reading code bytes before title runs.
+            unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec()
+        },
+        |addr, old, new| {
+            // SAFETY: verified exact build image mapped at `base`, guards matched, no title threads running yet.
+            unsafe { larp_loader::patch(addr, old, new) }.map_err(|e| e.to_string())
+        },
+    );
+    match done {
+        Ok([aim, fast]) => tracing::info!(
+            "hook: aim and speed vignette left out: jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(e) => tracing::warn!("hook: aim and speed vignette not left out: {e}"),
+    }
+}
+
 pub fn rain_height_range(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the height map's build reads the range as the tick leaves it (heights off for a frame when it changes)";
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rain_height_range.as_ref()) else {
@@ -2816,18 +4529,21 @@ pub fn settings(blake3_hex: &str, base: usize) {
 }
 
 /// Installs always-on Q3 RT guards, Experimental RT (Q2+/Q3), and live RT Ultra denoiser preset.
-pub fn rt_ultra(blake3_hex: &str, base: usize) {
+pub fn rt_ultra(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
     if larp_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.lod_scale.as_ref())
         .is_none()
     {
         tracing::warn!("RT Ultra: skipped (not the retail build)");
-        return;
+        larp_hle::rrtitle::refuse_at_boot("not_retail_build");
+        return Ok(());
     }
-    larp_hle::rtultra::install(base);
+    let reset_hooked = larp_hle::rtultra::install(base);
+    larp_hle::rrtitle::arm_at_boot(base, reset_hooked).map_err(anyhow::Error::msg)?;
     if larp_hle::settings::live() {
-        return;
+        return Ok(());
     }
+    larp_hle::rrtitle::probe_unavailable("no_frame_hook");
     let started = std::thread::Builder::new()
         .name("larp-rt-ultra".to_owned())
         .spawn(|| loop {
@@ -2837,6 +4553,7 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) {
     if let Err(error) = started {
         tracing::warn!("RT Ultra: fallback thread did not start: {error}");
     }
+    Ok(())
 }
 
 /// Registers the title's world LOD scale global so `lod_scale` sticks across
@@ -2944,7 +4661,10 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -2977,12 +4697,106 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether an opt-in `LARP_*` lever is on (`1`, `true` or `on`); unset or anything else is off.
+pub fn parse_opt_in(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+}
+
+unsafe fn place_dyn_compaction(l: larp_game::hooks::Load, base: usize) -> Result<(), larp_loader::DetourError> {
+    unsafe { larp_loader::patch(base + l.rva, l.old, l.new) }
+}
+
+/// `LARP_GUT_DYN_COMPACTION=1`: the title never turns on dynamic BLAS compaction, so its
+/// dynamic bottom levels stop asking for compaction the layer rejects. Call before the title runs.
+pub fn dyn_compaction(blake3_hex: &str, base: usize) {
+    if !parse_opt_in(std::env::var("LARP_GUT_DYN_COMPACTION").ok().as_deref()) {
+        return;
+    }
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.dyn_compaction) else {
+        tracing::warn!("hook: none for this build (dynamic BLAS compaction gut)");
+        return;
+    };
+    match unsafe { place_dyn_compaction(l, base) } {
+        Ok(()) => tracing::info!("hook: dynamic BLAS compaction left off (title+{:#x})", l.rva + 13),
+        Err(e) => tracing::warn!("hook: dynamic BLAS compaction gut at title+{:#x} not placed: {e}", l.rva),
+    }
+}
+
+/// One title TLAS create seen by `LARP_TLAS_AUDIT=1`: its scene and partition, instance count and top flag bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlasCreate {
+    pub scene: Option<u32>,
+    pub partition: Option<u32>,
+    pub instances: u32,
+    pub flags: u32,
+}
+
+const TLAS_AUDIT_CALLS: u32 = 128;
+const TLAS_AUDIT_MAX_SCENES: u32 = 64;
+static TLAS_AUDIT_AT: std::sync::OnceLock<(usize, larp_game::hooks::TlasAudit)> = std::sync::OnceLock::new();
+static TLAS_AUDIT_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// Decodes a TLAS create from its description word, its partition bit, and the scene whose partition lists are `lists`.
+pub fn tlas_create(word: u32, partition_bit: u64, lists: u64, scenes: u32, scene_lists: impl Fn(u32) -> u64) -> TlasCreate {
+    TlasCreate {
+        scene: (0..scenes.min(TLAS_AUDIT_MAX_SCENES)).find(|&i| scene_lists(i) == lists),
+        partition: (partition_bit != 0).then(|| partition_bit.trailing_zeros()),
+        instances: word & 0x3FF_FFFF,
+        flags: word >> 26,
+    }
+}
+
+unsafe extern "C" fn tlas_audit_before(regs: *mut larp_loader::callhook::Regs) {
+    let seen = TLAS_AUDIT_SEEN.fetch_add(1, Ordering::Relaxed);
+    let Some(&(base, a)) = TLAS_AUDIT_AT.get().filter(|_| seen < TLAS_AUDIT_CALLS) else {
+        return;
+    };
+    let create = unsafe {
+        let regs = &*regs;
+        let desc = regs.rcx as usize;
+        let scenes = ((base + a.scene_count) as *const u32).read();
+        tlas_create(
+            ((desc + 0x10) as *const u32).read_unaligned(),
+            ((desc + 0x18) as *const u64).read_unaligned(),
+            regs.rdx,
+            scenes,
+            |i| ((base + a.scenes + i as usize * a.scene_stride + a.scene_partitions) as *const u64).read_unaligned(),
+        )
+    };
+    tracing::info!(
+        call = seen,
+        scene = ?create.scene,
+        partition = ?create.partition,
+        instances = create.instances,
+        flags = format_args!("{:#x}", create.flags),
+        "TLAS audit: title TLAS create"
+    );
+}
+
+/// `LARP_TLAS_AUDIT=1`: logs the title's first TLAS creates (scene, partition, instance count, flags). Call before the title runs.
+pub fn tlas_audit(blake3_hex: &str, base: usize) {
+    if !parse_opt_in(std::env::var("LARP_TLAS_AUDIT").ok().as_deref()) {
+        return;
+    }
+    let Some(a) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.tlas_audit) else {
+        tracing::warn!("hook: none for this build (TLAS audit)");
+        return;
+    };
+    if TLAS_AUDIT_AT.set((base, a)).is_err() {
+        return;
+    }
+    match unsafe { larp_loader::callhook::redirect_call(base + a.site, base + a.create, tlas_audit_before) } {
+        Ok(()) => tracing::info!("hook: TLAS audit on the title's first {TLAS_AUDIT_CALLS} TLAS creates (title+{:#x})", a.site),
+        Err(e) => tracing::warn!("hook: TLAS audit at title+{:#x} not placed: {e}", a.site),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
-/// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
+/// (`larp_gpu::texevents::mips`): add entry, eligible,
 /// records' expiry, handle release, record init, owner band (the swap-in's
 /// count is taken by its replacement, `crate::mips`).
 #[cfg(feature = "diagnostics")]
-static MIP_COUNTS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+static MIP_COUNTS: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// # Safety
 /// Slot `i` of [`MIP_COUNTS`] holds the function as it was, of type `F`.
@@ -3027,10 +4841,12 @@ extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, fo
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
-#[cfg(feature = "diagnostics")]
 extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
+    let at = LOWER_CAPS_ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: the installed detour supplied the original function at this address.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(at) };
+    larp_hle::pager::note_lower_caps(shortfall);
+    #[cfg(feature = "diagnostics")]
     let read = || {
         if saved == 0 {
             return 0;
@@ -3038,10 +4854,32 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
         // SAFETY: the title's i64 the function adds to, alive through its call.
         unsafe { (saved as *const i64).read_unaligned() }
     };
+    #[cfg(feature = "diagnostics")]
     let before = read();
     let result = original(saved, shortfall, lo, hi);
+    #[cfg(feature = "diagnostics")]
     larp_hle::texevents::mips::lowered(shortfall as i64, read().wrapping_sub(before));
     result
+}
+
+static LOWER_CAPS_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Observe streaming-cap requests on title builds with a verified entry point.
+pub fn mip_lower_caps_observe(blake3_hex: &str, base: usize) {
+    if !cfg!(feature = "diagnostics") && !larp_hle::pager::vram_telemetry_enabled() {
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        return;
+    };
+    let f = &m.lower_caps;
+    // SAFETY: this entry is for the exact mapped image, before its threads run.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, mip_lower_caps as *const () as usize, &LOWER_CAPS_ORIGINAL)
+    } {
+        Ok(()) => larp_hle::pager::lower_caps_hooked(),
+        Err(error) => tracing::debug!(%error, "hook: the streaming-cap observation entry could not be placed"),
+    }
 }
 
 /// In place of `tex_stream_records_expire_q(map)`: the thread marked while
@@ -3049,7 +4887,7 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_expire(map: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
+    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(2) };
     larp_hle::texevents::mips::expiring(true);
     let result = original(map);
     larp_hle::texevents::mips::expiring(false);
@@ -3061,7 +4899,7 @@ extern "system" fn mip_expire(map: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_release(handle: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
+    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
     // SAFETY: the title's handle dword, alive through its own call.
     if handle != 0 && unsafe { (handle as *const u32).read_unaligned() } & 0x1FFF_FFFF != 0 {
         larp_hle::texevents::mips::released();
@@ -3074,7 +4912,7 @@ extern "system" fn mip_release(handle: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
+    let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(4) };
     larp_hle::texevents::mips::record_made();
     original(a, b, c, d, e, f, g)
 }
@@ -3084,7 +4922,7 @@ extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u6
 #[cfg(feature = "diagnostics")]
 extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
+    let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(5) };
     // SAFETY: the title's owner, alive through its own call.
     let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
     larp_hle::texevents::mips::band_set(old, band as u8);
@@ -3116,10 +4954,9 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
-    let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
+    let detours: [(&str, &larp_game::hooks::Function, usize); 6] = [
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
         ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
-        ("tex_stream_budget_lower_caps", &m.lower_caps, mip_lower_caps as *const () as usize),
         ("tex_stream_records_expire_q", &m.expire, mip_expire as *const () as usize),
         ("tex_stream_handle_release", &m.release, mip_release as *const () as usize),
         ("tex_stream_record_init_q", &m.record_init, mip_record_init as *const () as usize),
@@ -3376,7 +5213,25 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode};
+    use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, physical_chunks};
+
+    #[test]
+    fn the_pager_write_back_publishes_exactly_the_physical_chunks_the_title_walks() {
+        let mut map = vec![0u8; 16 + 24 * 6];
+        map[0] = 2;
+        map[1] = 3;
+        let chunk = |i: usize| (0x5_0000 + 0x1_0000 * i, 0x40 * (i + 1));
+        for i in 0..6 {
+            let (destination, size) = chunk(i);
+            let at = 16 + 24 * i;
+            map[at..at + 8].copy_from_slice(&(0xDEAD_0000u64 + i as u64).to_le_bytes());
+            map[at + 8..at + 16].copy_from_slice(&(destination as u64).to_le_bytes());
+            map[at + 16..at + 24].copy_from_slice(&(size as u64).to_le_bytes());
+        }
+        assert_eq!(unsafe { physical_chunks(map.as_ptr()) }, [chunk(2), chunk(3), chunk(4)]);
+        map[1] = 0;
+        assert!(unsafe { physical_chunks(map.as_ptr()) }.is_empty());
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3423,27 +5278,49 @@ mod tests {
 const TTAS_SPINFIX_OPT: &str = "LARP_TTAS_SPINFIX";
 const CS_FREE_OWNER: u64 = 0xFFFF_FFFF_0000_0000;
 const CS_TTAS_SPIN_CAP_DEFAULT: u32 = 1024;
+/// Calibrated default on Intel hybrid / 12th-gen+ P-cores where `PAUSE`
+/// stalls ~140 cycles (~2.2x AMD Zen 4/5's ~65 cycles).
+const CS_TTAS_SPIN_CAP_INTEL_DEFAULT: u32 = 512;
 
 #[inline]
-fn cs_ttas_spin_cap() -> Option<u32> {
-    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+fn resolve_cs_ttas_spin_cap(override_raw: Option<&str>, intel_long_pause: bool) -> (Option<u32>, u32) {
+    let explicit = override_raw
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v <= 16_384);
+    let default = if intel_long_pause {
+        CS_TTAS_SPIN_CAP_INTEL_DEFAULT
+    } else {
+        CS_TTAS_SPIN_CAP_DEFAULT
+    };
+    (explicit, default)
+}
+
+#[inline]
+fn cs_ttas_spin_cap() -> (Option<u32>, u32) {
+    static CAP: std::sync::OnceLock<(Option<u32>, u32)> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("LARP_TTAS_SPIN_CAP")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&v| v <= 16_384)
+        resolve_cs_ttas_spin_cap(
+            std::env::var("LARP_TTAS_SPIN_CAP").ok().as_deref(),
+            larp_core::thread_policy::is_intel_long_pause_cpu(),
+        )
     })
 }
 const MPMC_RING_MASK: u32 = 0x7FF;
 const MPMC_RING_STRIDE: u32 = 0x800;
 
-struct SpinFixState {
-    fixes: larp_game::hooks::SpinFixes,
-    base: usize,
-    tls_index: Option<u32>,
-}
-
-static SPIN_FIX_STATE: std::sync::OnceLock<SpinFixState> = std::sync::OnceLock::new();
+// Initialized once before any title entry is patched. Only the installer
+// needs the duplicate-install guard.
+static SPIN_CLAIMED: AtomicBool = AtomicBool::new(false);
+static TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+static TID_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static GET_TID: AtomicUsize = AtomicUsize::new(0);
+static SLOW_WAIT: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_ALIGN_TABLE: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_BIAS: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_BASE: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_STATE: AtomicUsize = AtomicUsize::new(0);
+static FRAMEHEAP_BUFFER_STRIDE: AtomicUsize = AtomicUsize::new(0);
 static FRAMEHEAP_ALLOC_ORIG: AtomicUsize = AtomicUsize::new(0);
 
 fn ttas_spinfix_enabled() -> bool {
@@ -3476,69 +5353,93 @@ fn current_tls_array() -> usize {
     0
 }
 
-#[inline]
-fn resolve_title_tid(state: &SpinFixState) -> u32 {
-    // SAFETY: title `GetCurrentThreadId` IAT thunk at `base + get_current_tid`.
+#[cold]
+#[inline(never)]
+fn fetch_title_tid(slot: *mut u32, thunk: &AtomicUsize) -> u32 {
+    // SAFETY: the installer publishes the title's thread ID thunk and
+    // only a mapped, thread-local cache field is passed for writeback.
     let get_tid: extern "system" fn() -> u32 =
-        unsafe { std::mem::transmute(state.base + state.fixes.get_current_tid) };
-    let Some(tls_index) = state.tls_index else { return get_tid() };
-    let array = current_tls_array();
-    if array != 0 {
-        // SAFETY: `tls_index` is the OS-assigned static TLS slot of the mapped title image.
-        let block = unsafe { *((array as *const usize).add(tls_index as usize)) };
-        if block != 0 {
-            // SAFETY: `tls_tid_at` (`0x1454`) is the title's cached `u32` thread ID field.
-            let slot = (block + state.fixes.tls_tid_at) as *mut u32;
-            let cached = unsafe { *slot };
-            if cached != u32::MAX {
-                return cached;
-            }
-            let tid = get_tid();
-            unsafe { *slot = tid };
-            return tid;
-        }
+        unsafe { std::mem::transmute(thunk.load(Ordering::Relaxed)) };
+    let tid = get_tid();
+    if !slot.is_null() {
+        unsafe { slot.write(tid) };
     }
-    get_tid()
+    tid
 }
 
-/// Core TTAS recursive critical-section acquisition matching `0x4B40` semantics.
-#[inline]
+#[inline(always)]
+fn resolve_title_tid(
+    index: u32,
+    array: impl FnOnce() -> usize,
+    offset: &AtomicUsize,
+    thunk: &AtomicUsize,
+) -> u32 {
+    if index != u32::MAX {
+        let tls = array();
+        if tls != 0 {
+            // SAFETY: the OS-assigned title TLS index selects this thread's block.
+            let block = unsafe { *((tls as *const usize).add(index as usize)) };
+            if block != 0 {
+                let slot = (block + offset.load(Ordering::Relaxed)) as *mut u32;
+                let cached = unsafe { slot.read() };
+                if cached != u32::MAX {
+                    return cached;
+                }
+                return fetch_title_tid(slot, thunk);
+            }
+        }
+    }
+    fetch_title_tid(std::ptr::null_mut(), thunk)
+}
+
+#[inline(always)]
+fn try_cs(lock: usize, tid: u32) -> Result<(), u64> {
+    // SAFETY: the guest token is aligned and only the owner writes depth.
+    let owner = unsafe { &*(lock as *const AtomicU64) };
+    let depth = (lock + 0x10) as *mut u32;
+    let seen = owner.load(Ordering::Relaxed);
+    if (seen >> 32) as u32 == tid {
+        unsafe { depth.write(depth.read().wrapping_add(1)) };
+        return Ok(());
+    }
+    if seen != CS_FREE_OWNER {
+        return Err(seen);
+    }
+    owner.compare_exchange(
+        CS_FREE_OWNER,
+        ((tid as u64) << 32) | 1,
+        Ordering::Acquire,
+        Ordering::Relaxed,
+    )?;
+    unsafe { depth.write(1) };
+    Ok(())
+}
+
+#[inline(always)]
 fn acquire_critical_section_ttas(
     lock: usize,
     tid: u32,
+    slow_wait: impl FnMut(usize, u32, u64) -> u64,
+) {
+    if let Err(observed) = try_cs(lock, tid) {
+        contended(lock, tid, observed, slow_wait);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn contended(
+    lock: usize,
+    tid: u32,
+    mut observed: u64,
     mut slow_wait: impl FnMut(usize, u32, u64) -> u64,
 ) {
-    // SAFETY: `lock` points to a 32-byte guest engine `sysCriticalSectionToken`.
-    let owner_word = unsafe { &*(lock as *const std::sync::atomic::AtomicU64) };
+    let owner_word = unsafe { &*(lock as *const AtomicU64) };
     let recursion = (lock + 0x10) as *mut u32;
-    let spin_cap = unsafe { *((lock + 0x1C) as *const u32) };
-
-    let mut observed = owner_word.load(Ordering::Relaxed);
-    if (observed >> 32) as u32 == tid {
-        // SAFETY: current thread already holds this recursive critical section.
-        unsafe { *recursion = (*recursion).wrapping_add(1) };
-        return;
-    }
-
+    let spin_cap = unsafe { *((lock + 0x1c) as *const u32) };
     let desired = ((tid as u64) << 32) | 1;
-    if observed == CS_FREE_OWNER {
-        match owner_word.compare_exchange(
-            CS_FREE_OWNER,
-            desired,
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => {
-                // SAFETY: lock just acquired by this thread.
-                unsafe { *recursion = 1 };
-                return;
-            }
-            Err(cur) => observed = cur,
-        }
-    }
-
-    let cap = cs_ttas_spin_cap();
-    let existing = spin_cap.min(cap.unwrap_or(CS_TTAS_SPIN_CAP_DEFAULT));
+    let (cap, default_cap) = cs_ttas_spin_cap();
+    let existing = spin_cap.min(cap.unwrap_or(default_cap));
     let floor = larp_hle::spin_floor::budget(spin_cap).min(cap.unwrap_or(u32::MAX));
     let mut rem = existing.max(floor);
     let mut backoff = 1u32;
@@ -3594,12 +5495,18 @@ fn acquire_critical_section_ttas(
 }
 
 extern "system" fn critical_lock_hook(lock: usize) {
-    let Some(state) = SPIN_FIX_STATE.get() else { return };
-    let tid = resolve_title_tid(state);
-    // SAFETY: title slow waiter `0xA7C330(lock, tid, observed) -> al`.
-    let slow_wait: extern "system" fn(usize, u32, u64) -> u64 =
-        unsafe { std::mem::transmute(state.base + state.fixes.critical_slow_wait) };
-    acquire_critical_section_ttas(lock, tid, |l, t, obs| slow_wait(l, t, obs));
+    let tid = resolve_title_tid(
+        TLS_INDEX.load(Ordering::Acquire),
+        current_tls_array,
+        &TID_OFFSET,
+        &GET_TID,
+    );
+    acquire_critical_section_ttas(lock, tid, |l, t, obs| {
+        // SAFETY: verified title slow waiter returns completion in AL.
+        let slow_wait: extern "system" fn(usize, u32, u64) -> u64 =
+            unsafe { std::mem::transmute(SLOW_WAIT.load(Ordering::Relaxed)) };
+        slow_wait(l, t, obs)
+    });
 }
 
 /// Bounded 2048-slot Vyukov MPMC queue pop matching `0x4D9DA60`, adding `PAUSE` on contention retries.
@@ -3775,6 +5682,17 @@ fn frameheap_bump_cas(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn frameheap_fallback(size: u64, reverse: u64, class: u64, align: u64, heap: u64) -> u64 {
+    let trampoline = FRAMEHEAP_ALLOC_ORIG.load(Ordering::Acquire);
+    assert_ne!(trampoline, 0, "missing frameheap trampoline");
+    // SAFETY: installed before title execution with the stock five-argument ABI.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(trampoline) };
+    original(size, reverse, class, align, heap)
+}
+
 extern "system" fn frameheap_alloc_hook(
     size: u64,
     is_reverse: u64,
@@ -3782,35 +5700,34 @@ extern "system" fn frameheap_alloc_hook(
     caller_align: u64,
     heap_idx: u64,
 ) -> u64 {
-    // SAFETY: detour trampoline for stock `0x31E30`.
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(FRAMEHEAP_ALLOC_ORIG.load(Ordering::Acquire)) };
-    let Some(state) = SPIN_FIX_STATE.get() else {
-        return original(size, is_reverse, class_idx, caller_align, heap_idx);
-    };
-    let f = &state.fixes;
     let class = (class_idx as u32) as usize;
     // SAFETY: `frameheap_align_table` holds `u64` alignment entries indexed by `class_idx`.
-    let table_align = unsafe { *((state.base + f.frameheap_align_table + class * 8) as *const u64) };
+    let table_align =
+        unsafe { *((FRAMEHEAP_ALIGN_TABLE.load(Ordering::Relaxed) + class * 8) as *const u64) };
     let Some(lcm) = frameheap_lcm_exact(table_align, caller_align) else {
-        return original(size, is_reverse, class_idx, caller_align, heap_idx);
+        return frameheap_fallback(size, is_reverse, class_idx, caller_align, heap_idx);
     };
 
     let heap = (heap_idx as u32) as usize;
     // SAFETY: `g_frameheap` arrays are indexed by `heap_idx` (`u32`).
     let (delta, heap_base, state_slot) = unsafe {
-        let bias = *((state.base + f.frameheap_bias + heap * 4) as *const u32) as u64;
-        let heap_base = *((state.base + f.frameheap_base + heap * 8) as *const u64);
-        let buf_base =
-            *((state.base + f.frameheap_buffers + heap * f.frameheap_buffer_stride) as *const u64);
-        let state_slot =
-            &*((state.base + f.frameheap_state + heap * 8) as *const std::sync::atomic::AtomicU64);
-        (bias.wrapping_add(heap_base).wrapping_sub(buf_base), heap_base, state_slot)
+        let bias = *((FRAMEHEAP_BIAS.load(Ordering::Relaxed) + heap * 4) as *const u32) as u64;
+        let heap_base = *((FRAMEHEAP_BASE.load(Ordering::Relaxed) + heap * 8) as *const u64);
+        let buf_base = *((FRAMEHEAP_BUFFERS.load(Ordering::Relaxed)
+            + heap * FRAMEHEAP_BUFFER_STRIDE.load(Ordering::Relaxed))
+            as *const u64);
+        let state_slot = &*((FRAMEHEAP_STATE.load(Ordering::Relaxed) + heap * 8)
+            as *const std::sync::atomic::AtomicU64);
+        (
+            bias.wrapping_add(heap_base).wrapping_sub(buf_base),
+            heap_base,
+            state_slot,
+        )
     };
 
     match frameheap_bump_cas(state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm) {
         Some(offset) => (offset as u64).wrapping_add(heap_base),
-        None => original(size, is_reverse, class_idx, caller_align, heap_idx),
+        None => frameheap_fallback(size, is_reverse, class_idx, caller_align, heap_idx),
     }
 }
 
@@ -3823,11 +5740,26 @@ pub fn spin_fixes(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build ({TTAS_SPINFIX_OPT})");
         return;
     };
-    let state = SpinFixState { fixes, base, tls_index: larp_loader::title_tls_index() };
-    if SPIN_FIX_STATE.set(state).is_err() {
+    if SPIN_CLAIMED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
         tracing::warn!("hook: {TTAS_SPINFIX_OPT} already initialized");
         return;
     }
+    TID_OFFSET.store(fixes.tls_tid_at, Ordering::Relaxed);
+    GET_TID.store(base + fixes.get_current_tid, Ordering::Relaxed);
+    SLOW_WAIT.store(base + fixes.critical_slow_wait, Ordering::Relaxed);
+    FRAMEHEAP_ALIGN_TABLE.store(base + fixes.frameheap_align_table, Ordering::Relaxed);
+    FRAMEHEAP_BIAS.store(base + fixes.frameheap_bias, Ordering::Relaxed);
+    FRAMEHEAP_BASE.store(base + fixes.frameheap_base, Ordering::Relaxed);
+    FRAMEHEAP_BUFFERS.store(base + fixes.frameheap_buffers, Ordering::Relaxed);
+    FRAMEHEAP_STATE.store(base + fixes.frameheap_state, Ordering::Relaxed);
+    FRAMEHEAP_BUFFER_STRIDE.store(fixes.frameheap_buffer_stride, Ordering::Relaxed);
+    TLS_INDEX.store(
+        larp_loader::title_tls_index().unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
 
     // SAFETY: known mapped image, before title execution. State is published above.
     let [lock_ok, mpmc_ok, heap_ok] = unsafe { install_spin_sites(base, &fixes, &FRAMEHEAP_ALLOC_ORIG) };
@@ -3893,7 +5825,79 @@ mod lc2_plus_ours_tests {
         assert_eq!(title_tls_block(), None);
         let fixes = larp_game::hooks::hooks(RETAIL_BUILD).unwrap().spin_fixes.unwrap();
         let base = get_tid as *const () as usize - fixes.get_current_tid;
-        assert_eq!(resolve_title_tid(&SpinFixState { fixes, base, tls_index: None }), 731);
+        let get = AtomicUsize::new(base + fixes.get_current_tid);
+        let offset = AtomicUsize::new(4);
+        assert_eq!(
+            resolve_title_tid(u32::MAX, || unreachable!(), &offset, &get),
+            731
+        );
+        assert_eq!(resolve_title_tid(1, || 0, &offset, &get), 731);
+        let mut block = [0, u32::MAX];
+        let array = [0, block.as_mut_ptr() as usize];
+        let read = |index| resolve_title_tid(index, || array.as_ptr() as usize, &offset, &get);
+        assert_eq!(read(0), 731);
+        assert_eq!(read(1), 731);
+        assert_eq!(block[1], 731);
+        block[1] = 99;
+        assert_eq!(read(1), 99);
+        assert_eq!(block[1], 99);
+    }
+
+    #[test]
+    fn disabled_futex_and_heap_fallback_forward_original_arguments() {
+        const CHILD: &str = "LARP_TEST_FALLBACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_JOB_FUTEX", "0")
+                .env("LARP_SYSDEP_WAIT_MODE", "event")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        extern "system" fn guest_wait(handle: usize) {
+            unsafe { WaitForSingleObject(handle as _, 0) };
+        }
+        worker_events::init(true);
+        assert!(!worker_events::active());
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 1, std::ptr::null()) };
+        assert!(!handle.is_null());
+        let slot = [0usize, 0, 0, handle as usize];
+        SYSDEP_BASE.store(
+            guest_wait as *const () as usize - 0x1784d0,
+            Ordering::Release,
+        );
+        sysdep_worker_wait(slot.as_ptr() as usize);
+        unsafe {
+            assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+            CloseHandle(handle);
+        }
+
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static ARGS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        extern "system" fn original(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+            for (out, arg) in ARGS.iter().zip([a, b, c, d, e]) {
+                out.store(arg, Ordering::Relaxed);
+            }
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0xaaaa_5555_3333_0000
+        }
+        let table = [0u64];
+        FRAMEHEAP_ALIGN_TABLE.store(table.as_ptr() as usize, Ordering::Relaxed);
+        FRAMEHEAP_ALLOC_ORIG.store(original as *const () as usize, Ordering::Release);
+        let args = [1 << 35, 2 << 35, 3 << 35, 4 << 35, 5 << 35];
+        let [a, b, c, d, e] = args;
+        assert_eq!(frameheap_alloc_hook(a, b, c, d, e), 0xaaaa_5555_3333_0000);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ARGS.each_ref().map(|v| v.load(Ordering::Relaxed)), args);
     }
 
     #[test]
@@ -4024,6 +6028,12 @@ mod lc2_plus_ours_tests {
         acquire_critical_section_ttas(addr, 42, |_, _, _| unreachable!());
         assert_eq!(cs.recursion, 2);
 
+        cs.owner.store((42u64 << 32) | 0x1234, Ordering::Relaxed);
+        cs.recursion = u32::MAX;
+        assert_eq!(try_cs(addr, 42), Ok(()));
+        assert_eq!(cs.recursion, 0);
+        assert_eq!(cs.owner.load(Ordering::Relaxed), (42u64 << 32) | 0x1234);
+
         let mut contended = MockCritSec {
             owner: AtomicU64::new((99u64 << 32) | 1),
             wait_sema: 0,
@@ -4040,10 +6050,15 @@ mod lc2_plus_ours_tests {
                 (&*(lock_ptr as *const AtomicU64)).store(((tid as u64) << 32) | 1, Ordering::Release);
                 *((lock_ptr + 0x10) as *mut u32) = 1;
             }
-            1
+            0x101
         });
         assert_eq!(slow_calls, 1);
-        assert_eq!(contended.owner.load(Ordering::Relaxed), (77u64 << 32) | 1);
+        acquire_critical_section_ttas(c_addr, 78, |_, _, _| {
+            contended.owner.store(CS_FREE_OWNER, Ordering::Release);
+            0x100
+        });
+        assert_eq!(contended.owner.load(Ordering::Relaxed), (78u64 << 32) | 1);
+        assert_eq!(contended.recursion, 1);
     }
 
     #[test]
@@ -4081,6 +6096,70 @@ mod lc2_plus_ours_tests {
         let r2 = global_table_bound_with_mode(true, 7, 0, 7, leaf);
         assert_eq!(r2, 8);
         GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn mpmc_pop_wraps_both_position_and_sequence() {
+        let mut q = vec![0u64; 0x6008 / 8];
+        let ptr = q.as_mut_ptr() as usize;
+        unsafe {
+            ((ptr + 4) as *mut u32).write(u32::MAX);
+            ((ptr + 8 + 2047 * 4) as *mut u32).write(0);
+            ((ptr + 0x2008 + 2047 * 8) as *mut u64).write(17);
+            ((ptr + 8) as *mut u32).write(1);
+            ((ptr + 0x2008) as *mut u64).write(19);
+            assert_eq!(mpmc_pop_hook(ptr), 17);
+            assert_eq!(((ptr + 8 + 2047 * 4) as *const u32).read(), 2047);
+            assert_eq!(mpmc_pop_hook(ptr), 19);
+            assert_eq!(mpmc_pop_hook(ptr), 0);
+        }
+    }
+
+    #[test]
+    fn mpmc_concurrent_producers_and_consumers_recycle_every_slot() {
+        const JOBS: usize = 8192;
+        let mut q = vec![0u64; 0x6008 / 8];
+        let ptr = q.as_mut_ptr() as usize;
+        let seq = |i: usize| unsafe { &*((ptr + 8 + 4 * i) as *const AtomicU32) };
+        for i in 0..2048 {
+            seq(i).store(i as u32, Ordering::Relaxed);
+        }
+        let next = AtomicU32::new(0);
+        let seen = (0..JOBS)
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..JOBS / 2 {
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        let i = (pos & MPMC_RING_MASK) as usize;
+                        while seq(i).load(Ordering::Acquire) != pos {
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        unsafe { ((ptr + 0x2008 + i * 8) as *mut u64).write(pos as u64 + 1) };
+                        seq(i).store(pos + 1, Ordering::Release);
+                    }
+                });
+                scope.spawn(|| {
+                    for _ in 0..JOBS / 2 {
+                        loop {
+                            let job = mpmc_pop_hook(ptr);
+                            if job != 0 {
+                                assert!(!seen[job as usize - 1].swap(true, Ordering::Relaxed));
+                                break;
+                            }
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed)));
+        assert_eq!(mpmc_pop_hook(ptr), 0);
     }
 
     #[test]
@@ -4411,5 +6490,381 @@ mod sysdep_linked_recheck_tests {
         local.link_to(None);
         sysdep_worker_wait(worker.at());
         assert_eq!(worker.awake(), 0);
+    }
+
+    #[test]
+    fn ttas_spin_cap_calibrates_intel_pause_and_honors_override() {
+        use super::{CS_TTAS_SPIN_CAP_DEFAULT, CS_TTAS_SPIN_CAP_INTEL_DEFAULT, resolve_cs_ttas_spin_cap};
+        // AMD / non-hybrid pre-12th-gen Intel keeps 1024.
+        assert_eq!(resolve_cs_ttas_spin_cap(None, false), (None, CS_TTAS_SPIN_CAP_DEFAULT));
+        assert_eq!(CS_TTAS_SPIN_CAP_DEFAULT, 1024);
+        // Intel hybrid / 12th+ gen defaults to 512.
+        assert_eq!(resolve_cs_ttas_spin_cap(None, true), (None, CS_TTAS_SPIN_CAP_INTEL_DEFAULT));
+        assert_eq!(CS_TTAS_SPIN_CAP_INTEL_DEFAULT, 512);
+        // Explicit LARP_TTAS_SPIN_CAP overrides both.
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("1024"), true), (Some(1024), 512));
+        assert_eq!(resolve_cs_ttas_spin_cap(Some(" 256 "), false), (Some(256), 1024));
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("0"), true), (Some(0), 512));
+        // Out-of-range or invalid values fall back to the CPU default.
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("20000"), true), (None, 512));
+        assert_eq!(resolve_cs_ttas_spin_cap(Some("bad"), false), (None, 1024));
+    }
+}
+
+#[cfg(test)]
+mod frame_ring_tests {
+    use super::{
+        FRAME_RING_MAX_PAGES, FRAME_RING_MAX_POOL_BYTES, FRAME_RING_MIN_PAGES,
+        frame_ring_site_matches, parse_frame_ring_config, resolve_frame_ring_values,
+    };
+
+    #[test]
+    fn env_parsing_defaults_off_and_clamps_to_safe_bounds() {
+        // Unset or zero disables the hook completely.
+        assert_eq!(parse_frame_ring_config(None, None), (None, vec![]));
+        assert_eq!(parse_frame_ring_config(Some("0"), Some("0")), (None, vec![]));
+        assert_eq!(parse_frame_ring_config(Some("off"), Some("false")), (None, vec![]));
+        assert_eq!(parse_frame_ring_config(Some(" "), Some("")), (None, vec![]));
+
+        // Valid pages in range.
+        let (cfg, warns) = parse_frame_ring_config(Some("255"), None);
+        assert!(warns.is_empty());
+        let cfg = cfg.expect("active");
+        assert_eq!(cfg.pages, Some(255));
+        assert_eq!(cfg.pages_clamped_from, None);
+        assert_eq!(cfg.page_bytes, None);
+
+        // Pages above 255 clamp to the 8-bit packed quota ceiling (255).
+        let (cfg, warns) = parse_frame_ring_config(Some("512"), None);
+        assert!(warns.is_empty());
+        let cfg = cfg.expect("active");
+        assert_eq!(cfg.pages, Some(FRAME_RING_MAX_PAGES));
+        assert_eq!(cfg.pages_clamped_from, Some(512));
+
+        // Pages below 32 clamp up to 32.
+        let (cfg, warns) = parse_frame_ring_config(Some("8"), None);
+        assert!(warns.is_empty());
+        let cfg = cfg.expect("active");
+        assert_eq!(cfg.pages, Some(FRAME_RING_MIN_PAGES));
+        assert_eq!(cfg.pages_clamped_from, Some(8));
+
+        // Page size rounds up to 64 KiB and clamps to 64..=4096 KiB.
+        let (cfg, warns) = parse_frame_ring_config(None, Some("200"));
+        assert!(warns.is_empty());
+        let cfg = cfg.expect("active");
+        assert_eq!(cfg.page_bytes, Some(256 * 1024));
+        assert_eq!(cfg.page_kb_adjusted_from, Some(200));
+
+        let (cfg, warns) = parse_frame_ring_config(None, Some("8192"));
+        assert!(warns.is_empty());
+        let cfg = cfg.expect("active");
+        assert_eq!(cfg.page_bytes, Some(4096 * 1024));
+        assert_eq!(cfg.page_kb_adjusted_from, Some(8192));
+
+        // Invalid values warn without enabling an override.
+        let (cfg, warns) = parse_frame_ring_config(Some("bogus"), Some("nope"));
+        assert!(cfg.is_none());
+        assert_eq!(warns.len(), 2);
+    }
+
+    #[test]
+    fn resolve_preserves_stock_and_enforces_256_mib_pool_budget() {
+        // Stock title values: 216 pages x 128 KiB = 27 MiB.
+        let (cfg, _) = parse_frame_ring_config(None, Some("512"));
+        let (pages, bytes, capped) = resolve_frame_ring_values(216, 128 * 1024, cfg.unwrap());
+        assert_eq!(pages, 216);
+        assert_eq!(bytes, 512 * 1024);
+        assert!(!capped);
+        assert_eq!(u64::from(pages) * u64::from(bytes), 108 * 1024 * 1024);
+
+        // 255 pages x 1024 KiB = 255 MiB fits cleanly under 256 MiB.
+        let (cfg, _) = parse_frame_ring_config(Some("255"), Some("1024"));
+        let (pages, bytes, capped) = resolve_frame_ring_values(216, 128 * 1024, cfg.unwrap());
+        assert_eq!(pages, 255);
+        assert_eq!(bytes, 1024 * 1024);
+        assert!(!capped);
+        assert!(u64::from(pages) * u64::from(bytes) <= FRAME_RING_MAX_POOL_BYTES);
+
+        // 216 pages x 2048 KiB (432 MiB) caps page size down to 64 KiB multiple <= 256 MiB.
+        let (cfg, _) = parse_frame_ring_config(None, Some("2048"));
+        let (pages, bytes, capped) = resolve_frame_ring_values(216, 128 * 1024, cfg.unwrap());
+        assert_eq!(pages, 216);
+        assert!(capped);
+        assert_eq!(bytes % (64 * 1024), 0);
+        assert!(u64::from(pages) * u64::from(bytes) <= FRAME_RING_MAX_POOL_BYTES);
+        assert!(u64::from(pages) * u64::from(bytes) < u64::from(u32::MAX));
+
+        // 64 pages x 4096 KiB = 256 MiB exact fit.
+        let (cfg, _) = parse_frame_ring_config(Some("64"), Some("4096"));
+        let (pages, bytes, capped) = resolve_frame_ring_values(216, 128 * 1024, cfg.unwrap());
+        assert_eq!(pages, 64);
+        assert_eq!(bytes, 4096 * 1024);
+        assert!(!capped);
+        assert_eq!(u64::from(pages) * u64::from(bytes), FRAME_RING_MAX_POOL_BYTES);
+
+        // Zero stock fields use the title's FUN_145c5ff00 fallbacks (32 pages, 256 KiB).
+        let (cfg, _) = parse_frame_ring_config(Some("128"), None);
+        let (pages, bytes, capped) = resolve_frame_ring_values(0, 0, cfg.unwrap());
+        assert_eq!(pages, 128);
+        assert_eq!(bytes, 256 * 1024);
+        assert!(!capped);
+    }
+
+    #[test]
+    fn hook_site_validation_matches_retail_bytes_and_rejects_mismatches() {
+        let fr = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.frame_ring)
+            .expect("1.0.2.1 frame_ring table");
+
+        // Exact retail bytes from FUN_142478440 + 0x2478465 pass.
+        let good_prologue = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+        let good_anchor = [0xE8, 0xF6, 0x35, 0x83, 0x03, 0x8B, 0x05, 0xA0, 0xB4, 0x4C, 0x08];
+        assert!(frame_ring_site_matches(&fr, &good_prologue, &good_anchor));
+
+        // Corrupted prologue fails.
+        let mut bad_prologue = good_prologue;
+        bad_prologue[0] = 0x90;
+        assert!(!frame_ring_site_matches(&fr, &bad_prologue, &good_anchor));
+
+        // Corrupted RIP-relative displacement in anchor fails.
+        let mut bad_anchor = good_anchor;
+        bad_anchor[7] ^= 0x01;
+        assert!(!frame_ring_site_matches(&fr, &good_prologue, &bad_anchor));
+    }
+
+    #[test]
+    fn aim_vignette_env_parsing_respects_explicit_override_and_vignette_fallback() {
+        use crate::hooks::aim_vignette_enabled;
+        // Default on when both unset/empty.
+        assert!(aim_vignette_enabled(None, None));
+        assert!(aim_vignette_enabled(Some(""), Some("")));
+        assert!(aim_vignette_enabled(Some("1"), None));
+        assert!(aim_vignette_enabled(Some("on"), None));
+        assert!(aim_vignette_enabled(Some("true"), None));
+
+        // Explicit LARP_AIM_VIGNETTE=0 disables regardless of LARP_VIGNETTE.
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!aim_vignette_enabled(Some(off), None), "aim={off}");
+            assert!(!aim_vignette_enabled(Some(off), Some("1")), "aim={off}, vig=1");
+        }
+
+        // LARP_VIGNETTE=0 disables AimVignette when LARP_AIM_VIGNETTE is unset/empty.
+        for off in ["0", "off", "false", "no"] {
+            assert!(!aim_vignette_enabled(None, Some(off)), "vig={off}");
+            assert!(!aim_vignette_enabled(Some(""), Some(off)), "aim='', vig={off}");
+        }
+
+        // Explicit LARP_AIM_VIGNETTE=1 overrides LARP_VIGNETTE=0.
+        assert!(aim_vignette_enabled(Some("1"), Some("0")));
+        assert!(aim_vignette_enabled(Some("on"), Some("off")));
+        assert!(aim_vignette_enabled(Some("true"), Some("false")));
+    }
+
+    #[test]
+    fn aim_vignette_patches_validate_both_guards_and_roll_back_atomically() {
+        use crate::hooks::apply_aim_vignette_patches;
+        let p = *larp_game::hooks::hooks(
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+        )
+        .and_then(|h| h.aim_vignette.as_ref())
+        .expect("1.0.2.1 aim_vignette table");
+        let [(aim_rva, aim_guard), (fast_rva, fast_guard)] = p.guards;
+        let [aim_jmp, fast_jmp] = p.jumps();
+        let base = 0x1000_0000usize;
+        let span = (fast_rva + fast_guard.len()) - aim_rva;
+        let make_mem = || {
+            let mut m = vec![0x90u8; span];
+            m[..aim_guard.len()].copy_from_slice(aim_guard);
+            m[fast_rva - aim_rva..fast_rva - aim_rva + fast_guard.len()].copy_from_slice(fast_guard);
+            m
+        };
+
+        // 1. Mismatched second guard aborts before patching first site.
+        let mut bad = make_mem();
+        bad[fast_rva - aim_rva] ^= 0xFF;
+        let mut writes = 0usize;
+        let res = apply_aim_vignette_patches(
+            &p,
+            base,
+            |addr, len| bad[addr - (base + aim_rva)..addr - (base + aim_rva) + len].to_vec(),
+            |_, _, _| {
+                writes += 1;
+                Ok(())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(writes, 0);
+
+        // 2. Matching guards patch both jne -> jmp cleanly.
+        let mem = std::cell::RefCell::new(make_mem());
+        let ok = apply_aim_vignette_patches(
+            &p,
+            base,
+            |addr, len| {
+                let m = mem.borrow();
+                m[addr - (base + aim_rva)..addr - (base + aim_rva) + len].to_vec()
+            },
+            |addr, old, new| {
+                let mut m = mem.borrow_mut();
+                let off = addr - (base + aim_rva);
+                assert_eq!(&m[off..off + old.len()], old);
+                m[off..off + new.len()].copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok([aim_jmp, fast_jmp]));
+        let mem = mem.into_inner();
+        assert_eq!(&mem[aim_jmp - aim_rva..aim_jmp - aim_rva + 2], &[0xEB, 0x27]);
+        assert_eq!(&mem[fast_jmp - aim_rva..fast_jmp - aim_rva + 2], &[0xEB, 0x43]);
+
+        // 3. Failure on second patch rolls back the first patch verbatim.
+        let orig = make_mem();
+        let mem = std::cell::RefCell::new(orig.clone());
+        let mut call = 0usize;
+        let err = apply_aim_vignette_patches(
+            &p,
+            base,
+            |addr, len| {
+                let m = mem.borrow();
+                m[addr - (base + aim_rva)..addr - (base + aim_rva) + len].to_vec()
+            },
+            |addr, old, new| {
+                call += 1;
+                if call == 2 {
+                    return Err("simulated second patch failure".into());
+                }
+                let mut m = mem.borrow_mut();
+                let off = addr - (base + aim_rva);
+                assert_eq!(&m[off..off + old.len()], old);
+                m[off..off + new.len()].copy_from_slice(new);
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(call, 3, "first patch + failed second patch + rollback of first patch");
+        assert_eq!(mem.into_inner(), orig, "first patch must be restored verbatim on rollback");
+    }
+}
+
+#[cfg(test)]
+mod dyn_compaction_tests {
+    use super::{parse_opt_in, place_dyn_compaction};
+
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    fn descriptor() -> larp_game::hooks::Load {
+        larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.dyn_compaction).expect("1.0.2.1 dyn_compaction entry")
+    }
+
+    #[test]
+    fn tlas_audit_decodes_the_titles_create_word() {
+        let lists = [0x1000u64, 0x2000, 0x3000];
+        let word = (2 << 26) | 0x1000_0000 | 4867;
+        let create = super::tlas_create(word, 1 << 1, 0x2000, 3, |i| lists[i as usize]);
+        assert_eq!(create, super::TlasCreate { scene: Some(1), partition: Some(1), instances: 4867, flags: 0b0110 });
+        let unknown = super::tlas_create(0xC000_0001, 0, 0x4000, 3, |i| lists[i as usize]);
+        assert_eq!(unknown, super::TlasCreate { scene: None, partition: None, instances: 1, flags: 0b11_0000 });
+        let capped = super::tlas_create(1, 1, 0x9999, u32::MAX, |i| u64::from(i) + 0x9999 - 64);
+        assert_eq!(capped.scene, None, "the scene search stops at the audit's bound");
+    }
+
+    #[test]
+    fn opt_in_levers_are_off_unless_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+            assert!(!parse_opt_in(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("ON")] {
+            assert!(parse_opt_in(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn dyn_compaction_gut_patches_the_retail_bytes() {
+        let l = descriptor();
+        let mut code = l.old.to_vec().into_boxed_slice();
+        let base = (code.as_mut_ptr() as usize).wrapping_sub(l.rva);
+        unsafe { place_dyn_compaction(l, base) }.expect("the retail bytes are patched");
+        assert_eq!(&code[..], l.new);
+    }
+
+    #[test]
+    fn dyn_compaction_gut_fails_closed_on_any_other_byte() {
+        let l = descriptor();
+        for at in [0, 8, 13, 18, l.old.len() - 1] {
+            let mut code = l.old.to_vec().into_boxed_slice();
+            code[at] ^= 0x01;
+            let before = code.clone();
+            let base = (code.as_mut_ptr() as usize).wrapping_sub(l.rva);
+            let placed = unsafe { place_dyn_compaction(l, base) };
+            assert!(matches!(placed, Err(larp_loader::DetourError::OtherCode(_))), "byte {at}: {placed:?}");
+            assert_eq!(code, before, "byte {at}: a mismatched window is left as it was");
+        }
+    }
+}
+
+struct TitleEdit {
+    rva: usize,
+    old: &'static [u8],
+    new: &'static [u8],
+}
+
+const ULTRA_PLUS_POOL: &[TitleEdit] = &[TitleEdit {
+    rva: 0x0325_e744,
+    old: &[0x83, 0xf9, 0x03, 0x74, 0x3e],
+    new: &[0x83, 0xf9, 0x03, 0x7d, 0x3e],
+}];
+
+unsafe fn title_edits(base: usize, what: &str, edits: &[TitleEdit]) -> bool {
+    let has = |rva: usize, bytes: &[u8]| unsafe {
+        std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes
+    };
+    if !edits.iter().all(|e| has(e.rva, e.old)) {
+        tracing::warn!("hook: structure quality 4 keeps {what}: the title's code there is not as this build ships it");
+        return false;
+    }
+    for e in edits {
+        if let Err(err) = unsafe { larp_loader::patch(base + e.rva, e.old, e.new) } {
+            tracing::warn!("hook: structure quality 4 keeps {what}: title+{:#x} not patched: {err}", e.rva);
+            return false;
+        }
+    }
+    true
+}
+
+pub fn ultra_plus_structures(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: none for this build (structure quality 4's pool)");
+        return;
+    }
+    if unsafe { title_edits(base, "its own structure pool (384 entries, 500 MiB)", ULTRA_PLUS_POOL) } {
+        tracing::info!(
+            "hook: structure quality 4 gets level 3's structure pool (1,024 entries and 700 MiB for 384 and 500)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ultra_plus_tests {
+    use super::{ULTRA_PLUS_POOL, title_edits};
+
+    #[test]
+    fn the_pool_edit_sends_level_3_and_above_where_level_3_went() {
+        let [e] = ULTRA_PLUS_POOL else { panic!("one edit") };
+        assert_eq!(e.old, &[0x83, 0xf9, 0x03, 0x74, 0x3e][..]);
+        let differing: Vec<usize> = (0..e.old.len()).filter(|&i| e.old[i] != e.new[i]).collect();
+        assert_eq!(e.old.len(), e.new.len());
+        assert_eq!(differing, vec![3]);
+        assert_eq!(e.new[3], 0x7d);
+        assert_eq!(e.rva, 0x0325_e740 + 4);
+        assert_eq!(e.rva + e.new.len() + usize::from(e.new[4]), 0x0325_e787);
+    }
+
+    #[test]
+    fn a_title_whose_code_differs_is_left_untouched() {
+        let [e] = ULTRA_PLUS_POOL else { panic!("one edit") };
+        let mut image = vec![0x90u8; e.rva + 16];
+        let before = image.clone();
+        assert!(!unsafe { title_edits(image.as_mut_ptr() as usize, "test", ULTRA_PLUS_POOL) });
+        assert_eq!(image, before);
     }
 }

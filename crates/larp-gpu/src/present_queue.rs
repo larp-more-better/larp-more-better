@@ -1,6 +1,8 @@
 //! Dedicated `DIRECT` queue for native swap chains. Defaults on for native
-//! frame generation, Frame Warp, and GPUs with less than 10 GiB of dedicated
-//! VRAM. `LARP_PRESENT_QUEUE=0` disables it and `1` or `fallback` enables it.
+//! frame generation and Frame Warp only (leaving low-VRAM non-FG swap chains
+//! on the primary graphics queue so capture hooks like NVIDIA ShadowPlay work
+//! without a black screen and without an extra full-screen staging copy).
+//! `LARP_PRESENT_QUEUE=0` disables it and `1` or `fallback` enables it.
 //! Ported from AMER v5.2.5 (`43caa0d`) and extended for UAV-capable
 //! Reflex 2 Frame Warp swap chains (`framewarp.rs`).
 //!
@@ -214,12 +216,12 @@ unsafe impl Send for PresentQueue {}
 unsafe impl Sync for PresentQueue {}
 
 /// Whether a native swap chain goes on a dedicated `PresentQueue`:
-/// - Unset / empty: enabled for native FG, Frame Warp, or a low-VRAM GPU
+/// - Unset / empty: enabled for native FG or Frame Warp only
 /// - `0` / `off` / `false`: OFF
 /// - Any other value (`1`, `on`, `fallback`): ON
-fn wanted(value: Option<&str>, dedicated: u64, frame_generation: bool, frame_warp: bool) -> bool {
+fn wanted(value: Option<&str>, _dedicated: u64, frame_generation: bool, frame_warp: bool) -> bool {
     match value.map(str::trim) {
-        None | Some("") => frame_generation || frame_warp || crate::heaps::low_end(dedicated),
+        None | Some("") => frame_generation || frame_warp,
         Some(v)
             if v == "0"
                 || v.eq_ignore_ascii_case("off")
@@ -243,6 +245,56 @@ pub(crate) fn fallback_forced() -> bool {
     })
 }
 
+fn render_present_fallback(render_present: Option<i32>) -> Option<crate::nvapi::OutOfBandQueue> {
+    use crate::nvapi::OutOfBandQueue;
+    match render_present {
+        None | Some(0) => None,
+        Some(_) => Some(OutOfBandQueue::Present),
+    }
+}
+
+static OUT_OF_BAND_STATUS: std::sync::OnceLock<(Option<i32>, Option<i32>)> = std::sync::OnceLock::new();
+
+pub(crate) fn out_of_band_status() -> Option<(Option<i32>, Option<i32>)> {
+    OUT_OF_BAND_STATUS.get().copied()
+}
+
+pub(crate) fn out_of_band_accepted() -> bool {
+    tag_accepted(out_of_band_status())
+}
+
+fn tag_accepted(status: Option<(Option<i32>, Option<i32>)>) -> bool {
+    status.is_some_and(|(render_present, fallback)| render_present == Some(0) || fallback == Some(0))
+}
+
+fn out_of_band_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn out_of_band_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let wanted = out_of_band_asked(std::env::var("LARP_PRESENT_QUEUE_OOB").ok().as_deref());
+        if !wanted {
+            tracing::info!("presents: PresentQueue stays in-band for Reflex; LARP_PRESENT_QUEUE_OOB=1 tags it out-of-band");
+        }
+        wanted
+    })
+}
+
+fn tag_out_of_band(queue: &ID3D12CommandQueue) {
+    use crate::nvapi::{OutOfBandQueue, notify_out_of_band_queue};
+    let render_present = notify_out_of_band_queue(queue, OutOfBandQueue::RenderPresent);
+    let fallback = render_present_fallback(render_present).and_then(|fallback| notify_out_of_band_queue(queue, fallback));
+    if OUT_OF_BAND_STATUS.set((render_present, fallback)).is_ok() {
+        tracing::info!(
+            render_present = ?render_present,
+            present_fallback = ?fallback,
+            "presents: PresentQueue registered with NvAPI_D3D12_NotifyOutOfBandCommandQueue (RenderPresent=3; Present=1 only if 3 was refused)"
+        );
+    }
+}
+
 fn create_queue_objects(device: &ID3D12Device) -> windows::core::Result<PresentQueue> {
     // SAFETY: plain D3D12 object and Win32 event creation.
     unsafe {
@@ -251,6 +303,9 @@ fn create_queue_objects(device: &ID3D12Device) -> windows::core::Result<PresentQ
             Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
             ..Default::default()
         })?;
+        if out_of_band_wanted() && !crate::slfg::reflex_ready() {
+            tag_out_of_band(&queue);
+        }
         let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let after: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let idle: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -496,9 +551,26 @@ pub(crate) struct Present<'a> {
 }
 
 impl Present<'_> {
-    #[inline(never)]
     pub(crate) fn copy_to_back(
         &self,
+        device: &ID3D12Device,
+        graphics: &ID3D12CommandQueue,
+        buffer: &ID3D12Resource,
+        staging: &ID3D12Resource,
+    ) -> bool {
+        self.copy_to_back_for(
+            crate::reflex::active_present_frame(),
+            device,
+            graphics,
+            buffer,
+            staging,
+        )
+    }
+
+    #[inline(never)]
+    pub(crate) fn copy_to_back_for(
+        &self,
+        frame_id: u64,
         device: &ID3D12Device,
         graphics: &ID3D12CommandQueue,
         buffer: &ID3D12Resource,
@@ -582,8 +654,22 @@ impl Present<'_> {
         };
         let tried = match prepared {
             Ok(cmd) => {
+                if frame_id != 0 {
+                    crate::reflex::async_frame_marker(
+                        &self.queue.queue,
+                        frame_id,
+                        crate::reflex::AsyncKind::OutOfBandRenderSubmitStart,
+                    );
+                }
                 // SAFETY: closed, validated command list submitted on the owning queue.
                 unsafe { self.queue.queue.ExecuteCommandLists(&[Some(cmd)]) };
+                if frame_id != 0 {
+                    crate::reflex::async_frame_marker(
+                        &self.queue.queue,
+                        frame_id,
+                        crate::reflex::AsyncKind::OutOfBandRenderSubmitEnd,
+                    );
+                }
                 Tried::Sent(value)
             }
             Err(e) => {
@@ -593,6 +679,29 @@ impl Present<'_> {
         };
         settle(&mut plain.lists, index, tried, |l| &mut l.2);
         tried == Tried::Sent(value)
+    }
+
+    pub(crate) fn present_swap_chain<R>(&self, call: impl FnOnce() -> R) -> R {
+        self.present_swap_chain_for(crate::reflex::active_present_frame(), call)
+    }
+
+    pub(crate) fn present_swap_chain_for<R>(&self, frame_id: u64, call: impl FnOnce() -> R) -> R {
+        if frame_id != 0 {
+            crate::reflex::async_frame_marker(
+                &self.queue.queue,
+                frame_id,
+                crate::reflex::AsyncKind::OutOfBandPresentStart,
+            );
+        }
+        let out = call();
+        if frame_id != 0 {
+            crate::reflex::async_frame_marker(
+                &self.queue.queue,
+                frame_id,
+                crate::reflex::AsyncKind::OutOfBandPresentEnd,
+            );
+        }
+        out
     }
 
     pub(crate) fn presented(self) {
@@ -614,6 +723,32 @@ impl Present<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_present_queue_is_tagged_render_present_and_falls_back_to_present_on_older_drivers() {
+        use crate::nvapi::OutOfBandQueue;
+        assert_eq!(OutOfBandQueue::RenderPresent as u32, 3);
+        assert_eq!(OutOfBandQueue::ExplicitCopy as u32, 4);
+        assert_eq!(render_present_fallback(Some(0)), None);
+        assert_eq!(render_present_fallback(None), None);
+        assert_eq!(render_present_fallback(Some(-5)), Some(OutOfBandQueue::Present));
+    }
+
+    #[test]
+    fn the_present_queue_stays_in_band_unless_out_of_band_is_asked_for_explicitly() {
+        for (value, asked) in [(None, false), (Some(""), false), (Some("0"), false), (Some("true"), false), (Some("1"), true), (Some(" 1 "), true)] {
+            assert_eq!(out_of_band_asked(value), asked, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn async_markers_need_an_out_of_band_tag_the_driver_accepted() {
+        assert!(!tag_accepted(None));
+        assert!(!tag_accepted(Some((None, None))));
+        assert!(!tag_accepted(Some((Some(-5), Some(-5)))));
+        assert!(tag_accepted(Some((Some(0), None))));
+        assert!(tag_accepted(Some((Some(-5), Some(0)))));
+    }
 
     #[test]
     fn a_value_whose_signal_failed_is_never_waited_for() {
@@ -659,11 +794,11 @@ mod tests {
     }
 
     #[test]
-    fn the_present_queue_defaults_to_native_fg_frame_warp_or_low_vram() {
-        for (dedicated, low_end) in [(0, false), (6 << 30, true), ((10 << 30) - 1, true), (10 << 30, false), (32 << 30, false)] {
+    fn the_present_queue_defaults_to_native_fg_or_frame_warp_only() {
+        for dedicated in [0, 6 << 30, (10 << 30) - 1, 10 << 30, 32 << 30] {
             for (fg, warp) in [(false, false), (true, false), (false, true), (true, true)] {
-                assert_eq!(wanted(None, dedicated, fg, warp), fg || warp || low_end);
-                assert_eq!(wanted(Some(" "), dedicated, fg, warp), fg || warp || low_end);
+                assert_eq!(wanted(None, dedicated, fg, warp), fg || warp);
+                assert_eq!(wanted(Some(" "), dedicated, fg, warp), fg || warp);
                 for value in ["0", " 0 ", "off", "false", "no"] {
                     assert!(!wanted(Some(value), dedicated, fg, warp), "{value}");
                 }

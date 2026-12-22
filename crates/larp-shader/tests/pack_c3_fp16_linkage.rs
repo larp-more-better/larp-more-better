@@ -511,3 +511,66 @@ fn parse_psv_interps_rejects_truncated_psv0_part() {
         "truncated PSV0 with non-zero element count must return None"
     );
 }
+
+#[test]
+#[ignore = "requires LARP_CORPUS_DXBC_DIR, dxv and dxc on PATH"]
+fn wide_float_half_rows_validate_and_link_in_both_precision_modes() {
+    let dir = PathBuf::from(std::env::var_os("LARP_CORPUS_DXBC_DIR").unwrap());
+    emit::set_host_max_wave(32);
+    emit::set_host_nvidia(true);
+    emit::set_host_native_16bit(true);
+    let translate = |hash: &str, native| {
+        let guest = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+        let shader = emit::with_mesh_f16_intrinsic_sram(native, || emit::translate(&guest)).unwrap();
+        let path = std::env::temp_dir().join(format!("larp-paired-{}-{hash}.dxil", std::process::id()));
+        std::fs::write(&path, &shader.dxil).unwrap();
+        let dxv = Command::new("dxv").arg(&path).output().unwrap();
+        let dump = Command::new("dxc").arg("-dumpbin").arg(&path).output().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(dxv.status.success(), "{hash}: {}", String::from_utf8_lossy(&dxv.stderr));
+        assert!(dump.status.success());
+        (shader.dxil, String::from_utf8(dump.stdout).unwrap())
+    };
+    for native in [false, true] {
+        for (hash, scalars) in [("245a0c8aa5d8db68", 60), ("9a983320ff30370d", 61)] {
+            let guest = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            let (host, _) = translate(hash, native);
+            let rows = |bytes: &[u8]| {
+                let c = Container::parse(bytes).unwrap();
+                let sig = c.part(FourCC::ISG1).unwrap().data;
+                let u32_at = |i| u32::from_le_bytes(sig[i..i + 4].try_into().unwrap());
+                (0..u32_at(0) as usize).filter_map(|i| {
+                    let p = u32_at(4) as usize + 32 * i;
+                    (u32_at(p + 12) == 0 && u32_at(p + 20) != u32::MAX).then_some(sig[p + 24].count_ones())
+                }).sum::<u32>()
+            };
+            assert_eq!(rows(&guest), scalars);
+            if scalars == 60 { assert_eq!(rows(&host), 60); } else { assert!(rows(&host) < 61); }
+        }
+        for (producer, pixel) in [
+            ("60f9746372f4ad2d", Some("db07933e964ee6d6")),
+            ("72da0ba1efaec1e0", Some("f337b57e3bff37d6")),
+            ("8a621a22094767f3", Some("3d499e23d7d12320")),
+            ("385cb6c394075d0c", Some("f02a614d42acda00")),
+            ("ddf5023e84f8e9d3", Some("6d396155cc78dc52")),
+            ("47aa0ef2ac70b331", None),
+            ("7e7678e63808f549", None),
+            ("86a5a6c01ea74012", None),
+        ] {
+            let (prod, _) = translate(producer, native);
+            let outs = parse_sig_widths(&prod, FourCC::OSG1).unwrap();
+            assert!(outs.iter().map(|(_, mask, _)| mask.count_ones()).sum::<u32>() <= 64);
+            let Some(pixel) = pixel else { continue };
+            let (ps, text) = translate(pixel, native);
+            assert!(stages_link_compatible(&prod, &ps), "{producer}/{pixel}, native {native}");
+            let entry = text.split("define void @main()").nth(1).unwrap().split("; <label>:").next().unwrap();
+            let mut seen = BTreeSet::new();
+            for line in text.lines() {
+                if let Some((_, args)) = line.split_once("call i32 @dx.op.attributeAtVertex.i32(") {
+                    assert!(entry.contains(line) && seen.insert(args.split(')').next().unwrap()), "{pixel}: {line}");
+                }
+            }
+            assert!(!seen.is_empty(), "{pixel} did not interpolate a packed input");
+        }
+    }
+}

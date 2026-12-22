@@ -225,12 +225,42 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+const RECENT_COMPUTE_FRAMES: u64 = 4;
+
+fn recent_compute(frame: u64, last: u64) -> bool {
+    frame.checked_sub(last).is_some_and(|age| age <= RECENT_COMPUTE_FRAMES)
+}
+
+fn parse_prelude_split(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
+        let value = value.trim();
+        ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
+    })
+}
+
+fn prelude_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !one() && parse_prelude_split(std::env::var("LARP_ASYNC_PRELUDE_SPLIT").ok().as_deref());
+        tracing::info!(on, "host queues: graphics prelude signalled apart from the title lists while compute runs (LARP_ASYNC_PRELUDE_SPLIT)");
+        on
+    })
+}
+
+pub(crate) fn split_async_prelude() -> bool {
+    prelude_split_enabled()
+        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// A submission is prepared for host queue `queue` (diagnostics).
 pub(crate) fn submitted(queue: usize) {
+    if queue == COMPUTE {
+        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -461,7 +491,27 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_one_queue, parse_prelude_split, recent_compute};
+
+    #[test]
+    fn async_prelude_split_requires_compute_within_four_frames() {
+        assert!(!recent_compute(0, u64::MAX));
+        assert!(!recent_compute(100, u64::MAX));
+        assert!(recent_compute(0, 0));
+        assert!(recent_compute(12, 8));
+        assert!(!recent_compute(13, 8));
+        assert!(!recent_compute(7, 8));
+    }
+
+    #[test]
+    fn async_prelude_split_defaults_on_and_parses_off_spellings() {
+        assert!(parse_prelude_split(None));
+        assert!(parse_prelude_split(Some("1")));
+        assert!(parse_prelude_split(Some("on")));
+        for off in ["0", "off", "OFF", "false", "No", " 0 \r\n"] {
+            assert!(!parse_prelude_split(Some(off)), "{off:?}");
+        }
+    }
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

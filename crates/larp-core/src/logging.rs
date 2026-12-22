@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs::File;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -69,6 +69,9 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static DROPPING: AtomicBool = AtomicBool::new(false);
 static WRITER_ID: AtomicU32 = AtomicU32::new(0);
+/// Whether stderr is an interactive terminal (keep ANSI colors); redirected
+/// stderr such as `play.log.err` strips ANSI escape sequences for clean logs.
+static STDERR_ANSI: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ON_WRITER: Cell<bool> = const { Cell::new(false) };
@@ -110,11 +113,20 @@ fn write_to_file(file: &Mutex<File>, line: &[u8]) {
     let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(&clean);
 }
 
-fn write_sink(stderr: &mut std::io::Stderr, file: Option<&Mutex<File>>, line: &[u8]) {
-    let _ = stderr.write_all(line);
+fn write_sink_to(stderr: &mut impl Write, file: Option<&Mutex<File>>, line: &[u8], stderr_ansi: bool) {
+    if stderr_ansi {
+        let _ = stderr.write_all(line);
+    } else {
+        let clean = strip_ansi(line);
+        let _ = stderr.write_all(&clean);
+    }
     if let Some(file) = file {
         write_to_file(file, line);
     }
+}
+
+fn write_sink(stderr: &mut std::io::Stderr, file: Option<&Mutex<File>>, line: &[u8]) {
+    write_sink_to(stderr, file, line, STDERR_ANSI.load(Ordering::Relaxed));
 }
 
 pub fn init() {
@@ -136,12 +148,15 @@ pub fn init() {
             }
         }
     }
+    let stderr_ansi = std::io::stderr().is_terminal();
+    STDERR_ANSI.store(stderr_ansi, Ordering::Relaxed);
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                .with_ansi(stderr_ansi)
                 .with_writer(Writer)
                 .log_internal_errors(false),
         )
@@ -397,5 +412,18 @@ mod tests {
         std::fs::write(dir.join(crate::policy::ROOT_MARKER), "").unwrap();
         assert!(open_log(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_sink_strips_ansi_for_non_tty_stderr_and_preserves_for_tty() {
+        let line = b"[2m2026-12-18T12:00:00Z[0m [32m INFO[0m larp: clean log\n";
+        let mut redirected = Vec::new();
+        write_sink_to(&mut redirected, None, line, false);
+        assert_eq!(redirected, b"2026-12-18T12:00:00Z  INFO larp: clean log\n");
+        assert!(!redirected.contains(&0x1b));
+
+        let mut tty = Vec::new();
+        write_sink_to(&mut tty, None, line, true);
+        assert_eq!(tty, line);
     }
 }

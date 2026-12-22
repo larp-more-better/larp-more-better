@@ -19,6 +19,8 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
+    /// The script dispatch slot and pause Exit binding verified on build 1.0.2.1.
+    pub has_native_pause_exit: bool,
     /// Pipeline keys its draws asked for in earlier runs.
     pub seed_pipelines: seed_pipelines::SeedPipelines,
 }
@@ -33,6 +35,7 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         class_lookup: prompts::CodeOffset(0x58f_2b90),
         class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
     },
+    has_native_pause_exit: true,
     seed_pipelines: seed_pipelines::XBOX_SERIES_MASTER,
 }];
 

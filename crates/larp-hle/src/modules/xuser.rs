@@ -219,16 +219,26 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let url_str = text(url);
+    if let (Some(method_str), Some(url_str)) = (text(method), url_str.as_deref())
+        && !body.is_null()
+        && body_size > 0
+    {
+        let len = body_size.min(crate::achievements::MAX_PAYLOAD_BYTES);
+        // SAFETY: `body` is non-null and the caller supplies `body_size` readable bytes.
+        let slice = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), len) };
+        crate::achievements::on_token_request(&method_str, url_str, slice);
+    }
     tracing::debug!(
-        url = text(url).unwrap_or_default(),
+        url = url_str.unwrap_or_default(),
         "token and signature: offline"
     );
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)

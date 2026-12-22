@@ -183,6 +183,7 @@ pub(super) enum Intensity {
     Medium,
     Weak,
     Off,
+    Percent(u8),
 }
 
 impl Intensity {
@@ -199,10 +200,10 @@ impl Intensity {
             Some(Self::Weak)
         } else if is(&["medium", "mid"]) {
             Some(Self::Medium)
-        } else if is(&["strong", ""]) {
+        } else if is(&["strong", "", "100"]) {
             Some(Self::Strong)
         } else {
-            None
+            value.parse::<u8>().ok().filter(|p| (1..100).contains(p)).map(Self::Percent)
         }
     }
 
@@ -213,6 +214,7 @@ impl Intensity {
             Self::Medium => ((u16::from(s) * 2 + 1) / 3).clamp(1, 8) as u8,
             Self::Weak => ((u16::from(s) + 1) / 3).clamp(1, 8) as u8,
             Self::Off => 0,
+            Self::Percent(percent) => ((u16::from(s) * u16::from(percent) + 50) / 100).clamp(1, 8) as u8,
         }
     }
 }
@@ -276,6 +278,23 @@ mod tests {
         assert_eq!(scale_encoded(feedback, Weak)[3], 2);
         let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
         assert_eq!(scale_encoded(weapon, Weak)[..4], [0x25, 0x44, 0, 2]);
+    }
+
+    #[test]
+    fn trigger_strength_accepts_the_launcher_percentages() {
+        assert_eq!(Intensity::parse(Some("0")), Some(Intensity::Off));
+        assert_eq!(Intensity::parse(Some(" 100 ")), Some(Intensity::Strong));
+        assert_eq!(Intensity::parse(Some("50")), Some(Intensity::Percent(50)));
+        assert_eq!(Intensity::parse(Some("1")), Some(Intensity::Percent(1)));
+        assert_eq!(Intensity::parse(Some("101")), None);
+        assert_eq!(Intensity::parse(Some("-5")), None);
+        let feedback = encode(Trigger::MultiFeedback([8, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
+        assert_eq!(scale_encoded(feedback, Intensity::Percent(50))[3], 3);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(50))[..4], [0x25, 0x44, 0, 3]);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(1))[..4], [0x25, 0x44, 0, 0]);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(99))[..4], weapon[..4]);
+        assert_eq!(scale_encoded(feedback, Intensity::Percent(50))[..3], feedback[..3]);
     }
 
     #[test]

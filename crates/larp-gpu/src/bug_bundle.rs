@@ -10,16 +10,22 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_ingame_ui::bundle::{BundleNotice, COOLDOWN_S, FOLDER, Gate};
 use larp_ingame_ui::settings::SettingId;
-use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-const MAX_ZIP: usize = 16 << 20;
+pub use crate::runtime_truth::HostRuntimeMeta;
+
+/// Hard zip cap: 24 MiB (`25,165,824` bytes), safely below 25 MB Fluxer/Discord/GitHub limits.
+const MAX_ZIP: usize = 24 << 20;
 const SUMMARY_ROOM: usize = 256 << 10;
 const MARKER_ROOM: usize = 4 << 10;
 const MAX_LOG: u64 = 2 << 20;
@@ -28,6 +34,9 @@ const MAX_SAVE: u64 = 8 << 20;
 const COMPANION: u64 = 128 << 10;
 const MAX_SPAWN: u64 = 512 << 10;
 const SHOT_WIDTH: usize = 1920;
+const JPEG_QUALITY: f32 = 0.88;
+const BURST_FRAMES: u32 = 8;
+const READBACK_RING_SLOTS: usize = 4;
 const PRESENTS: u32 = 60;
 /// The longest a bundle waits for its frame before saving without it.
 pub const WATCHDOG: Duration = Duration::from_secs(5);
@@ -43,8 +52,14 @@ static GATE: Mutex<Gate> = Mutex::new(Gate::new());
 static NOTICE: Mutex<Option<BundleNotice>> = Mutex::new(None);
 static SETTINGS_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static GPU: Mutex<Option<String>> = Mutex::new(None);
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static COMMIT: OnceLock<&'static str> = OnceLock::new();
 static SAVE_GUARD: OnceLock<fn(&mut dyn FnMut())> = OnceLock::new();
+static LMB_CONFIG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LMB_VARS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Provider returning `(spawn_spot_json, optional LARP_SPAWN_SPOT=... line)`.
+static SPAWN_SPOT_PROVIDER: OnceLock<fn() -> Option<(String, Option<String>)>> = OnceLock::new();
+static RUNTIME_META_PROVIDER: OnceLock<fn() -> HostRuntimeMeta> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -63,6 +78,39 @@ pub fn set_save_guard(guard: fn(&mut dyn FnMut())) {
 /// The source commit this build was made from, for the summary.
 pub fn set_commit(commit: &'static str) {
     let _ = COMMIT.set(commit);
+}
+
+/// Active `lmb.toml` path (v0.7.0 unified config), included scrubbed under `config/lmb.toml`.
+pub fn set_lmb_config_path(path: Option<PathBuf>) {
+    *lock(&LMB_CONFIG_FILE) = path;
+}
+
+/// Records env var names populated from `lmb.toml` so `state/runtime_truth.json` tags them `"lmb_toml"`.
+pub fn note_lmb_vars<I: IntoIterator<Item = String>>(vars: I) {
+    let mut set = lock(&LMB_VARS);
+    set.extend(vars);
+}
+
+/// Registers the built-in native `spawn_spot.json` capture callback from `apps/larp`.
+pub fn set_spawn_spot_provider(provider: fn() -> Option<(String, Option<String>)>) {
+    let _ = SPAWN_SPOT_PROVIDER.set(provider);
+}
+
+/// Registers host runtime metadata (winmm proxy, mfg, NVIDIA driver, nv_heap MB) from `apps/larp`.
+pub fn set_runtime_meta_provider(provider: fn() -> HostRuntimeMeta) {
+    let _ = RUNTIME_META_PROVIDER.set(provider);
+}
+
+/// A line the summary carries under Notes, such as a setting known to cause trouble.
+pub fn note_setting(text: String) {
+    lock(&NOTES).push(text);
+}
+
+fn notes_block(notes: &[String]) -> Vec<String> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+    [String::new(), "Notes".to_owned()].into_iter().chain(notes.iter().map(|n| format!("  {n}"))).collect()
 }
 
 pub(crate) fn note_gpu(name: &str, vram_mb: usize) {
@@ -99,57 +147,302 @@ fn admitted(
     gate.admit(t, bench, busy)
 }
 
+/// Lazily allocated 4-slot `D3D12_HEAP_TYPE_READBACK` ring (allocated on `Ctrl+F12`, freed after zip write).
+struct RingSlot {
+    resource: Option<(ID3D12Resource, u64)>,
+    in_use: Arc<AtomicBool>,
+}
+
+// SAFETY: D3D12 resources are guarded by `READBACK_RING` mutex and per-slot `in_use` flag until fence completes.
+unsafe impl Send for RingSlot {}
+
+static READBACK_RING: Mutex<Option<[RingSlot; READBACK_RING_SLOTS]>> = Mutex::new(None);
+
+fn clear_readback_ring() {
+    *lock(&READBACK_RING) = None;
+}
+
+/// A recorded non-perturbing texture-to-readback copy waiting for its flight fence.
+pub(crate) struct BurstCopy {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    release_flag: Arc<AtomicBool>,
+}
+
+// SAFETY: COM refcount and readback buffer mapping after fence completion are thread-safe.
+unsafe impl Send for BurstCopy {}
+
+impl Drop for BurstCopy {
+    fn drop(&mut self) {
+        self.release_flag.store(false, Release);
+    }
+}
+
+/// Fence completion handle for an async burst frame copy.
+pub(crate) enum BurstFrameFence {
+    /// Main graphics queue async flight value (`0` if executed synchronously).
+    MainFlight(u64),
+    /// Direct FG presenter fence (`dlssfg::present`).
+    Direct { fence: ID3D12Fence, value: u64 },
+}
+
+// SAFETY: `ID3D12Fence::GetCompletedValue` is free-threaded in D3D12.
+unsafe impl Send for BurstFrameFence {}
+
+impl BurstFrameFence {
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        match self {
+            BurstFrameFence::MainFlight(0) => true,
+            BurstFrameFence::MainFlight(flown) => {
+                while crate::host::fence_finished() < *flown {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                true
+            }
+            BurstFrameFence::Direct { fence, value } => {
+                while unsafe { fence.GetCompletedValue() } < *value {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                true
+            }
+        }
+    }
+}
+
+trait Unfinished: Send {
+    fn completed(&self) -> bool;
+}
+
+impl<C: Send, F: Completion> Unfinished for (C, F) {
+    fn completed(&self) -> bool {
+        self.1.completed()
+    }
+}
+
+trait Completion: Send {
+    fn completed(&self) -> bool;
+}
+
+impl Completion for BurstFrameFence {
+    fn completed(&self) -> bool {
+        self.wait(Duration::ZERO)
+    }
+}
+
+static UNFINISHED: Mutex<Vec<Box<dyn Unfinished>>> = Mutex::new(Vec::new());
+
+struct Flight<C: Send + 'static, F: Completion + 'static> {
+    held: Option<(C, F)>,
+}
+
+impl<C: Send + 'static, F: Completion + 'static> Flight<C, F> {
+    fn new(copy: C, fence: F) -> Self {
+        Self { held: Some((copy, fence)) }
+    }
+
+    fn copy(&self) -> &C {
+        &self.held.as_ref().expect("a flight holds its copy until dropped").0
+    }
+
+    fn fence(&self) -> &F {
+        &self.held.as_ref().expect("a flight holds its fence until dropped").1
+    }
+}
+
+impl<C: Send + 'static, F: Completion + 'static> Drop for Flight<C, F> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take()
+            && !held.1.completed()
+        {
+            lock(&UNFINISHED).push(Box::new(held));
+        }
+    }
+}
+
+fn reap_unfinished() -> usize {
+    let finished: Vec<Box<dyn Unfinished>> = {
+        let mut unfinished = lock(&UNFINISHED);
+        let (finished, waiting) = std::mem::take(&mut *unfinished).into_iter().partition(|f| f.completed());
+        *unfinished = waiting;
+        finished
+    };
+    let reaped = finished.len();
+    drop(finished);
+    reaped
+}
+
+fn unfinished_count() -> usize {
+    lock(&UNFINISHED).len()
+}
+
+fn settle_unfinished(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while {
+        reap_unfinished();
+        unfinished_count() > 0
+    } && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = unfinished_count();
+    if left > 0 {
+        tracing::warn!(left, "bug bundle: readbacks still in flight are kept until the GPU finishes them");
+    }
+}
+
+/// Records a non-perturbing `CopyTextureRegion` of `src` (already in `COPY_SOURCE`) into the next free
+/// slot of the lazily allocated 4-slot readback ring. Returns `None` if all 4 slots are momentarily busy.
+#[cold]
+#[inline(never)]
+pub(crate) fn record_burst_copy(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    src: &ID3D12Resource,
+) -> Option<BurstCopy> {
+    reap_unfinished();
+    let mut ring_guard = lock(&READBACK_RING);
+    let ring = ring_guard.get_or_insert_with(|| {
+        std::array::from_fn(|_| RingSlot {
+            resource: None,
+            in_use: Arc::new(AtomicBool::new(false)),
+        })
+    });
+    for slot in ring.iter_mut() {
+        if slot
+            .in_use
+            .compare_exchange(false, true, Acquire, Relaxed)
+            .is_ok()
+        {
+            if let Some((buffer, footprint)) = crate::capture::read_back_into(device, list, src, &mut slot.resource) {
+                return Some(BurstCopy {
+                    buffer,
+                    footprint,
+                    release_flag: Arc::clone(&slot.in_use),
+                });
+            }
+            slot.in_use.store(false, Release);
+            return None;
+        }
+    }
+    None
+}
+
+/// Submits a recorded async burst frame to the `larp-bug-bundle` worker thread without blocking present.
+#[cold]
+#[inline(never)]
+pub(crate) fn submit_burst_frame(
+    request: u64,
+    slot_index: u32,
+    copy: BurstCopy,
+    fence: BurstFrameFence,
+    frame_number: u64,
+    fg_running: bool,
+) {
+    let fmt = copy.footprint.Footprint.Format;
+    let qpc = crate::host::mini_pix_qpc();
+    let (fg_backend, fg_generated_each) = current_fg_tag();
+    let fg_inputs_valid = fg_running && crate::dlssfg::inputs_copied_count() > 0;
+    let flight = Flight::new(copy, fence);
+    ARM.deliver_burst(request, slot_index, fmt, || {
+        let (paper, peak) = crate::hdrshot::active_hdr_nits();
+        Shot::Frame {
+            index: slot_index,
+            flight,
+            paper,
+            peak,
+            frame_number,
+            qpc,
+            fg_backend,
+            fg_running,
+            fg_generated_each,
+            fg_inputs_valid,
+        }
+    });
+}
+
+fn current_fg_tag() -> (String, u32) {
+    if crate::slfg::live() {
+        ("streamline".to_owned(), crate::slfg::shown_per_frame().saturating_sub(1))
+    } else if crate::xefg::presents() {
+        ("xefg".to_owned(), crate::xefg::shown_each().saturating_sub(1))
+    } else if let Some(g) = crate::dlssfg::running() {
+        (g.name().to_owned(), crate::dlssfg::generated_each())
+    } else {
+        ("none".to_owned(), 0)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn start() -> bool {
     BUSY.store(true, Release);
     *lock(&NOTICE) = None;
-    let (tx, rx) = sync_channel(1);
+    let (tx, rx) = sync_channel(BURST_FRAMES as usize + 2);
     let request = ARM.arm(tx);
+    crate::mini_pix::arm();
     let spawned = std::thread::Builder::new().name("larp-bug-bundle".into()).spawn(move || {
         let notice = make(request, &rx);
+        drop(rx);
+        settle_unfinished(Duration::from_secs(10));
+        clear_readback_ring();
         *lock(&NOTICE) = Some(notice);
         BUSY.store(false, Release);
     });
     if let Err(e) = spawned {
         ARM.disarm();
+        crate::mini_pix::disarm();
+        clear_readback_ring();
         BUSY.store(false, Release);
         tracing::warn!(error = %e, "bug bundle: not taken; no thread for it");
         return false;
     }
-    tracing::info!("bug bundle: capturing");
+    tracing::info!("bug bundle: capturing non-perturbing {BURST_FRAMES}-frame Mini-PIX burst");
     true
 }
 
-/// Hands the frame read back at a present that decided for request `request` to that request, while it
-/// still waits.
-#[cold]
-#[inline(never)]
-pub(crate) fn take_frame(request: u64, buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    ARM.deliver(request, footprint.Footprint.Format, || {
-        let (paper, peak) = crate::hdrshot::active_hdr_nits();
-        Shot::Frame { buffer: buffer.clone(), footprint: *footprint, paper, peak }
-    });
-}
-
 enum Shot {
-    Frame { buffer: ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, paper: f32, peak: f32 },
+    Frame {
+        index: u32,
+        flight: Flight<BurstCopy, BurstFrameFence>,
+        paper: f32,
+        peak: f32,
+        frame_number: u64,
+        qpc: u64,
+        fg_backend: String,
+        fg_running: bool,
+        fg_generated_each: u32,
+        fg_inputs_valid: bool,
+    },
     Missing(String),
 }
 
 pub(crate) struct Arm {
     pub(crate) armed: AtomicBool,
     waited: AtomicU32,
+    captured: AtomicU32,
     requests: AtomicU64,
     shot: Mutex<Option<(u64, SyncSender<Shot>)>>,
 }
 
 impl Arm {
     const fn new() -> Self {
-        Self { armed: AtomicBool::new(false), waited: AtomicU32::new(0), requests: AtomicU64::new(0), shot: Mutex::new(None) }
+        Self {
+            armed: AtomicBool::new(false),
+            waited: AtomicU32::new(0),
+            captured: AtomicU32::new(0),
+            requests: AtomicU64::new(0),
+            shot: Mutex::new(None),
+        }
     }
 
-    /// Arms for a new request and gives its number: never 0, never one given before.
+    /// Arms for a new 8-frame burst request and returns its unique non-zero id.
     #[cold]
     #[inline(never)]
     fn arm(&self, tx: SyncSender<Shot>) -> u64 {
@@ -157,6 +450,7 @@ impl Arm {
         let mut shot = lock(&self.shot);
         *shot = Some((request, tx));
         self.waited.store(0, Relaxed);
+        self.captured.store(0, Relaxed);
         self.armed.store(true, Release);
         request
     }
@@ -169,39 +463,66 @@ impl Arm {
         shot.take();
     }
 
-    /// The request this present reads its frame back for, counted against its 60; 0 for none.
-    pub(crate) fn wants(&self) -> u64 {
-        if self.armed.load(Acquire) { self.counted() } else { 0 }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn deliver(&self, request: u64, format: DXGI_FORMAT, frame: impl FnOnce() -> Shot) {
-        if crate::hdrshot::readable(format) {
-            self.hand(request, frame);
+    /// Non-perturbing burst query: returns `(request_id, frame_slot_0..8)` when armed, else `(0, 0)`.
+    pub(crate) fn wants_burst(&self) -> (u64, u32) {
+        if self.armed.load(Acquire) {
+            self.counted_burst()
         } else {
-            self.hand(request, || Shot::Missing(format!("the frame's format ({}) is not one read", format.0)));
+            (0, 0)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn counted(&self) -> u64 {
+    fn counted_burst(&self) -> (u64, u32) {
         let armed = lock(&self.shot);
-        let Some(request) = armed.as_ref().map(|(r, _)| *r) else { return 0 };
+        let Some(request) = armed.as_ref().map(|(r, _)| *r) else {
+            return (0, 0);
+        };
+        let slot = self.captured.load(Relaxed);
+        if slot >= BURST_FRAMES {
+            drop(armed);
+            self.disarm();
+            return (0, 0);
+        }
         if self.waited.fetch_add(1, Relaxed) < PRESENTS {
-            return request;
+            return (request, slot);
         }
         drop(armed);
         self.give_up(request, format!("no frame was read back in {PRESENTS} presents"));
-        0
+        (0, 0)
     }
 
-    /// Hands `request` its shot and disarms, only while `request` is the one armed: a frame decided for
-    /// an earlier request never reaches a later one.
     #[cold]
     #[inline(never)]
-    fn hand(&self, request: u64, shot: impl FnOnce() -> Shot) {
+    fn deliver_burst(&self, request: u64, slot_index: u32, format: DXGI_FORMAT, frame: impl FnOnce() -> Shot) {
+        if !crate::hdrshot::readable(format) {
+            self.give_up(request, format!("the frame's format ({}) is not one read", format.0));
+            return;
+        }
+        let mut armed = lock(&self.shot);
+        if armed.as_ref().is_none_or(|(r, _)| *r != request) {
+            return;
+        }
+        let next_count = self.captured.fetch_add(1, Relaxed) + 1;
+        let done = next_count >= BURST_FRAMES || slot_index + 1 >= BURST_FRAMES;
+        if done {
+            self.armed.store(false, Release);
+        }
+        let tx = if done {
+            armed.take().map(|(_, tx)| tx)
+        } else {
+            armed.as_ref().map(|(_, tx)| tx.clone())
+        };
+        drop(armed);
+        if let Some(tx) = tx {
+            let _ = tx.try_send(frame());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn give_up(&self, request: u64, why: String) {
         let mut armed = lock(&self.shot);
         if armed.as_ref().is_none_or(|(r, _)| *r != request) {
             return;
@@ -209,73 +530,357 @@ impl Arm {
         self.armed.store(false, Release);
         if let Some((_, tx)) = armed.take() {
             drop(armed);
-            let _ = tx.try_send(shot());
+            let _ = tx.try_send(Shot::Missing(why));
         }
     }
-
-    #[cold]
-    #[inline(never)]
-    fn give_up(&self, request: u64, why: String) {
-        self.hand(request, || Shot::Missing(why));
-    }
 }
 
-fn wait_for_shot(arm: &Arm, request: u64, rx: &Receiver<Shot>, patience: Duration) -> Shot {
-    if let Ok(shot) = rx.recv_timeout(patience) {
-        return shot;
-    }
-    arm.give_up(request, format!("no frame was presented in {} s", patience.as_secs()));
-    rx.recv_timeout(LATE_FRAME).unwrap_or_else(|_| Shot::Missing("no frame was presented".into()))
+/// Decoded burst frame ready for JPEG encoding, diff analysis, and optional hero lossless PNG.
+struct DecodedFrame {
+    meta: crate::burst_diff::FrameMeta,
+    rgb: Vec<u8>,
+    encoded: Vec<u8>,
+    is_jpeg: bool,
 }
 
-/// A frame's picture: the size saved, the size read and the PNG.
-struct Picture {
-    size: (u32, u32),
-    from: (u32, u32),
-    png: Vec<u8>,
-}
-
-fn picture(shot: Shot) -> Result<Picture, String> {
-    let Shot::Frame { buffer, footprint, paper, peak } = shot else {
+fn decode_shot(shot: Shot) -> Result<DecodedFrame, String> {
+    let Shot::Frame {
+        index,
+        flight,
+        paper,
+        peak,
+        frame_number,
+        qpc,
+        fg_backend,
+        fg_running,
+        fg_generated_each,
+        fg_inputs_valid,
+    } = shot
+    else {
         let Shot::Missing(why) = shot else { unreachable!() };
         return Err(why);
     };
-    let f = footprint.Footprint;
+    if !flight.fence().wait(Duration::from_secs(3)) {
+        return Err("the GPU did not finish the async readback within 3 s".into());
+    }
+    let copy = flight.copy();
+    let f = copy.footprint.Footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     if w == 0 || h == 0 || pitch < w * 4 {
         return Err(format!("the frame read back was {w} x {h}"));
     }
     let mut data = std::ptr::null_mut();
     let rgb = unsafe {
-        buffer.Map(0, None, Some(&mut data)).map_err(|e| format!("the frame could not be mapped ({e})"))?;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), pitch * (h - 1) + w * 4);
+        copy.buffer
+            .Map(0, None, Some(&mut data))
+            .map_err(|e| format!("the frame could not be mapped ({e})"))?;
+        let rows = std::slice::from_raw_parts(
+            data.cast::<u8>().add(copy.footprint.Offset as usize),
+            pitch * (h - 1) + w * 4,
+        );
         let rgb = crate::hdrshot::sdr_picture(rows, w, h, pitch, f.Format, paper, peak, SHOT_WIDTH);
-        buffer.Unmap(0, None);
+        copy.buffer.Unmap(0, None);
         rgb
     };
+    // Release readback ring slot as soon as CPU copy finishes so subsequent burst presents reuse it immediately.
+    drop(flight);
     let (sw, sh, rgb) = rgb.ok_or_else(|| format!("the frame's format ({}) is not one read", f.Format.0))?;
-    Ok(Picture { size: (sw, sh), from: (f.Width, f.Height), png: crate::capture::png_bytes(sw, sh, &rgb) })
+    let (encoded, is_jpeg) = match crate::capture::jpeg_bytes(sw, sh, &rgb, JPEG_QUALITY) {
+        Some(jpg) => (jpg, true),
+        None => (crate::capture::png_bytes(sw, sh, &rgb), false),
+    };
+    Ok(DecodedFrame {
+        meta: crate::burst_diff::FrameMeta {
+            index,
+            frame_number,
+            qpc,
+            width: sw,
+            height: sh,
+            from_width: f.Width,
+            from_height: f.Height,
+            fg_backend,
+            fg_running,
+            fg_generated_each,
+            fg_inputs_valid,
+        },
+        rgb,
+        encoded,
+        is_jpeg,
+    })
+}
+
+fn collect_burst_frames(arm: &Arm, request: u64, rx: &Receiver<Shot>, patience: Duration) -> (Vec<DecodedFrame>, Option<String>) {
+    let mut decoded = Vec::with_capacity(BURST_FRAMES as usize);
+    let mut missing_why: Option<String> = None;
+    let deadline = Instant::now() + patience;
+    while decoded.len() < BURST_FRAMES as usize {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            if decoded.is_empty() {
+                arm.give_up(request, format!("no frame was presented in {} s", patience.as_secs()));
+                if let Ok(Shot::Missing(w)) = rx.recv_timeout(LATE_FRAME) {
+                    missing_why = Some(w);
+                } else {
+                    missing_why = Some(format!("no frame was presented in {} s", patience.as_secs()));
+                }
+            } else {
+                arm.disarm();
+            }
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Shot::Missing(why)) => {
+                missing_why = Some(why);
+                break;
+            }
+            Ok(shot) => match decode_shot(shot) {
+                Ok(frame) => decoded.push(frame),
+                Err(why) => {
+                    if decoded.is_empty() {
+                        missing_why = Some(why);
+                    }
+                }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if decoded.is_empty() {
+                    arm.give_up(request, format!("no frame was presented in {} s", patience.as_secs()));
+                    if let Ok(Shot::Missing(w)) = rx.recv_timeout(LATE_FRAME) {
+                        missing_why = Some(w);
+                    } else {
+                        missing_why = Some(format!("no frame was presented in {} s", patience.as_secs()));
+                    }
+                } else {
+                    arm.disarm();
+                }
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    arm.disarm();
+    (decoded, missing_why)
+}
+
+/// Strict priority tiers for the 24 MiB hard cap (`P0 -> P1Core -> P1Frame -> P2 -> P3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    P0,
+    P1Core,
+    P1Frame,
+    P2Lossless,
+    P3Snapshot,
+}
+
+struct StagedEntry {
+    tier: Tier,
+    frame_index: Option<usize>,
+    entry: Entry,
+}
+
+/// Priority-aware zip builder enforcing `MAX_ZIP = 24 MiB` (`25,165,824 B`).
+/// Eviction order when over cap: `P3` snapshots -> `P2` lossless PNG -> `P1Frame` 8->4 frames.
+/// `P0` and `P1Core` (`gpu/frame_graph.jsonl`) are NEVER dropped.
+struct PriorityPacker {
+    items: Vec<StagedEntry>,
+    notes: Vec<String>,
+    cap: usize,
+}
+
+impl PriorityPacker {
+    fn new(cap: usize) -> Self {
+        Self { items: Vec::new(), notes: Vec::new(), cap }
+    }
+
+    fn push(&mut self, tier: Tier, name: &str, raw: &[u8]) {
+        self.items.push(StagedEntry {
+            tier,
+            frame_index: None,
+            entry: Entry::new(name, raw),
+        });
+    }
+
+    fn push_frame(&mut self, frame_index: usize, name: &str, raw: &[u8]) {
+        self.items.push(StagedEntry {
+            tier: Tier::P1Frame,
+            frame_index: Some(frame_index),
+            entry: Entry::new(name, raw),
+        });
+    }
+
+    fn note(&mut self, text: String) {
+        self.notes.push(text);
+    }
+
+    fn pack(mut self, flagged_frames: &[usize], hero_frame: usize) -> Zip {
+        let mut zip = Zip::new(self.cap);
+        zip.notes.extend(self.notes);
+
+        let mut p0: Vec<Entry> = Vec::new();
+        let mut p1_core: Vec<Entry> = Vec::new();
+        let mut p1_frames: Vec<(usize, Entry)> = Vec::new();
+        let mut p2: Vec<Entry> = Vec::new();
+        let mut p3: Vec<Entry> = Vec::new();
+
+        for item in self.items.drain(..) {
+            match item.tier {
+                Tier::P0 => p0.push(item.entry),
+                Tier::P1Core => p1_core.push(item.entry),
+                Tier::P1Frame => p1_frames.push((item.frame_index.unwrap_or(0), item.entry)),
+                Tier::P2Lossless => p2.push(item.entry),
+                Tier::P3Snapshot => p3.push(item.entry),
+            }
+        }
+
+        let total_of = |a: &[Entry], b: &[Entry], fr: &[(usize, Entry)], c: &[Entry], d: &[Entry]| -> usize {
+            22usize
+                + a.iter().map(Entry::room).sum::<usize>()
+                + b.iter().map(Entry::room).sum::<usize>()
+                + fr.iter().map(|(_, e)| e.room()).sum::<usize>()
+                + c.iter().map(Entry::room).sum::<usize>()
+                + d.iter().map(Entry::room).sum::<usize>()
+        };
+
+        // Step 1: Trim P3 snapshots from the tail until under cap.
+        let mut trimmed_p3 = 0usize;
+        while total_of(&p0, &p1_core, &p1_frames, &p2, &p3) > self.cap && !p3.is_empty() {
+            p3.pop();
+            trimmed_p3 += 1;
+        }
+        if trimmed_p3 > 0 {
+            zip.note(format!("gpu/snapshots: trimmed {trimmed_p3} file(s) to stay under {} MiB", MAX_ZIP >> 20));
+        }
+
+        // Step 2: Drop P2 lossless hero PNG if still over cap.
+        if total_of(&p0, &p1_core, &p1_frames, &p2, &p3) > self.cap && !p2.is_empty() {
+            let dropped = p2.len();
+            p2.clear();
+            zip.note(format!("frames/lossless: dropped {dropped} lossless PNG(s) to stay under {} MiB", MAX_ZIP >> 20));
+        }
+
+        // Step 3: Trim P1 frames 8 -> 4 (always preserving hero + flagged frames first!).
+        if total_of(&p0, &p1_core, &p1_frames, &p2, &p3) > self.cap && p1_frames.len() > 4 {
+            let mut keep: Vec<usize> = Vec::new();
+            keep.push(hero_frame);
+            for &ff in flagged_frames {
+                if !keep.contains(&ff) && keep.len() < 4 {
+                    keep.push(ff);
+                }
+            }
+            for idx in [0usize, 2, 4, 6, 1, 3, 5, 7] {
+                if !keep.contains(&idx) && keep.len() < 4 && p1_frames.iter().any(|(fi, _)| *fi == idx) {
+                    keep.push(idx);
+                }
+            }
+            let before = p1_frames.len();
+            p1_frames.retain(|(fi, _)| keep.contains(fi));
+            if p1_frames.len() < before {
+                zip.note(format!(
+                    "frames: trimmed {} -> {} burst frames to stay under {} MiB",
+                    before,
+                    p1_frames.len(),
+                    MAX_ZIP >> 20
+                ));
+            }
+        }
+
+        // Step 4: If an extreme save/log still pushes above cap, trim remaining non-hero burst frames (never P0/P1Core).
+        while total_of(&p0, &p1_core, &p1_frames, &p2, &p3) > self.cap && p1_frames.len() > 1 {
+            if let Some(pos) = p1_frames.iter().rposition(|(fi, _)| *fi != hero_frame) {
+                let removed = p1_frames.remove(pos);
+                zip.note(format!("{}: trimmed to stay under {} MiB", removed.1.name, MAX_ZIP >> 20));
+            } else {
+                break;
+            }
+        }
+
+        // Pack strictly in priority order: P0 -> P1Core -> P1Frame -> P2 -> P3.
+        for entry in p0.into_iter().chain(p1_core) {
+            if countable(zip.entries.len(), 1) {
+                zip.size += entry.room();
+                zip.entries.push(entry);
+            }
+        }
+        for (_, entry) in p1_frames {
+            zip.add_entry(entry);
+        }
+        for entry in p2.into_iter().chain(p3) {
+            zip.add_entry(entry);
+        }
+        zip
+    }
 }
 
 fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
-    let shot = wait_for_shot(&ARM, request, rx, WATCHDOG);
+    let (frames, missing_why) = collect_burst_frames(&ARM, request, rx, WATCHDOG);
+    let diff_refs: Vec<(&crate::burst_diff::FrameMeta, &[u8])> =
+        frames.iter().map(|f| (&f.meta, f.rgb.as_slice())).collect();
+    let diff_report = (!frames.is_empty()).then(|| crate::burst_diff::analyze_burst(&diff_refs));
+    let flicker_frames: Vec<usize> = diff_report
+        .as_ref()
+        .map(|r| r.flagged_frames.clone())
+        .unwrap_or_default();
+    let hero_frame = diff_report.as_ref().map_or(0, |r| r.hero_frame);
+
+    // Finalize 4-frame Mini-PIX frame graph + anomaly snapshots.
+    let mini_pix = crate::mini_pix::wait_and_finalize(Duration::from_secs(2), &flicker_frames);
+
     let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
     let look: &Look = &on_disk;
     let places = Places::find(&env, look);
     let scrub = Scrub::from_env(&env);
     let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut zip = Zip::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
-    let shot = picture(shot);
-    collect(&mut zip, &places, &scrub, shot.as_ref(), look);
-    let mut vars: Vec<(String, String)> = std::env::vars_os()
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
-        .filter(|(k, _)| k.starts_with("LARP_"))
-        .collect();
-    vars.sort();
-    let summary = fitted_summary(&zip, vars.len(), |kept| summary(when, &shot, &vars[..kept], vars.len(), &scrub, &zip));
-    zip.put_first(summary);
+
+    let host_meta = RUNTIME_META_PROVIDER
+        .get()
+        .map(|f| f())
+        .unwrap_or_default();
+    let lmb_vars: HashSet<String> = lock(&LMB_VARS).iter().cloned().collect();
+
+    let mut packer = PriorityPacker::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
+    let spawn_spot_line = collect_priority(
+        &mut packer,
+        &places,
+        &scrub,
+        &frames,
+        missing_why.as_deref(),
+        diff_report.as_ref(),
+        hero_frame,
+        &mini_pix,
+        &lmb_vars,
+        &host_meta,
+        look,
+    );
+
+    let mut zip = packer.pack(&flicker_frames, hero_frame);
+
+    let vars = larp_vars(
+        std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())),
+    );
+
+    let anomalies = detect_summary_anomalies(
+        diff_report.as_ref(),
+        &mini_pix.anomalies,
+        &host_meta,
+        &vars,
+    );
+
+    let summary_entry = fitted_summary(&zip, vars.len(), |kept| {
+        summary_v2(
+            when,
+            &frames,
+            missing_why.as_deref(),
+            diff_report.as_ref(),
+            spawn_spot_line.as_deref(),
+            &anomalies,
+            &vars[..kept],
+            vars.len(),
+            &scrub,
+            &zip,
+        )
+    });
+    zip.put_first(summary_entry);
     let bytes = zip.finish(when);
-    let written = if bytes.len() > MAX_ZIP {
+    let written = if !under_cap(bytes.len()) {
         Err(std::io::Error::other("the bundle passed its cap"))
     } else {
         write_atomic(&places.out, when, &bytes, look)
@@ -283,7 +888,7 @@ fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
     match written {
         Ok(path) => {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            tracing::info!(file = %name, "bug bundle: saved");
+            tracing::info!(file = %name, bytes = bytes.len(), frames = frames.len(), mini_pix_frames = mini_pix.frames_captured, "bug bundle: saved");
             let notice = BundleNotice::saved(&name);
             if places.default_out { notice } else { notice.outside_default() }
         }
@@ -294,12 +899,197 @@ fn make(request: u64, rx: &Receiver<Shot>) -> BundleNotice {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_priority(
+    packer: &mut PriorityPacker,
+    places: &Places,
+    scrub: &Scrub,
+    frames: &[DecodedFrame],
+    missing_why: Option<&str>,
+    diff_report: Option<&crate::burst_diff::BurstDiffReport>,
+    hero_frame: usize,
+    mini_pix: &crate::mini_pix::MiniPixOutput,
+    lmb_vars: &HashSet<String>,
+    host_meta: &HostRuntimeMeta,
+    look: &Look,
+) -> Option<String> {
+    // --- P0: state/spawn_spot.json (native first, mods/spawn_spot.json fallback) ---
+    let mut spawn_spot_line: Option<String> = None;
+    let native_spot = SPAWN_SPOT_PROVIDER.get().and_then(|f| f());
+    if let Some((json, env_line)) = native_spot {
+        spawn_spot_line = env_line;
+        packer.push(Tier::P0, "state/spawn_spot.json", scrub.text(&json).as_bytes());
+    } else {
+        match spawn_spot_file(places.spawn_spot.clone(), &places.root, &places.exe_dir, look) {
+            Some(json_path) => match text_of(&json_path, MAX_SPAWN, look) {
+                Ok(text) => {
+                    packer.push(Tier::P0, "state/spawn_spot.json", scrub.text(&public_spawn_spot(&text)).as_bytes());
+                    let log = json_path.with_file_name("spawn_spot.log");
+                    if is_file(&log, look)
+                        && let Ok(ltext) = text_of(&log, MAX_SPAWN, look)
+                    {
+                        packer.push(Tier::P1Core, "state/spawn_spot.log", scrub.text(&ltext).as_bytes());
+                    }
+                }
+                Err(e) => packer.note(format!("state/spawn_spot.json: not read ({e})")),
+            },
+            None => packer.note("state/spawn_spot.json: none found".into()),
+        }
+    }
+
+    // --- P0: state/runtime_truth.json ---
+    let runtime_json = crate::runtime_truth::build_json(&places.root, lmb_vars, host_meta, None);
+    packer.push(Tier::P0, "state/runtime_truth.json", scrub.text(&runtime_json).as_bytes());
+
+    // --- P0: state/vram_snapshot.json ---
+    let driving_json = crate::host::latest_driving_json();
+    #[cfg(feature = "diagnostics")]
+    let pass_breaks_json = crate::passes::snapshot_json();
+    #[cfg(not(feature = "diagnostics"))]
+    let pass_breaks_json = mini_pix.pass_breaks_json.clone();
+    let vram_json = crate::hostmem::snapshot_json(&driving_json, &pass_breaks_json);
+    packer.push(Tier::P0, "state/vram_snapshot.json", scrub.text(&vram_json).as_bytes());
+
+    // --- P0: config/ (now including scrubbed v0.7.0 lmb.toml + version.json + legacy inis) ---
+    let lmb_path = lock(&LMB_CONFIG_FILE)
+        .clone()
+        .filter(|p| is_file(p, look))
+        .or_else(|| places.beside_root("lmb.toml", look));
+    for (name, path, required_note) in [
+        ("config/lmb.toml", lmb_path, true),
+        ("config/settings.ini", places.settings.clone().filter(|p| is_file(p, look)), true),
+        ("config/version.json", places.beside_root("version.json", look), false),
+        ("config/options.ini", places.beside_root("options.ini", look), false),
+        ("config/env.ini", places.beside_root("env.ini", look), false),
+    ] {
+        match path {
+            Some(path) => match text_of(&path, MAX_CONFIG, look) {
+                Ok(text) if name.ends_with(".json") => packer.push(Tier::P0, name, scrub.text(&text).as_bytes()),
+                Ok(text) => packer.push(Tier::P0, name, scrub.text(&redact_config_paths(&text)).as_bytes()),
+                Err(e) => packer.note(format!("{name}: not read ({e})")),
+            },
+            None if required_note => packer.note(format!("{name}: none found")),
+            None => {}
+        }
+    }
+
+    // --- P1Core: gpu/frame_graph.jsonl (NEVER dropped!) ---
+    packer.push(
+        Tier::P1Core,
+        "gpu/frame_graph.jsonl",
+        scrub.text(&mini_pix.frame_graph_jsonl).as_bytes(),
+    );
+
+    // --- P1Core: frames/diff_report.json + frames/diff_mask.png ---
+    if let Some(report) = diff_report {
+        packer.push(
+            Tier::P1Core,
+            "frames/diff_report.json",
+            scrub.text(&report.to_json()).as_bytes(),
+        );
+        packer.push(Tier::P1Core, "frames/diff_mask.png", &report.diff_mask_png());
+    } else {
+        let why = missing_why.unwrap_or("no frame was presented");
+        packer.push(
+            Tier::P1Core,
+            "screenshot_unavailable.txt",
+            format!("No burst frames: {why}.\r\n").as_bytes(),
+        );
+    }
+
+    // --- P1Frame: 8 consecutive non-perturbing JPEG Q88 burst frames ---
+    for (i, frame) in frames.iter().enumerate() {
+        let ext = if frame.is_jpeg { "jpg" } else { "png" };
+        let name = format!("frames/frame_{i:02}.{ext}");
+        packer.push_frame(i, &name, &frame.encoded);
+    }
+
+    // --- P2: 1 optional lossless Paeth PNG of hero/anomalous frame ---
+    if let Some(hero) = frames.get(hero_frame) {
+        let lossless = crate::capture::png_bytes(hero.meta.width, hero.meta.height, &hero.rgb);
+        let name = format!("frames/frame_{hero_frame:02}_lossless.png");
+        packer.push(Tier::P2Lossless, &name, &lossless);
+    }
+
+    // --- P3: Auto-triggered offending-pass small-buffer snapshots (`gpu/snapshots/`) ---
+    push_snapshots(packer, scrub, &mini_pix.snapshots);
+
+    // --- P1Core: logs/ ---
+    let mut taken: Vec<PathBuf> = Vec::new();
+    for (name, candidates) in places.logs(look) {
+        let mut why = Some("none found".to_owned());
+        for path in candidates {
+            if taken.iter().any(|t| same_file(t, &path)) {
+                why = Some("the same file as a log above".into());
+                break;
+            }
+            match text_of(&path, MAX_LOG, look) {
+                Ok(text) => {
+                    packer.push(Tier::P1Core, name, scrub.text(&text).as_bytes());
+                    taken.push(path);
+                    why = None;
+                    break;
+                }
+                Err(e) => why = Some(format!("not read ({e})")),
+            }
+        }
+        if let Some(why) = why {
+            packer.note(format!("{name}: {why}"));
+        }
+    }
+    for extra_log in ["crashes.log", "plugins.log"] {
+        if let Some(path) = places.log(extra_log, look)
+            && !taken.iter().any(|t| same_file(t, &path))
+            && let Ok(text) = text_of(&path, MAX_LOG, look)
+        {
+            packer.push(Tier::P1Core, &format!("logs/{extra_log}"), scrub.text(&text).as_bytes());
+            taken.push(path);
+        }
+    }
+
+    // --- P1Core: newest save container under SAVE_GUARD ---
+    let saves = places.settings.as_deref().and_then(Path::parent).map(|d| d.join("saves").join(SAVE_USER));
+    let mut picked = Err(SaveSkip::NoneFound);
+    let mut pick = || picked = saves.as_deref().map_or(Err(SaveSkip::NoneFound), |d| pick_save(d, scrub, look));
+    match SAVE_GUARD.get() {
+        Some(guard) => guard(&mut pick),
+        None => pick(),
+    }
+    match picked {
+        Ok(files) => {
+            for (rel, bytes) in files {
+                packer.push(Tier::P1Core, &format!("save/{rel}"), &bytes);
+            }
+        }
+        Err(skip) => {
+            let why = skip.reason();
+            packer.push(
+                Tier::P1Core,
+                "save/skipped.txt",
+                format!("The newest save was left out: {why}.\r\n").as_bytes(),
+            );
+            packer.note(format!("save: skipped ({why})"));
+        }
+    }
+
+    spawn_spot_line
+}
+
+#[cfg(test)]
+struct Picture {
+    size: (u32, u32),
+    from: (u32, u32),
+    png: Vec<u8>,
+}
+
+#[cfg(test)]
 fn collect(zip: &mut Zip, places: &Places, scrub: &Scrub, shot: Result<&Picture, &String>, look: &Look) {
     match shot {
         Ok(p) => {
             if !zip.add("screenshot.png", &p.png) {
                 let why = format!(
-                    "The screenshot ({} x {}) was left out: the bundle would pass {} MiB.\r\n",
+                    "The screenshot ({} x {}) was left out: the bundle would pass {} MiB.
+",
                     p.size.0,
                     p.size.1,
                     MAX_ZIP >> 20
@@ -334,6 +1124,7 @@ fn collect(zip: &mut Zip, places: &Places, scrub: &Scrub, shot: Result<&Picture,
         }
     }
     for (name, path) in [
+        ("config/lmb.toml", places.beside_root("lmb.toml", look)),
         ("config/options.ini", places.beside_root("options.ini", look)),
         ("config/env.ini", places.beside_root("env.ini", look)),
         ("config/settings.ini", places.settings.clone().filter(|p| is_file(p, look))),
@@ -345,7 +1136,12 @@ fn collect(zip: &mut Zip, places: &Places, scrub: &Scrub, shot: Result<&Picture,
     }
     match spawn_spot_file(places.spawn_spot.clone(), &places.root, &places.exe_dir, look) {
         Some(json) => {
-            zip.add_text("state/spawn_spot.json", &json, MAX_SPAWN, scrub, look);
+            match text_of(&json, MAX_SPAWN, look) {
+                Ok(text) => {
+                    zip.add("state/spawn_spot.json", scrub.text(&public_spawn_spot(&text)).as_bytes());
+                }
+                Err(e) => zip.note(format!("state/spawn_spot.json: not read ({e})")),
+            }
             let log = json.with_file_name("spawn_spot.log");
             if is_file(&log, look) {
                 zip.add_text("state/spawn_spot.log", &log, MAX_SPAWN, scrub, look);
@@ -373,13 +1169,85 @@ fn collect(zip: &mut Zip, places: &Places, scrub: &Scrub, shot: Result<&Picture,
     }
 }
 
-/// The summary as it fits beside the bundle's other files under 16 MiB: the `LARP_` variables cut, and
+/// Auto-detects actionable anomalies for the top of `summary.txt`.
+fn detect_summary_anomalies(
+    diff: Option<&crate::burst_diff::BurstDiffReport>,
+    mp: &crate::mini_pix::MiniPixAnomalies,
+    host_meta: &HostRuntimeMeta,
+    vars: &[(String, String)],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(r) = diff {
+        if r.has_flicker() {
+            out.push(format!(
+                "FLICKER: flagged frame(s) {:?} (max_flash_jump={:.3}, max_block_jump={:.3}, fg_running={})",
+                r.flagged_frames, r.max_flash_jump, r.max_block_jump, r.fg_running
+            ));
+        } else if r.fg_running && r.max_block_jump < crate::burst_diff::AGREE {
+            out.push(format!(
+                "FG_REAL_FRAMES_CLEAN: 0 real-frame block flashes while {} FG active (if flicker visible on screen, likely FG-interpolation-only)",
+                r.fg_backend
+            ));
+        }
+    }
+    out.extend(mp.summary_lines());
+
+    let vh = crate::hostmem::health_snapshot();
+    if let (Some(used), Some(budget)) = (vh.local_usage_mib, vh.local_budget_mib)
+        && budget > 0.0
+        && used / budget > 0.90
+    {
+        out.push(format!(
+            "VRAM_HIGH: local VRAM {:.0} / {:.0} MiB ({:.0}%)",
+            used,
+            budget,
+            used * 100.0 / budget
+        ));
+    }
+    if let Some(nonlocal) = vh.nonlocal_usage_mib
+        && nonlocal > 512.0
+    {
+        out.push(format!("VRAM_NONLOCAL_SPILL: {:.0} MiB in system RAM", nonlocal));
+    }
+
+    if lock(&NOTES)
+        .iter()
+        .any(|n| n.to_ascii_lowercase().contains("tree_tess"))
+        || vars.iter().any(|(k, v)| k.eq_ignore_ascii_case("LARP_TREE_TESS") && v.trim() == "1")
+    {
+        out.push("STALE_TREE_TESS: tree_tessellation override active".to_owned());
+    }
+
+    let sr = crate::shader_replace::snapshot();
+    if !sr.switched_off && (!sr.dir_exists || sr.loaded.is_empty()) {
+        out.push(format!(
+            "MISSING_SHADER_REPLACE: dir_exists={} loaded={}",
+            sr.dir_exists,
+            sr.loaded.len()
+        ));
+    }
+
+    if host_meta.driver_outdated {
+        out.push(format!(
+            "OUTDATED_DRIVER: NVIDIA driver {} (< 621.01)",
+            host_meta.driver_version.as_deref().unwrap_or("unknown")
+        ));
+    }
+
+    out
+}
+
+fn under_cap(bytes: usize) -> bool {
+    bytes < MAX_ZIP
+}
+
+/// The summary as it fits beside the bundle's other files under 24 MiB: the `LARP_` variables cut, and
 /// said so, until it does.
 fn fitted_summary(zip: &Zip, vars: usize, build: impl Fn(usize) -> String) -> Entry {
     let mut kept = vars;
     loop {
         let entry = Entry::new("summary.txt", build(kept).as_bytes());
-        if zip.size + entry.room() <= MAX_ZIP {
+        if under_cap(zip.size + entry.room()) {
             return entry;
         }
         if kept == 0 {
@@ -389,7 +1257,103 @@ fn fitted_summary(zip: &Zip, vars: usize, build: impl Fn(usize) -> String) -> En
     }
 }
 
-/// The summary, scrubbed whole: `vars` the `LARP_` variables kept of `all`.
+#[allow(clippy::too_many_arguments)]
+fn summary_v2(
+    when: u64,
+    frames: &[DecodedFrame],
+    missing_why: Option<&str>,
+    diff: Option<&crate::burst_diff::BurstDiffReport>,
+    spawn_spot_line: Option<&str>,
+    anomalies: &[String],
+    vars: &[(String, String)],
+    all: usize,
+    scrub: &Scrub,
+    zip: &Zip,
+) -> String {
+    let mut s = String::new();
+    let mut line = |text: String| {
+        s.push_str(&text);
+        s.push_str("\r\n");
+    };
+    let (y, mo, d, h, mi, se) = utc(when);
+    line("Bug bundle (Mini-PIX v2)".into());
+    line(format!("Saved (UTC): {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}"));
+    line(format!("Build: commit {} (crate {})", COMMIT.get().copied().unwrap_or("unknown"), env!("CARGO_PKG_VERSION")));
+    line(format!("GPU: {}", lock(&GPU).clone().unwrap_or_else(|| "unknown".into())));
+    if let Some(spot) = spawn_spot_line {
+        line(format!("Repro warp: {spot}"));
+    }
+    match crate::overlay::ingame::bundle_view() {
+        Some((settings, display, stats)) => {
+            line(format!(
+                "Output: {} x {}, {} Hz, HDR {}",
+                display.width,
+                display.height,
+                display.refresh_hz,
+                if display.hdr { "on" } else { "off" }
+            ));
+            line(format!(
+                "Frame rate: {:.1} FPS, {:.2} ms a frame, 1% low {:.1} FPS",
+                stats.fps, stats.frame_ms, stats.low1_fps
+            ));
+            line(String::new());
+            line("Settings".into());
+            for id in SettingId::ALL {
+                line(format!("  {}: {}", id.spec().label, settings.label(id)));
+            }
+        }
+        None => line("Output and settings: the in-game overlay is off this run (see config/settings.ini)".into()),
+    }
+    line(String::new());
+    line("Auto-Detected Anomalies".into());
+    if anomalies.is_empty() {
+        line("  none".into());
+    } else {
+        for a in anomalies {
+            line(format!("  - {a}"));
+        }
+    }
+    for text in notes_block(&lock(&NOTES)) {
+        line(text);
+    }
+    line(String::new());
+    if let Some(first) = frames.first() {
+        let fg_desc = diff.map_or_else(
+            || "unknown".to_owned(),
+            |r| format!("{} (running={}, gen_each={}, max_jump={:.4}, hero=frame_{:02})",
+                r.fg_backend, r.fg_running, r.fg_generated_each, r.max_block_jump, r.hero_frame),
+        );
+        line(format!(
+            "Burst: {} frames at {} x {} (from {} x {}), FG: {fg_desc}",
+            frames.len(),
+            first.meta.width,
+            first.meta.height,
+            first.meta.from_width,
+            first.meta.from_height,
+        ));
+    } else {
+        line(format!("Screenshot: none ({})", missing_why.unwrap_or("no frame was presented")));
+    }
+    line(String::new());
+    line("LARP_ environment".into());
+    for (k, v) in vars {
+        line(format!("  {k}={v}"));
+    }
+    if all > vars.len() {
+        line(format!("  {} more left out, the bundle would pass {} MiB", all - vars.len(), MAX_ZIP >> 20));
+    }
+    line(String::new());
+    line("Contents".into());
+    for name in zip.names() {
+        line(format!("  {name}"));
+    }
+    for note in &zip.notes {
+        line(format!("  {note}"));
+    }
+    scrub.text(&s)
+}
+
+#[cfg(test)]
 fn summary(
     when: u64,
     shot: &Result<Picture, String>,
@@ -428,6 +1392,9 @@ fn summary(
             }
         }
         None => line("Output and settings: the in-game overlay is off this run (see config/settings.ini)".into()),
+    }
+    for text in notes_block(&lock(&NOTES)) {
+        line(text);
     }
     line(String::new());
     match shot {
@@ -687,6 +1654,116 @@ fn spawn_spot_file(explicit: Option<PathBuf>, root: &Path, exe_dir: &Path, look:
         .find(|p| is_file(p, look))
 }
 
+fn push_snapshots(packer: &mut PriorityPacker, scrub: &Scrub, snapshots: &[(String, Vec<u8>)]) {
+    for (name, bytes) in snapshots {
+        if name.ends_with(".json") {
+            let text = String::from_utf8_lossy(bytes);
+            packer.push(Tier::P3Snapshot, name, scrub.text(&text).as_bytes());
+        } else if scrub.binary_hit(bytes) {
+            packer.note(format!("{name}: left out by the privacy filter"));
+        } else {
+            packer.push(Tier::P3Snapshot, name, bytes);
+        }
+    }
+}
+
+fn looks_like_path(value: &str) -> bool {
+    let inner = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
+        _ => value,
+    };
+    let bytes = inner.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    drive || (inner.contains(['\\', '/']) && !inner.contains("://"))
+}
+
+fn larp_vars(all: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = all
+        .filter(|(k, _)| k.starts_with("LARP_"))
+        .map(|(k, v)| if looks_like_path(v.trim()) { (k, "<PATH>".to_owned()) } else { (k, v) })
+        .collect();
+    vars.sort();
+    vars
+}
+
+fn redact_config_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        let field = body.split_once('=').filter(|(key, _)| !key.trim_start().starts_with(['#', ';', '[']));
+        match field {
+            Some((key, value)) if looks_like_path(value.trim()) => {
+                let quoted = value.trim_start().starts_with(['"', '\'']);
+                out.push_str(key.trim_end());
+                out.push_str(if quoted { " = \"<PATH>\"" } else { "=<PATH>" });
+            }
+            _ => out.push_str(body),
+        }
+        out.push_str(ending);
+    }
+    out
+}
+
+const SPAWN_SPOT_KEYS: [&str; 20] = [
+    "source", "ped", "camera", "clock", "weather", "larp_spawn_spot", "x", "y", "z", "heading", "cam_pitch",
+    "cam_yaw", "interior_id", "room_key", "room_key_hex", "in_interior", "in_vehicle", "hour", "minute", "second",
+];
+
+fn top_level_members(text: &str) -> Vec<&str> {
+    let mut members = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                if depth == 1 && start.is_none() {
+                    start = Some(i);
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth == 1
+                    && let Some(from) = start.take()
+                {
+                    members.push(text[from..i].trim());
+                }
+                depth = depth.saturating_sub(1);
+            }
+            ',' if depth == 1 => {
+                if let Some(from) = start.take() {
+                    members.push(text[from..i].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    members
+}
+
+fn public_spawn_spot(text: &str) -> String {
+    let kept: Vec<&str> = top_level_members(text)
+        .into_iter()
+        .filter(|member| member[1..].split('"').next().is_some_and(|key| SPAWN_SPOT_KEYS.contains(&key)))
+        .collect();
+    if kept.is_empty() {
+        return "{}\n".to_owned();
+    }
+    format!("{{\n  {}\n}}\n", kept.join(",\n  "))
+}
+
 /// Why the newest save was left out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveSkip {
@@ -943,7 +2020,7 @@ impl Scrub {
     }
 
     fn text(&self, s: &str) -> String {
-        let mut s = scrub_user_dirs(&replace_homes(s, &self.homes));
+        let mut s = scrub_user_dirs(&replace_homes(&scrub_bench_paths(s), &self.homes));
         if let Some(host) = &self.host {
             s = replace_ci(&s, host, "<HOST>");
         }
@@ -1099,6 +2176,48 @@ fn user_name_end(b: &[u8], start: usize) -> usize {
 }
 
 /// Every folder name just inside a `Users` or `home` folder, either slash and any case, as `<USER>`.
+fn bench_assignment(prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches([' ', '\t', '"', '\'']);
+    let Some(key) = prefix.strip_suffix(['=', ':']) else { return false };
+    let key = key.trim_end_matches([' ', '\t', '"', '\'']);
+    let key = key.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    key.as_bytes().get(..11).is_some_and(|p| p.eq_ignore_ascii_case(b"LARP_BENCH_"))
+}
+
+fn scrub_bench_paths(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let at = i;
+        i += 1;
+        if !b[at].is_ascii_alphabetic() || b.get(i) != Some(&b':')
+            || !b.get(i + 1).is_some_and(|&c| is_sep(c))
+        {
+            continue;
+        }
+        let start = (i + 1..b.len()).find(|&j| !is_sep(b[j])).unwrap_or(b.len());
+        let end = (start..b.len()).find(|&j| !(b[j].is_ascii_alphanumeric() || b"-_.".contains(&b[j])))
+            .unwrap_or(b.len());
+        let folder = &b[start..end];
+        let bench_root = folder.len() >= 6 && folder[folder.len() - 6..].eq_ignore_ascii_case(b"-bench");
+        if !bench_root && !bench_assignment(&s[..at]) {
+            continue;
+        }
+        let quote = s[..at].chars().next_back().filter(|c| matches!(c, '"' | '\''));
+        let len = s[at..].find(|c: char| quote == Some(c) || c.is_control()
+            || (quote.is_none() && (c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'))))
+            .unwrap_or(s.len() - at);
+        out.push_str(&s[copied..at]);
+        out.push_str("<bench-dir>");
+        i = at + len;
+        copied = i;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
 fn scrub_user_dirs(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -1169,14 +2288,13 @@ impl Zip {
         Self { entries: Vec::new(), notes: Vec::new(), size: 22, cap }
     }
 
-    fn add(&mut self, name: &str, raw: &[u8]) -> bool {
+    fn add_entry(&mut self, entry: Entry) -> bool {
         if !countable(self.entries.len(), 1) {
-            self.note(format!("{name}: left out, the bundle already lists as many files as a zip can"));
+            self.note(format!("{}: left out, the bundle already lists as many files as a zip can", entry.name));
             return false;
         }
-        let entry = Entry::new(name, raw);
         if self.size + entry.room() > self.cap {
-            self.note(format!("{name}: left out, the bundle would pass {} MiB", MAX_ZIP >> 20));
+            self.note(format!("{}: left out, the bundle would pass {} MiB", entry.name, MAX_ZIP >> 20));
             return false;
         }
         self.size += entry.room();
@@ -1184,7 +2302,13 @@ impl Zip {
         true
     }
 
+    #[cfg(test)]
+    fn add(&mut self, name: &str, raw: &[u8]) -> bool {
+        self.add_entry(Entry::new(name, raw))
+    }
+
     /// Every file or none: `files` together under the cap and the count a zip lists, else why not.
+    #[cfg(test)]
     fn add_all(&mut self, files: &[(String, Vec<u8>)]) -> Result<(), &'static str> {
         if !countable(self.entries.len(), files.len()) {
             return Err("it has more files than a zip lists");
@@ -1192,7 +2316,7 @@ impl Zip {
         let entries: Vec<Entry> = files.iter().map(|(name, raw)| Entry::new(name, raw)).collect();
         let room: usize = entries.iter().map(Entry::room).sum();
         if self.size + room > self.cap {
-            return Err("the bundle would pass its 16 MiB");
+            return Err("the bundle would pass its 24 MiB");
         }
         self.size += room;
         self.entries.extend(entries);
@@ -1200,6 +2324,7 @@ impl Zip {
     }
 
     /// A marker in the room kept back for one beyond the cap, so it is never left out.
+    #[cfg(test)]
     fn add_marker(&mut self, name: &str, raw: &[u8]) -> bool {
         self.cap += MARKER_ROOM;
         let added = self.add(name, raw);
@@ -1207,10 +2332,12 @@ impl Zip {
         added
     }
 
+    #[cfg(test)]
     fn has(&self, name: &str) -> bool {
         self.entries.iter().any(|e| e.name == name)
     }
 
+    #[cfg(test)]
     fn add_text(&mut self, name: &str, path: &Path, cap: u64, scrub: &Scrub, look: &Look) {
         match text_of(path, cap, look) {
             Ok(text) => {
@@ -1403,6 +2530,51 @@ fn publish(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Probe(Arc<AtomicBool>);
+
+    impl Completion for Probe {
+        fn completed(&self) -> bool {
+            self.0.load(Acquire)
+        }
+    }
+
+    struct Lease {
+        in_use: Arc<AtomicBool>,
+        _resource: Arc<()>,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.in_use.store(false, Release);
+        }
+    }
+
+    #[test]
+    fn a_timed_out_readback_keeps_its_buffer_and_slot_until_its_fence_completes() {
+        let in_use = Arc::new(AtomicBool::new(true));
+        let resource = Arc::new(());
+        let done = Arc::new(AtomicBool::new(false));
+        let flight = Flight::new(Lease { in_use: in_use.clone(), _resource: resource.clone() }, Probe(done.clone()));
+        drop(flight);
+        reap_unfinished();
+        assert!(in_use.load(Acquire), "the slot stays busy while the GPU may still write it");
+        assert_eq!(Arc::strong_count(&resource), 2, "the flight keeps its own reference");
+        done.store(true, Release);
+        reap_unfinished();
+        assert!(!in_use.load(Acquire));
+        assert_eq!(Arc::strong_count(&resource), 1);
+
+        let finished = Arc::new(AtomicBool::new(true));
+        let flight = Flight::new(Lease { in_use: finished.clone(), _resource: resource.clone() }, Probe(Arc::new(AtomicBool::new(true))));
+        drop(flight);
+        assert!(!finished.load(Acquire), "a completed flight lets go at once");
+        assert_eq!(Arc::strong_count(&resource), 1);
+
+        assert!(Completion::completed(&BurstFrameFence::MainFlight(0)));
+        assert!(!Completion::completed(&BurstFrameFence::MainFlight(u64::MAX)));
+    }
+
     use std::collections::HashMap;
 
     fn noise(n: usize) -> Vec<u8> {
@@ -1546,6 +2718,20 @@ mod tests {
     }
 
     #[test]
+    fn log_scrub_removes_benchmark_directories_and_preserves_the_next_field() {
+        let scrub = player();
+        for (raw, expected) in [
+            (r"path=D:\test-BENCH\wave\logs build=1", "path=<bench-dir> build=1"),
+            (r#"{"path":"E:\\qa-bench\\build with spaces\\logs"}"#, r#"{"path":"<bench-dir>"}"#),
+            (r#"LARP_BENCH_LOG="F:/captures/x y/log" fps=60"#, r#"LARP_BENCH_LOG="<bench-dir>" fps=60"#),
+            (r#"{"LARP_BENCH_TRACE": "D:\\trace dir\\x", "ok":1}"#, r#"{"LARP_BENCH_TRACE": "<bench-dir>", "ok":1}"#),
+            (r"normal=C:\Games\x", r"normal=C:\Games\x"),
+        ] {
+            assert_eq!(scrub.text(raw), expected);
+        }
+    }
+
+    #[test]
     fn the_scrub_takes_out_profile_paths_user_folders_the_host_and_a_distinctive_name() {
         let s = player();
         let cases = [
@@ -1680,7 +2866,7 @@ mod tests {
         assert_eq!(pick_save(&user, &s, &on_disk), Err(SaveSkip::TooLarge), "8 MiB counts the whole version");
 
         let mut tight = Zip::new(4096);
-        assert_eq!(tight.add_all(&[("save/a".into(), noise(3000)), ("save/b".into(), noise(3000))]), Err("the bundle would pass its 16 MiB"));
+        assert_eq!(tight.add_all(&[("save/a".into(), noise(3000)), ("save/b".into(), noise(3000))]), Err("the bundle would pass its 24 MiB"));
         assert_eq!(tight.names().count(), 0, "a version goes in whole or not at all");
         let _ = std::fs::remove_dir_all(&user);
     }
@@ -1866,14 +3052,14 @@ mod tests {
         assert_eq!(zip.size, cap);
         collect(&mut zip, &places, &player(), Err(&"none".to_owned()), &on_disk);
         assert!(zip.has("save/skipped.txt"), "{:?}", zip.notes);
-        assert!(zip.notes.iter().any(|n| n == "save: skipped (the bundle would pass its 16 MiB)"), "{:?}", zip.notes);
+        assert!(zip.notes.iter().any(|n| n == "save: skipped (the bundle would pass its 24 MiB)"), "{:?}", zip.notes);
         let entry = fitted_summary(&zip, 0, |_| summary(0, &Err("none".into()), &[], 0, &player(), &zip));
         zip.put_first(entry);
         let bytes = zip.finish(0);
-        assert!(bytes.len() <= MAX_ZIP, "{} bytes", bytes.len());
+        assert!(bytes.len() < MAX_ZIP, "{} bytes", bytes.len());
         let read = unzip(&bytes);
         let marker = read.iter().find(|r| r.name == "save/skipped.txt").unwrap();
-        assert_eq!(marker.raw, b"The newest save was left out: the bundle would pass its 16 MiB.\r\n");
+        assert_eq!(marker.raw, b"The newest save was left out: the bundle would pass its 24 MiB.\r\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1918,6 +3104,60 @@ mod tests {
         assert!(text.ends_with(&got));
         assert_eq!(read_tail(File::open(&wide).unwrap(), 1 << 20).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mods_spawn_spot_keeps_the_position_and_drops_every_unknown_member() {
+        let modded = concat!(
+            "{\n",
+            "  \"source\": \"mod\",\n",
+            "  \"ped\": {\n",
+            "    \"x\": 1.0000, \"y\": 2.0000, \"z\": 3.0000,\n",
+            "    \"heading\": 0.50000,\n",
+            "    \"cam_pitch\": -0.12500, \"room_key_hex\": \"0xdeadbeef\"\n",
+            "  },\n",
+            "  \"helper\": {\n",
+            "    \"source\": \"run {here}\",\n",
+            "    \"argv\": [\"--x\", \"]\"]\n",
+            "  },\n",
+            "  \"larp_spawn_spot\": \"LARP_SPAWN_SPOT=1.000,2.000,3.000,0.5000,-0.1250,0xdeadbeef\",\n",
+            "  \"launch_cmd\": \"python3 private/runner.py --env LARP_SPAWN_SPOT=1,2,3\"\n",
+            "}\n",
+        );
+        let shown = public_spawn_spot(modded);
+        assert_eq!(
+            shown,
+            concat!(
+                "{\n",
+                "  \"source\": \"mod\",\n",
+                "  \"ped\": {\n",
+                "    \"x\": 1.0000, \"y\": 2.0000, \"z\": 3.0000,\n",
+                "    \"heading\": 0.50000,\n",
+                "    \"cam_pitch\": -0.12500, \"room_key_hex\": \"0xdeadbeef\"\n",
+                "  },\n",
+                "  \"larp_spawn_spot\": \"LARP_SPAWN_SPOT=1.000,2.000,3.000,0.5000,-0.1250,0xdeadbeef\"\n",
+                "}\n",
+            )
+        );
+        assert_eq!(public_spawn_spot("{\"launch_cmd\": \"x\"}"), "{}\n");
+        assert_eq!(public_spawn_spot("{\"x\":1,\"launch_cmd\":\"y, {z}\",\"z\":2}"), "{\n  \"x\":1,\n  \"z\":2\n}\n");
+        let flat = concat!(
+            "{\n",
+            "  \"x\": 1.0,\n",
+            "  \"y\": 2.0,\n",
+            "  \"z\": 3.0,\n",
+            "  \"heading\": 0.5,\n",
+            "  \"cam_pitch\": -0.125,\n",
+            "  \"cam_yaw\": null,\n",
+            "  \"interior_id\": 7,\n",
+            "  \"room_key\": 3735928559,\n",
+            "  \"in_interior\": true,\n",
+            "  \"hour\": 17,\n",
+            "  \"minute\": 45,\n",
+            "  \"second\": null\n",
+            "}\n",
+        );
+        assert_eq!(public_spawn_spot(flat), flat);
     }
 
     #[test]
@@ -1999,14 +3239,14 @@ mod tests {
     #[test]
     fn a_frame_that_never_comes_gives_up_after_sixty_presents() {
         let arm = Arm::new();
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(BURST_FRAMES as usize + 1);
         let request = arm.arm(tx);
         assert_ne!(request, 0);
         for _ in 0..PRESENTS {
-            assert_eq!(arm.wants(), request);
+            assert_eq!(arm.wants_burst(), (request, 0));
         }
         assert!(rx.try_recv().is_err());
-        assert_eq!(arm.wants(), 0);
+        assert_eq!(arm.wants_burst(), (0, 0));
         assert!(!arm.armed.load(Relaxed));
         let Ok(Shot::Missing(why)) = rx.try_recv() else { panic!("no fallback") };
         assert!(why.contains("60 presents"), "{why}");
@@ -2016,15 +3256,15 @@ mod tests {
     #[test]
     fn the_wall_clock_watchdog_saves_without_a_frame() {
         let arm = Arm::new();
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(BURST_FRAMES as usize + 1);
         let request = arm.arm(tx);
         let started = std::time::Instant::now();
-        let Shot::Missing(why) = wait_for_shot(&arm, request, &rx, Duration::from_millis(50)) else { panic!("a frame") };
+        let (frames, missing) = collect_burst_frames(&arm, request, &rx, Duration::from_millis(50));
         assert!(started.elapsed() < LATE_FRAME + Duration::from_secs(1));
+        assert!(frames.is_empty());
+        let why = missing.expect("missing reason");
         assert!(why.contains("no frame was presented"), "{why}");
         assert!(!arm.armed.load(Relaxed));
-        let Err(missing) = picture(Shot::Missing(why.clone())) else { panic!("a picture") };
-        assert_eq!(missing, why);
     }
 
     #[test]
@@ -2041,6 +3281,10 @@ mod tests {
         let (sw, sh, rgb) = crate::hdrshot::sdr_picture(&rows, w, h, pitch, DXGI_FORMAT_B8G8R8A8_UNORM, 203.0, 1000.0, 4).unwrap();
         assert_eq!((sw, sh), (4, 1));
         assert_eq!(rgb, [200, 20, 10, 200, 20, 10, 100, 20, 10, 100, 20, 10]);
+        let (nw, nh, data) = crate::hdrshot::sdr_picture(&rows, w, h, pitch, DXGI_FORMAT_R8G8B8A8_UNORM, 203.0, 1000.0, 6).unwrap();
+        assert_eq!((nw, nh), (6, (h * 6 / w) as u32));
+        let png = crate::capture::png_bytes(nw, nh, &data);
+        assert_eq!(&png[16..24], &[nw.to_be_bytes(), nh.to_be_bytes()].concat());
         let (_, _, same) = crate::hdrshot::sdr_picture(&rows, w, h, pitch, DXGI_FORMAT_R8G8B8A8_UNORM, 203.0, 1000.0, 8).unwrap();
         assert_eq!(&same[..3], &[10, 20, 200]);
         assert!(crate::hdrshot::sdr_picture(&rows, w, h, pitch, DXGI_FORMAT_R16G16B16A16_FLOAT, 203.0, 1000.0, 8).is_none());
@@ -2055,6 +3299,15 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 4);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1);
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn setting_notes_get_their_own_block_and_none_leave_the_summary_as_it_was() {
+        assert!(notes_block(&[]).is_empty());
+        assert_eq!(
+            notes_block(&["tree_tessellation_enabled = on".to_owned()]),
+            ["", "Notes", "  tree_tessellation_enabled = on"]
+        );
     }
 
     #[test]
@@ -2080,20 +3333,28 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_asked_for_after_a_present_decided_waits_for_the_next_present() {
+    fn a_bundle_asked_for_after_a_present_decided_waits_and_never_forces_plain_or_sync() {
         use crate::hdrshot::{Reads, decide};
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
         let arm = Arm::new();
         let decided = decide(0, false, &arm);
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(BURST_FRAMES as usize + 1);
         let request = arm.arm(tx);
         assert_eq!(decided, Reads::default(), "the list may go ahead, so nothing is read back from it");
         assert!(arm.armed.load(Relaxed) && rx.try_recv().is_err(), "the bundle still waits");
         assert_eq!(arm.waited.load(Relaxed), 0);
 
         let next = decide(0, false, &arm);
-        assert_eq!(next, Reads { now: true, scene: false, shot: false, bundle_gen: request });
-        arm.deliver(next.bundle_gen, DXGI_FORMAT_R16G16B16A16_FLOAT, || unreachable!("an unread format is never mapped"));
+        // Critical Heisenbug fix: Ctrl+F12 burst MUST keep `now: false` so FG stays live and `p.ahead` is never drained!
+        assert_eq!(
+            next,
+            Reads { now: false, scene: false, shot: false, bundle_gen: request, bundle_slot: 0 }
+        );
+        assert!(next.bundle_burst());
+        assert!(!next.now);
+        arm.deliver_burst(next.bundle_gen, next.bundle_slot, DXGI_FORMAT_R16G16B16A16_FLOAT, || {
+            unreachable!("an unread format is never mapped")
+        });
         let Ok(Shot::Missing(why)) = rx.try_recv() else { panic!("no fallback for an unread format") };
         assert!(why.contains("format (10)"), "{why}");
         assert!(!arm.armed.load(Relaxed));
@@ -2102,10 +3363,11 @@ mod tests {
         for stage in 0..=4 {
             for wanted in [false, true] {
                 let armed = Arm::new();
-                armed.arm(sync_channel(1).0);
+                armed.arm(sync_channel(BURST_FRAMES as usize + 1).0);
                 for arm in [&Arm::new(), &armed] {
                     let r = decide(stage, wanted, arm);
-                    assert!(r.now || !(r.shown() || r.scene), "{stage} {wanted} {r:?}: a read back is never sent ahead");
+                    assert_eq!(r.now, wanted || stage != 0, "{stage} {wanted} {r:?}");
+                    assert!(r.now || !(r.shown() || r.scene), "{stage} {wanted} {r:?}: sync readback never goes ahead");
                 }
             }
         }
@@ -2149,20 +3411,26 @@ mod tests {
         let a = arm.arm(tx_a);
         let for_a = decide(0, false, &arm);
         assert_eq!(for_a.bundle_gen, a);
-        let Shot::Missing(why) = wait_for_shot(&arm, a, &rx_a, Duration::from_millis(10)) else { panic!("a frame for A") };
+        let (frames_a, missing_a) = collect_burst_frames(&arm, a, &rx_a, Duration::from_millis(10));
+        assert!(frames_a.is_empty());
+        let why = missing_a.expect("missing reason for A");
         assert!(why.contains("no frame was presented"), "{why}");
 
-        let (tx_b, rx_b) = sync_channel(1);
+        let (tx_b, rx_b) = sync_channel(BURST_FRAMES as usize + 1);
         let b = arm.arm(tx_b);
         assert_ne!(a, b);
-        arm.deliver(for_a.bundle_gen, DXGI_FORMAT_B8G8R8A8_UNORM, || unreachable!("A's late frame is never built for B"));
+        arm.deliver_burst(for_a.bundle_gen, for_a.bundle_slot, DXGI_FORMAT_B8G8R8A8_UNORM, || {
+            unreachable!("A's late frame is never built for B")
+        });
         arm.give_up(a, "A again".into());
         assert!(rx_b.try_recv().is_err(), "B still waits");
         assert!(arm.armed.load(Relaxed));
 
         let for_b = decide(0, false, &arm);
         assert_eq!(for_b.bundle_gen, b);
-        arm.deliver(for_b.bundle_gen, DXGI_FORMAT_R16G16B16A16_FLOAT, || unreachable!("an unread format is never mapped"));
+        arm.deliver_burst(for_b.bundle_gen, for_b.bundle_slot, DXGI_FORMAT_R16G16B16A16_FLOAT, || {
+            unreachable!("an unread format is never mapped")
+        });
         let Ok(Shot::Missing(why)) = rx_b.try_recv() else { panic!("B got nothing") };
         assert!(why.contains("format (10)"), "{why}");
         assert!(!arm.armed.load(Relaxed));
@@ -2555,6 +3823,114 @@ mod tests {
     }
 
     #[test]
+    fn path_valued_config_fields_never_reach_the_bundle() {
+        let lmb = concat!(
+            "[meta]\n",
+            "game_dir = 'D:\\PrivateProject\\Title' # where it lives\n",
+            "cache_dir = \"E:/Elsewhere/cache\"\r\n",
+            "update_url = \"https://example.invalid/feed\"\n",
+            "# notes = C:\\kept\\as\\a\\comment\n",
+            "[display]\n",
+            "resolution = \"2560x1080\"\n",
+            "hdr_peak_nits = 1500\n",
+        );
+        assert_eq!(
+            redact_config_paths(lmb),
+            concat!(
+                "[meta]\n",
+                "game_dir = \"<PATH>\"\n",
+                "cache_dir = \"<PATH>\"\r\n",
+                "update_url = \"https://example.invalid/feed\"\n",
+                "# notes = C:\\kept\\as\\a\\comment\n",
+                "[display]\n",
+                "resolution = \"2560x1080\"\n",
+                "hdr_peak_nits = 1500\n",
+            )
+        );
+        assert_eq!(redact_config_paths("LARP_DLSS_NR_DIR=F:\\nr\nLARP_FRAME_RATE=60"), "LARP_DLSS_NR_DIR=<PATH>\nLARP_FRAME_RATE=60");
+        let exported = larp_vars(
+            [("LARP_FRAME_RATE", "60"), ("PATH", r"C:\x"), ("LARP_DLSS_NR_DIR", r"D:\PrivateProject\nr"), ("LARP_CACHE", "/mnt/x")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned())),
+        );
+        assert_eq!(
+            exported,
+            [("LARP_CACHE", "<PATH>"), ("LARP_DLSS_NR_DIR", "<PATH>"), ("LARP_FRAME_RATE", "60")].map(|(k, v)| (k.to_owned(), v.to_owned()))
+        );
+
+        let dir = scratch("config_paths");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lmb.toml"), "[meta]\ngame_dir = \"D:\\\\PrivateProject\\\\Title\"\n").unwrap();
+        let places = places_in(&dir);
+        let mut packer = PriorityPacker::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
+        let unrelated = Scrub::from_env(&env_of(&[("USERPROFILE", r"C:\Users\Someone"), ("USERNAME", "Someone")]));
+        collect_priority(
+            &mut packer,
+            &places,
+            &unrelated,
+            &[],
+            Some("test"),
+            None,
+            0,
+            &crate::mini_pix::MiniPixOutput {
+                frame_graph_jsonl: String::new(),
+                anomalies: crate::mini_pix::MiniPixAnomalies::default(),
+                snapshots: vec![],
+                pass_breaks_json: "{}".into(),
+                frames_captured: 0,
+            },
+            &HashSet::new(),
+            &HostRuntimeMeta::default(),
+            &on_disk,
+        );
+        let bytes = packer.pack(&[], 0).finish(0);
+        let entries = unzip(&bytes);
+        let lmb = entries.iter().find(|e| e.name == "config/lmb.toml").expect("config/lmb.toml");
+        assert_eq!(String::from_utf8_lossy(&lmb.raw), "[meta]\ngame_dir = \"<PATH>\"\n");
+        assert!(!entries.iter().any(|e| contains_ci(&e.raw, b"PrivateProject")));
+    }
+
+    #[test]
+    fn raw_snapshots_holding_the_profile_folder_stay_out_of_the_bundle() {
+        let s = player();
+        let wide: Vec<u8> = r"C:\Users\Quintessa\save".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let snapshots = vec![
+            ("gpu/snapshots/cbv_a.bin".to_owned(), wide),
+            ("gpu/snapshots/cbv_b.bin".to_owned(), vec![1, 2, 3, 4]),
+            ("gpu/snapshots/cbv_a.json".to_owned(), br#"{"path":"C:\\Users\\Quintessa"}"#.to_vec()),
+        ];
+        let mut packer = PriorityPacker::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
+        push_snapshots(&mut packer, &s, &snapshots);
+        let bytes = packer.pack(&[], 0).finish(0);
+        let entries = unzip(&bytes);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(!names.contains(&"gpu/snapshots/cbv_a.bin"), "{names:?}");
+        assert!(names.contains(&"gpu/snapshots/cbv_b.bin"), "{names:?}");
+        assert!(names.contains(&"gpu/snapshots/cbv_a.json"), "{names:?}");
+        assert!(!entries.iter().any(|e| s.binary_hit(&e.raw)));
+    }
+
+    #[test]
+    fn a_bundle_of_exactly_the_cap_is_refused() {
+        assert_eq!(MAX_ZIP, 25_165_824);
+        assert!(under_cap(MAX_ZIP - 1));
+        assert!(!under_cap(MAX_ZIP));
+        let wanted = Entry::new("summary.txt", b"x").room();
+        let mut zip = Zip::new(MAX_ZIP);
+        let raw = noise(MAX_ZIP - zip.size - Entry::new("a", &[]).room() - wanted);
+        assert!(zip.add("a", &raw));
+        assert_eq!(zip.size + wanted, MAX_ZIP);
+        assert_ne!(fitted_summary(&zip, 0, |_| "x".to_owned()).data, b"x");
+        assert!(!under_cap(zip.finish(0).len() + wanted));
+        let mut roomier = Zip::new(MAX_ZIP);
+        assert!(roomier.add("a", &raw[1..]));
+        assert_eq!(fitted_summary(&roomier, 0, |_| "x".to_owned()).data, b"x");
+        roomier.put_first(fitted_summary(&roomier, 0, |_| "x".to_owned()));
+        assert_eq!(roomier.finish(0).len(), MAX_ZIP - 1);
+    }
+
+    #[test]
     fn a_bundle_never_passes_sixteen_mebibytes_and_says_what_it_left_out() {
         let dir = scratch("cap");
         let places = places_in(&dir);
@@ -2572,7 +3948,7 @@ mod tests {
         let entry = fitted_summary(&zip, vars.len(), |kept| summary(0, &shot, &vars[..kept], vars.len(), &s, &zip));
         zip.put_first(entry);
         let bytes = zip.finish(0);
-        assert!(bytes.len() <= MAX_ZIP, "{} bytes", bytes.len());
+        assert!(bytes.len() < MAX_ZIP, "{} bytes", bytes.len());
         assert_eq!(bytes.len(), zip.size);
         let read = unzip(&bytes);
         let names: Vec<&str> = read.iter().map(|r| r.name.as_str()).collect();
@@ -2581,11 +3957,155 @@ mod tests {
         assert!(String::from_utf8_lossy(&marker.raw).contains("left out"));
         let text = String::from_utf8(read[0].raw.clone()).unwrap();
         assert_eq!(read[0].name, "summary.txt");
-        assert!(text.contains("Screenshot: left out, the bundle would pass 16 MiB (the frame was 3840 x 2160)"), "{text}");
+        assert!(text.contains("Screenshot: left out, the bundle would pass 24 MiB (the frame was 3840 x 2160)"), "{text}");
         assert!(!text.contains("Screenshot: 1920 x 1080"));
         let shown = text.lines().filter(|l| l.starts_with("  LARP_TABLE_")).count();
         assert!(shown > 0 && shown < vars.len(), "{shown}");
-        assert!(text.contains(&format!("  {} more left out, the bundle would pass 16 MiB", vars.len() - shown)));
+        assert!(text.contains(&format!("  {} more left out, the bundle would pass 24 MiB", vars.len() - shown)));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn priority_eviction_enforces_24mib_cap_and_never_drops_p0_or_frame_graph() {
+        let mut packer = PriorityPacker::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
+        packer.push(Tier::P0, "state/spawn_spot.json", br#"{"x":1.0,"y":2.0,"z":3.0}"#);
+        packer.push(Tier::P0, "state/runtime_truth.json", br#"{"perf_flags":[]}"#);
+        packer.push(Tier::P0, "state/vram_snapshot.json", br#"{"pools":{}}"#);
+        packer.push(Tier::P0, "config/lmb.toml", b"[graphics]\nheatwave = false\n");
+        packer.push(Tier::P1Core, "gpu/frame_graph.jsonl", b"{\"t\":\"dict\"}\n{\"t\":\"anom\"}\n");
+        packer.push(Tier::P1Core, "frames/diff_report.json", br#"{"flagged_frames":[3]}"#);
+        // 13 MiB synthetic save + 8x1.5 MiB frames (12 MiB) + 3 MiB P2 + 6 MiB P3 = ~34 MiB > 24 MiB cap
+        packer.push(Tier::P1Core, "save/big.bin", &noise(13 << 20));
+        for i in 0..8usize {
+            packer.push_frame(i, &format!("frames/frame_{i:02}.jpg"), &noise(1536 * 1024));
+        }
+        packer.push(Tier::P2Lossless, "frames/frame_03_lossless.png", &noise(3 << 20));
+        for i in 0..6usize {
+            packer.push(Tier::P3Snapshot, &format!("gpu/snapshots/s{i}.bin"), &noise(1 << 20));
+        }
+
+        let mut zip = packer.pack(&[3], 3);
+        let summary_entry = Entry::new("summary.txt", b"Bug bundle (Mini-PIX v2)\r\n");
+        zip.put_first(summary_entry);
+        let bytes = zip.finish(1_765_826_700);
+        assert!(bytes.len() < MAX_ZIP, "zip exceeded 24 MiB: {} > {MAX_ZIP}", bytes.len());
+
+        let names: Vec<String> = unzip(&bytes).into_iter().map(|r| r.name).collect();
+        for must_have in [
+            "summary.txt",
+            "state/spawn_spot.json",
+            "state/runtime_truth.json",
+            "state/vram_snapshot.json",
+            "config/lmb.toml",
+            "gpu/frame_graph.jsonl",
+            "frames/diff_report.json",
+            "frames/frame_03.jpg",
+        ] {
+            assert!(names.iter().any(|n| n == must_have), "missing {must_have} in {names:?}");
+        }
+        assert!(!names.iter().any(|n| n == "frames/frame_03_lossless.png"), "P2 should be evicted under 31 MiB load");
+        assert!(!names.iter().any(|n| n.starts_with("gpu/snapshots/")), "P3 should be evicted under 31 MiB load");
+        let kept_frames = names.iter().filter(|n| n.starts_with("frames/frame_") && n.ends_with(".jpg")).count();
+        assert_eq!(kept_frames, 4, "expected 8->4 frame trim, got {kept_frames}");
+    }
+
+    #[test]
+    fn vram_snapshot_and_lmb_toml_and_summary_v2_are_scrubbed() {
+        let dir = scratch("minipix_lmb_vram");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("lmb.toml"),
+            "[paths]\ncache = \"C:\\\\Users\\\\Quintessa\\\\cache\"\n",
+        )
+        .unwrap();
+        let places = places_in(&dir);
+        let scrub = player();
+        let vram_json = crate::hostmem::snapshot_json("{}", "{}");
+        assert!(vram_json.contains("\"pools\""));
+        assert!(vram_json.contains("\"streamed\""));
+        assert!(vram_json.contains("\"alias_pool\""));
+
+        let mut packer = PriorityPacker::new(MAX_ZIP - SUMMARY_ROOM - MARKER_ROOM);
+        let mp = crate::mini_pix::MiniPixOutput {
+            frame_graph_jsonl: "{\"t\":\"dict\",\"path\":\"C:\\\\Users\\\\Quintessa\\\\x\"}\n".into(),
+            anomalies: crate::mini_pix::MiniPixAnomalies::default(),
+            snapshots: vec![],
+            pass_breaks_json: "{}".into(),
+            frames_captured: 4,
+        };
+        let host_meta = HostRuntimeMeta {
+            winmm_proxy: false,
+            mfg_loaded: false,
+            gpu_name: Some("RTX 5090".into()),
+            driver_version: Some("617.42".into()),
+            driver_outdated: true,
+            nv_heap_mb: Some(1024),
+        };
+        collect_priority(
+            &mut packer,
+            &places,
+            &scrub,
+            &[],
+            Some("test"),
+            None,
+            0,
+            &mp,
+            &HashSet::new(),
+            &host_meta,
+            &on_disk,
+        );
+        let zip = packer.pack(&[], 0);
+        let bytes = zip.finish(1_765_826_700);
+        let entries = unzip(&bytes);
+        let lmb = entries.iter().find(|e| e.name == "config/lmb.toml").expect("config/lmb.toml");
+        let lmb_text = String::from_utf8_lossy(&lmb.raw);
+        assert_eq!(lmb_text, "[paths]\ncache = \"<PATH>\"\n");
+        assert!(!lmb_text.to_ascii_lowercase().contains("quintessa"));
+
+        let fg = entries.iter().find(|e| e.name == "gpu/frame_graph.jsonl").expect("frame_graph.jsonl");
+        let fg_text = String::from_utf8_lossy(&fg.raw);
+        assert!(!fg_text.to_ascii_lowercase().contains("quintessa"), "frame_graph not scrubbed: {fg_text}");
+
+        let anomalies = detect_summary_anomalies(None, &mp.anomalies, &host_meta, &[]);
+        assert!(anomalies.iter().any(|a| a.contains("OUTDATED_DRIVER")), "expected outdated driver anomaly: {anomalies:?}");
+
+        let text = summary_v2(
+            1_765_826_700,
+            &[],
+            Some("test"),
+            None,
+            Some("LARP_SPAWN_SPOT=1.0,2.0,3.0,0.5,-0.1,0x0"),
+            &anomalies,
+            &[],
+            0,
+            &scrub,
+            &zip,
+        );
+        assert!(text.contains("Repro warp: LARP_SPAWN_SPOT=1.0,2.0,3.0,0.5,-0.1,0x0"));
+        assert!(text.contains("Auto-Detected Anomalies"));
+        assert!(text.contains("OUTDATED_DRIVER"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn wic_jpeg_q88_and_paeth_png_encode_cleanly_within_budget() {
+        let (w, h) = (320u32, 180u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 255) / w) as u8);
+                rgb.push(((y * 255) / h) as u8);
+                rgb.push((((x + y) * 127) / (w + h)) as u8);
+            }
+        }
+        let png = crate::capture::png_bytes(w, h, &rgb);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        if let Some(jpg) = crate::capture::jpeg_bytes(w, h, &rgb, JPEG_QUALITY) {
+            assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+            assert!(jpg.len() < (w * h * 3) as usize / 4, "JPEG should compress well: {} bytes", jpg.len());
+        }
+    }
+
 }

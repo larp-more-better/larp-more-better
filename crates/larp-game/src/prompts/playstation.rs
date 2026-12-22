@@ -23,7 +23,7 @@ use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 
 /// A point in twips, y down, before it is rounded.
-type Twips = [f64; 2];
+pub(super) type Twips = [f64; 2];
 
 /// The middle of an icon's cell, where the key caps are drawn too.
 const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
@@ -84,7 +84,7 @@ const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
+pub(super) enum Symbol {
     Cross,
     Circle,
     Square,
@@ -93,9 +93,11 @@ enum Symbol {
 
 /// What an icon becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Redraw {
+pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
+    SteamFace(char),
+    SteamSystem { menu: bool },
     /// The back shape becomes a tag in the frame's colour and the front
     /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
@@ -121,7 +123,7 @@ enum Redraw {
     Dpad(&'static [PadControl]),
 }
 
-fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
+pub(super) fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
     use PadControl as C;
     let pad = |control: &PadControl| matches!(control, C::Up | C::Down | C::Left | C::Right);
     Some(match controls {
@@ -172,7 +174,7 @@ fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
 }
 
 /// A circle of eight curves, clockwise when `filled`.
-fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
+pub(super) fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     const CURVES: u32 = 8;
     let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
     let reach = radius / (step / 2.0).cos();
@@ -357,7 +359,7 @@ fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
 /// (the outline drawn smaller by the band's width) as its hole. Drawn over
 /// the outline's own fill, it is that fill's edge in another colour, and
 /// nothing grows past the outline.
-fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
+pub(super) fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
     vec![outline, reversed(shrunk)]
 }
 
@@ -369,7 +371,7 @@ const TOUCHPAD_RING: f64 = 0.06;
 
 /// A filled box around `middle`, `half` its width and height, its corners
 /// rounded by `radius`; clockwise.
-fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
+pub(super) fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
     let [x, y] = middle;
     let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
     let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
@@ -606,6 +608,29 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
+        Redraw::SteamFace(letter) => {
+            let center = middle(frame);
+            let disc = across / 2.0;
+            let mut white = super::steam::face_ring(center, disc);
+            let [x, y] = center;
+            let room = [x - disc * 0.48, y - disc * 0.52, x + disc * 0.48, y + disc * 0.52];
+            white.extend(lettering(letter.encode_utf8(&mut [0; 4]), glyphs, room)?.concat());
+            let mut bodies = vec![
+                gfx::shape(back, super::steam::FACE, &rounded(&[circle(center, disc, true)]))?,
+                gfx::shape(front, super::steam::INK, &rounded(&white))?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
+        Redraw::SteamSystem { menu } => {
+            let (face, lines) = super::steam::system_icon(middle(frame), across, menu);
+            let mut bodies = vec![
+                gfx::shape(back, super::steam::FACE, &rounded(&[face]))?,
+                gfx::shape(front, super::steam::INK, &rounded(&lines))?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Stick(text) => {
             let [x, y] = CELL_MIDDLE;
             let disc = stick_disc.unwrap_or(across);
@@ -735,8 +760,17 @@ pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    controller_movie(movie, glyph, "LR123", redraw)
+}
+
+pub(super) fn controller_movie(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    letters: &str,
+    icon: fn(&'static [PadControl]) -> Option<Redraw>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR123"
+    let glyphs: HashMap<char, Glyph> = letters
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
@@ -754,7 +788,7 @@ pub(crate) fn playstation(
     let bodies: Vec<ShapeBody> = icons
         .iter()
         .filter_map(|(number, shapes)| {
-            let redraw = redraw(controls(*number)?)?;
+            let redraw = icon(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
             // shape drawn in a colour that does not suit it is found from here.
             let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
@@ -764,7 +798,7 @@ pub(crate) fn playstation(
                 shapes = shapes.len(),
                 back = ?colour(shapes.first()),
                 front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
+                "prompts: controller icon redrawn"
             );
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
@@ -855,7 +889,7 @@ pub(crate) mod tests {
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
-    fn square(_: char) -> Option<Glyph> {
+    pub(crate) fn square(_: char) -> Option<Glyph> {
         Some(Glyph {
             contours: vec![Contour {
                 start: [0.0, 0.0],

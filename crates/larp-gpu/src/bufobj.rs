@@ -142,6 +142,8 @@ pub(crate) struct Object {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     mem_flags: u16,
     heap: Heap,
+    ring: bool,
+    initial_data: bool,
     /// 0 while in the class, else the [`Leave`] it left by.
     left: AtomicU8,
     /// Write locks open on it now.
@@ -179,6 +181,8 @@ impl Object {
         heap: Heap,
         by_api: bool,
         borrowed: bool,
+        ring: bool,
+        initial_data: bool,
     ) -> Arc<Object> {
         Arc::new(Object {
             start,
@@ -191,12 +195,31 @@ impl Object {
             events: AtomicU64::new(0),
             by_api,
             borrowed,
+            ring,
+            initial_data,
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
             check: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn rebar_candidate(&self) -> bool {
+        let initialized_kind_zero = self.mem_flags & 3 == 0 && self.initial_data;
+        self.small_srv(self.mem_flags | u16::from(initialized_kind_zero)) && self.in_class() && !self.lock_open()
+    }
+
+    fn small_srv(&self, mem_flags: u16) -> bool {
+        let format = (mem_flags >> 7) & 63;
+        (1..=crate::directslab::MAX_SLICE as usize).contains(&self.len)
+            && self.heap == Heap::WcHeap
+            && !self.ring
+            && !self.borrowed
+            && matches!(self.bind, 0x8 | 0x9)
+            && mem_flags & 3 == 1
+            && mem_flags & 0x10 == 0
+            && !matches!(format, 19 | 44)
     }
 
     /// Whether it is in the class still.
@@ -563,16 +586,20 @@ pub(crate) enum Sent {
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
 pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+    count_sent(why, bytes.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, bytes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = object;
+}
+
+pub(crate) fn count_sent(why: Sent, len: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
-    add(b, bytes.len() as u64);
-    #[cfg(feature = "diagnostics")]
-    check::sent(object, bytes);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = object;
+    add(b, len);
 }
 
 /// A list of a program that stores by address declared every copy in the

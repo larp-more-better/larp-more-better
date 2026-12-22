@@ -94,6 +94,9 @@ struct Memory {
 /// A numbered copy.
 struct Numbered {
     shadow: Arc<Shadow>,
+    /// A piece slot remains assigned to this backing while its pages are
+    /// in the directory. `take_back` clears them before releasing the pin.
+    _piece_pin: Option<crate::pieces::RawPin>,
     /// Which hand-out of its number this is (unique over the run).
     id: u64,
     /// The last frame something named one of its pages (a root view, a
@@ -169,9 +172,7 @@ struct LetGo(Vec<Arc<Shadow>>);
 
 impl Drop for LetGo {
     fn drop(&mut self) {
-        for shadow in self.0.drain(..) {
-            crate::host::retire(shadow);
-        }
+        crate::host::retire_release_many(self.0.drain(..).map(|shadow| (shadow.span().1 as usize, shadow)));
     }
 }
 
@@ -332,6 +333,11 @@ impl Memory {
         let n = match self.by_shadow.get(&key) {
             Some(&n) => usize::from(n),
             None => {
+                let piece_pin = if section.is_some() {
+                    Some(crate::pieces::pin_raw(start, &shadow).ok_or("piece backing changed")?)
+                } else {
+                    None
+                };
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -372,6 +378,7 @@ impl Memory {
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
+                    _piece_pin: piece_pin,
                     id: self.handed,
                     used: std::cell::Cell::new(self.now),
                     pages,

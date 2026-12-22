@@ -20,7 +20,7 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -270,6 +270,8 @@ pub(crate) struct Context {
     history: Mutex<History>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
+    history_memory: AtomicU64,
+    replaced: Mutex<Vec<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
@@ -282,16 +284,44 @@ fn heap_default() -> D3D12_HEAP_PROPERTIES {
 }
 
 fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
+    make_counted(desc, state, what).map(|(made, _)| made)
+}
+
+fn make_counted(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<(ID3D12Resource, u64), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let heap = heap_default();
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a resource.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
-        .map_err(|e| format!("{what} could not be made ({e})"))?;
+    let bytes = unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made)
+            .map_err(|e| format!("{what} could not be made ({e})"))?;
+        host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes
+    };
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
     crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
-    Ok(made)
+    Ok((made, bytes))
+}
+
+fn copied_whole(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        || d.SampleDesc.Count > 1
+        || d.MipLevels != 1
+        || d.DepthOrArraySize != 1
+}
+
+fn history_depth_desc(mut d: D3D12_RESOURCE_DESC, grid: [u32; 2]) -> D3D12_RESOURCE_DESC {
+    if !copied_whole(&d) {
+        d.Width = d.Width.min(u64::from(grid[0].max(1)));
+        d.Height = d.Height.min(grid[1].max(1));
+    }
+    d
+}
+
+fn same_extent(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
 }
 
 fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
@@ -388,7 +418,17 @@ impl Context {
                 valid: false,
             }),
             memory,
+            history_memory: AtomicU64::new(0),
+            replaced: Mutex::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn history_memory(&self) -> u64 {
+        self.history_memory.load(Relaxed)
+    }
+
+    pub(crate) fn take_replaced(&self) -> Vec<ID3D12Resource> {
+        std::mem::take(&mut *self.replaced.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
@@ -417,16 +457,31 @@ impl Context {
             d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
             d
         };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
+        let fits = |ours: &Option<ID3D12Resource>, want: &D3D12_RESOURCE_DESC| {
             ours.as_ref().is_some_and(|o| {
                 // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                let a = unsafe { o.GetDesc() };
+                same_extent(&a, want)
             })
         };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+        let depth_want = history_depth_desc(like(f.depth), self.render);
+        let vectors_want = like(f.vectors);
+        if !fits(&history.depth, &depth_want) || !fits(&history.vectors, &vectors_want) {
+            let (depth, depth_bytes) = make_counted(&depth_want, HISTORY_REST, "the depth before")?;
+            let (vectors, vectors_bytes) = make_counted(&vectors_want, HISTORY_REST, "the motion vectors before")?;
+            let mut replaced = self.replaced.lock().unwrap_or_else(|e| e.into_inner());
+            replaced.extend(history.depth.replace(depth));
+            replaced.extend(history.vectors.replace(vectors));
+            drop(replaced);
+            self.history_memory.store(depth_bytes + vectors_bytes, Relaxed);
+            tracing::debug!(
+                width = depth_want.Width,
+                height = depth_want.Height,
+                cut = !copied_whole(&depth_want),
+                history_memory_mb = (depth_bytes + vectors_bytes) / (1 << 20),
+                card_memory_mb = (self.memory + depth_bytes + vectors_bytes) / (1 << 20),
+                "frame generation: history copies made again"
+            );
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
@@ -574,7 +629,37 @@ impl Context {
                 ]);
             };
             copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
+            if same_extent(&f.depth.GetDesc(), &depth_want) {
+                copy(f.depth, &depth_a);
+            } else {
+                list.ResourceBarrier(&[
+                    transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&depth_a),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(f.depth),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let grid = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: depth_want.Width as u32,
+                    bottom: depth_want.Height,
+                    back: 1,
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&grid));
+                list.ResourceBarrier(&[
+                    transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(&depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                ]);
+            }
             copy(f.vectors, &vectors_a);
         }
         history.render = f.render;
@@ -685,5 +770,56 @@ mod tests {
                 .unwrap_or_else(|e| panic!("mvfg pass {pass} failed to compile: {e}"));
             assert!(!code.is_empty(), "mvfg pass {pass} compiled to empty bytecode");
         }
+    }
+
+    fn depth(width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+        texture_desc([width as u32, height], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE)
+    }
+
+    #[test]
+    fn history_depth_is_cut_to_the_vector_grid() {
+        let d = history_depth_desc(depth(3840, 2160), [1920, 1080]);
+        assert_eq!((d.Width, d.Height, d.Format), (1920, 1080, DXGI_FORMAT_R32_FLOAT));
+        let d = history_depth_desc(depth(3840, 2160), [3840, 1080]);
+        assert_eq!((d.Width, d.Height), (3840, 1080));
+    }
+
+    #[test]
+    fn history_depth_never_grows_past_its_source() {
+        let d = history_depth_desc(depth(1280, 720), [1920, 1080]);
+        assert_eq!((d.Width, d.Height), (1280, 720));
+        let d = history_depth_desc(depth(1280, 720), [0, 0]);
+        assert_eq!((d.Width, d.Height), (1, 1));
+    }
+
+    #[test]
+    fn a_depth_that_must_be_copied_whole_keeps_its_size() {
+        let mut stencil = depth(3840, 2160);
+        stencil.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let mut msaa = depth(3840, 2160);
+        msaa.SampleDesc.Count = 4;
+        let mut mips = depth(3840, 2160);
+        mips.MipLevels = 0;
+        let mut array = depth(3840, 2160);
+        array.DepthOrArraySize = 2;
+        for whole in [stencil, msaa, mips, array] {
+            assert!(copied_whole(&whole));
+            let d = history_depth_desc(whole, [1920, 1080]);
+            assert_eq!((d.Width, d.Height), (3840, 2160));
+        }
+        assert!(!copied_whole(&depth(3840, 2160)));
+    }
+
+    #[test]
+    fn extents_compare_size_and_format_only() {
+        let a = depth(1920, 1080);
+        let mut b = a;
+        b.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(same_extent(&a, &b));
+        b.Height = 1079;
+        assert!(!same_extent(&a, &b));
+        let mut c = a;
+        c.Format = DXGI_FORMAT_R16_UNORM;
+        assert!(!same_extent(&a, &c));
     }
 }

@@ -578,6 +578,23 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_rewritten_instruction_drops_every_hint_that_names_it() {
+        let mut m = Module::default();
+        m.legacy_mul_sites.extend([1, 2]);
+        m.legacy_mul_guards.extend([1, 2]);
+        m.legacy_mad_sites.extend([(1, 3), (3, 1), (2, 3)]);
+        m.fmad_candidates.extend([1, 2]);
+        m.loop_limit_guards.extend([1, 2]);
+
+        m.forget_hints(|id| id == 1);
+        assert_eq!(m.legacy_mul_sites.iter().copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(m.legacy_mul_guards, [2]);
+        assert_eq!(m.legacy_mad_sites, [(2, 3)]);
+        assert_eq!(m.fmad_candidates, [2]);
+        assert_eq!(m.loop_limit_guards, [2]);
+    }
+
+    #[test]
     fn verify_rejects_whole_quad_block_out_of_range() {
         let (mut m, ..) = diamond();
         m.mark_whole_quad(42);

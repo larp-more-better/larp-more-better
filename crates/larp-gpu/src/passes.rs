@@ -698,3 +698,20 @@ pub(crate) fn report(frames: f64) {
         );
     }
 }
+
+/// Cumulative pass-break counts by cause as JSON for `state/vram_snapshot.json` (diagnostics builds).
+pub(crate) fn snapshot_json() -> String {
+    use std::fmt::Write;
+    let mut out = String::from("{");
+    let mut first = true;
+    for (i, label) in CAUSE.iter().enumerate() {
+        let count = ENDED[i].load(Relaxed);
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        let _ = write!(out, "\"{}\": {}", crate::burst_diff::json_escape(label), count);
+    }
+    out.push('}');
+    out
+}

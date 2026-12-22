@@ -131,9 +131,82 @@ function Get-ProcessorEfficiencyClasses {
         }
         return classes.ToArray();
     }
+
+    public static long[] CoreClassAndLpCounts()
+    {
+        const int RelationProcessorCore = 0;
+        const int EfficiencyClassOffset = 9;
+        const int GroupCountOffset = 30;
+        const int GroupMaskOffset = 32;
+        const int MinCoreRecordSize = 48;
+        int length = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref length);
+        if (length <= 0) return new long[0];
+
+        byte[] buffer = new byte[length];
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref length)) return new long[0];
+
+        var cores = new System.Collections.Generic.List<long>();
+        for (int offset = 0; offset < length;)
+        {
+            if (length - offset < MinCoreRecordSize) return new long[0];
+            int size = BitConverter.ToInt32(buffer, offset + sizeof(int));
+            if (size < MinCoreRecordSize || size > length - offset) return new long[0];
+            ushort groupCount = BitConverter.ToUInt16(buffer, offset + GroupCountOffset);
+            if (groupCount != 1) return new long[0];
+            byte effClass = buffer[offset + EfficiencyClassOffset];
+            ulong mask = BitConverter.ToUInt64(buffer, offset + GroupMaskOffset);
+            int lps = 0;
+            while (mask != 0)
+            {
+                mask &= mask - 1;
+                lps++;
+            }
+            if (lps > 0) cores.Add(((long)effClass << 32) | (uint)lps);
+            offset += size;
+        }
+        return cores.ToArray();
+    }
 '@
     }
     [LarpLaunch.ProcessorTopology]::EfficiencyClasses()
+}
+
+function Get-ProcessorCoreDescriptors {
+    [void](Get-ProcessorEfficiencyClasses)
+    [LarpLaunch.ProcessorTopology]::CoreClassAndLpCounts()
+}
+
+function Resolve-ProcessorTopology([long[]]$CoreDescriptors) {
+    if (-not $CoreDescriptors -or $CoreDescriptors.Count -eq 0) {
+        return [pscustomobject]@{ IsHybrid = $false; PCores = 0; PLps = 0 }
+    }
+    $classes = @{}
+    $maxClass = -1
+    foreach ($d in $CoreDescriptors) {
+        $cls = [int]($d -shr 32)
+        $classes[$cls] = $true
+        if ($cls -gt $maxClass) { $maxClass = $cls }
+    }
+    $pCores = 0
+    $pLps = 0
+    foreach ($d in $CoreDescriptors) {
+        $cls = [int]($d -shr 32)
+        if ($cls -eq $maxClass) {
+            $pCores++
+            $pLps += [int]($d -band 0xFFFFFFFFL)
+        }
+    }
+    [pscustomobject]@{
+        IsHybrid = ($classes.Count -gt 1)
+        PCores   = $pCores
+        PLps     = $pLps
+    }
+}
+
+function Get-ProcessorTopologySummary {
+    try { return (Resolve-ProcessorTopology (Get-ProcessorCoreDescriptors)) }
+    catch { return [pscustomobject]@{ IsHybrid = $false; PCores = 0; PLps = 0 } }
 }
 
 function Test-IntelHybridCpu([string]$ProcessorIdentifier) {
@@ -283,7 +356,7 @@ $spec = [ordered]@{
     byte_views      = @('default', '^(default|off)$', 'default or off')
     shader_replace  = @('auto', '^(auto|on|off)$', 'auto, on or off')
     pipeline_wait   = @('full', '^(full|[1-9][0-9]?)$', 'full or a number of milliseconds (as 8)')
-    cpu_cores       = @('fast', '^(fast|free|title)$', 'fast, free or title')
+    cpu_cores       = @('fast', '^(fast|no-lpe|free|title)$', 'fast, no-lpe, free or title')
     compile_threads = @('default', '^(default|low|medium|high|max|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-6])$', 'default, max or a number from 1 to 256')
     leave_out       = @('none', "^(none|$hex(,$hex)*)$", 'none or shader hashes of 16 hex digits separated by commas')
     fg_hudless      = @('auto', '^(auto|off|on)$', 'auto, off or on')
@@ -312,11 +385,13 @@ $spec = [ordered]@{
     screen_overlay  = @('on', '^(on|off)$', 'on or off')
     dark_edges      = @('on', '^(on|off)$', 'on or off')
     depth_of_field  = @('on', '^(on|off)$', 'on or off')
+    launcher_heatwave = @('on', '^(on|off)$', 'on or off')
     decoders        = @('fast', '^(fast|old)$', 'fast or old')
     cpu_qos         = @('high', '^(high|system)$', 'high or system')
     nvapi_cvv       = @('off', '^(on|off)$', 'on or off')
     audio_buffer    = @('default', '^(default|40|80|120|low|medium|high)$', 'default, 40, 80, 120, low, medium or high')
     rt_ultra        = @('off', '^(off|auto|crisp|max|raw|rr)$', 'off, auto, crisp, raw, max or rr')
+    rt_gi_ultra     = @('off', '^(on|off)$', 'on or off')
     rt_q3_probes    = @('32', '^(32|16|8)$', '32, 16 or 8')
     rt_experimental = @('off', '^(default|on|off)$', 'off, on or default')
     rt_boot_cycle   = @('off', '^(on|off)$', 'on or off')
@@ -381,12 +456,15 @@ $spec = [ordered]@{
     max_refresh     = @('auto', '^(auto|[1-9][0-9]{1,3})$', 'auto or a refresh rate in Hz')
     view_distance   = @('1.00', '^[0-3](\.[0-9]{1,2})?$', 'a scale such as 1.00 (the game''s) or 1.25')
     fg_target       = @('off', '^(off|auto|[1-9][0-9]{1,3})$', 'off, auto or frames a second')
+    fg_camera       = @('projection', '^(projection|synced|real)$', 'projection, synced or real')
     fg_min_fps      = @('off', '^(off|[2-9][0-9]|[1-4][0-9]{2})$', 'off or frames a second (20 to 499)')
     precompile      = @('off', '^(on|off)$', 'on or off')
-    streamline      = @('on', '^(on|off)$', 'on or off')
-    rr_rt_blend     = @('auto', '^(auto|off|0|0\.5|0\.75|raw|bypass)$', 'auto, off, 0, 0.5 or 0.75')
+    streamline      = @('auto', '^(auto|on|off)$', 'auto, on or off')
+    rr_rt_blend     = @('off', '^off$', 'off')
+    rr_raw          = @('off', '^(on|off)$', 'on or off')
     stream_pool_12g = @('default', '^(default|auto|on|off)$', 'default, auto, on or off')
     weather_fix     = @('on', '^(on|off)$', 'on or off')
+    rain_fix        = @('on', '^(on|off)$', 'on or off')
     hair_tile_shadows = @('on', '^(on|off)$', 'on or off')
     aniso_16        = @('on', '^(on|off)$', 'on or off')
     compile_async   = @('on', '^(on|off)$', 'on or off')
@@ -406,7 +484,7 @@ $spec = [ordered]@{
     opt_release_held = @('on', '^(on|off)$', 'on or off')
     opt_window_clip = @('on', '^(on|off)$', 'on or off')
     kept_textures   = @('default', '^(default|[1-9][0-9]{2,5})$', 'default or a number of MB (as 4096)')
-    ui_half         = @('default', '^(default|on|off)$', 'default, on or off')
+    ui_half         = @('default', '^(default|off)$', 'default or off')
     dlss_preset     = @('default', '^(default|j|k|l|m)$', 'default, j, k, l or m')
     dlss_nr         = @('off', '^(off|on)$', 'off or on')
     dlss_nr_build   = @('standard', '^(standard|fp16)$', 'standard or fp16')
@@ -603,7 +681,7 @@ function Apply-LaunchProfileOptions(
         if (-not $IsTool -and $lk -notin $profileOwned -and $FromIni.Contains($lk) -and $bundledCount -ge 2 -and $vals.Count -eq $bundledCount -and @($vals | Select-Object -Unique).Count -eq 1) { [void]$userKept.Add($lk) }
     }
     # On a restored automatic profile, preserve any explicit non-default user
-    # edit in options.ini (such as ui_half = on or kept_textures = 512) instead
+    # edit in options.ini (such as ui_half = default or kept_textures = 512) instead
     # of clobbering it back to the auto-selected profile's value.
     if (-not $IsTool -and $StartupSource -eq 'persisted-auto') {
         foreach ($po in $profileOwned) {
@@ -886,7 +964,19 @@ if ($resolution -eq 'monitor' -and $onLinux) {
         Write-Host "resolution: $resolution, the monitor's own (launcher: Output resolution from = This monitor)"
     } catch { $resolution = 'default' }
 }
-# The title's own sizes; any other (ultrawide, 16:10) is listed in place of one of its modes, as a Series X only.
+# Clamp 16:10 monitor sizes to their largest inscribed 16:9 mode so the engine accepts them cleanly.
+$clamp16x10 = @{
+    '1920x1200' = '1920x1080'
+    '2560x1600' = '2560x1440'
+    '2880x1800' = '2560x1440'
+    '3840x2400' = '3840x2160'
+}
+if ($clamp16x10.ContainsKey($resolution)) {
+    $clamped = $clamp16x10[$resolution]
+    Write-Host "resolution: 16:10 $resolution clamped to inscribed 16:9 $clamped"
+    $resolution = $clamped
+}
+# The title's own sizes; supported ultrawides (including 2560x1080) run on Series X only.
 $listed = @('3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720')
 if ($resolution -in $listed) {
     try { Seed-GameSettings $gameIniPath ([ordered]@{ resolution = $resolution }) -ReplaceDefaultKeys @('resolution') }
@@ -917,7 +1007,6 @@ $runtimeDefaults = [ordered]@{
     LARP_W4_STAGE_ELIDE = '1'
     LARP_W4_PLACED_SRV_CACHE = '1'
     LARP_COPY_MEMO = '0'
-    LARP_DESC_WAIT_ON_ADDR = '0'
     LARP_SENDPREP = '0'
     LARP_PACKFILE_CACHE = '1'
     LARP_CARD_CLOCK = '0'
@@ -968,7 +1057,7 @@ $runtimeDefaults = [ordered]@{
     LARP_NATIVE_FENCE_WAIT = '0'
     LARP_FILL_AT_CLOSE = '0'
     LARP_PSO_IDLE_HYDRATE = '1'
-    LARP_LIGHTING_SPLIT_4WAY = '1'
+    LARP_LIGHTING_SPLIT_4WAY = $null
     LARP_INFLATE_CACHE_MB = $null
     LARP_SHED_DXIL = $null
     LARP_TEX_UPLOAD_BOUND_MB = $null
@@ -997,13 +1086,27 @@ $coresFromShell = $env:LARP_CORES
 Get-ChildItem env:LARP_* | Where-Object {
     $_.Name -notin $runtimeDefaults.Keys -and $_.Name -notin @(
         'LARP_HDR_VIGNETTE', 'LARP_CONTROLS', 'LARP_OWNED', 'LARP_FRAME_PACING', 'LARP_FRAME_PACING_FPS', 'LARP_FRAME_CAP', 'LARP_CORES',
-        'LARP_MIXED_INPUT', 'LARP_DOF', 'LARP_SKIP_PIPELINES', 'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_HDR',
+        'LARP_MIXED_INPUT', 'LARP_DOF', 'LARP_SKIP_PIPELINES', 'LARP_RECOMP', 'LARP_TTAS_SPINFIX', 'LARP_TTAS_SPIN_CAP', 'LARP_TEXTURE_BIAS', 'LARP_HDR_SHOTS', 'LARP_HDR',
         'LARP_HDR_AUTO', 'LARP_HDR_PAPER_WHITE', 'LARP_HDR_MAX_NITS', 'LARP_HDR_TONEMAP',
-        'LARP_MFG_UNLOCKER', 'LARP_MFG_UNLOCKER_DLL', 'LARP_FRAME_GENERATOR', 'LARP_FG_BACKEND',
+        'LARP_MFG_UNLOCKER', 'LARP_MFG_UNLOCKER_DLL', 'LARP_FRAME_GENERATOR', 'LARP_FG_BACKEND', 'LARP_FG_CAMERA',
         'LARP_RESOLUTION', 'LARP_DLSS_RR_SCALE',
         'LARP_AUDIO_LOGICAL_CAP', 'LARP_AUDIO_MIXER_DEMOTE', 'LARP_AUDIO_PACER_HIRES', 'LARP_AUDIO_PRIO',
         'LARP_AUDIO_SPATIAL_PCM', 'LARP_AUDIO_TIMING', 'LARP_AUDIO_TELEMETRY', 'LARP_PAD_PARTIAL_TRIGGER',
-        'LARP_SHADER_REPLACE'
+        'LARP_SHADER_REPLACE',
+        'LARP_RR_DENOISER', 'LARP_DLSS_JITTER_32', 'LARP_SECONDARY_MIP_BIAS', 'LARP_ALLOW_TREE_TESSELLATION',
+        'LARP_BIND_PLAN', 'LARP_FRAME_RING_PAGES', 'LARP_FRAME_RING_PAGE_KB', 'LARP_DSP_SILENCE_SKIP',
+        'LARP_DSP_FAST', 'LARP_SAFECOPY_VEX128',
+        'LARP_DESC_BATCH_32', 'LARP_CONST_RAW_SRV_CACHE', 'LARP_PLACED_WORDS_FAST', 'LARP_DSTORAGE_ZLIB_PERSIST',
+        'LARP_ASYNC_PRELUDE_SPLIT', 'LARP_DSTORAGE_ZLIB_CAP_MB', 'LARP_KEEP_MIN_FREE_MB', 'LARP_DESC_WAIT_ON_ADDR',
+        'LARP_RT_NVAPI_NATIVE', 'LARP_RT_NVAPI_ELIDE_COPIES', 'LARP_RR_RT_BLEND',
+        'LARP_DXCACHE_PROBE', 'LARP_OWNED_SLAB', 'LARP_BATCH_REMAKE', 'LARP_PLACED_BUFFER_FAST',
+        'LARP_STORE_PROVENANCE', 'LARP_TUPDATE_HLE', 'LARP_SYSDEP_WAIT_MODE', 'LARP_SYSDEP_SPIN_ITERS', 'LARP_ACHIEVEMENTS', 'LARP_OPT_FENCE_WAIT',
+        'LARP_DSTORAGE_STAGING_MB', 'LARP_TABLE_REUSE_V3', 'LARP_ASYNC_GAMESAVE',
+        'LARP_CARD_SUBHEAPS', 'LARP_OWNED_SLAB_BUDGET', 'LARP_TEXEVENT_THREADS', 'LARP_REBAR_UPLOADED',
+        'LARP_BIND_SPARE_TRIM',
+        'LARP_RR_HIT_FILTER', 'LARP_RR_HIT_SOURCE', 'LARP_DLSS_RR_MASK', 'LARP_RR_SANITIZE_COLOR',
+        'LARP_RR_PRESET', 'LARP_DLSS_RR_PRESET', 'LARP_RR_CAMERA_RH', 'LARP_AIM_VIGNETTE', 'LARP_WEATHER_FIX', 'LARP_WEATHER', 'LARP_WEATHER_VARIANCE', 'LARP_RAIN_FIX',
+        'LARP_ALLOW_LOW_NV_HEAP', 'LARP_SKIP_NV_PROFILE_PROMPT', 'LARP_PIPELINE_CACHE_DIR', 'LARP_SHADER_CERT'
     )
 } | ForEach-Object { Remove-Item "env:$($_.Name)" }
 foreach ($k in $keptForDiag.Keys) { Set-Item -LiteralPath "env:$k" -Value $keptForDiag[$k]; Write-Host "diagnostics: $k = $($keptForDiag[$k]) (from the shell)" }
@@ -1036,19 +1139,15 @@ if (Test-Path -LiteralPath (Join-Path $slDir 'sl.interposer.dll') -PathType Leaf
 
 # Runtime defaults
 # env.ini takes precedence.
-# LARP_GFX_UNIFIED_ROOT, LARP_GFX_STATIC_SAMPLER_ROOT and LARP_GFX_ULDC_S3 use the engine ON defaults.
+# LARP_GFX_UNIFIED_ROOT, LARP_GFX_STATIC_SAMPLER_ROOT, LARP_GFX_ULDC_S3, LARP_CS_S23_SINGLE_BANK,
+# LARP_CS_SINGLE_ROOT, LARP_FLM3, LARP_SHADER_D2 and LARP_W32_PRESSURE_HOIST use the engine ON defaults.
 # The engine also defaults LARP_SMT_POLICY to prio and LARP_HEAPFEED_FAST_COPY to 0.
 $env:LARP_DXCACHE_WS_TRIM = 'once'
 $env:LARP_DXCACHE_MAX_AGE_S = '95'
 $env:LARP_REPLACE_SIG_GUARD = '1'
-$env:LARP_CS_S23_SINGLE_BANK = '1'
-$env:LARP_CS_SINGLE_ROOT = '1'
 $env:LARP_PROMO_FAST_USE_AT = '1'
 $env:LARP_DESC_READ_YIELD = '1'
-$env:LARP_TTAS_SPIN_CAP = '1024'
-if (-not $env:LARP_FLM3) { $env:LARP_FLM3 = '1' }
-$env:LARP_SHADER_D2 = '1'
-$env:LARP_W32_PRESSURE_HOIST = '1'
+# LARP_TTAS_SPIN_CAP defaults in the engine (1024 AMD/non-hybrid, 512 Intel hybrid/12th+ gen).
 Apply-AdapterRuntimeDefaults $runtimeDefaults $primaryAdapter
 $mainPrioFromShell = [bool]$env:LARP_MAIN_PRIO
 foreach ($key in $runtimeDefaults.Keys) {
@@ -1060,11 +1159,17 @@ $env:LARP_SWAPCHAIN_BUFFERS = '3'
 $env:LARP_HELD_LATELY_64 = '1'
 $env:LARP_SINGLE_READ_STAND = '1'
 $env:LARP_XMA_SIMD = '1'
-# Subrender worker scaling: keep 8 workers when 16+ logical processors are available,
-# while <= 12 logical threads (e.g., 6-core i5-12400F / Ryzen 5 5500) stay at the title's built-in
-# 5 workers (and 13-15 threads at 6) so recording threads do not starve audio threads.
-function Resolve-SubrenderWorkers([int]$logicalProcessors, [string]$threadsAuto) {
+# Subrender worker scaling: on hybrid CPUs, size from physical P-cores / P-LPs so
+# HIGHEST-priority recording workers do not spill onto slower E-cores or LP-E cores:
+# <=6P -> 5, 8P no-HT (Arrow Lake 265/275HX/285K) -> 6, >=8P with HT (16+ P-LPs) -> 8.
+# Uniform non-hybrid CPUs keep the exact logical-CPU rule (<=12 -> 5, 13-15 -> 6, 16+ -> 8).
+function Resolve-SubrenderWorkers([int]$logicalProcessors, [string]$threadsAuto, [int]$pCores = 0, [int]$pLogicalProcessors = 0, [bool]$isHybrid = $false) {
     if ($threadsAuto -eq 'off') { return '8' }
+    if ($isHybrid -and $pCores -gt 0) {
+        if ($pCores -le 6) { return '5' }
+        if ($pCores -ge 10 -or ($pCores -ge 8 -and $pLogicalProcessors -ge 16)) { return '8' }
+        return '6'
+    }
     if ($logicalProcessors -le 12) { return '5' }
     if ($logicalProcessors -lt 16) { return '6' }
     return '8'
@@ -1116,6 +1221,11 @@ function Get-GameFrameGenSettings([string]$SettingsPath) {
     } catch { }
     [pscustomobject]@{ FrameGeneration = $fg; FrameGenerator = $gen }
 }
+function Get-ChosenFrameGenerator([string]$SettingsPath) {
+    $named = ([string]$env:LARP_FRAME_GENERATOR).Trim()
+    if ($named) { return $named }
+    (Get-GameFrameGenSettings $SettingsPath).FrameGenerator
+}
 # Shared-mode WASAPI audio buffer floor (LARP_AUDIO_DEVICE_MS).
 function Resolve-AudioDeviceMs([string]$setting) {
     if (-not $setting) { return '' }
@@ -1146,8 +1256,7 @@ $env:LARP_HEAP_AHEAD = '0'
 # Preserve pre-set shell LARP_RECOMP and env.ini overrides for power users.
 if (-not $env:LARP_RECOMP) { $env:LARP_RECOMP = '0' }
 
-# Frontier visual stack defaults (DLSS reactive opt-in off, 16x AF, auto mip bias, weather & hair shadows on)
-$env:LARP_DLSS_REACTIVE = '0'
+# Frontier visual stack defaults (DLSS reactive/transparency mask on, 16x AF, auto mip bias, weather & hair shadows on)
 $env:LARP_ANISO_16 = $(if ($opt['aniso_16'] -eq 'off') { '0' } else { '1' })
 if ($opt['depth_of_field'] -eq 'off') {
     if (-not $env:LARP_DOF) { $env:LARP_DOF = '0' }
@@ -1156,7 +1265,15 @@ if ($opt['vignette'] -eq 'off') {
     $env:LARP_VIGNETTE = '0'
     if (-not $env:LARP_HDR_VIGNETTE) { $env:LARP_HDR_VIGNETTE = '0' }
 }
-$env:LARP_WEATHER_FIX = $(if ($opt['weather_fix'] -eq 'off') { '0' } else { '1' })
+if ($opt['aim_vignette'] -eq 'off') {
+    if (-not $env:LARP_AIM_VIGNETTE) { $env:LARP_AIM_VIGNETTE = '0' }
+}
+if ($opt['weather_fix'] -eq 'off') {
+    if (-not $env:LARP_WEATHER_FIX) { $env:LARP_WEATHER_FIX = '0' }
+}
+if ($opt['rain_fix'] -eq 'off') {
+    if (-not $env:LARP_RAIN_FIX) { $env:LARP_RAIN_FIX = '0' }
+}
 $env:LARP_HAIR_TILE_SHADOWS = $(if ($opt['hair_tile_shadows'] -eq 'off') { '0' } else { '1' })
 if (-not $env:LARP_TEXTURE_BIAS) { $env:LARP_TEXTURE_BIAS = 'auto' }
 
@@ -1244,6 +1361,7 @@ if (-not $env:LARP_SHADER_REPLACE) {
     }
 }
 $env:LARP_FG_TARGET = $opt['fg_target']
+if (-not $env:LARP_FG_CAMERA -and $opt['fg_camera'] -ne 'projection') { $env:LARP_FG_CAMERA = $opt['fg_camera'] }
 $env:LARP_FG_MIN_FPS = $opt['fg_min_fps']
 if ($opt['fg_hudless'] -eq 'off') { $env:LARP_FG_HUDLESS = '0' } elseif ($opt['fg_hudless'] -eq 'on') { $env:LARP_FG_HUDLESS = '1' }
 if ($opt['amd_leave_out'] -ne 'default') { $env:LARP_AMD_LEAVE_OUT = $opt['amd_leave_out'] }
@@ -1269,38 +1387,40 @@ switch ($opt['movies']) {
 if ($opt['decoders'] -eq 'old') { $env:LARP_INFLATE = 'zlib' }
 # bandaid: NVAPI's CPU-visible card memory where D3D12 has no GPU upload heaps (RTX 20, Windows 10).
 if ($opt['nvapi_cvv'] -eq 'on') { $env:LARP_CVV = '1' }
-# RT Ultra: auto (Crisp), crisp, max, raw, rr, or off.
-$env:LARP_RT_ULTRA = $opt['rt_ultra']
+# RT Ultra: auto (Crisp), crisp, max, raw, rr, or off (leave unset at default 'off' so F10 stays unlocked).
+if ($opt['rt_ultra'] -ne 'off' -and -not $env:LARP_RT_ULTRA) { $env:LARP_RT_ULTRA = $opt['rt_ultra'] }
+if ($opt['rt_gi_ultra'] -eq 'on' -and -not $env:LARP_RT_GI_ULTRA) { $env:LARP_RT_GI_ULTRA = '1' }
 $env:LARP_RT_Q3_PROBES = $opt['rt_q3_probes']
 # Experimental RT (Q2+ / full-res Q3): strictly opt-in ('off' by default); explicit 'default' lets rtultra.rs auto-enable on >8 GB NVIDIA and stay OFF on <=8 GB.
 $env:LARP_RT_EXPERIMENTAL = $(if ($SeriesS -and $opt['rt_experimental'] -eq 'default') { 'off' } else { $opt['rt_experimental'] })
 
-# DLSS Ray Reconstruction denoiser bypass + SpecularHitDistance ONLY when effective upscaler is dlss-rr.
 $curUpscaler = ''
 try {
     $uRow = (Read-GameSettings $gameIniPath) | Where-Object { $_.Key -eq 'upscaler' } | Select-Object -First 1
     if ($uRow) { $curUpscaler = $uRow.Value.Trim().ToLowerInvariant() }
 } catch { }
-if ($curUpscaler -eq 'dlss-rr') {
-    $env:LARP_RR_HIT_DISTANCE = '1'
-    if ($opt['rr_rt_blend'] -notin @('auto', 'off')) {
-        $env:LARP_RR_RT_BLEND = $opt['rr_rt_blend']
-    }
+if ($curUpscaler -eq 'dlss-rr') { $env:LARP_RR_HIT_DISTANCE = '1' }
+if ($opt['rr_rt_blend'] -eq 'off' -and -not $env:LARP_RR_RT_BLEND) { $env:LARP_RR_RT_BLEND = 'off' }
+if ($opt['rr_raw'] -eq 'on') {
+    if (-not $env:LARP_RR_RAW) { $env:LARP_RR_RAW = '1' }
+    if ($curUpscaler -eq 'dlss-rr' -and -not $env:LARP_RR_RAW_TITLE) { $env:LARP_RR_RAW_TITLE = 'beer' }
 }
 # Screen surfaces kept in video memory first (WDDM priorities; default: cards over 12 GB, crates\larp-gpu\src\residency.rs).
 if ($opt['vram_priority'] -ne 'default' -and -not $env:LARP_RESIDENCY_PRIORITY) { $env:LARP_RESIDENCY_PRIORITY = $(if ($opt['vram_priority'] -eq 'on') { '1' } else { '0' }) }
-function Set-ControllerAndMfgEnvironment($Options, [string]$BinDir = '', [string]$GpuName = '', [string]$MenuMfg = '') {
+function Set-ControllerAndMfgEnvironment($Options) {
     if ($Options['ds_triggers'] -eq 'off') { $env:LARP_DS_TRIGGERS = '0' }
     if ($Options['ds_haptics'] -eq 'off') { $env:LARP_DS_HAPTICS = '0' }
     $env:LARP_HAPTICS_GAIN_DB = $Options['ds_haptics_gain']
     $env:LARP_DS_TRIGGER_STRENGTH = $Options['ds_trigger_strength']
     if ($Options['ds_trigger_rumble'] -eq 'wall') { $env:LARP_DS_TRIGGER_RUMBLE = 'wall' }
     if ($Options['ds_lightbar'] -ne 'game') { $env:LARP_DS_LIGHTBAR = $Options['ds_lightbar'] }
+    if ($Options['ds_speaker'] -eq 'off') { $env:LARP_DS_SPEAKER = '0' }
+    if ($Options['ds_speaker_gain'] -and $Options['ds_speaker_gain'] -ne '0') { $env:LARP_DS_SPEAKER_GAIN_DB = $Options['ds_speaker_gain'] }
+    if ($Options['ds_police_radio'] -eq 'off') { $env:LARP_DS_POLICE_RADIO = '0' }
     if ($Options['mfg_unlocker'] -eq 'on') { $env:LARP_MFG_UNLOCKER = '1' }
     elseif ($Options['mfg_unlocker'] -eq 'off') { $env:LARP_MFG_UNLOCKER = '0' }
-    elseif (-not $env:LARP_MFG_UNLOCKER -and -not $MenuMfg -and $BinDir -and $GpuName -notmatch 'GeForce RTX\s*50\d\d' -and (Test-MfgUnlockerDll $BinDir)) { $env:LARP_MFG_UNLOCKER = '1' }
 }
-Set-ControllerAndMfgEnvironment $opt $bin $(if ($primaryAdapter) { [string]$primaryAdapter.Name } else { '' }) (Get-MenuMfgUnlocker $gameIniPath)
+Set-ControllerAndMfgEnvironment $opt
 $warp = if ($fromIni.Contains('frame_warp')) {
     if ($opt['frame_warp'] -eq 'on') { 'native' } else { 'off' }
 } elseif ($opt['frame_warp'] -eq 'on' -or $opt['reflex2'] -eq 'on') {
@@ -1324,10 +1444,8 @@ if ($opt['opt_view_mirror'] -eq 'off') { $env:LARP_OPT_VIEW_MIRROR = '0' }
 if ($opt['opt_list_reuse'] -eq 'off') { $env:LARP_OPT_LIST_REUSE = '0' }
 if ($opt['opt_release_held'] -eq 'off') { $env:LARP_OPT_RELEASE_HELD = '0' }
 if ($opt['kept_textures'] -ne 'default') { $env:LARP_KEPT_MIPS_MB = $opt['kept_textures'] }
-if ($opt['ui_half'] -ne 'default' -and -not $env:LARP_UI_HALF) {
-    $env:LARP_UI_HALF = if ($opt['ui_half'] -eq 'on') { '1' } else { '0' }
-}
-if ($opt['dlss_preset'] -ne 'default') { $env:LARP_DLSS_PRESET = $opt['dlss_preset'] }
+if ($opt['ui_half'] -eq 'off' -and -not $env:LARP_UI_HALF) { $env:LARP_UI_HALF = '0' }
+if ($opt['dlss_preset'] -and $opt['dlss_preset'] -ne 'default' -and -not $env:LARP_DLSS_PRESET) { $env:LARP_DLSS_PRESET = $opt['dlss_preset'] }
 
 $miPurge = Resolve-MimallocPurgeDelay $hostRamMb ([string]$env:MIMALLOC_PURGE_DELAY) ($opt['low_memory'] -eq 'on')
 if ($miPurge) { $env:MIMALLOC_PURGE_DELAY = $miPurge }
@@ -1351,12 +1469,25 @@ function Set-FrameGenerationEnvironment($Options, [string]$SettingsPath, [string
     $fg = Get-GameFrameGenSettings $SettingsPath
     $multiplier = if ($env:LARP_FRAME_GENERATION) { $env:LARP_FRAME_GENERATION } else { $fg.FrameGeneration }
     $menuMfg = Get-MenuMfgUnlocker $SettingsPath
+    $warpOn = ([string]$env:LARP_FRAME_WARP).Trim() -in @('1', 'on', 'true', 'native', 'ngx')
+    $hasDropIn = Test-MfgUnlockerDll $BinDir
     if ($Options['mfg_unlocker'] -eq 'auto' -and -not $env:LARP_MFG_UNLOCKER -and
-        -not $EnvironmentOverrides.Contains('LARP_MFG_UNLOCKER') -and -not $menuMfg -and
-        ([string]$multiplier).Trim() -match '^[3-6]x$' -and $GpuName -match 'GeForce RTX\s+40\d\d') {
-        $env:LARP_MFG_UNLOCKER = '1'
+        -not $EnvironmentOverrides.Contains('LARP_MFG_UNLOCKER') -and -not $menuMfg) {
+        $generator = Get-ChosenFrameGenerator $SettingsPath
+        $backend = ([string]$env:LARP_FG_BACKEND).Trim()
+        if ($hasDropIn -and $GpuName -notmatch 'GeForce RTX\s*50\d\d' -and
+            $fg.FrameGeneration -match '^[2-6]x$' -and ([string]$multiplier).Trim() -match '^[2-6]x$' -and
+            $generator -in '', 'default', 'auto', 'dlss' -and
+            $backend -in '', 'auto', 'default', 'streamline', 'sl', 'dlss_streamline' -and
+            -not $warpOn -and -not $XessOn -and
+            (Test-Streamline $BinDir $env:LARP_STREAMLINE_DIR $env:LARP_DLSS_PATH)) {
+            $env:LARP_MFG_UNLOCKER = '1'
+        } elseif (-not $hasDropIn -and $generator -ne 'skodar' -and
+            ([string]$multiplier).Trim() -match '^[3-6]x$' -and $GpuName -match 'GeForce RTX\s+40\d\d') {
+            $env:LARP_MFG_UNLOCKER = '1'
+        }
     }
-    $mfgSwitch = if ($env:LARP_MFG_UNLOCKER) { [string]$env:LARP_MFG_UNLOCKER } elseif (Test-MfgUnlockerDll $BinDir) { $menuMfg } else { '' }
+    $mfgSwitch = if ($env:LARP_MFG_UNLOCKER) { [string]$env:LARP_MFG_UNLOCKER } elseif ($hasDropIn) { $menuMfg } else { '' }
     $mfgRequested = $mfgSwitch.Trim() -in @('1', 'true', 'on') -or [bool]$env:LARP_MFG_UNLOCKER_DLL
     if ($mfgRequested) {
         $mfgDll = Find-MfgUnlockerDll $BinDir $env:LARP_MFG_UNLOCKER_DLL
@@ -1372,7 +1503,6 @@ function Set-FrameGenerationEnvironment($Options, [string]$SettingsPath, [string
             Write-Host "Frame generation guard: $GpuName at $multiplier -> LARP_FRAME_GENERATOR=$guarded"
         }
     }
-    $warpOn = ([string]$env:LARP_FRAME_WARP).Trim() -in @('1', 'on', 'true', 'native', 'ngx')
     if ($warpOn -and $XessOn -and -not $EnvironmentOverrides.Contains('LARP_XESS_FG')) {
         $env:LARP_XESS_FG = 'off'
     }
@@ -1387,7 +1517,7 @@ function Set-FrameGenerationEnvironment($Options, [string]$SettingsPath, [string
         if ($mfgRequested -and (Test-Streamline $BinDir $env:LARP_STREAMLINE_DIR $env:LARP_DLSS_PATH)) {
             $env:LARP_FG_BACKEND = 'native'
         }
-    } elseif ($Options['streamline'] -ne 'off' -and -not $XessOn) {
+    } elseif ($Options['streamline'] -eq 'on' -and -not $XessOn -and ([string]$multiplier).Trim() -notin @('', 'off', '0')) {
         $env:LARP_FG_BACKEND = 'streamline'
     }
 }
@@ -1405,11 +1535,33 @@ function Set-HdrEnvironment($Options) {
     if (-not $env:LARP_HDR_MAX_NITS -and $Options['hdr_max_nits'] -ne 'display') { $env:LARP_HDR_MAX_NITS = $Options['hdr_max_nits'] }
     if (-not $env:LARP_HDR_TONEMAP) { $env:LARP_HDR_TONEMAP = $Options['hdr_tonemap'] }
 }
-Set-HdrEnvironment $opt
-# DLSS 5 neural rendering: the model the launcher's Setup tab put in bin\dlssnr\<build>, copied to the
-# model folder (bin\dlss) where NGX looks; a .rar there is unpacked with Windows' tar first.
-# (DLSS 5 Neural Rendering not enabled in this build)
-
+function Set-DlssNrEnvironment([hashtable]$Options, [string]$BinDir) {
+    if ($Options['dlss_nr'] -eq 'on' -and -not $env:LARP_DLSS_NR) { $env:LARP_DLSS_NR = '1' }
+    if (([string]$env:LARP_DLSS_NR).Trim().ToLowerInvariant() -notin @('1', 'on', 'true', 'yes')) { return }
+    $build = if ($Options['dlss_nr_build'] -eq 'fp16') { 'fp16' } else { 'standard' }
+    if (-not $env:LARP_DLSS_NR_BUILD) { $env:LARP_DLSS_NR_BUILD = $build }
+    if (-not $env:LARP_DLSS_NR_INTENSITY) { $env:LARP_DLSS_NR_INTENSITY = $Options['dlss_nr_intensity'] }
+    if (-not $env:LARP_DLSS_NR_STRUCTURE) { $env:LARP_DLSS_NR_STRUCTURE = $Options['dlss_nr_structure'] }
+    if (-not $env:LARP_DLSS_NR_TONE) { $env:LARP_DLSS_NR_TONE = $Options['dlss_nr_tone'] }
+    if (-not $env:LARP_DLSS_NR_SKIN) { $env:LARP_DLSS_NR_SKIN = $Options['dlss_nr_skin'] }
+    if (-not $env:LARP_DLSS_NR_MODEL) {
+        $env:LARP_DLSS_NR_MODEL = switch ($Options['dlss_nr_model']) { 'a' { '0' } 'b' { '1' } default { '2' } }
+    }
+    if (-not $env:LARP_DLSS_NR_PRESET) { $env:LARP_DLSS_NR_PRESET = $Options['dlss_nr_network'] }
+    if (-not $env:LARP_DLSS_NR_AUTOMASK) { $env:LARP_DLSS_NR_AUTOMASK = if ($Options['dlss_nr_automask'] -eq 'off') { '0' } else { '1' } }
+    if ($BinDir -and -not $env:LARP_DLSS_NR_PATH) {
+        $buildDir = Join-Path (Join-Path $BinDir 'dlssnr') $build
+        $flatDir = Join-Path $BinDir 'dlssnr'
+        $dlssDir = Join-Path $BinDir 'dlss'
+        if (Test-Path -LiteralPath (Join-Path $buildDir 'nvngx_dlssnr.dll')) {
+            $env:LARP_DLSS_NR_PATH = $buildDir
+        } elseif (Test-Path -LiteralPath (Join-Path $flatDir 'nvngx_dlssnr.dll')) {
+            $env:LARP_DLSS_NR_PATH = $flatDir
+        } elseif (-not (Test-Path -LiteralPath (Join-Path $dlssDir 'nvngx_dlssnr.dll'))) {
+            Write-Warning "DLSS 5 neural rendering is on, but nvngx_dlssnr.dll was not found in bin\dlssnr\$build or bin\dlss; the game will fall back cleanly."
+        }
+    }
+}
 # A tool's own switches, after the options' (they win).
 $environmentOverrides = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 if ($ToolEnv) {
@@ -1481,7 +1633,11 @@ Set-Location -LiteralPath $here
 # The timing run (the diagnostics build with LARP_GPU_TIMING, timing-run.cmd): each list is timed only on the
 # path that sends a submission's lists one at a time, so the paths that send them otherwise are left out for it:
 # sent as prepared, batched, deferred. (Their speed is not what a timing run measures.)
-if ($Build -eq 'diag' -and $env:LARP_GPU_TIMING) {
+function Test-GpuTimingEnabled([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return $Value.Trim().ToLowerInvariant() -notin @('0', 'off', 'false', 'no')
+}
+if ($Build -eq 'diag' -and (Test-GpuTimingEnabled $env:LARP_GPU_TIMING)) {
     Remove-Item env:LARP_EXEC_BATCH, env:LARP_EXEC_HELP -ErrorAction SilentlyContinue
     Write-Host 'timing run: lists sent one at a time'
 }
@@ -1492,14 +1648,21 @@ function Set-EnvIni([string]$Path, $Overrides = $null) {
     $n = 0
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         $n++
-        $t = ($line -split '#', 2)[0].Trim()
+        $t = ($line -split '[#;]', 2)[0].Trim()
         if (-not $t) { continue }
         if ($t -cnotmatch '^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') { Write-Host "env.ini line ${n}: not NAME = value, passed over: $t"; continue }
         $name = $Matches[1]; $value = $Matches[2].Trim()
+        if ($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'")))) {
+            $value = $value.Substring(1, $value.Length - 2)
+        }
         if ($null -ne $Overrides) { [void]$Overrides.Add($name) }
         if ($value) { Set-Item -LiteralPath "env:$name" -Value $value; Write-Host "env.ini: $name = $value" }
         else { Remove-Item -LiteralPath "env:$name" -ErrorAction SilentlyContinue; Write-Host "env.ini: $name taken away" }
     }
+}
+function Add-SkipPipelines([string]$Current, [string[]]$Hashes) {
+    $kept = @(([string]$Current -split ',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    (@($kept) + @($Hashes | Where-Object { $kept -notcontains $_ })) -join ','
 }
 
 
@@ -1511,15 +1674,24 @@ function Clear-ReportMainPrio([string]$EnvIni, [bool]$FromShell, $Overrides = $n
 }
 
 Set-EnvIni (Join-Path $here 'env.ini') $environmentOverrides
+Set-HdrEnvironment $opt
+Set-DlssNrEnvironment $opt $bin
+if ($opt['launcher_heatwave'] -eq 'off' -and -not ($environmentOverrides.Contains('LARP_SKIP_PIPELINES') -and -not $env:LARP_SKIP_PIPELINES)) {
+    $env:LARP_SKIP_PIPELINES = Add-SkipPipelines $env:LARP_SKIP_PIPELINES @('0ae87df57872cddb', 'a9f81cb27f8acf70', '731a39171b568298')
+}
 # Preserve the explicit recorder count or alias before supplying the CPU-based default.
 if (-not $env:LARP_SUBRENDER_WORKERS -and -not $env:LARP_RECORDER_WORKERS -and
     -not $environmentOverrides.Contains('LARP_SUBRENDER_WORKERS')) {
-    $env:LARP_SUBRENDER_WORKERS = Resolve-SubrenderWorkers $logicalCpus $opt['threads_auto']
+    $cpuTopo = if (-not $onLinux -and $OverrideLogicalProcessors -le 0) { Get-ProcessorTopologySummary } else { $null }
+    if ($null -ne $cpuTopo) {
+        $env:LARP_SUBRENDER_WORKERS = Resolve-SubrenderWorkers $logicalCpus $opt['threads_auto'] $cpuTopo.PCores $cpuTopo.PLps $cpuTopo.IsHybrid
+    } else {
+        $env:LARP_SUBRENDER_WORKERS = Resolve-SubrenderWorkers $logicalCpus $opt['threads_auto']
+    }
 }
-if (-not $onLinux -and $opt['cpu_cores'] -eq 'fast' -and $cpuCoresSetting -in '', 'default', 'fast' -and
-    -not $environmentOverrides.Contains('LARP_CORES') -and (Test-IntelHybridCpu $env:PROCESSOR_IDENTIFIER)) {
-    $env:LARP_CORES = if ($coresFromShell) { $coresFromShell } else { 'free' }
-}
+# When cpu_cores is at its default ('fast') and neither shell nor env.ini set LARP_CORES,
+# leave LARP_CORES unset so the Rust engine applies its unified default across all launch paths:
+# soft no-lpe on 3-tier Core Ultra (LP-E > 0), free on 2-tier Intel hybrids, and fast on AMD/non-hybrid.
 if (-not $tool) {
     try { Seed-GameSettings $gameIniPath ([ordered]@{}) -SeedRrMode -RrUpscalerOverride ([string]$env:LARP_UPSCALER).Trim() }
     catch { Write-Verbose "Could not seed RR mode ($($_.Exception.Message))" }
@@ -1546,8 +1718,15 @@ if ($CaptureDir) {
 # Pipelines earlier runs made, compiled before play into the caches the game loads (only when the
 # translator, the cache folder or the list changed since the last precompile). Same switches as the
 # game, so it fills the cache the game reads; Streamline is not needed for it.
-# (Epoch-3 builds pipelines on demand with disk caching; precompile subcommand omitted)
-
+function Resolve-PrecompileArgs([string]$CacheDir, [string]$Tier, [string]$TitleDir) {
+    $cacheArg = if ($null -ne $CacheDir) { if ($CacheDir.Length -gt 3) { $CacheDir.TrimEnd('\') } else { $CacheDir } } else { '' }
+    $pcArgs = @('precompile', '--cache-dir', "`"$cacheArg`"", '--tier', $Tier, '--skip-missing-catalog')
+    $titleArg = if ($null -ne $TitleDir) { if ($TitleDir.Length -gt 3) { $TitleDir.TrimEnd('\') } else { $TitleDir } } else { '' }
+    if ($titleArg) {
+        $pcArgs += @('--title-dir', "`"$titleArg`"")
+    }
+    return , $pcArgs
+}
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') } else { $args_ += @('--console', 'series-x') }
 if ($opt['stream_budget'] -notin 'default', 'title') { $args_ += @('--stream-budget', $opt['stream_budget']) }
@@ -1558,27 +1737,67 @@ Write-Host "game: $title, as an Xbox Series $(if ($SeriesS) { 'S' } else { 'X' }
 Write-Host "options.ini: stream budget $($opt['stream_budget'])"
 Write-Host "log:  $log"
 
-# NVIDIA's shader heap for larp.exe at every start until it is set (11 Dec): below the target (2048 MiB, 1024 on
-# cards with 8 GB or less) the game ends in Device Removed (0x887A0005). The wizard set it once, only for those
-# who went through its graphics page; now any start on an NVIDIA card below the target asks for administrator
-# rights (larp.exe nv-profile, one Windows prompt). Declined, the game starts anyway and the next start asks again.
+# NVIDIA's shader heap for the active executable at every start until 2048 MiB is applied: below 2048 MiB the build
+# is unstable (0x887A0005 Device Lost, broken rendering, pipeline failures). First attempt requests one Windows admin
+# prompt automatically. If declined or failed, show an unmistakable 3-choice guard (Retry Admin / Acknowledge Risk &
+# Continue Anyway / Cancel with the exact dynamic manual PowerShell command) instead of silently launching broken.
 if ($presetCacheDir -and -not $tool -and -not $onLinux) {
     Write-Host 'NVIDIA shader heap: not checked (LARP_CACHE_DIR set before the launch: the driver profile is left as it is)'
 } elseif (-not $tool -and -not $onLinux) {
+    $heapCancelled = $false
     try {
         if (Test-Nvidia) {
             $heapWant = Get-WantedShaderHeapMb
             $heapHave = Get-ShaderHeapMb -ExePath $exe
-            if ($heapHave -lt $heapWant) {
-                Write-Host "NVIDIA shader heap: $(if ($heapHave) { "$heapHave MiB" } else { 'the driver''s 512 MiB' }), below the $heapWant MiB that stops Device Removed: asking Windows for administrator rights to set it"
+            if ($heapHave -lt $heapWant -and (Test-ShaderHeapPromptBypass)) {
+                $null = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb $heapHave -WantMb $heapWant
+            } elseif ($heapHave -lt $heapWant) {
+                Write-Host "NVIDIA shader heap: $(if ($heapHave) { "$heapHave MiB" } else { 'the driver''s 512 MiB' }), below the required $heapWant MiB for $(Split-Path -Leaf $exe): asking Windows for administrator rights to set it"
                 $runCacheDir = $env:LARP_CACHE_DIR
                 Remove-Item env:LARP_CACHE_DIR -ErrorAction SilentlyContinue
                 try { $heapSet = Set-ShaderHeap -Yes -ExePath $exe } finally { $env:LARP_CACHE_DIR = $runCacheDir }
-                if ($heapSet) { Write-Host "NVIDIA shader heap: set to $heapWant MiB" }
-                else { Write-Host 'NVIDIA shader heap: not set (the prompt was declined or failed); the game starts anyway and the next start asks again' }
+                if ($heapSet) {
+                    Write-Host "NVIDIA shader heap: set to $heapWant MiB"
+                } else {
+                    $heapDecision = Invoke-ShaderHeapMissingGuard -ExePath $exe -HaveMb $heapHave -WantMb $heapWant -RetryAction {
+                        $savedCacheDir = $env:LARP_CACHE_DIR
+                        Remove-Item env:LARP_CACHE_DIR -ErrorAction SilentlyContinue
+                        try { Set-ShaderHeap -Yes -ExePath $exe } finally { $env:LARP_CACHE_DIR = $savedCacheDir }
+                    }
+                    if ($heapDecision -eq 'Applied') {
+                        Write-Host "NVIDIA shader heap: set to $heapWant MiB"
+                    } elseif ($heapDecision -eq 'ContinueAnyway') {
+                        $env:LARP_ALLOW_LOW_NV_HEAP = '1'
+                    } elseif ($heapDecision -eq 'Cancel') {
+                        $heapCancelled = $true
+                    }
+                }
             }
         }
     } catch { Write-Host "NVIDIA shader heap: not checked ($($_.Exception.Message))" }
+    if ($heapCancelled) { exit 1 }
+}
+
+if (-not $tool -and -not $onLinux -and $opt['precompile'] -eq 'on') {
+    try {
+        $pcTier = if ($opt['pipeline_hold'] -eq 'drawn') { 'essential' } else { 'full' }
+        $pcTitleDir = $gameDir
+        if ($title) {
+            try {
+                if (Test-Path -LiteralPath $title -PathType Leaf -ErrorAction SilentlyContinue) {
+                    $pcTitleDir = [IO.Path]::GetDirectoryName($title)
+                }
+            } catch { }
+        }
+        $pcArgs = Resolve-PrecompileArgs $env:LARP_CACHE_DIR $pcTier $pcTitleDir
+        Write-Host "precompile: checking/warming pipelines ($pcTier)"
+        $pcProc = Start-Process -FilePath $exe -ArgumentList $pcArgs -NoNewWindow -Wait -PassThru
+        if ($pcProc.ExitCode -ne 0) {
+            Write-Warning "precompile: exited with code $($pcProc.ExitCode); continuing to normal launch"
+        }
+    } catch {
+        Write-Warning "precompile: failed ($($_.Exception.Message)); continuing to normal launch"
+    }
 }
 
 

@@ -43,7 +43,7 @@
 use crate::det::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
 
 /// What [`find`] proved.
@@ -56,6 +56,7 @@ pub(super) struct Made {
     pub compares: HashSet<(usize, usize)>,
     /// The first-lane reads (block, instruction) that are given it.
     pub reads: HashSet<(usize, usize)>,
+    pub tests: HashSet<usize>,
 }
 
 /// Under what a lane holds what the scalars make.
@@ -500,6 +501,42 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     let Some(regions) = super::lower::lane_regions(st) else {
         return made;
     };
+    let has_lane = |b: usize, g: Bool| {
+        all.get(b).copied().unwrap_or(false)
+            && (0..st.exits.len()).filter(|q| st.wide.contains(q)).any(|q| {
+                let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
+                    return false;
+                };
+                let Some(any) = st.wave_any.get(q).copied().flatten() else {
+                    return false;
+                };
+                // the edge the wave only takes with some lane for it (`when` holding
+                // in one, or failing in one)
+                let s = if any { taken } else { not_taken };
+                taken != not_taken
+                    && p.blocks[s].preds.as_slice() == [q]
+                    && dominates(s, b)
+                    && implies(&[(when, any), (st.reach[b], true)], b, g)
+            })
+    };
+    for &b in &order {
+        let Some(last) = p.blocks[b].insts.last() else { continue };
+        if !matches!(last.name(), "s_cbranch_vccz" | "s_cbranch_vccnz") {
+            continue;
+        }
+        let Some(m) = last.read(Reg::S(VCC)) else { continue };
+        let Some(&(cb, Some(ci))) = def.get(&m) else { continue };
+        let compare = &p.blocks[cb].insts[ci];
+        let scalars = kind(compare) == Some(Kind::Compare(m))
+            && operands(p, compare).into_iter().all(|reg| match reg {
+                Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                Reg::S(_) => compare.read(reg).is_none_or(|x| !is_mask(x)),
+                _ => false,
+            });
+        if scalars && st.guards[cb][ci].is_none_or(|g| has_lane(cb, g)) {
+            made.tests.insert(b);
+        }
+    }
     for &b in &order {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             if inst.name() != "v_readfirstlane_b32" {
@@ -518,26 +555,11 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 continue;
             }
             // and there is one
-            if let Some(g) = guard {
-                let some_lane = all.get(b).copied().unwrap_or(false)
-                    && (0..st.exits.len()).filter(|q| st.wide.contains(q)).any(|q| {
-                        let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
-                            return false;
-                        };
-                        let Some(any) = st.wave_any.get(q).copied().flatten() else {
-                            return false;
-                        };
-                        // the edge the wave only takes with some lane for it (`when` holding
-                        // in one, or failing in one)
-                        let s = if any { taken } else { not_taken };
-                        taken != not_taken
-                            && p.blocks[s].preds.as_slice() == [q]
-                            && dominates(s, b)
-                            && implies(&[(when, any), (st.reach[b], true)], b, g)
-                    });
-                if !some_lane && !unseen_when_empty(p, st, &uses, &implies, (b, i), g) {
-                    continue;
-                }
+            if let Some(g) = guard
+                && !has_lane(b, g)
+                && !unseen_when_empty(p, st, &uses, &implies, (b, i), g)
+            {
+                continue;
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
@@ -717,6 +739,10 @@ mod tests {
     const V_CMP_EQ_U32: u32 = 0xc2;
     const V_CMPX_EQ_U32: u32 = 0xd2;
     const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_CBRANCH_VCCNZ: u32 = 0x07;
+    const fn vop3(op: u32, dst: u32, src0: u32, src1: u32) -> [u32; 2] {
+        [0xD400_0000 | op << 16 | dst, src1 << 9 | src0]
+    }
 
     fn program(words: &[u32], listing: &[&str]) -> (Program, Structured) {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -808,5 +834,67 @@ mod tests {
         assert_eq!(reads(&p, &st), [0x0c]);
         let (p, st) = program(&words(true), &listing("v_mov_b32 v5, s3"));
         assert_eq!(reads(&p, &st), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_branch_on_a_compare_of_scalars_is_one_test_for_the_wave() {
+        let tests = |words: &[u32], listing: &[&str]| {
+            let (p, st) = program(words, listing);
+            let all = super::super::lower::all_lane_blocks(&st).unwrap();
+            let mut at: Vec<usize> = find(&p, &st, &all)
+                .tests
+                .iter()
+                .map(|&b| p.blocks[b].insts.last().unwrap().machine.offset)
+                .collect();
+            at.sort_unstable();
+            at
+        };
+        let [lo, hi] = vop3(V_CMP_EQ_U32, VCC, 2, int(0));
+        let of_scalars = [lo, hi, sopp(S_CBRANCH_VCCNZ, 0x08, 0x10), vop1(V_MOV_B32, 1, 2), S_ENDPGM];
+        assert_eq!(
+            tests(
+                &of_scalars,
+                &["v_cmp_eq_u32 vcc, s2, 0", "s_cbranch_vccnz label_0010", "v_mov_b32 v1, s2", "s_endpgm"],
+            ),
+            [0x08]
+        );
+        let of_a_lane_value = [
+            vopc(V_CMP_EQ_U32, int(0), 0),
+            sopp(S_CBRANCH_VCCNZ, 0x04, 0x0c),
+            vop1(V_MOV_B32, 1, 2),
+            S_ENDPGM,
+        ];
+        assert_eq!(
+            tests(
+                &of_a_lane_value,
+                &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccnz label_000C", "v_mov_b32 v1, s2", "s_endpgm"],
+            ),
+            Vec::<usize>::new()
+        );
+        let under_an_unproven_guard = [
+            sop1(S_MOV_B64, 0, EXEC),
+            vopc(V_CMPX_EQ_U32, int(0), 0),
+            lo,
+            hi,
+            sopp(S_CBRANCH_VCCNZ, 0x10, 0x18),
+            vop1(V_MOV_B32, 1, 2),
+            sop1(S_MOV_B64, EXEC, 0),
+            S_ENDPGM,
+        ];
+        assert_eq!(
+            tests(
+                &under_an_unproven_guard,
+                &[
+                    "s_mov_b64 s[0:1], exec",
+                    "v_cmpx_eq_u32 exec, 0, v0",
+                    "v_cmp_eq_u32 vcc, s2, 0",
+                    "s_cbranch_vccnz label_0018",
+                    "v_mov_b32 v1, s2",
+                    "s_mov_b64 exec, s[0:1]",
+                    "s_endpgm",
+                ],
+            ),
+            Vec::<usize>::new()
+        );
     }
 }

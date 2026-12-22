@@ -223,10 +223,10 @@ pub(crate) fn trim(keep_empty: usize) {
             remaining_mb = (remaining as u64 * BLOCK) >> 20,
             "small device-local buffers: empty heaps returned (LARP_CARD_POOL)"
         );
-        for heap in dropped {
+        for _ in 0..dropped.len() {
             crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, BLOCK);
-            crate::host::retire(heap);
         }
+        crate::host::retire_release_many(dropped.into_iter().map(|heap| (BLOCK as usize, heap)));
     }
 }
 

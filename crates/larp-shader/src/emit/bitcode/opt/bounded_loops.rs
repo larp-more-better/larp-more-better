@@ -1,18 +1,17 @@
 //! Provably bounded single-latch natural loop guard elimination (BOUNDED_LOOPS).
 //! Ported from Native-Runtime-AMD (xlate/src/emit/bitcode/opt.rs).
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 use super::*;
 
-struct BoundedLoop {
-    header: usize,
-    latches: Vec<usize>,
-    in_loop: Vec<bool>,
-    #[allow(dead_code)]
-    size: usize,
+pub(super) struct BoundedLoop {
+    pub(super) header: usize,
+    pub(super) latches: Vec<usize>,
+    pub(super) in_loop: Vec<bool>,
+    pub(super) size: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum VerifiedLatchGuard {
     Masked {
         latch: usize,
@@ -26,12 +25,18 @@ enum VerifiedLatchGuard {
         abort: usize,
         limit: u32,
     },
+    Folded {
+        guards: Vec<(u32, bool)>,
+        limit: u32,
+    },
 }
 
 impl VerifiedLatchGuard {
-    fn limit(self) -> u32 {
-        match self {
-            Self::Masked { limit, .. } | Self::Direct { limit, .. } => limit,
+    fn limit(&self) -> u32 {
+        match *self {
+            Self::Masked { limit, .. } | Self::Direct { limit, .. } | Self::Folded { limit, .. } => {
+                limit
+            }
         }
     }
 }
@@ -162,7 +167,7 @@ fn eval_f32_cmp_finite(p: u8, lhs: f32, rhs: f32) -> bool {
 impl Module {
     /// Returns true iff removing all dominator back edges `(u -> v)` (`dominates(idom, v, u)`)
     /// leaves an acyclic graph (Hecht–Ullman reducibility criterion).
-    fn is_reducible_cfg(&self, tree: &Tree) -> bool {
+    pub(super) fn is_reducible_cfg(&self, tree: &Tree) -> bool {
         let n = self.blocks.len();
         let mut color = vec![0u8; n]; // 0 = unvisited, 1 = on stack, 2 = done
         let mut stack: Vec<(usize, usize)> = Vec::new();
@@ -198,7 +203,7 @@ impl Module {
         true
     }
 
-    fn build_def_block(&self) -> Vec<usize> {
+    pub(super) fn build_def_block(&self) -> Vec<usize> {
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &id in blk.phis.iter().chain(&blk.body) {
@@ -208,7 +213,7 @@ impl Module {
         def_block
     }
 
-    fn collect_natural_loops(&self, tree: &Tree) -> Vec<BoundedLoop> {
+    pub(super) fn collect_natural_loops(&self, tree: &Tree) -> Vec<BoundedLoop> {
         let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::default();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
@@ -305,6 +310,19 @@ impl Module {
             }
             if !ok_phi || latch_next.len() != lp.latches.len() {
                 continue;
+            }
+            if lp.latches.len() == 1
+                && matches!(self.blocks[lp.latches[0]].term, Some(Term::Br(h)) if h == header)
+                && let Some(found) = self.verify_folded_counter_guard(
+                    lp,
+                    phi_id,
+                    latch_next[&lp.latches[0]],
+                    reached,
+                    tree,
+                    def_block,
+                )
+            {
+                return Some(found);
             }
             let mut guards = Vec::with_capacity(lp.latches.len());
             let mut tag_ids = vec![phi_id];
@@ -404,6 +422,142 @@ impl Module {
             }
         }
         None
+    }
+
+    fn verify_folded_counter_guard(
+        &self,
+        lp: &BoundedLoop,
+        phi_id: u32,
+        next_id: u32,
+        reached: &[bool],
+        tree: &Tree,
+        def_block: &[usize],
+    ) -> Option<(u32, Vec<VerifiedLatchGuard>, Vec<u32>)> {
+        let mut cmp_guards: Vec<(u32, bool, u32)> = Vec::new();
+        let mut seen_cmp: HashSet<u32> = HashSet::default();
+        for &cid in &self.loop_limit_guards {
+            if !seen_cmp.insert(cid) {
+                continue;
+            }
+            let cb = *def_block.get(cid as usize)?;
+            if cb == usize::MAX || !reached[cb] || !lp.in_loop[cb] {
+                continue;
+            }
+            let Op::Cmp(p, a, b) = self.insts[cid as usize].op else {
+                continue;
+            };
+            let matched = if p == pred::IULT && a == V::Inst(next_id) {
+                self.int_k(b).and_then(|(bits, k)| (bits == 32 && k > 0).then_some((true, k as u32)))
+            } else if p == pred::IUGT && b == V::Inst(next_id) {
+                self.int_k(a).and_then(|(bits, k)| (bits == 32 && k > 0).then_some((true, k as u32)))
+            } else if p == pred::IUGE && a == V::Inst(next_id) {
+                self.int_k(b).and_then(|(bits, k)| (bits == 32 && k > 0).then_some((false, k as u32)))
+            } else if p == pred::IULE && b == V::Inst(next_id) {
+                self.int_k(a).and_then(|(bits, k)| (bits == 32 && k > 0).then_some((false, k as u32)))
+            } else {
+                None
+            };
+            if let Some((is_lt, lim)) = matched {
+                cmp_guards.push((cid, is_lt, lim));
+            }
+        }
+        if cmp_guards.is_empty() {
+            return None;
+        }
+        let cmp_ids: HashSet<u32> = cmp_guards.iter().map(|&(cid, _, _)| cid).collect();
+        let mut i1_inst_uses: HashMap<u32, Vec<(u32, usize)>> = HashMap::default();
+        let mut i1_term_uses: HashMap<u32, Vec<usize>> = HashMap::default();
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let mut invalid = false;
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    let V::Inst(op) = v else { return };
+                    if op == phi_id && id != next_id {
+                        invalid = true;
+                    } else if op == next_id && id != phi_id && !cmp_ids.contains(&id) {
+                        invalid = true;
+                    } else if self.int_bits(self.insts[op as usize].ty) == Some(1) {
+                        let ob = def_block[op as usize];
+                        if ob != usize::MAX && lp.in_loop[ob] {
+                            i1_inst_uses.entry(op).or_default().push((id, b));
+                        }
+                    }
+                });
+                if invalid {
+                    return None;
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(op), _, _)) = blk.term {
+                if op == phi_id || op == next_id {
+                    return None;
+                }
+                if self.int_bits(self.insts[op as usize].ty) == Some(1) {
+                    let ob = def_block[op as usize];
+                    if ob != usize::MAX && lp.in_loop[ob] {
+                        i1_term_uses.entry(op).or_default().push(b);
+                    }
+                }
+            }
+        }
+        let mut guards_out = Vec::with_capacity(cmp_guards.len());
+        let mut tag_ids = vec![phi_id, next_id];
+        let mut min_limit = u32::MAX;
+        for &(cid, is_lt, lim) in &cmp_guards {
+            let want_bin = if is_lt { Bin::And } else { Bin::Or };
+            let mut work = vec![cid];
+            let mut seen: HashSet<u32> = HashSet::default();
+            seen.insert(cid);
+            let mut saw_cond_br = false;
+            while let Some(cur) = work.pop() {
+                if let Some(uses) = i1_inst_uses.get(&cur) {
+                    for &(uid, ub) in uses {
+                        if !lp.in_loop[ub] {
+                            return None;
+                        }
+                        if !matches!(self.insts[uid as usize].op, Op::Bin(bin, _, _, _) if bin == want_bin) {
+                            return None;
+                        }
+                        if seen.insert(uid) {
+                            if seen.len() > 16 {
+                                return None;
+                            }
+                            work.push(uid);
+                        }
+                    }
+                }
+                if let Some(tblocks) = i1_term_uses.get(&cur) {
+                    for &tb in tblocks {
+                        if !lp.in_loop[tb] {
+                            return None;
+                        }
+                        let Some(Term::CondBr(_, t, f)) = self.blocks[tb].term else {
+                            return None;
+                        };
+                        let ok_arm = if is_lt {
+                            lp.in_loop[t] && !lp.in_loop[f]
+                        } else {
+                            lp.in_loop[f] && !lp.in_loop[t]
+                        };
+                        if !ok_arm {
+                            return None;
+                        }
+                        saw_cond_br = true;
+                    }
+                }
+            }
+            if !saw_cond_br {
+                return None;
+            }
+            min_limit = min_limit.min(lim);
+            guards_out.push((cid, is_lt));
+            tag_ids.push(cid);
+        }
+        Some((
+            min_limit,
+            vec![VerifiedLatchGuard::Folded { guards: guards_out, limit: min_limit }],
+            tag_ids,
+        ))
     }
 
     /// True if `v` is loop-invariant with respect to natural loop `lp` (either a constant/global
@@ -1447,24 +1601,36 @@ impl Module {
             return false;
         }
         let def_block = self.build_def_block();
-        let mut rewrites: Vec<(usize, Term, Option<usize>, Vec<u32>)> = Vec::new();
+        enum BoundRewrite {
+            SetTerm {
+                latch: usize,
+                new_term: Term,
+                removed_succ: Option<usize>,
+                tag_ids: Vec<u32>,
+            },
+            ReplaceGuards {
+                guards: Vec<(u32, bool)>,
+                tag_ids: Vec<u32>,
+            },
+        }
+        let mut rewrites: Vec<BoundRewrite> = Vec::new();
         for lp in &loops {
             if lp.latches.len() != 1 {
                 continue;
             }
-            let Some((limit, guards, tag_ids)) =
+            let Some((limit, mut guards, tag_ids)) =
                 self.verify_tag_counter_guard(lp, &reached, &tree, &def_block)
             else {
                 continue;
             };
-            let guard = guards[0];
-            let latch_cond = match guard {
+            let guard = guards.swap_remove(0);
+            let latch_cond = match &guard {
                 VerifiedLatchGuard::Masked { real_cond, stay_true, .. } => {
-                    LatchCond::Override(real_cond, stay_true)
+                    LatchCond::Override(*real_cond, *stay_true)
                 }
-                // `Direct` latch terminator IS the synthetic `LOOP_LIMIT` guard we are trying
-                // to prove redundant; skip it and rely strictly on dominating real exits.
-                VerifiedLatchGuard::Direct { .. } => LatchCond::Skip,
+                VerifiedLatchGuard::Direct { .. } | VerifiedLatchGuard::Folded { .. } => {
+                    LatchCond::Skip
+                }
             };
             if let Some(max_be) = self.prove_single_latch_bound(
                 lp,
@@ -1483,10 +1649,23 @@ impl Module {
                         } else {
                             Term::CondBr(real_cond, exit, lp.header)
                         };
-                        rewrites.push((latch, term, None, tag_ids));
+                        rewrites.push(BoundRewrite::SetTerm {
+                            latch,
+                            new_term: term,
+                            removed_succ: None,
+                            tag_ids,
+                        });
                     }
                     VerifiedLatchGuard::Direct { latch, abort, .. } => {
-                        rewrites.push((latch, Term::Br(lp.header), Some(abort), tag_ids));
+                        rewrites.push(BoundRewrite::SetTerm {
+                            latch,
+                            new_term: Term::Br(lp.header),
+                            removed_succ: Some(abort),
+                            tag_ids,
+                        });
+                    }
+                    VerifiedLatchGuard::Folded { guards, .. } => {
+                        rewrites.push(BoundRewrite::ReplaceGuards { guards, tag_ids });
                     }
                 }
             }
@@ -1494,17 +1673,30 @@ impl Module {
         if rewrites.is_empty() {
             return false;
         }
-        for (latch, new_term, removed_succ, tag_ids) in rewrites {
-            self.blocks[latch].term = Some(new_term);
-            if let Some(dead_succ) = removed_succ {
-                for &pid in &self.blocks[dead_succ].phis {
-                    if let Op::Phi(incoming) = &mut self.insts[pid as usize].op {
-                        incoming.retain(|&(_, from)| from != latch);
+        for rewrite in rewrites {
+            match rewrite {
+                BoundRewrite::SetTerm { latch, new_term, removed_succ, tag_ids } => {
+                    self.blocks[latch].term = Some(new_term);
+                    if let Some(dead_succ) = removed_succ {
+                        for &pid in &self.blocks[dead_succ].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[pid as usize].op {
+                                incoming.retain(|&(_, from)| from != latch);
+                            }
+                        }
+                    }
+                    for id in tag_ids {
+                        self.loop_limit_guards.retain(|&g| g != id);
                     }
                 }
-            }
-            for id in tag_ids {
-                self.loop_limit_guards.retain(|&g| g != id);
+                BoundRewrite::ReplaceGuards { guards, tag_ids } => {
+                    for (cid, is_lt) in guards {
+                        let k = self.bool(is_lt);
+                        self.replace_uses(V::Inst(cid), k);
+                    }
+                    for id in tag_ids {
+                        self.loop_limit_guards.retain(|&g| g != id);
+                    }
+                }
             }
         }
         true
@@ -1563,5 +1755,93 @@ mod tests {
         assert!(!strip(255, pred::NE, pred::NE, true, 1, 256));
         assert!(!strip(255, pred::NE, pred::NE, false, 2, 256));
         assert!(!strip(255, pred::NE, pred::NE, false, 1, 128));
+    }
+
+    #[test]
+    fn strips_folded_exit_guard_on_bounded_single_latch_loop() {
+        for leave_taken in [false, true] {
+            let mut m = Module::default();
+            let [entry, head, latch, done] = std::array::from_fn(|_| m.new_block());
+            let ty = m.int(32);
+            let z = m.i32(0);
+            let one = m.i32(1);
+            let bound = m.i32(8);
+            let cap = m.i32(128);
+            m.terminate(entry, Term::Br(head));
+            let watchdog = m.phi(head, ty);
+            let iv = m.phi(head, ty);
+            let tick = m.bin(head, Bin::Add, watchdog, one);
+            let next_iv = m.bin(head, Bin::Add, iv, one);
+            let real = m.cmp(head, if leave_taken { pred::IUGE } else { pred::IULT }, iv, bound);
+            let guard = m.cmp(head, if leave_taken { pred::IUGE } else { pred::IULT }, tick, cap);
+            m.mark_loop_limit_guard(guard);
+            let comb = m.bin(head, if leave_taken { Bin::Or } else { Bin::And }, real, guard);
+            if leave_taken {
+                m.terminate(head, Term::CondBr(comb, done, latch));
+            } else {
+                m.terminate(head, Term::CondBr(comb, latch, done));
+            }
+            m.terminate(latch, Term::Br(head));
+            m.set_phi(watchdog, vec![(z, entry), (tick, latch)]);
+            m.set_phi(iv, vec![(z, entry), (next_iv, latch)]);
+            m.terminate(done, Term::Ret);
+
+            assert!(m.strip_bounded_loop_guards());
+            assert!(m.loop_limit_guards.is_empty());
+            m.merge(FOLD | DEAD, &mut None);
+            m.drop_dead_insts();
+            m.verify().expect("valid after folded strip");
+            assert_eq!(m.blocks[head].phis.len(), 1);
+            let arms = if leave_taken { (done, latch) } else { (latch, done) };
+            assert!(matches!(m.blocks[head].term, Some(Term::CondBr(c, t, f)) if c == real && (t, f) == arms));
+        }
+
+        let mut m = Module::default();
+        let [entry, outer_h, inner_h, inner_body, inner_l, outer_l, done] =
+            std::array::from_fn(|_| m.new_block());
+        let ty = m.int(32);
+        let z = m.i32(0);
+        let one = m.i32(1);
+        let bound4 = m.i32(4);
+        let cap = m.i32(128);
+        m.terminate(entry, Term::Br(outer_h));
+        let outer_w = m.phi(outer_h, ty);
+        let outer_i = m.phi(outer_h, ty);
+        let outer_tick = m.bin(outer_h, Bin::Add, outer_w, one);
+        let outer_next = m.bin(outer_h, Bin::Add, outer_i, one);
+        let outer_real = m.cmp(outer_h, pred::IULT, outer_i, bound4);
+        m.terminate(outer_h, Term::CondBr(outer_real, inner_h, done));
+
+        let inner_w = m.phi(inner_h, ty);
+        let inner_i = m.phi(inner_h, ty);
+        let inner_tick = m.bin(inner_h, Bin::Add, inner_w, one);
+        let inner_next = m.bin(inner_h, Bin::Add, inner_i, one);
+        let inner_real = m.cmp(inner_h, pred::IULT, inner_i, bound4);
+        let inner_g = m.cmp(inner_h, pred::IULT, inner_tick, cap);
+        let outer_g = m.cmp(inner_h, pred::IULT, outer_tick, cap);
+        m.mark_loop_limit_guard(inner_g);
+        m.mark_loop_limit_guard(outer_g);
+        let c1 = m.bin(inner_h, Bin::And, inner_real, inner_g);
+        let c2 = m.bin(inner_h, Bin::And, c1, outer_g);
+        m.terminate(inner_h, Term::CondBr(c2, inner_body, done));
+
+        let stay_inner = m.cmp(inner_body, pred::IULT, inner_next, bound4);
+        m.terminate(inner_body, Term::CondBr(stay_inner, inner_l, outer_l));
+        m.terminate(inner_l, Term::Br(inner_h));
+        m.terminate(outer_l, Term::Br(outer_h));
+        m.set_phi(outer_w, vec![(z, entry), (outer_tick, outer_l)]);
+        m.set_phi(outer_i, vec![(z, entry), (outer_next, outer_l)]);
+        m.set_phi(inner_w, vec![(z, outer_h), (inner_tick, inner_l)]);
+        m.set_phi(inner_i, vec![(z, outer_h), (inner_next, inner_l)]);
+        m.terminate(done, Term::Ret);
+
+        assert!(m.strip_bounded_loop_guards());
+        assert!(m.loop_limit_guards.is_empty());
+        m.merge(FOLD | DEAD, &mut None);
+        m.drop_dead_insts();
+        m.verify().expect("valid after stacked nested folded strip");
+        assert_eq!(m.blocks[outer_h].phis.len(), 1);
+        assert_eq!(m.blocks[inner_h].phis.len(), 1);
+        assert!(matches!(m.blocks[inner_h].term, Some(Term::CondBr(c, t, f)) if c == inner_real && t == inner_body && f == done));
     }
 }

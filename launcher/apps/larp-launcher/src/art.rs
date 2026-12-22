@@ -185,3 +185,59 @@ fn local_first() {
     assert_eq!(i.dimensions(), (100, 60));
     assert_eq!(dusk("logo", 128, 72).get_pixel(0, 0)[3], 0)
 }
+
+/// Ordered artwork search directories:
+/// 1. `<root>/artwork`
+/// 2. `<game_dir>/artwork` and `<game_dir>/Artwork`
+/// 3. `%LOCALAPPDATA%/LarpLauncher/art` (or caller-provided state art dir)
+pub fn search_dirs(root: &Path, game_dir: Option<&Path>, state_art: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join("artwork")];
+    if let Some(g) = game_dir {
+        for sub in ["artwork", "Artwork"] {
+            let p = g.join(sub);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(st) = state_art {
+        let p = st.to_path_buf();
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    } else if let Ok(base) = state_dir() {
+        let p = base.join("art");
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// Load a custom artwork image (`<stem>.png`, `<stem>.jpg`, `<stem>.jpeg`) from the first
+/// matching directory in `dirs`.
+pub fn load_custom_image(dirs: &[PathBuf], stem: &str) -> Option<image::DynamicImage> {
+    for dir in dirs {
+        for ext in ["png", "jpg", "jpeg"] {
+            let path = dir.join(format!("{stem}.{ext}"));
+            if clean(&path).is_err() || !path.is_file() {
+                continue;
+            }
+            let Ok(data) = read(&path, 32 << 20) else {
+                continue;
+            };
+            let Ok(mut reader) = ImageReader::new(Cursor::new(data)).with_guessed_format() else {
+                continue;
+            };
+            let mut lim = image::Limits::default();
+            lim.max_image_width = Some(5120);
+            lim.max_image_height = Some(4096);
+            lim.max_alloc = Some(96 << 20);
+            reader.limits(lim);
+            if let Ok(img) = reader.decode() {
+                return Some(img);
+            }
+        }
+    }
+    None
+}

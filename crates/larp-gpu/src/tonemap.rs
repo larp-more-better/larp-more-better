@@ -81,6 +81,11 @@ static DEFAULTS: [AtomicU32; LAYER_CONSTANTS_DWORDS as usize] = [const { AtomicU
 static PEAK_GIVEN_AT_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The peak was given (not the display's).
 static PEAK_GIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Non-peak HDR brightness multiplier (`LARP_HDR_BRIGHTNESS`, default `1.0`, clamped `0.25..=4.0`),
+/// composed onto `Field::Exposure` at CBV upload so HDR400 displays can lift midtones without
+/// changing `PeakNits` or altering `Field::Exposure` independently.
+static BRIGHTNESS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static BRIGHTNESS_DEFAULT: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static STARTED: std::sync::Once = std::sync::Once::new();
 
 fn env_f32(name: &str) -> Option<f32> {
@@ -158,6 +163,12 @@ fn start() {
         put(Field::Dither, env_f32("LARP_HDR_DITHER").unwrap_or(1.0).clamp(0.0, 4.0));
         put(Field::RenoDxUpgrade, if std::env::var("LARP_HDR_RENODX_UPGRADE").is_ok_and(|v| matches!(v.trim(), "0" | "off")) { 0.0 } else { 1.0 });
         put(Field::Flags, if wanted() { 1.0 } else { 0.0 });
+        let brightness = env_f32("LARP_HDR_BRIGHTNESS").unwrap_or(1.0).clamp(0.25, 4.0);
+        BRIGHTNESS.store(brightness.to_bits(), Relaxed);
+        BRIGHTNESS_DEFAULT.store(brightness.to_bits(), Relaxed);
+        if let Some(p) = peak {
+            crate::hdr::set_peak_nits(Some(p));
+        }
         for (d, v) in DEFAULTS.iter().zip(&VALUES) {
             d.store(v.load(Relaxed), Relaxed);
         }
@@ -183,6 +194,106 @@ fn initial_vignette(off: bool, hdr_strength: Option<f32>) -> f32 {
 pub fn vignette_off() -> bool {
     crate::hdr::vignette_off()
 }
+
+pub fn vignette_switchable_at_runtime() -> bool {
+    crate::hdr::vignette_switchable_at_runtime()
+}
+
+/// Current runtime screen vignette strength (0.0 = removed, 1.0 = vanilla).
+pub fn vignette_strength() -> f32 {
+    start();
+    get(Field::Vignette)
+}
+
+/// Enables or disables the screen vignette at runtime (SDR and HDR, even with tone mapping off).
+pub fn set_vignette_off(off: bool) {
+    start();
+    if off {
+        put(Field::Vignette, 0.0);
+        put(Field::VignetteOverride, 1.0);
+    } else {
+        put(Field::Vignette, 1.0);
+        put(Field::VignetteOverride, 0.0);
+    }
+}
+
+/// Constant-buffer slot and byte offset of the 212-byte radial-falloff + screen-edge
+/// gradient block neutralized at draw/dispatch time when Vignette (Dark Edges) is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VignetteCbTarget {
+    pub(crate) table_slot: u8,
+    pub(crate) entry_idx: u32,
+    pub(crate) patch_start: usize,
+}
+
+/// Whether the runtime screen vignette ("Dark Edges") setting is currently off (`<= 0.001`).
+#[inline]
+pub(crate) fn vignette_off_now() -> bool {
+    vignette_strength() <= 0.001
+}
+
+/// Whether `shader_hash` is one of the 12 `PS_Composite*_97148495` variants and
+/// the runtime screen vignette setting is currently off (`<= 0.001`).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn composite_vignette_off(shader_hash: &str) -> bool {
+    vignette_off_now() && COMPOSITE_VARIANTS.contains(&shader_hash)
+}
+
+/// Returns the constant-buffer override target for every shader that evaluates the
+/// PostFX screen-edge gradient & radial falloff block (all 12 `PS_Composite*_97148495`
+/// variants, the 4 alternate/late composite variants, and
+/// `CS_ComputeLuminanceBilateralGrid_fd055897` which builds the local-exposure grid).
+///
+/// Neutralizing both the local-exposure bilateral grid and the PostFX composite keeps
+/// grid luminance lookups synchronized so disabling Vignette never produces tile-sized
+/// sky/cloud/water/silhouette blocks (`#260`–`#280`), with zero shader recompilation.
+pub(crate) fn vignette_cb_target(shader_hash: &str) -> Option<VignetteCbTarget> {
+    if COMPOSITE_VARIANTS.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x540 / 32,
+            patch_start: 592,
+        })
+    } else if shader_hash == BILATERAL_GRID_SHADER {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x80 / 32,
+            patch_start: 16,
+        })
+    } else if LATE_COMPOSITE_ENTRY9.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x120 / 32,
+            patch_start: 592,
+        })
+    } else if LATE_COMPOSITE_ENTRY10.contains(&shader_hash) {
+        Some(VignetteCbTarget {
+            table_slot: 1,
+            entry_idx: 0x140 / 32,
+            patch_start: 592,
+        })
+    } else {
+        None
+    }
+}
+
+/// Local-exposure luminance bilateral grid compute shader
+/// (`BilateralGrid:CS_ComputeLuminanceBilateralGrid_fd055897`), whose CB at Table 1 + 0x80
+/// (entry 4) stores the identical 212-byte radial-falloff + screen-edge gradient block at
+/// `[16..228)` (`0x10..0xE4`, offset `-576` from `PS_Composite` CB4 `[592..804)`).
+pub(crate) const BILATERAL_GRID_SHADER: &str = "fd46520032208bed";
+
+/// Alternate/late PostFX composite variants sharing the exact `CB4[592..804)` layout at
+/// Table 1 + 0x120 (entry 9) and Table 1 + 0x140 (entry 10).
+pub(crate) const LATE_COMPOSITE_ENTRY9: &[&str] = &[
+    "82d44f765c54eb89",
+    "2ec90dde3a54bd61",
+];
+pub(crate) const LATE_COMPOSITE_ENTRY10: &[&str] = &[
+    "1965252b040ab7a1",
+    "6866a329e6c04b06",
+];
 
 /// Composite variants with both vignette masks. The HDR output helpers are separate.
 pub(crate) const COMPOSITE_VARIANTS: &[&str] = &[
@@ -214,16 +325,49 @@ pub(crate) fn constants() -> [u32; LAYER_CONSTANTS_DWORDS as usize] {
     {
         values[Field::PeakNits as usize] = max.clamp(100.0, 10000.0).to_bits();
     }
+    let brightness = f32::from_bits(BRIGHTNESS.load(Relaxed));
+    if (brightness - 1.0).abs() > 0.0001 {
+        let base_exposure = f32::from_bits(values[Field::Exposure as usize]);
+        values[Field::Exposure as usize] = (base_exposure * brightness).clamp(0.05, 8.0).to_bits();
+    }
     // An HDR screenshot (`crate::hdrshot`): the scene drawn instead of the picture, for its frames.
     if let Some(t) = crate::hdrshot::tone_mapper() {
         values[Field::ToneMapper as usize] = t.to_bits();
         values[Field::Flags as usize] = 1.0f32.to_bits();
     }
+    // Ensure non-vanilla vignette strengths (including 0.0) apply even when HDR tone mapping
+    // is toggled off (Flags == 0.0) or in vignette-only SDR mode.
+    let vig = f32::from_bits(values[Field::Vignette as usize]);
+    if (vig - 1.0).abs() > 0.001 {
+        values[Field::VignetteOverride as usize] = 1.0f32.to_bits();
+    }
     if !crate::hdr::hdr_enabled() {
         values[Field::Flags as usize] = 0;
-        values[Field::Vignette as usize] = 0;
     }
     values
+}
+
+/// Current non-peak HDR brightness multiplier (`LARP_HDR_BRIGHTNESS`, default `1.0`).
+pub fn brightness() -> f32 {
+    start();
+    f32::from_bits(BRIGHTNESS.load(Relaxed))
+}
+
+/// Sets the non-peak HDR brightness multiplier (`0.25..=4.0`, neutral `1.0`); taken at the next draw.
+pub fn set_brightness(multiplier: f32) {
+    start();
+    if multiplier.is_finite() {
+        BRIGHTNESS.store(multiplier.clamp(0.25, 4.0).to_bits(), Relaxed);
+    }
+}
+
+/// Sets the non-peak HDR brightness multiplier, or restores the startup default when `None`.
+pub fn ask_brightness(value: Option<f64>) {
+    start();
+    match value.map(|v| v as f32).filter(|v| v.is_finite()) {
+        Some(v) => BRIGHTNESS.store(v.clamp(0.25, 4.0).to_bits(), Relaxed),
+        None => BRIGHTNESS.store(BRIGHTNESS_DEFAULT.load(Relaxed), Relaxed),
+    }
 }
 
 /// Changes one setting (the F10 menu); taken at the next draw.
@@ -234,8 +378,17 @@ pub fn set(field: Field, value: f32) {
         Field::PeakNits => {
             PEAK_GIVEN.store(value > 0.0, Relaxed);
             if value > 0.0 {
-                put(field, value.clamp(100.0, 10000.0));
+                let clamped = value.clamp(100.0, 10000.0);
+                put(field, clamped);
+                crate::hdr::set_peak_nits(Some(clamped));
+            } else {
+                crate::hdr::set_peak_nits(Some(0.0));
             }
+        }
+        Field::Vignette => {
+            let clamped = value.clamp(0.0, 2.0);
+            put(Field::Vignette, clamped);
+            put(Field::VignetteOverride, f32::from((clamped - 1.0).abs() > 0.001 || vignette_off()));
         }
         _ => put(field, value),
     }
@@ -255,7 +408,14 @@ pub fn ask(field: u8, value: Option<f64>) {
             VALUES[Field::Flags as usize].store(DEFAULTS[Field::Flags as usize].load(Relaxed), Relaxed);
         }
         if i == Field::PeakNits as usize {
-            PEAK_GIVEN.store(PEAK_GIVEN_AT_START.load(Relaxed), Relaxed);
+            let at_start = PEAK_GIVEN_AT_START.load(Relaxed);
+            PEAK_GIVEN.store(at_start, Relaxed);
+            let default_peak = at_start.then(|| f32::from_bits(DEFAULTS[Field::PeakNits as usize].load(Relaxed)));
+            crate::hdr::set_peak_nits(default_peak);
+        }
+        if i == Field::Vignette as usize {
+            VALUES[Field::VignetteOverride as usize]
+                .store(DEFAULTS[Field::VignetteOverride as usize].load(Relaxed), Relaxed);
         }
         return;
     };
@@ -267,8 +427,18 @@ pub fn ask(field: u8, value: Option<f64>) {
     if i == Field::PeakNits as usize {
         PEAK_GIVEN.store(v > 0.0, Relaxed);
         if v > 0.0 {
-            put(Field::PeakNits, v.clamp(100.0, 10000.0));
+            let clamped = v.clamp(100.0, 10000.0);
+            put(Field::PeakNits, clamped);
+            crate::hdr::set_peak_nits(Some(clamped));
+        } else {
+            crate::hdr::set_peak_nits(Some(0.0));
         }
+        return;
+    }
+    if i == Field::Vignette as usize {
+        let clamped = v.clamp(0.0, 2.0);
+        put(Field::Vignette, clamped);
+        put(Field::VignetteOverride, f32::from((clamped - 1.0).abs() > 0.001 || vignette_off()));
         return;
     }
     VALUES[i].store(v.to_bits(), Relaxed);
@@ -292,13 +462,28 @@ pub fn status() -> String {
     if draws == 0 {
         return format!("{mapper} to {peak:.0} nits, waiting for the game's HDR picture.");
     }
-    format!("{mapper} to {peak:.0} nits, paper white {:.0}.", f32::from_bits(values[Field::GameNits as usize]))
+    let b = brightness();
+    if (b - 1.0).abs() > 0.001 {
+        format!(
+            "{mapper} to {peak:.0} nits, paper white {:.0}, brightness {b:.2}x.",
+            f32::from_bits(values[Field::GameNits as usize])
+        )
+    } else {
+        format!("{mapper} to {peak:.0} nits, paper white {:.0}.", f32::from_bits(values[Field::GameNits as usize]))
+    }
 }
 
 /// The peak the tone mapper takes highlights to now, in nits (the display's where none is set).
 pub fn peak_in_use() -> f32 {
     start();
     f32::from_bits(constants()[Field::PeakNits as usize])
+}
+
+/// Explicit user-configured peak brightness in nits when set by `lmb.toml`, `settings.ini`,
+/// F10, or `LARP_HDR_PEAK_NITS`; `None` when following the display.
+pub fn explicit_peak_nits() -> Option<f32> {
+    start();
+    PEAK_GIVEN.load(Relaxed).then(|| get(Field::PeakNits))
 }
 
 /// One setting as it stands (the F10 menu); the peak 0 while it is the display's.
@@ -368,11 +553,52 @@ mod tests {
         assert_eq!(tone_mapper_of("RenoDRT"), Some(1.0));
         assert_eq!(tone_mapper_of("off"), None);
     }
+
+    #[test]
+    fn hdr_brightness_multiplier_scales_exposure_monotonically_without_changing_peak() {
+        let prev_exp = value(Field::Exposure);
+        let prev_peak = value(Field::PeakNits);
+        let prev_b = brightness();
+
+        set(Field::PeakNits, 400.0);
+        set(Field::Exposure, 1.0);
+        set_brightness(1.0);
+        let base = constants();
+        assert_eq!(f32::from_bits(base[Field::PeakNits as usize]), 400.0);
+        assert_eq!(f32::from_bits(base[Field::Exposure as usize]), 1.0);
+
+        set_brightness(1.5);
+        let lifted = constants();
+        assert_eq!(f32::from_bits(lifted[Field::PeakNits as usize]), 400.0);
+        assert!((f32::from_bits(lifted[Field::Exposure as usize]) - 1.5).abs() < 1e-6);
+        // Stored Field::Exposure remains independent of brightness multiplier.
+        assert_eq!(value(Field::Exposure), 1.0);
+
+        // Higher brightness is strictly brighter, never inverted.
+        set_brightness(2.0);
+        let brighter = constants();
+        assert!(f32::from_bits(brighter[Field::Exposure as usize]) > f32::from_bits(lifted[Field::Exposure as usize]));
+
+        // Clamps safely on extremes and restores default on ask_brightness(None).
+        set_brightness(100.0);
+        assert_eq!(brightness(), 4.0);
+        set_brightness(0.01);
+        assert_eq!(brightness(), 0.25);
+        ask_brightness(None);
+        assert_eq!(brightness(), prev_b);
+
+        set(Field::Exposure, prev_exp);
+        if prev_peak > 0.0 {
+            set(Field::PeakNits, prev_peak);
+        } else {
+            ask(Field::PeakNits as u8, None);
+        }
+    }
 }
 
 #[cfg(test)]
 mod vignette_tests {
-    use super::initial_vignette;
+    use super::{Field, ask, constants, initial_vignette, set_vignette_off, vignette_strength};
 
     #[test]
     fn screen_vignette_sets_startup_strength() {
@@ -380,5 +606,106 @@ mod vignette_tests {
         assert_eq!(initial_vignette(false, Some(0.25)), 0.25);
         assert_eq!(initial_vignette(true, None), 0.0);
         assert_eq!(initial_vignette(true, Some(0.25)), 0.0);
+    }
+
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn runtime_vignette_toggle_sets_override_even_when_tonemap_is_off() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tm = super::value(Field::ToneMapper);
+        let prev_vig = vignette_strength();
+        ask(Field::ToneMapper as u8, Some(-1.0));
+        set_vignette_off(true);
+        let c = constants();
+        assert_eq!(f32::from_bits(c[Field::Flags as usize]), 0.0);
+        assert_eq!(f32::from_bits(c[Field::Vignette as usize]), 0.0);
+        assert_eq!(f32::from_bits(c[Field::VignetteOverride as usize]), 1.0);
+
+        set_vignette_off(false);
+        let c2 = constants();
+        assert_eq!(f32::from_bits(c2[Field::Vignette as usize]), 1.0);
+        assert_eq!(f32::from_bits(c2[Field::VignetteOverride as usize]), 0.0);
+
+        ask(Field::Vignette as u8, Some(0.0));
+        let c3 = constants();
+        assert_eq!(f32::from_bits(c3[Field::Vignette as usize]), 0.0);
+        assert_eq!(f32::from_bits(c3[Field::VignetteOverride as usize]), 1.0);
+
+        ask(Field::Vignette as u8, None);
+        ask(Field::ToneMapper as u8, Some(f64::from(prev_tm)));
+        let _ = prev_vig;
+    }
+
+    fn composite_mask(mask: f32, c: &[u32], joined_hdr_draw: bool) -> f32 {
+        let at = |field: Field| f32::from_bits(c[field as usize]);
+        let on = at(Field::VignetteOverride) > 0.5 || (joined_hdr_draw && at(Field::Flags) > 0.5);
+        if on { mask * at(Field::Vignette).clamp(0.0, 1.0) } else { mask }
+    }
+
+    #[test]
+    fn an_armed_composite_keeps_the_vanilla_mask_until_the_switch_and_follows_it_both_ways() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tm = super::value(Field::ToneMapper);
+        ask(Field::ToneMapper as u8, Some(-1.0));
+        ask(Field::Vignette as u8, Some(1.0));
+        set_vignette_off(false);
+        let masks = [0.0f32, 0.137, 0.5, 0.731, 1.0];
+
+        let on = constants();
+        assert_eq!(f32::from_bits(on[Field::Flags as usize]), 0.0);
+        for mask in masks {
+            assert_eq!(composite_mask(mask, &on, false).to_bits(), mask.to_bits(), "vignette on, mask {mask}");
+        }
+
+        set_vignette_off(true);
+        let off = constants();
+        for mask in masks {
+            assert_eq!(composite_mask(mask, &off, false), 0.0, "vignette off, mask {mask}");
+        }
+
+        set_vignette_off(false);
+        let back = constants();
+        for mask in masks {
+            assert_eq!(composite_mask(mask, &back, false).to_bits(), mask.to_bits(), "vignette on again, mask {mask}");
+        }
+
+        ask(Field::Vignette as u8, None);
+        ask(Field::ToneMapper as u8, Some(f64::from(prev_tm)));
+    }
+
+    #[test]
+    fn vignette_cb_target_covers_composite_bilateral_grid_and_late_composites() {
+        use super::{
+            BILATERAL_GRID_SHADER, COMPOSITE_VARIANTS, LATE_COMPOSITE_ENTRY9, LATE_COMPOSITE_ENTRY10,
+            VignetteCbTarget, vignette_cb_target,
+        };
+        for &h in COMPOSITE_VARIANTS {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 42, patch_start: 592 }),
+                "PS_Composite {h}"
+            );
+        }
+        assert_eq!(
+            vignette_cb_target(BILATERAL_GRID_SHADER),
+            Some(VignetteCbTarget { table_slot: 1, entry_idx: 4, patch_start: 16 }),
+        );
+        for &h in LATE_COMPOSITE_ENTRY9 {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 9, patch_start: 592 }),
+                "late composite entry 9 {h}"
+            );
+        }
+        for &h in LATE_COMPOSITE_ENTRY10 {
+            assert_eq!(
+                vignette_cb_target(h),
+                Some(VignetteCbTarget { table_slot: 1, entry_idx: 10, patch_start: 592 }),
+                "late composite entry 10 {h}"
+            );
+        }
+        assert_eq!(vignette_cb_target("0000000000000000"), None);
+        assert_eq!(vignette_cb_target("088013d3dd53cab2"), None);
     }
 }

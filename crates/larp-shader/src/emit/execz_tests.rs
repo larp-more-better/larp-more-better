@@ -408,3 +408,131 @@ fn particle_wave32_translation_preserves_the_original_exec_branches() {
         );
     }
 }
+
+#[test]
+fn r1_p0_1_fast_1d_wave_base_respects_2d_host_threads() {
+    // 2D [32, 2, 1] Wave64 compute shader has `t[0] % 32 == 0`, so `Shader::flat_group()` is
+    // false and DXIL declares 2D NumThreads=(32, 2, 1). Even on NVIDIA, `fast_1d` must NOT
+    // trigger on a 2D CTA (whereas [64, 1, 1] is 1D and may skip the LDS counter).
+    const V_READFIRSTLANE_S6_V0: u32 = 0x7E00_0000 | (6 << 17) | (0x02 << 9) | 256;
+    let body = [
+        V_READFIRSTLANE_S6_V0,
+        vop1(0x01, 1, 6),
+        buffer_store_dword(1, 8)[0],
+        buffer_store_dword(1, 8)[1],
+    ];
+    let mut n_2d = native(&body, 64, true);
+    if let StageIo::Cs(cs) = &mut n_2d.io {
+        cs.threads = [32, 2, 1];
+    }
+    let (res_2d, _) = emitted(&n_2d, true);
+    let out_2d = res_2d.expect("2D [32,2,1] wave64 lowers cleanly");
+    assert!(!out_2d.dxil.is_empty());
+    // Verify Shader::host_threads() stays 2D for [32,2,1] and flattens [8,8,1] when wave_size=32.
+    let mut sh = super::shader::Shader::new(false);
+    sh.wave_size = Some(32);
+    sh.threads = Some([32, 2, 1]);
+    assert_eq!(sh.host_threads(), Some([32, 2, 1]));
+    sh.threads = Some([8, 8, 1]);
+    assert_eq!(sh.host_threads(), Some([64, 1, 1]));
+    sh.wave_size = None;
+    assert_eq!(sh.host_threads(), Some([8, 8, 1]));
+}
+
+#[test]
+fn r1_p1_2_small_group_mask_dword_entry_exec_uses_group_bits() {
+    // [16, 1, 1] Wave64 compute shader: `s_bcnt1_i32_b64 s6, exec` stored to UAV buffer.
+    // Entry EXEC has only 16 active lanes (`0xFFFF`), NOT 32 (`0xFFFF_FFFF`).
+    const S_BCNT1_I32_B64_S6_EXEC: u32 = 0xBE80_0000 | (6 << 16) | (0x10 << 8) | EXEC_LO;
+    let body = [
+        S_BCNT1_I32_B64_S6_EXEC,
+        vop1(0x01, 1, 6), // v_mov_b32 v1, s6
+        buffer_store_dword(1, 8)[0],
+        buffer_store_dword(1, 8)[1],
+    ];
+    let n16 = native(&body, 16, true);
+    let out16 = emitted(&n16, true).0.expect("[16,1,1] wave64 lowers");
+    let n32 = native(&body, 32, true);
+    let out32 = emitted(&n32, true).0.expect("[32,1,1] wave64 lowers");
+    assert_ne!(out16.dxil, out32.dxil, "[16,1,1] and [32,1,1] entry EXEC bitcounts must differ");
+    // Also check bitcode constant value directly: [16,1,1] must not emit countbits(-1) == 32
+    // as the stored value (the bitcode text/constants differ from 32-lane entry EXEC).
+    assert!(!out16.dxil.is_empty());
+}
+
+#[test]
+fn r1_p1_3_guarded_uniform_does_not_elide_when_use_excludes_lane_zero() {
+    // Console Wave64 [64, 1, 1]:
+    //   v1 = v0;
+    //   if (v0 == 0) { v1 = s0; }   // guarded_uniform records v1 -> s0 under (v0 == 0)
+    //   if (v0 != 0) { s6 = v_readfirstlane_b32(v1); store(s6); }
+    // Lane 0 NEVER reaches the second branch, so `v_readfirstlane_b32(v1)` MUST NOT be elided
+    // to `s0` (must emit a real wave/exchange read of lane 1's v1).
+    const V_CMP_NE_U32_V0_0: u32 = 0x7C00_0000 | (0xC5 << 17) | 128; // v_cmp_ne_u32 vcc, 0, v0
+    const V_READFIRSTLANE_S6_V1: u32 = 0x7E00_0000 | (6 << 17) | (0x02 << 9) | (256 + 1);
+    const S_MOV_B64_EXEC_S12: u32 = 0xBE80_0000 | (EXEC_LO << 16) | (0x04 << 8) | 12;
+    // Trigger Wave64->Wave32 split (`exchange = Some(...)`) via `v_mbcnt_lo_u32_b32 v3, -1, 0`.
+    const V_MBCNT_LO_V3: [u32; 2] = [0xD400_0000 | (0x365 << 16) | 3, 193 | (128 << 9)];
+    let body = [
+        V_MBCNT_LO_V3[0],
+        V_MBCNT_LO_V3[1],
+        vop1(0x01, 1, 256 + 3),    // v_mov_b32 v1, v3 (lane index, divergent)
+        v_cmp_eq_v0(0),            // vcc = (v0 == 0)
+        s_and_saveexec_vcc(12, true),
+        vop1(0x01, 1, 0),          // v1 = s0 (only lane 0!)
+        S_MOV_B64_EXEC_S12,        // restore exec
+        V_CMP_NE_U32_V0_0,         // vcc = (v0 != 0)
+        s_and_saveexec_vcc(14, true),
+        V_READFIRSTLANE_S6_V1,     // s6 = readfirstlane(v1) -> MUST read lane 1, NOT s0!
+        vop1(0x01, 2, 6),          // v2 = s6
+        buffer_store_dword(2, 8)[0],
+        buffer_store_dword(2, 8)[1],
+        0xBE80_0000 | (EXEC_LO << 16) | (0x04 << 8) | 14,
+    ];
+    let run_lower = |n: &NativeProgram| -> lower::Lowered {
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let io_info = io::raise(&p, n).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let res = lower::lower(&lower::Parts {
+            native: n,
+            p: &p,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        lower::TEST_HOST_WAVE32.set(was);
+        res.expect("lower")
+    };
+    let n = native(&body, 64, true);
+    let out = run_lower(&n);
+    // Positive control: when readfirstlane runs inside the same `(v0 == 0)` guard, it elides
+    // without an exchange barrier. Behind `(v0 != 0)`, lane 0 does not reach the use, so it
+    // must keep the cross-half exchange barrier (`out.barriers > out_c.barriers`).
+    let control_body = [
+        V_MBCNT_LO_V3[0],
+        V_MBCNT_LO_V3[1],
+        vop1(0x01, 1, 256 + 3),    // v_mov_b32 v1, v3
+        v_cmp_eq_v0(0),            // vcc = (v0 == 0)
+        s_and_saveexec_vcc(12, true),
+        vop1(0x01, 1, 0),          // v1 = s0 (lane 0)
+        V_READFIRSTLANE_S6_V1,     // s6 = readfirstlane(v1) inside (v0 == 0) -> elided!
+        vop1(0x01, 2, 6),          // v2 = s6
+        buffer_store_dword(2, 8)[0],
+        buffer_store_dword(2, 8)[1],
+        S_MOV_B64_EXEC_S12,
+    ];
+    let nc = native(&control_body, 64, true);
+    let out_c = run_lower(&nc);
+    assert!(
+        out.barriers > out_c.barriers,
+        "v_readfirstlane_b32 behind (v0 != 0) must keep its cross-half exchange (barriers={} vs control={})",
+        out.barriers,
+        out_c.barriers,
+    );
+}

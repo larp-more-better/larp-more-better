@@ -38,22 +38,111 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_LAYOUT_COMMON, D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES,
+    ID3D12Device, ID3D12Device10, ID3D12Heap, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+/// Sentinel state asking `shim.cpp` to place the texture via `CreatePlacedResource2`
+/// in `D3D12_BARRIER_LAYOUT_COMMON` (Enhanced Barriers zero-transition COMMON layout).
+pub(crate) const STATE_COMMON_LAYOUT: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(-1);
+
+
+type PlaceCommonFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u64,
+    *const D3D12_RESOURCE_DESC,
+    *mut *mut c_void,
+) -> HRESULT;
+
+unsafe extern "C" fn place_common(
+    device: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out`, `device`, `heap`, and `desc` are valid pointers supplied by `made_at`.
+    unsafe {
+        *out = std::ptr::null_mut();
+        if device.is_null() || heap.is_null() || desc.is_null() {
+            return E_POINTER;
+        }
+        let Some(device_ref) = ID3D12Device::from_raw_borrowed(&device) else { return E_POINTER };
+        let Some(heap) = ID3D12Heap::from_raw_borrowed(&heap) else { return E_POINTER };
+        let owned_d10;
+        let device10: &ID3D12Device10 = if let Some(host) = crate::host::host_if_initialized()
+            && host.device.as_raw() == device
+            && let Some(d10) = host.device10()
+        {
+            d10
+        } else {
+            let Ok(casted) = device_ref.cast::<ID3D12Device10>() else {
+                return windows::Win32::Foundation::E_NOINTERFACE;
+            };
+            owned_d10 = casted;
+            &owned_d10
+        };
+        let d = *desc;
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension,
+            Alignment: d.Alignment,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Layout: d.Layout,
+            Flags: d.Flags,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        match device10.CreatePlacedResource2(heap, offset, &desc1, D3D12_BARRIER_LAYOUT_COMMON, None, None, &mut made) {
+            Ok(()) => match made {
+                Some(tex) => {
+                    *out = tex.into_raw();
+                    windows::Win32::Foundation::S_OK
+                }
+                None => windows::Win32::Foundation::E_FAIL,
+            },
+            Err(e) => e.code(),
+        }
+    }
+}
+
 unsafe extern "C" {
     fn larp_d3d12ma_set_narrow_search(enabled: i32);
+    fn larp_d3d12ma_set_place_common(cb: PlaceCommonFn);
+    #[cfg(test)]
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, track: i32, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create_ramped(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        track: i32,
+        ramp: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    fn larp_d3d12ma_set_credit(heaps: *mut c_void, credit: extern "C" fn(u64));
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        check_growth: extern "C" fn(u64) -> i32,
+        persistent: i32,
+        ledger: *const LarpLedger,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -63,7 +152,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
-    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, idle_ms: u64) -> u64;
     fn larp_d3d12ma_best_fit() -> i32;
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -84,17 +173,38 @@ pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
 pub(crate) const TINY_CARD_BLOCK: u64 = 16 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
+const MID_CARD: u64 = 16 << 30;
+const RAMP_CARD: u64 = 6656 << 20;
+const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+
 pub(crate) fn block_for(dedicated: u64) -> u64 {
+    block_for_with(dedicated, crate::cardmem::mid_tier())
+}
+
+fn block_for_with(dedicated: u64, mid: bool) -> u64 {
     match dedicated {
         0 => BLOCK,
         d if d < crate::heaps::TINY_CARD => TINY_CARD_BLOCK,
         d if d < SMALL_CARD => SMALL_CARD_BLOCK,
+        d if mid && d < MID_CARD => SMALL_CARD_BLOCK,
         _ => BLOCK,
     }
 }
 
 pub(crate) fn compacting_card(dedicated: u64) -> bool {
-    dedicated != 0 && dedicated < SMALL_CARD
+    compacting_card_with(dedicated, false)
+}
+
+fn compacting_tier(dedicated: u64) -> bool {
+    compacting_card_with(dedicated, crate::cardmem::mid_tier())
+}
+
+fn compacting_card_with(dedicated: u64, mid: bool) -> bool {
+    dedicated != 0 && dedicated < if mid { MID_CARD } else { SMALL_CARD }
+}
+
+fn ramping_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated <= RAMP_CARD
 }
 
 pub(crate) fn card_vram() -> Option<u64> {
@@ -106,7 +216,7 @@ pub(crate) fn compacting() -> bool {
     if let Some(&on) = ON.get() {
         return on;
     }
-    card_vram().is_some_and(|dedicated| *ON.get_or_init(|| compacting_card(dedicated)))
+    card_vram().is_some_and(|dedicated| *ON.get_or_init(|| compacting_tier(dedicated)))
 }
 
 static CHOSEN: AtomicU64 = AtomicU64::new(BLOCK);
@@ -115,40 +225,163 @@ pub(crate) fn block() -> u64 {
     CHOSEN.load(Ordering::Relaxed)
 }
 
-extern "C" fn check_growth(bytes: u64) -> i32 {
-    i32::from(crate::cardmem::may_grow(bytes))
+#[repr(C)]
+struct LarpLedger {
+    ctx: *mut c_void,
+    reserve: extern "C" fn(*mut c_void, u64) -> i32,
+    settle: extern "C" fn(*mut c_void, u64),
 }
+
+const LEDGER_WITHIN: i32 = 1;
+const LEDGER_PAST: i32 = 2;
+const LEDGER_TRACKED: i32 = 4;
+const HOW_REFUSED: u32 = 32;
+
+struct Growth {
+    need: crate::cardmem::Need,
+    held: Option<crate::cardmem::Reservation>,
+    refused: bool,
+    trim_wanted: bool,
+}
+
+impl Growth {
+    fn new(need: crate::cardmem::Need) -> Self {
+        Self { need, held: None, refused: false, trim_wanted: false }
+    }
+
+    fn ledger(&mut self) -> LarpLedger {
+        LarpLedger { ctx: (self as *mut Self).cast(), reserve: growth_reserve, settle: growth_settle }
+    }
+}
+
+const PRESSURE_TRIM_COOLDOWN_MS: u64 = 500;
+static LAST_PRESSURE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_draining: bool) -> bool {
+    if alias_draining {
+        return false;
+    }
+    let now = now_ms.max(1);
+    loop {
+        let prev = last_trim_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < PRESSURE_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_trim_ms.compare_exchange_weak(prev, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return true;
+        }
+    }
+}
+
+extern "C" fn growth_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
+    let growth = unsafe { &mut *ctx.cast::<Growth>() };
+    growth.held = None;
+    let reserved = crate::cardmem::reserve(bytes, growth.need);
+    if growth.need == crate::cardmem::Need::Required
+        && reserved.as_ref().is_none_or(|held| held.past_target())
+        && should_trim_for_pressure(
+            crate::host::now_ms(),
+            &LAST_PRESSURE_TRIM_MS,
+            crate::poolheap::has_replaced(),
+        )
+    {
+        growth.trim_wanted = true;
+    }
+    match reserved {
+        Some(held) => {
+            let bits = if held.past_target() { LEDGER_PAST } else { LEDGER_WITHIN }
+                | if held.tracked() { LEDGER_TRACKED } else { 0 };
+            growth.held = Some(held);
+            bits
+        }
+        None => {
+            growth.refused = true;
+            0
+        }
+    }
+}
+
+extern "C" fn growth_settle(ctx: *mut c_void, grown: u64) {
+    let growth = unsafe { &mut *ctx.cast::<Growth>() };
+    if let Some(held) = growth.held.take() {
+        held.commit(grown);
+    }
+}
+
+extern "C" fn credit_released(bytes: u64) {
+    crate::cardmem::credit(bytes);
+}
+
+const STREAMED: i32 = 0;
+
+#[cfg(test)]
+extern "C" fn test_within(_: *mut c_void, _: u64) -> i32 {
+    LEDGER_WITHIN
+}
+
+#[cfg(test)]
+extern "C" fn test_settle(_: *mut c_void, _: u64) {}
+
+#[cfg(test)]
+const TEST_LEDGER: LarpLedger = LarpLedger { ctx: std::ptr::null_mut(), reserve: test_within, settle: test_settle };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*};
 
-    #[test]
-    fn texture_heap_reuse_skips_budget_query() -> windows::core::Result<()> {
-        static QUERIES: AtomicU32 = AtomicU32::new(0);
-        extern "C" fn count_growth(_: u64) -> i32 {
-            QUERIES.fetch_add(1, Relaxed);
-            1
-        }
+    unsafe extern "C" {
+        fn larp_d3d12ma_test_tlsf_best_fit() -> HRESULT;
+    }
 
-        // SAFETY: each call receives valid COM handles, descriptions and out pointers.
+    #[test]
+    fn tlsf_checks_the_request_bucket_when_the_larger_bucket_misses() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::tlsf_checks_the_request_bucket_when_the_larger_bucket_misses"),
+            None,
+            || {
+                for narrow in [0, 1] {
+                    // SAFETY: this child owns the switch, and the case uses only virtual allocations.
+                    unsafe {
+                        larp_d3d12ma_set_narrow_search(narrow);
+                        larp_d3d12ma_test_tlsf_best_fit().ok().unwrap();
+                    }
+                }
+            },
+        );
+    }
+
+    fn device_and_adapter() -> windows::core::Result<(ID3D12Device, IDXGIAdapter)> {
+        // SAFETY: each call receives a valid output pointer or a live COM handle.
         unsafe {
             let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let mut device: Option<ID3D12Device> = None;
             let adapter: IDXGIAdapter = match D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) {
-                Ok(()) => {
-                    let d = device.as_ref().expect("default D3D12 device");
-                    factory.EnumAdapterByLuid(d.GetAdapterLuid())?
-                }
+                Ok(()) => factory.EnumAdapterByLuid(device.as_ref().expect("default D3D12 device").GetAdapterLuid())?,
                 Err(_) => {
                     let warp: IDXGIAdapter = factory.EnumWarpAdapter()?;
                     D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device)?;
                     warp
                 }
             };
-            let device = device.expect("D3D12 device");
+            Ok((device.expect("D3D12 device"), adapter))
+        }
+    }
+
+    #[test]
+    fn texture_heap_reuse_skips_budget_query() -> windows::core::Result<()> {
+        static QUERIES: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count_growth(_: *mut c_void, _: u64) -> i32 {
+            QUERIES.fetch_add(1, Relaxed);
+            LEDGER_WITHIN
+        }
+        let count_growth = LarpLedger { ctx: std::ptr::null_mut(), reserve: count_growth, settle: test_settle };
+
+        // SAFETY: each call receives valid COM handles, descriptions and out pointers.
+        unsafe {
+            let (device, adapter) = device_and_adapter()?;
             let mut heaps = std::ptr::null_mut();
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, 0, &mut heaps).ok()?;
             let desc = D3D12_RESOURCE_DESC {
@@ -161,8 +394,8 @@ mod tests {
             };
             let make = |desc: &D3D12_RESOURCE_DESC| -> windows::core::Result<(ID3D12Resource, u32, u64)> {
                 let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
-                larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0,
-                    count_growth, &mut texture, &mut bytes, &mut how, &mut saved).ok()?;
+                larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0, 0,
+                    &count_growth, &mut texture, &mut bytes, &mut how, &mut saved).ok()?;
                 assert!(!texture.is_null());
                 Ok((ID3D12Resource::from_raw(texture), how, bytes))
             };
@@ -186,6 +419,341 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn tlsf_refuses_fragmented_fullest_heaps_and_reuses_room_in_the_next_heap() -> windows::core::Result<()> {
+        const HEAPS: u64 = 8;
+
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        // SAFETY: live device and adapter, with a valid output pointer.
+        unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, &mut heaps) }.ok()?;
+        let small = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let large = D3D12_RESOURCE_DESC { Width: 1024, ..small };
+        let create = |desc| -> windows::core::Result<(ID3D12Resource, u32, u64)> {
+            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+            // SAFETY: the allocator and device are live, with a valid description and outputs.
+            unsafe {
+                larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0, 0,
+                    &TEST_LEDGER, &mut texture, &mut bytes, &mut how, &mut saved).ok()?;
+                assert!(!texture.is_null());
+                Ok((ID3D12Resource::from_raw(texture), how, bytes))
+            }
+        };
+        let block_count = || {
+            let (mut count, mut bytes, mut spare) = (0, 0, 0);
+            // SAFETY: the allocator is live and the outputs are ours.
+            unsafe { larp_d3d12ma_blocks(heaps, &mut count, &mut bytes, &mut spare) };
+            count
+        };
+        // SAFETY: a plain query of a valid description.
+        let large_bytes = unsafe { device.GetResourceAllocationInfo(0, &[large]) }.SizeInBytes;
+        let (first, _, small_bytes) = create(&small)?;
+        let slots = TINY_CARD_BLOCK / small_bytes;
+        assert!(slots >= 8 && small_bytes < large_bytes && (slots / 2 - 1) * small_bytes >= large_bytes);
+        let mut textures = vec![first];
+        for _ in 1..HEAPS * slots {
+            textures.push(create(&small)?.0);
+        }
+        assert_eq!(block_count(), HEAPS);
+
+        // Every original heap has enough total space but only isolated holes
+        // smaller than the large texture. Keep the last slot next to the tail.
+        let held = textures.into_iter().enumerate().filter_map(|(i, texture)| {
+            let slot = i as u64 % slots;
+            (slot % 2 != 0 || slot == slots - 1).then_some(texture)
+        }).collect::<Vec<_>>();
+        let (first_large, how, _) = create(&large)?;
+        assert_eq!(how & 8, 0, "all fragmented heaps refuse the large texture");
+        assert_eq!(block_count(), HEAPS + 1);
+        drop(first_large);
+        for _ in 0..64 {
+            let (_, how, _) = create(&large)?;
+            assert_ne!(how & 8, 0, "a later heap has room");
+        }
+        assert_eq!(block_count(), HEAPS + 1);
+        drop(held);
+        // SAFETY: all test resources have been released and the allocator is live.
+        unsafe { larp_d3d12ma_keep_empty(heaps, 0, u64::MAX) };
+        assert_eq!(block_count(), 0);
+        Ok(())
+    }
+
+    struct Recorded {
+        answer: i32,
+        asked: Vec<u64>,
+        settled: Vec<u64>,
+    }
+
+    impl Recorded {
+        fn answering(answer: i32) -> Self {
+            Self { answer, asked: Vec::new(), settled: Vec::new() }
+        }
+
+        fn ledger(&mut self) -> LarpLedger {
+            LarpLedger { ctx: (self as *mut Self).cast(), reserve: recorded_reserve, settle: recorded_settle }
+        }
+    }
+
+    extern "C" fn recorded_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
+        let recorded = unsafe { &mut *ctx.cast::<Recorded>() };
+        recorded.asked.push(bytes);
+        recorded.answer
+    }
+
+    extern "C" fn recorded_settle(ctx: *mut c_void, grown: u64) {
+        let recorded = unsafe { &mut *ctx.cast::<Recorded>() };
+        recorded.settled.push(grown);
+    }
+
+    fn texture_desc(side: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(side), Height: side, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        }
+    }
+
+    fn place_recorded(
+        heaps: *mut c_void,
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+        persistent: i32,
+        recorded: &mut Recorded,
+    ) -> (HRESULT, Option<ID3D12Resource>, u32) {
+        let ledger = recorded.ledger();
+        let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+        let made = unsafe {
+            larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0, persistent,
+                &ledger, &mut texture, &mut bytes, &mut how, &mut saved)
+        };
+        let texture = (!texture.is_null()).then(|| unsafe { ID3D12Resource::from_raw(texture) });
+        (made, texture, how)
+    }
+
+    fn blocks_of(heaps: *mut c_void) -> [u64; 3] {
+        let (mut count, mut bytes, mut spare) = (0, 0, 0);
+        unsafe { larp_d3d12ma_blocks(heaps, &mut count, &mut bytes, &mut spare) };
+        [count, bytes, spare]
+    }
+
+    #[test]
+    fn a_refused_growth_makes_nothing_and_an_admitted_one_settles_the_heap_it_made() -> windows::core::Result<()> {
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, &mut heaps) }.ok()?;
+        let desc = texture_desc(512);
+        let mut refused = Recorded::answering(0);
+        let (made, texture, how) = place_recorded(heaps, &device, &desc, 0, &mut refused);
+        assert!(made.is_err() && texture.is_none());
+        assert_ne!(how & HOW_REFUSED, 0);
+        assert_eq!((refused.asked, refused.settled), (vec![TINY_CARD_BLOCK], vec![]));
+        assert_eq!(blocks_of(heaps)[0], 0, "a refused growth makes no heap");
+
+        let mut admitted = Recorded::answering(LEDGER_WITHIN | LEDGER_TRACKED);
+        let (made, first, how) = place_recorded(heaps, &device, &desc, 0, &mut admitted);
+        made.ok()?;
+        assert!(first.is_some());
+        assert_eq!(how & (HOW_REFUSED | 8 | 1), 0);
+        assert_eq!((admitted.asked, admitted.settled), (vec![TINY_CARD_BLOCK], vec![TINY_CARD_BLOCK]));
+
+        let mut reused = Recorded::answering(0);
+        let (made, second, how) = place_recorded(heaps, &device, &desc, 0, &mut reused);
+        made.ok()?;
+        assert!(second.is_some());
+        assert_ne!(how & 8, 0);
+        assert!(reused.asked.is_empty() && reused.settled.is_empty(), "room in a heap asks the ledger nothing");
+
+        let mut past = Recorded::answering(LEDGER_PAST);
+        let big = texture_desc(2048);
+        let (made, _third, how) = place_recorded(heaps, &device, &big, 0, &mut past);
+        made.ok()?;
+        assert_eq!(how & 3, 1, "admitted past the target");
+        Ok(())
+    }
+
+    #[test]
+    fn a_texture_larger_than_a_heap_is_ledgered_and_credited_when_it_goes() -> windows::core::Result<()> {
+        static CREDITED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn credited(bytes: u64) {
+            CREDITED.fetch_add(bytes, Ordering::Relaxed);
+        }
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        unsafe {
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, &mut heaps).ok()?;
+            larp_d3d12ma_set_credit(heaps, credited);
+        }
+        let desc = texture_desc(4096);
+        let mut refused = Recorded::answering(0);
+        let (made, texture, how) = place_recorded(heaps, &device, &desc, 0, &mut refused);
+        assert!(made.is_err() && texture.is_none() && how & HOW_REFUSED != 0);
+        assert!(refused.settled.is_empty());
+
+        let mut tracked = Recorded::answering(LEDGER_WITHIN | LEDGER_TRACKED);
+        let (made, texture, how) = place_recorded(heaps, &device, &desc, 0, &mut tracked);
+        made.ok()?;
+        assert_eq!(how & 3, 2, "a heap of its own");
+        let size = tracked.asked[0];
+        assert!(size > TINY_CARD_BLOCK);
+        assert_eq!(tracked.settled, vec![size]);
+        assert_eq!(CREDITED.load(Ordering::Relaxed), 0);
+        drop(texture);
+        assert_eq!(CREDITED.load(Ordering::Relaxed), size, "credited when its heap goes");
+
+        let mut untracked = Recorded::answering(LEDGER_WITHIN);
+        let (made, texture, _) = place_recorded(heaps, &device, &desc, 0, &mut untracked);
+        made.ok()?;
+        drop(texture);
+        assert_eq!(CREDITED.load(Ordering::Relaxed), size, "an untracked heap credits nothing");
+        Ok(())
+    }
+
+    #[test]
+    fn a_ramped_allocator_grows_an_eighth_a_quarter_a_half_then_whole_heaps() -> windows::core::Result<()> {
+        const MIB: u64 = 1 << 20;
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        unsafe { larp_d3d12ma_create_ramped(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, 1, &mut heaps) }.ok()?;
+        let desc = texture_desc(512);
+        let mut recorded = Recorded::answering(LEDGER_WITHIN | LEDGER_TRACKED);
+        let mut textures = Vec::new();
+        while recorded.settled.len() < 5 {
+            let (made, texture, _) = place_recorded(heaps, &device, &desc, 0, &mut recorded);
+            made.ok()?;
+            textures.push(texture.expect("a placed texture"));
+            assert!(textures.len() < 256, "the ramp never reached whole heaps");
+        }
+        assert_eq!(recorded.settled, vec![2 * MIB, 4 * MIB, 8 * MIB, 16 * MIB, 16 * MIB]);
+        assert_eq!(recorded.asked, recorded.settled);
+        assert_eq!(blocks_of(heaps)[..2], [5, 46 * MIB]);
+        drop(textures);
+        assert_eq!(unsafe { larp_d3d12ma_empty_bytes(heaps) }, 46 * MIB);
+        assert_eq!(unsafe { larp_d3d12ma_keep_empty(heaps, 0, u64::MAX) }, 46 * MIB);
+        assert_eq!(blocks_of(heaps), [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_empty_heaps_go_back_whatever_the_ceiling_and_are_counted() -> windows::core::Result<()> {
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 0, &mut heaps) }.ok()?;
+        let mut recorded = Recorded::answering(LEDGER_WITHIN | LEDGER_TRACKED);
+        let (made, texture, _) = place_recorded(heaps, &device, &texture_desc(512), 0, &mut recorded);
+        made.ok()?;
+        drop(texture);
+        assert_eq!(blocks_of(heaps), [1, TINY_CARD_BLOCK, 1]);
+        assert_eq!(unsafe { larp_d3d12ma_keep_empty(heaps, u64::MAX, u64::MAX) }, 0, "under the ceiling and never idle enough");
+        assert_eq!(blocks_of(heaps)[0], 1);
+        assert_eq!(unsafe { larp_d3d12ma_keep_empty(heaps, u64::MAX, 0) }, TINY_CARD_BLOCK, "idle long enough");
+        assert_eq!(blocks_of(heaps), [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_persistent_texture_has_heaps_of_its_own_and_is_never_moved() -> windows::core::Result<()> {
+        let (device, adapter) = device_and_adapter()?;
+        let mut heaps = std::ptr::null_mut();
+        unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), TINY_CARD_BLOCK, 1, &mut heaps) }.ok()?;
+        let desc = texture_desc(512);
+        let mut recorded = Recorded::answering(LEDGER_WITHIN | LEDGER_TRACKED);
+        let (made, streamed, _) = place_recorded(heaps, &device, &desc, 0, &mut recorded);
+        made.ok()?;
+        let (made, stays, _) = place_recorded(heaps, &device, &desc, 1, &mut recorded);
+        made.ok()?;
+        let (streamed, stays) = (streamed.expect("streamed"), stays.expect("persistent"));
+        let heap_of = |texture: &ID3D12Resource| {
+            let (mut heap, mut taken, mut size) = (0, 0, 0);
+            unsafe { larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut taken, &mut size) };
+            assert_eq!(size, TINY_CARD_BLOCK);
+            heap
+        };
+        assert_ne!(heap_of(&streamed), heap_of(&stays), "a heap of each lifetime");
+        assert_eq!(recorded.settled, vec![TINY_CARD_BLOCK, TINY_CARD_BLOCK]);
+        let (mut moved, mut bytes) = (std::ptr::null_mut(), 0);
+        let refused = unsafe {
+            larp_d3d12ma_relocate(heaps, device.as_raw(), stays.as_raw(), D3D12_RESOURCE_STATE_COMMON.0, &mut moved, &mut bytes)
+        };
+        assert!(refused.is_err() && moved.is_null(), "a persistent texture is not moved");
+        let mut sparse = [0u64; 8];
+        let (mut count, mut free) = (0, 0);
+        unsafe { larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 8, &mut count, &mut free) };
+        assert!(!sparse[..count as usize].contains(&heap_of(&stays)), "never a heap to move from");
+        Ok(())
+    }
+
+    #[test]
+    fn allocator_retries_after_a_full_cooldown_and_publishes_success() {
+        let allocator = OnceLock::new();
+        let failure = Mutex::new(None);
+        let start = Instant::now();
+        let delay = retry_delay(None);
+        assert_eq!(delay, Duration::from_secs(5));
+        assert_eq!(retry_delay(Some("invalid")), delay);
+        assert_eq!(retry_delay(Some(" 50 ")), Duration::from_millis(50));
+
+        let attempt = |now, create: fn() -> windows::core::Result<Allocator>| {
+            allocator_with(&allocator, &failure, || delay, || now, create)
+        };
+        assert!(attempt(start, || Err(E_FAIL.into())).is_none());
+        assert!(allocator.get().is_none());
+        assert!(attempt(start + delay - Duration::from_millis(1), || panic!("still cooling down")).is_none());
+        assert!(attempt(start + delay, || Err(E_FAIL.into())).is_none());
+        assert!(attempt(start + delay * 2 - Duration::from_millis(1), || panic!("still cooling down")).is_none());
+
+        // The test only publishes the value. No allocator operation dereferences it.
+        let published = attempt(start + delay * 2, || Ok(Allocator(std::ptr::null_mut()))).unwrap();
+        assert!(std::ptr::eq(published, allocator.get().unwrap()));
+        assert!(failure.lock().unwrap().is_none());
+        let again = attempt(start + delay * 2, || panic!("already initialized")).unwrap();
+        assert!(std::ptr::eq(published, again));
+    }
+
+    #[test]
+    fn zero_retry_delay_keeps_the_first_failure_sticky() {
+        let allocator = OnceLock::new();
+        let failure = Mutex::new(None);
+        let start = Instant::now();
+        let delay = || retry_delay(Some("0"));
+        assert!(allocator_with(&allocator, &failure, delay, || start, || Err(E_FAIL.into())).is_none());
+        let later = || start + Duration::from_secs(3600);
+        assert!(allocator_with(&allocator, &failure, delay, later, || panic!("retry disabled")).is_none());
+        assert!(allocator.get().is_none());
+        assert_eq!(*failure.lock().unwrap(), Some(start));
+    }
+
+    #[test]
+    fn a_texture_caller_can_fall_back_while_another_caller_creates_the_allocator() {
+        let allocator = OnceLock::new();
+        let failure = Mutex::new(None);
+        let init_in_flight = failure.lock().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let got = allocator_with(&allocator, &failure, || retry_delay(None), Instant::now, || {
+                    panic!("a caller must not attempt a second initialization")
+                });
+                sent.send(got.is_none()).unwrap();
+            });
+            let result = received.recv_timeout(Duration::from_secs(5));
+            drop(init_in_flight);
+            assert_eq!(result, Ok(true));
+        });
+    }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -196,7 +764,13 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
+static LAST_INIT_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn retry_delay(raw: Option<&str>) -> Duration {
+    // Zero preserves the single-attempt behavior.
+    Duration::from_millis(raw.and_then(|value| value.trim().parse().ok()).unwrap_or(5000))
+}
 
 /// The most bytes of empty heaps a look found since the last line
 /// ([`empty_bytes`], [`empty_since_line`]).
@@ -205,43 +779,88 @@ static EMPTY_MOST: AtomicU64 = AtomicU64::new(0);
 static EMPTY_CEILING: AtomicU64 = AtomicU64::new(0);
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
-                    let block = block_for(dedicated);
-                    CHOSEN.store(block, Ordering::Relaxed);
-                    let track = i32::from(compacting_card(host.adapter_memory()));
-                    larp_d3d12ma_set_narrow_search(i32::from(crate::perf_flags::texheap_fast_search()));
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, track, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        // SAFETY: a plain query of the shim's packing choice.
-                        best_fit = unsafe { larp_d3d12ma_best_fit() } != 0,
-                        vram_mb = host.adapter_memory() >> 20,
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        block() >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+    static RETRY_DELAY: OnceLock<Duration> = OnceLock::new();
+    allocator_with(
+        &ALLOCATOR,
+        &LAST_INIT_FAILURE,
+        || *RETRY_DELAY.get_or_init(|| retry_delay(std::env::var("LARP_TEXHEAP_RETRY_MS").ok().as_deref())),
+        Instant::now,
+        || create_allocator(host),
+    )
+}
+
+fn allocator_with<'a>(
+    allocator: &'a OnceLock<Allocator>,
+    last_failure: &Mutex<Option<Instant>>,
+    retry_delay: impl FnOnce() -> Duration,
+    now: impl Fn() -> Instant,
+    create: impl FnOnce() -> windows::core::Result<Allocator>,
+) -> Option<&'a Allocator> {
+    if let Some(allocator) = allocator.get() {
+        return Some(allocator);
+    }
+    // Only one caller tries creation. Other texture callers can fall back
+    // while the device calls are in flight.
+    let mut last_failure = match last_failure.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return allocator.get(),
+    };
+    if let Some(allocator) = allocator.get() {
+        return Some(allocator);
+    }
+    if let Some(failed_at) = *last_failure {
+        let delay = retry_delay();
+        if delay.is_zero() || now().saturating_duration_since(failed_at) < delay {
+            return None;
+        }
+    }
+    match create() {
+        Ok(made) => {
+            *last_failure = None;
+            Some(allocator.get_or_init(|| made))
+        }
+        Err(error) => {
+            let first = last_failure.is_none();
+            *last_failure = Some(now());
+            drop(last_failure);
+            if first {
+                tracing::error!(%error, "placed textures: could not create the host texture allocator");
+            } else {
+                tracing::debug!(%error, "placed textures: retry to create the host texture allocator failed");
             }
-        })
-        .as_ref()
+            None
+        }
+    }
+}
+
+fn create_allocator(host: &crate::host::Host) -> windows::core::Result<Allocator> {
+    // SAFETY: plain queries and object creation. The allocator holds the
+    // device and adapter it is given.
+    let dedicated = host.adapter_memory();
+    let block = block_for(dedicated);
+    let track = i32::from(compacting_tier(dedicated));
+    let ramp = i32::from(ramping_card(dedicated));
+    let allocator = unsafe {
+        let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+            .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+        larp_d3d12ma_set_narrow_search(i32::from(crate::perf_flags::texheap_fast_search()));
+        larp_d3d12ma_set_place_common(place_common);
+        let mut allocator = std::ptr::null_mut();
+        larp_d3d12ma_create_ramped(host.device.as_raw(), adapter.as_raw(), block, track, ramp, &mut allocator).ok()?;
+        larp_d3d12ma_set_credit(allocator, credit_released);
+        Allocator(allocator)
+    };
+    CHOSEN.store(block, Ordering::Relaxed);
+    tracing::info!(
+        // SAFETY: a plain query of the shim's packing choice.
+        best_fit = unsafe { larp_d3d12ma_best_fit() } != 0,
+        vram_mb = dedicated >> 20,
+        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+         layer's pools, a heap made while the card's budget allows",
+        block >> 20
+    );
+    Ok(allocator)
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -255,23 +874,64 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
-    let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.0,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            check_growth,
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+    let place = |need| {
+        let mut growth = Growth::new(need);
+        let ledger = growth.ledger();
+        let mut texture = std::ptr::null_mut();
+        let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        let made = unsafe {
+            larp_d3d12ma_texture(
+                allocator.0,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                STREAMED,
+                &ledger,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        };
+        (made, texture, bytes, how, saved, growth.refused, growth.trim_wanted)
     };
+    let (mut made, mut texture, mut bytes, mut how, mut saved, mut refused, trim_wanted) =
+        place(crate::cardmem::Need::Required);
+    if trim_wanted {
+        crate::mips::try_trim_for_pressure();
+        if refused && how & HOW_REFUSED != 0 {
+            (made, texture, bytes, how, saved, refused, _) = place(crate::cardmem::Need::Required);
+        }
+    }
+    if refused && how & HOW_REFUSED != 0 {
+        crate::cardmem::relieve();
+        (made, texture, bytes, how, saved, _, _) = place(crate::cardmem::Need::Emergency);
+    } else if (made.is_err() || texture.is_null()) && crate::cardmem::commit::is_oom_hresult(made) {
+        let mut first = Some(made);
+        let retry = crate::cardmem::commit::retry_once_with(
+            crate::cardmem::commit::give_back_on(),
+            "streamed texture heap",
+            bytes,
+            |hr: &HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+            crate::cardmem::commit::reclaim_emergency,
+            || {
+                if let Some(hr) = first.take() {
+                    return Err(hr);
+                }
+                let (hr, tex, b, h, sv, _, _) = place(crate::cardmem::Need::Emergency);
+                if hr.is_ok() && !tex.is_null() {
+                    Ok((hr, tex, b, h, sv))
+                } else {
+                    Err(if hr.is_err() { hr } else { windows::Win32::Foundation::E_OUTOFMEMORY })
+                }
+            },
+        );
+        if let Ok((hr, tex, b, h, sv)) = retry {
+            (made, texture, bytes, how, saved) = (hr, tex, b, h, sv);
+        }
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -311,7 +971,7 @@ pub(crate) fn texture(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
@@ -323,7 +983,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the pools' heaps are empty and kept; `None` before the first texture. A
 /// pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 4]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
@@ -333,11 +993,35 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
     Some([count, pooled, all, spare])
 }
 
+#[derive(Default)]
+pub(crate) struct VramSnapshot {
+    pub(crate) blocks: u64,
+    pub(crate) pooled_bytes: u64,
+    pub(crate) backing_bytes: u64,
+    pub(crate) taken: u64,
+    pub(crate) empty: u64,
+    pub(crate) oldest_empty_ms: u64,
+}
+
+pub(crate) fn vram_snapshot() -> VramSnapshot {
+    let Some(allocator) = ALLOCATOR.get() else {
+        return VramSnapshot::default();
+    };
+    let mut snapshot = VramSnapshot::default();
+    // SAFETY: the allocator is live for the run. Each query releases its locks.
+    unsafe {
+        larp_d3d12ma_bytes(allocator.0, &mut snapshot.backing_bytes, &mut snapshot.taken);
+        larp_d3d12ma_blocks(allocator.0, &mut snapshot.blocks, &mut snapshot.pooled_bytes, &mut snapshot.empty);
+        snapshot.oldest_empty_ms = larp_d3d12ma_oldest_empty_ms(allocator.0);
+    }
+    snapshot
+}
+
 /// The bytes of the pools' empty heaps together, 0 before the first
 /// texture. A count the pools keep as heaps empty and fill, not a pass over
 /// the heaps: said once a frame.
 pub(crate) fn empty_bytes() -> u64 {
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+    let Some(allocator) = ALLOCATOR.get() else {
         return 0;
     };
     // SAFETY: the allocator is live for the run.
@@ -352,21 +1036,43 @@ pub(crate) fn empty_bytes() -> u64 {
 /// a frame. Trims are serialized so two callers cannot both release heaps
 /// counted in the same empty reserve.
 pub(crate) fn keep_empty(most: u64) {
-    static TRIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _trim = TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     EMPTY_CEILING.store(most, Ordering::Relaxed);
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+    let state = crate::cardmem::look_state();
+    if holds_empty_heaps(state, crate::cardmem::large_card_now()) {
         return;
+    }
+    release_empty(most, idle_release_ms(state, crate::cardmem::large_card_now()));
+}
+
+fn idle_release_ms(state: crate::cardmem::LookState, large: bool) -> u64 {
+    if !large && state == crate::cardmem::LookState::PastBudget { OVER_BUDGET_IDLE_MS } else { u64::MAX }
+}
+
+pub(crate) fn drain_spare(most: u64) -> u64 {
+    release_empty(most, u64::MAX)
+}
+
+fn holds_empty_heaps(state: crate::cardmem::LookState, large: bool) -> bool {
+    !large && state == crate::cardmem::LookState::UnderTarget
+}
+
+fn release_empty(most: u64, idle_ms: u64) -> u64 {
+    static TRIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(allocator) = ALLOCATOR.get() else {
+        return 0;
     };
+    let _trim = TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: the allocator is live for the run.
-    unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
+    let released = unsafe { larp_d3d12ma_keep_empty(allocator.0, most, idle_ms) };
+    crate::cardmem::credit(released);
+    released
 }
 
 /// For the budget's line: the most bytes of empty heaps a look found since
 /// the last line, the ceiling said last, and how long the heap empty the
 /// longest has been empty, in ms; `None` before the first texture.
 pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     // SAFETY: the allocator is live for the run.
     let oldest = unsafe { larp_d3d12ma_oldest_empty_ms(allocator.0) };
     Some([
@@ -380,7 +1086,7 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
     if !compacting() {
         return None;
     }
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
     unsafe { larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut heap, &mut taken, &mut size) };
     (heap != 0).then_some(heap)
@@ -390,7 +1096,7 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     if !compacting() {
         return None;
     }
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     unsafe { larp_d3d12ma_sparse(allocator.0, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
@@ -398,20 +1104,25 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
-pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn relocate(
+    host: &crate::host::Host,
+    old: &ID3D12Resource,
+    common_layout: bool,
+) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
     if !compacting() {
         return None;
     }
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
+    let state = if common_layout { STATE_COMMON_LAYOUT.0 } else { D3D12_RESOURCE_STATE_COPY_DEST.0 };
     let made = unsafe {
         larp_d3d12ma_relocate(
             allocator.0,
             host.device.as_raw(),
             old.as_raw(),
-            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            state,
             &mut texture,
             &mut bytes,
         )
@@ -426,7 +1137,17 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 static COMPACT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn compaction_hysteresis(heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
-    let next = compaction_step(COMPACT_ACTIVE.load(Ordering::Relaxed), heaps, taken, block, over_target);
+    let next = compaction_step_with(
+        COMPACT_ACTIVE.load(Ordering::Relaxed),
+        heaps,
+        taken,
+        block,
+        over_target,
+        || {
+            crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+                || crate::cardmem::figures_readonly(false).is_some_and(|f| f.over_budget())
+        },
+    );
     COMPACT_ACTIVE.store(next, Ordering::Relaxed);
     next
 }
@@ -435,16 +1156,39 @@ pub(crate) fn compaction_cool_down() {
     COMPACT_ACTIVE.store(false, Ordering::Relaxed);
 }
 
+#[cfg(test)]
 fn compaction_step(active: bool, heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
+    compaction_step_with(active, heaps, taken, block, over_target, || false)
+}
+
+/// Hysteresis gate for texture-heap compaction. Normally waits for 3 blocks of
+/// slack (`COMPACT_SLACK_BLOCKS`) to enter and stops below 2 blocks
+/// (`COMPACT_STOP_BLOCKS`). Past the VRAM budget (`over_target && over_budget`),
+/// allow 2 blocks of slack to enter compaction so a stranded block can be
+/// reclaimed while keeping one spare block (`7132b81`).
+fn compaction_step_with(
+    active: bool,
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    over_target: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
     if block == 0 || heaps == 0 {
         return false;
     }
     let free = heaps.saturating_sub(taken);
     if active {
-        free >= block * COMPACT_STOP_BLOCKS && (over_target || free * 8 >= heaps)
-    } else {
-        free >= block * COMPACT_SLACK_BLOCKS && (over_target || free * 5 >= heaps)
+        return free >= block * COMPACT_STOP_BLOCKS && (over_target || free * 8 >= heaps);
     }
+    if free < block * COMPACT_STOP_BLOCKS {
+        return false;
+    }
+    if free >= block * COMPACT_SLACK_BLOCKS {
+        return over_target || free * 5 >= heaps;
+    }
+    // Narrow [2*block, 3*block) band: query budget only when over_target.
+    over_target && over_budget()
 }
 
 const COMPACT_SLACK_BLOCKS: u64 = 3;
@@ -482,6 +1226,22 @@ mod compaction_tests {
     }
 
     #[test]
+    fn two_blocks_of_slack_enter_compaction_only_when_over_budget() {
+        let enter = |free, over_budget| compaction_step_with(false, 40 * B, 40 * B - free, B, true, || over_budget);
+        assert!(!enter(2 * B - 1, true));
+        assert!(enter(2 * B, true));
+        assert!(!enter(2 * B, false));
+        assert!(!enter(3 * B - 1, false));
+        assert!(enter(3 * B - 1, true));
+        assert!(enter(3 * B, false));
+        // Outside the [2*B, 3*B) + over_target band, over_budget is not queried.
+        assert!(!compaction_step_with(false, 8 * B, 6 * B, B, false, || unreachable!()));
+        assert!(compaction_step_with(false, 12 * B, 9 * B, B, false, || unreachable!()));
+        assert!(!compaction_step_with(false, 40 * B, 39 * B, B, true, || unreachable!()));
+        assert!(compaction_step_with(true, 40 * B, 38 * B, B, true, || unreachable!()));
+    }
+
+    #[test]
     fn the_stateful_hysteresis_holds_between_the_bars_and_cools_down() {
         compaction_cool_down();
         assert!(!compaction_hysteresis(16 * B, 14 * B, B, false));
@@ -496,7 +1256,8 @@ mod compaction_tests {
     }
 
     #[test]
-    fn only_a_card_under_ten_gib_tracks_pieces_and_compacts() {
+    fn only_a_card_under_ten_gib_tracks_pieces_and_compacts_with_the_mid_tier_off() {
+        let block_for = |d| block_for_with(d, false);
         assert!(!compacting_card(0));
         assert!(!compacting_card(32 << 30));
         assert!(!compacting_card(16 << 30));
@@ -510,7 +1271,65 @@ mod compaction_tests {
     }
 
     #[test]
+    fn the_mid_tier_compacts_with_32_mib_heaps_below_16_gib_only() {
+        const MIB: u64 = 1 << 20;
+        for dedicated in [10 << 30, 12 << 30, 16_048 * MIB, 16_376 * MIB, (16 << 30) - 1] {
+            assert!(compacting_card_with(dedicated, true), "{dedicated}");
+            assert_eq!(block_for_with(dedicated, true), SMALL_CARD_BLOCK, "{dedicated}");
+            assert!(!compacting_card_with(dedicated, false), "{dedicated}");
+            assert_eq!(block_for_with(dedicated, false), BLOCK, "{dedicated}");
+        }
+        for dedicated in [0, 16 << 30, 19_968 * MIB, 24 << 30, 32 << 30, 96 << 30] {
+            assert!(!compacting_card_with(dedicated, true), "{dedicated}");
+            assert_eq!(block_for_with(dedicated, true), BLOCK, "{dedicated}");
+        }
+        for dedicated in [6 << 30, 8 << 30, (10 << 30) - 1] {
+            for mid in [false, true] {
+                assert!(compacting_card_with(dedicated, mid));
+                assert_eq!(block_for_with(dedicated, mid), block_for_with(dedicated, !mid));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_card_of_six_and_a_half_gib_or_less_ramps_its_heaps() {
+        const MIB: u64 = 1 << 20;
+        assert!(!ramping_card(0));
+        assert!(ramping_card(4 << 30));
+        assert!(ramping_card(6 << 30));
+        assert!(ramping_card(6656 * MIB));
+        assert!(!ramping_card(6656 * MIB + 1));
+        assert!(!ramping_card(8 << 30));
+        assert!(!ramping_card(32 << 30));
+    }
+
+    #[test]
+    fn the_anti_thrash_law_holds_empty_heaps_only_under_the_target_on_a_smaller_card() {
+        use crate::cardmem::LookState;
+        assert!(holds_empty_heaps(LookState::UnderTarget, false));
+        for state in [LookState::Unknown, LookState::PastTarget, LookState::PastBudget] {
+            assert!(!holds_empty_heaps(state, false), "{state:?}");
+        }
+        for state in [LookState::Unknown, LookState::UnderTarget, LookState::PastTarget, LookState::PastBudget] {
+            assert!(!holds_empty_heaps(state, true), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_smaller_card_past_its_budget_releases_blocks_idle_for_a_second() {
+        use crate::cardmem::LookState;
+        assert_eq!(idle_release_ms(LookState::PastBudget, false), OVER_BUDGET_IDLE_MS);
+        for state in [LookState::Unknown, LookState::UnderTarget, LookState::PastTarget] {
+            assert_eq!(idle_release_ms(state, false), u64::MAX, "{state:?}");
+        }
+        for state in [LookState::Unknown, LookState::UnderTarget, LookState::PastTarget, LookState::PastBudget] {
+            assert_eq!(idle_release_ms(state, true), u64::MAX, "{state:?}");
+        }
+    }
+
+    #[test]
     fn heap_size_steps_down_at_ten_and_seven_gib() {
+        let block_for = |d| block_for_with(d, false);
         assert_eq!(block_for(0), BLOCK);
         assert_eq!(block_for(32 << 30), BLOCK);
         assert_eq!(block_for(10 << 30), BLOCK);
@@ -696,13 +1515,14 @@ mod relocate_tests {
         }
 
         fn placed(&self, host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, u32) {
-            extern "C" fn grow(_: u64) -> i32 {
-                1
-            }
+            self.placed_as(host, desc, 0)
+        }
+
+        fn placed_as(&self, host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, persistent: i32) -> (ID3D12Resource, u32) {
             let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
             unsafe {
-                larp_d3d12ma_texture(self.0, host.device.as_raw(), desc, D3D12_RESOURCE_STATE_COPY_DEST.0, grow,
-                    &mut texture, &mut bytes, &mut how, &mut saved)
+                larp_d3d12ma_texture(self.0, host.device.as_raw(), desc, D3D12_RESOURCE_STATE_COPY_DEST.0, persistent,
+                    &TEST_LEDGER, &mut texture, &mut bytes, &mut how, &mut saved)
             }
             .ok()
             .expect("a placed texture");
@@ -774,7 +1594,7 @@ mod relocate_tests {
 
     #[test]
     #[ignore = "requires D3D12"]
-    fn d3d12_spill_trim_keeps_four_reusable_small_card_blocks() {
+    fn d3d12_spill_trim_keeps_two_reusable_small_card_blocks() {
         let host = crate::host::host().expect("a D3D12 device");
         let own = Own::new(host, SMALL_CARD_BLOCK);
         let desc = D3D12_RESOURCE_DESC { Width: 2048, Height: 2048, ..side_desc() };
@@ -786,13 +1606,14 @@ mod relocate_tests {
         drop(textures);
         assert_eq!(own.blocks(), [8, 8 * SMALL_CARD_BLOCK, 8]);
 
+        let floor = crate::cardmem::spare_least_for(SMALL_CARD_BLOCK);
         for _ in 0..2 {
-            unsafe { larp_d3d12ma_keep_empty(own.0, crate::cardmem::SPARE_LEAST) };
-            assert_eq!(own.blocks(), [4, 4 * SMALL_CARD_BLOCK, 4]);
+            unsafe { larp_d3d12ma_keep_empty(own.0, floor, u64::MAX) };
+            assert_eq!(own.blocks(), [2, 2 * SMALL_CARD_BLOCK, 2]);
         }
         let (_texture, how) = own.placed(host, &desc);
         assert_ne!(how & 8, 0, "the allocation reuses a kept block");
-        assert_eq!(own.blocks(), [4, 4 * SMALL_CARD_BLOCK, 3]);
+        assert_eq!(own.blocks(), [2, 2 * SMALL_CARD_BLOCK, 1]);
     }
 
     #[test]
@@ -818,11 +1639,11 @@ mod relocate_tests {
         assert_eq!(own.blocks(), [2, 2 * TINY_CARD_BLOCK, 1], "the sparse heap is empty and kept");
         assert!(own.sparse().is_empty(), "an empty heap is never a sparse one to move from");
         let card = own.card_bytes();
-        unsafe { larp_d3d12ma_keep_empty(own.0, 0) };
+        unsafe { larp_d3d12ma_keep_empty(own.0, 0, u64::MAX) };
         assert_eq!(own.blocks(), [1, TINY_CARD_BLOCK, 0], "the empty heap goes back to the driver");
         assert_eq!(own.card_bytes(), card - TINY_CARD_BLOCK, "its memory leaves the card");
         drop((moved, ours));
-        unsafe { larp_d3d12ma_keep_empty(own.0, 0) };
+        unsafe { larp_d3d12ma_keep_empty(own.0, 0, u64::MAX) };
         assert_eq!(own.blocks(), [0, 0, 0]);
         assert_eq!(own.card_bytes(), 0);
     }
@@ -849,8 +1670,73 @@ mod relocate_tests {
         assert_eq!(own.heap_of(&moved), dense_heap, "a 4 KiB texture moves into its own pool's denser heap");
         drop(lone);
         assert_eq!(own.blocks(), [2, 2 * TINY_CARD_BLOCK, 1]);
-        unsafe { larp_d3d12ma_keep_empty(own.0, 0) };
+        unsafe { larp_d3d12ma_keep_empty(own.0, 0, u64::MAX) };
         assert_eq!(own.blocks(), [1, TINY_CARD_BLOCK, 0], "the 4 KiB pool's sparse heap is released");
         drop((moved, ours));
+    }
+
+    fn read_back(host: &crate::host::Host, texture: &ID3D12Resource) -> Vec<u8> {
+        let (row, total) = footprint(host, texture);
+        let readback = buffer(host, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        on_own_queue(host, |l| unsafe { l.CopyTextureRegion(&placed(&readback, row), 0, 0, 0, &whole(texture), None) });
+        let bytes = rows_of(mapped(&readback), row);
+        unsafe { readback.Unmap(0, None) };
+        bytes
+    }
+
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn d3d12_relocation_reads_back_byte_exact_while_the_old_piece_is_read_and_releases_its_block() {
+        larp_core::logging::init();
+        let host = crate::host::host().expect("a D3D12 device");
+        let own = Own::new(host, TINY_CARD_BLOCK);
+        let desc = side_desc();
+        let (ours, lone, dense_heap, sparse_heap) = own.two_heaps(host, &desc);
+        assert_eq!(own.sparse(), vec![sparse_heap]);
+        let pattern: Vec<u8> = (0..SIDE as usize * SIDE as usize * 4).map(|i| (i as u8).wrapping_mul(53).wrapping_add(11)).collect();
+        fill(host, &lone, &pattern);
+
+        let moved = own.relocate(host, &lone);
+        assert_eq!(own.heap_of(&moved), dense_heap);
+        let (from_old, into_new) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| (0..4).map(|_| read_back(host, &lone)).collect::<Vec<_>>());
+            let mover = scope.spawn(|| copied_and_read(host, &lone, &moved));
+            (reader.join().expect("the old piece's readback"), mover.join().expect("the copy"))
+        });
+        for (i, read) in from_old.iter().enumerate() {
+            assert!(read == &pattern, "readback {i} of the relocated_from piece is byte-exact");
+        }
+        assert!(into_new == pattern, "the moved texture is byte-exact");
+        assert!(read_back(host, &moved) == pattern, "and reads back byte-exact on its own");
+
+        let card = own.card_bytes();
+        assert_eq!(own.blocks()[0], 2, "the old block stays while relocated_from holds it");
+        drop(lone);
+        assert_eq!(own.blocks(), [2, 2 * TINY_CARD_BLOCK, 1]);
+        let released = unsafe { larp_d3d12ma_keep_empty(own.0, 0, u64::MAX) };
+        assert_eq!(released, TINY_CARD_BLOCK, "the old block is released and counted");
+        assert_eq!(own.blocks(), [1, TINY_CARD_BLOCK, 0]);
+        assert_eq!(own.card_bytes(), card - TINY_CARD_BLOCK);
+        assert!(read_back(host, &moved) == pattern, "the moved texture outlives the old block");
+        drop((moved, ours));
+    }
+
+    #[test]
+    fn pressure_trim_respects_cooldown_and_alias_drain() {
+        let last = AtomicU64::new(0);
+        // Suppressed while a replaced alias pool is draining; does not consume cooldown.
+        assert!(!should_trim_for_pressure(1_000, &last, true));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        // Fires once normal pressure is observed, then enforces the 500 ms cooldown.
+        assert!(should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_000, &last, false));
+        assert!(!should_trim_for_pressure(1_499, &last, false));
+
+        // Fires again once the cooldown expires, unless an alias pool is draining.
+        assert!(!should_trim_for_pressure(1_500, &last, true));
+        assert!(should_trim_for_pressure(1_500, &last, false));
+        assert!(!should_trim_for_pressure(1_999, &last, false));
+        assert!(should_trim_for_pressure(2_000, &last, false));
     }
 }

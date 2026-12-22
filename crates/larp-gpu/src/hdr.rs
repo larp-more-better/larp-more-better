@@ -5,7 +5,7 @@
 //! HDR10 / ST 2084 display helpers and PQ transfer tests (GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -25,6 +25,7 @@ struct Settings {
     tonemap: bool,
     join: bool,
     vignette_off: bool,
+    vignette_hook: bool,
 }
 
 fn settings() -> &'static Settings {
@@ -39,9 +40,26 @@ fn settings() -> &'static Settings {
             get("LARP_NO_VIGNETTE").as_deref(),
             get("LARP_HDR_VIGNETTE").as_deref(),
         );
-        larp_shader::emit::hdr_join::set(settings.join, settings.vignette_off);
-        settings
+        let vignette_hook = vignette_hook(settings.vignette_off, get("LARP_VIGNETTE_RUNTIME").as_deref());
+        larp_shader::emit::hdr_join::set(settings.join, vignette_hook);
+        Settings { vignette_hook, ..settings }
     })
+}
+
+fn vignette_hook(vignette_off: bool, runtime: Option<&str>) -> bool {
+    vignette_off || runtime.is_none() || runtime.and_then(parse_bool_flag) == Some(true)
+}
+
+fn vignette_switchable(settings: &Settings) -> bool {
+    settings.join || settings.vignette_hook
+}
+
+fn parse_bool_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn settings_from(
@@ -55,13 +73,13 @@ fn settings_from(
     let output = hdr.is_some_and(asked_on);
     let tonemap = output && !tonemap.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
     let join = tonemap && !join.is_some_and(|v| v.trim() == "0");
-    let vignette_off = match vignette.map(str::trim) {
-        Some("0") => true,
-        Some("1") => false,
-        _ => no_vignette.is_some_and(asked_on)
+    let vignette_off = match vignette.and_then(parse_bool_flag) {
+        Some(false) => true,
+        Some(true) => false,
+        None => no_vignette.and_then(parse_bool_flag) == Some(true)
             || hdr_vignette.and_then(|v| v.trim().parse::<f32>().ok()) == Some(0.0),
     };
-    Settings { output, tonemap, join, vignette_off }
+    Settings { output, tonemap, join, vignette_off, vignette_hook: vignette_off }
 }
 
 /// Whether HDR10 output was opted in via the launch settings.
@@ -75,6 +93,10 @@ pub(crate) fn tonemap_enabled() -> bool {
 
 pub(crate) fn vignette_off() -> bool {
     settings().vignette_off
+}
+
+pub(crate) fn vignette_switchable_at_runtime() -> bool {
+    vignette_switchable(settings())
 }
 
 /// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
@@ -114,6 +136,95 @@ pub fn set_paper_white(nits: f32) {
     if nits.is_finite() {
         PAPER_WHITE_SET.store(nits.clamp(40.0, 1000.0).to_bits(), Ordering::Relaxed);
     }
+}
+
+/// Sentinel for `PEAK_NITS_SET` when the user explicitly clears peak nits back to auto/EDID.
+const PEAK_NITS_AUTO: u32 = u32::MAX;
+static PEAK_NITS_SET: AtomicU32 = AtomicU32::new(0);
+
+/// Updates the HDR display peak luminance override reported by [`display_info`]
+/// (e.g. when `settings.ini` `hdr_peak_nits` or F10 peak slider runs at startup/runtime).
+/// `Some(n)` with `n > 0` sets an explicit peak in `100..=10000` nits; `Some(0.0)` switches
+/// to auto (EDID / `LARP_HDR_MAX_NITS`); `None` reverts to launch environment variables.
+pub fn set_peak_nits(nits: Option<f32>) {
+    store_peak(&PEAK_NITS_SET, &METADATA_GENERATION, peak_raw(nits));
+}
+
+fn peak_raw(nits: Option<f32>) -> u32 {
+    match nits {
+        Some(n) if n.is_finite() && n > 0.0 => n.clamp(100.0, 10_000.0).to_bits(),
+        Some(n) if n == 0.0 => PEAK_NITS_AUTO,
+        _ => 0,
+    }
+}
+
+static METADATA_GENERATION: AtomicU64 = AtomicU64::new(0);
+static METADATA_APPLIED: AtomicU64 = AtomicU64::new(0);
+
+fn store_peak(peak: &AtomicU32, generation: &AtomicU64, raw: u32) {
+    if peak.swap(raw, Ordering::Relaxed) != raw {
+        generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn pending_metadata(generation: &AtomicU64, applied: &AtomicU64) -> Option<u64> {
+    let now = generation.load(Ordering::Relaxed);
+    (applied.load(Ordering::Relaxed) != now).then_some(now)
+}
+
+pub(crate) fn refresh_metadata_if_needed(swap_chain: &IDXGISwapChain3) {
+    let Some(generation) = pending_metadata(&METADATA_GENERATION, &METADATA_APPLIED) else { return };
+    if hdr_active() && set_metadata(swap_chain) {
+        tracing::info!(
+            peak_nits = display_info().map(|[_, max, _]| max),
+            "swap chain: HDR10 metadata sent again for the changed peak"
+        );
+    }
+    METADATA_APPLIED.store(generation, Ordering::Relaxed);
+}
+
+fn set_metadata(swap_chain: &IDXGISwapChain3) -> bool {
+    let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) else { return false };
+    let m = metadata(info);
+    // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+    let set = unsafe {
+        let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), std::mem::size_of_val(&m));
+        sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+    };
+    if let Err(e) = &set {
+        tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+    }
+    set.is_ok()
+}
+
+fn parse_peak_env(value: Option<&str>) -> Option<f32> {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.clamp(100.0, 10_000.0))
+}
+
+fn resolve_peak_override(
+    runtime_raw: u32,
+    peak_nits_env: Option<f32>,
+    max_nits_env: Option<f32>,
+) -> Option<f32> {
+    if runtime_raw == PEAK_NITS_AUTO {
+        return max_nits_env;
+    }
+    if runtime_raw != 0 {
+        return Some(f32::from_bits(runtime_raw));
+    }
+    peak_nits_env.or(max_nits_env)
+}
+
+fn apply_peak_override(raw: [f32; 3], override_max: Option<f32>) -> [f32; 3] {
+    let [min, mut max, mut max_full] = raw;
+    if let Some(m) = override_max {
+        max = m;
+        max_full = max_full.min(m);
+    }
+    [min, max, max_full]
 }
 
 /// SMPTE ST 2084's constants, written as the standard writes them.
@@ -198,9 +309,15 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `LARP_HDR=1` and the Windows display is in HDR mode.
+///
+/// The raw DXGI EDID query is cached once, while the peak ceiling dynamically honors
+/// [`set_peak_nits`] (e.g. `settings.ini` `hdr_peak_nits`), `LARP_HDR_PEAK_NITS`, and
+/// `LARP_HDR_MAX_NITS` so `XDisplayTryEnableHdrMode` and `SetHDRMetaData` never stick at
+/// a stale Windows EDID ceiling on launch.
 pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    *INFO.get_or_init(|| {
+    static RAW_INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    static ENV_PEAKS: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    let raw = (*RAW_INFO.get_or_init(|| {
         if !hdr_enabled() {
             return None;
         }
@@ -222,31 +339,31 @@ pub fn display_info() -> Option<[f32; 3]> {
             );
             return None;
         }
-        let override_max = std::env::var("LARP_HDR_MAX_NITS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {
             0.001
         };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
+        let max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
             d.MaxLuminance
         } else {
             1000.0
         };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
+        let max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
             d.MaxFullFrameLuminance
         } else {
             max
         };
-        if let Some(m) = override_max {
-            max = m;
-            max_full = max_full.min(m);
-        }
         Some([min, max, max_full])
-    })
+    }))?;
+    let &(peak_env, max_env) = ENV_PEAKS.get_or_init(|| {
+        (
+            parse_peak_env(std::env::var("LARP_HDR_PEAK_NITS").ok().as_deref()),
+            parse_peak_env(std::env::var("LARP_HDR_MAX_NITS").ok().as_deref()),
+        )
+    });
+    let override_max = resolve_peak_override(PEAK_NITS_SET.load(Ordering::Relaxed), peak_env, max_env);
+    Some(apply_peak_override(raw, override_max))
 }
 
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
@@ -262,17 +379,9 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
-                let m = metadata(info);
-                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
-                let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), std::mem::size_of_val(&m));
-                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
-                };
-                if let Err(e) = set {
-                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
-                }
-            }
+            let generation = METADATA_GENERATION.load(Ordering::Relaxed);
+            set_metadata(swap_chain);
+            METADATA_APPLIED.store(generation, Ordering::Relaxed);
             tracing::info!(paper_white = paper_white(), "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
@@ -356,6 +465,50 @@ mod tests {
         assert!(native.output && !native.tonemap && !native.join && native.vignette_off);
         let explicit = settings_from(None, None, None, Some("1"), Some("1"), Some("0"));
         assert!(!explicit.vignette_off);
+        for off in ["0", "off", "OFF", " false ", "no"] {
+            assert!(settings_from(None, None, None, Some(off), None, None).vignette_off, "LARP_VIGNETTE={off}");
+        }
+        for on in ["1", "on", "ON", "true", "yes"] {
+            assert!(!settings_from(None, None, None, Some(on), Some("1"), Some("0")).vignette_off, "LARP_VIGNETTE={on}");
+            assert!(settings_from(None, None, None, None, Some(on), None).vignette_off, "LARP_NO_VIGNETTE={on}");
+        }
+    }
+
+    #[test]
+    fn the_vignette_hook_is_live_by_default_with_an_explicit_opt_out() {
+        let armed = |settings: Settings, runtime: Option<&str>| {
+            let vignette_hook = vignette_hook(settings.vignette_off, runtime);
+            let settings = Settings { vignette_hook, ..settings };
+            (settings.vignette_hook, vignette_switchable(&settings))
+        };
+        let sdr = || settings_from(None, None, None, None, None, None);
+        let sdr_off = || settings_from(None, None, None, Some("0"), None, None);
+        let hdr_native = || settings_from(Some("1"), Some("off"), None, None, None, None);
+        let hdr_native_off = || settings_from(Some("1"), Some("off"), None, Some("off"), None, None);
+        let hdr_join = || settings_from(Some("1"), None, None, None, None, None);
+        let hdr_legacy = || settings_from(Some("1"), None, Some("0"), None, None, None);
+
+        assert_eq!(armed(sdr(), None), (true, true));
+        assert_eq!(armed(hdr_native(), None), (true, true));
+        assert_eq!(armed(hdr_legacy(), None), (true, true));
+        for unset in ["", "0", "off", "false", "no", "2"] {
+            assert_eq!(armed(sdr(), Some(unset)), (false, false), "LARP_VIGNETTE_RUNTIME={unset}");
+        }
+
+        for on in ["1", " on ", "TRUE", "yes"] {
+            let (sdr_start, native_start) = (sdr(), hdr_native());
+            assert!(!sdr_start.vignette_off && !native_start.vignette_off);
+            assert_eq!(armed(sdr_start, Some(on)), (true, true), "SDR, LARP_VIGNETTE_RUNTIME={on}");
+            assert_eq!(armed(native_start, Some(on)), (true, true), "HDR tone mapping off, LARP_VIGNETTE_RUNTIME={on}");
+            assert_eq!(armed(hdr_legacy(), Some(on)), (true, true));
+        }
+
+        assert_eq!(armed(sdr_off(), None), (true, true));
+        assert_eq!(armed(hdr_native_off(), None), (true, true));
+        assert_eq!(armed(sdr_off(), Some("0")), (true, true));
+
+        assert_eq!(armed(hdr_join(), None), (true, true));
+        assert_eq!(armed(hdr_join(), Some("1")), (true, true));
     }
 
     #[test]
@@ -367,5 +520,67 @@ mod tests {
         for v in ["", "0", " 0 ", "10", "on"] {
             assert!(!asked_on(v), "{v:?} does not");
         }
+    }
+
+    #[test]
+    fn metadata_generation_advances_on_a_changed_peak_and_on_return_to_auto_only() {
+        let (peak, generation, applied) = (AtomicU32::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        assert_eq!(pending_metadata(&generation, &applied), None);
+
+        store_peak(&peak, &generation, peak_raw(None));
+        assert_eq!(generation.load(Ordering::Relaxed), 0);
+
+        store_peak(&peak, &generation, peak_raw(Some(600.0)));
+        assert_eq!(generation.load(Ordering::Relaxed), 1);
+        assert_eq!(pending_metadata(&generation, &applied), Some(1));
+        applied.store(1, Ordering::Relaxed);
+        assert_eq!(pending_metadata(&generation, &applied), None);
+
+        store_peak(&peak, &generation, peak_raw(Some(600.0)));
+        store_peak(&peak, &generation, peak_raw(Some(600.0)));
+        assert_eq!(generation.load(Ordering::Relaxed), 1);
+        assert_eq!(pending_metadata(&generation, &applied), None);
+
+        store_peak(&peak, &generation, peak_raw(Some(1300.0)));
+        assert_eq!(generation.load(Ordering::Relaxed), 2);
+        assert_eq!(f32::from_bits(peak.load(Ordering::Relaxed)), 1300.0);
+
+        store_peak(&peak, &generation, peak_raw(Some(0.0)));
+        assert_eq!(peak.load(Ordering::Relaxed), PEAK_NITS_AUTO);
+        assert_eq!(generation.load(Ordering::Relaxed), 3);
+        store_peak(&peak, &generation, peak_raw(Some(0.0)));
+        assert_eq!(generation.load(Ordering::Relaxed), 3);
+
+        store_peak(&peak, &generation, peak_raw(None));
+        assert_eq!(generation.load(Ordering::Relaxed), 4);
+        assert_eq!(pending_metadata(&generation, &applied), Some(4));
+
+        store_peak(&peak, &generation, peak_raw(Some(50.0)));
+        store_peak(&peak, &generation, peak_raw(Some(100.0)));
+        assert_eq!(generation.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn peak_override_prefers_runtime_then_peak_nits_then_max_nits_over_edid() {
+        let edid_600 = [0.001, 600.0, 400.0];
+        // Unset runtime + unset env keeps EDID 600.
+        assert_eq!(apply_peak_override(edid_600, resolve_peak_override(0, None, None)), [0.001, 600.0, 400.0]);
+        // LARP_HDR_MAX_NITS overrides EDID.
+        let max_only = resolve_peak_override(0, None, parse_peak_env(Some("1000")));
+        assert_eq!(apply_peak_override(edid_600, max_only), [0.001, 1000.0, 400.0]);
+        // LARP_HDR_PEAK_NITS takes precedence over LARP_HDR_MAX_NITS and overrides 600-nit EDID.
+        let peak_wins = resolve_peak_override(0, parse_peak_env(Some("1300")), parse_peak_env(Some("1000")));
+        assert_eq!(apply_peak_override(edid_600, peak_wins), [0.001, 1300.0, 400.0]);
+        // Runtime override (from settings.ini hdr_peak_nits) overrides both env and EDID.
+        let rt_wins = resolve_peak_override(1400.0f32.to_bits(), parse_peak_env(Some("1300")), parse_peak_env(Some("1000")));
+        assert_eq!(apply_peak_override(edid_600, rt_wins), [0.001, 1400.0, 400.0]);
+        // Explicit auto (PEAK_NITS_AUTO) ignores LARP_HDR_PEAK_NITS and falls back to LARP_HDR_MAX_NITS / EDID.
+        assert_eq!(resolve_peak_override(PEAK_NITS_AUTO, parse_peak_env(Some("1300")), None), None);
+        assert_eq!(resolve_peak_override(PEAK_NITS_AUTO, parse_peak_env(Some("1300")), parse_peak_env(Some("1000"))), Some(1000.0));
+        // Clamping and zero/non-finite rejection.
+        assert_eq!(parse_peak_env(Some("0")), None);
+        assert_eq!(parse_peak_env(Some("-100")), None);
+        assert_eq!(parse_peak_env(Some("NaN")), None);
+        assert_eq!(apply_peak_override([0.001, 1000.0, 800.0], Some(400.0)), [0.001, 400.0, 400.0]);
     }
 }

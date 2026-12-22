@@ -84,6 +84,9 @@ pub(crate) struct SinkStats {
 
 struct Sink {
     writer: PackfileShardWriter,
+    /// Read-only view of the main scope packfile so precompile workers reuse
+    /// blobs already stored in the main cache instead of recompiling them.
+    reader: Arc<PackfileStore>,
     stats: SinkStats,
     broken: Option<anyhow::Error>,
 }
@@ -108,11 +111,31 @@ impl Sink {
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 pub(crate) fn open_shard_sink(scope: &Path, tag: &str) -> anyhow::Result<PathBuf> {
-    let writer = PackfileShardWriter::create_tagged(scope, PACK_NAME, scope_digest(scope), tag)?;
+    let digest = scope_digest(scope);
+    let writer = PackfileShardWriter::create_tagged(scope, PACK_NAME, digest, tag)?;
+    let reader = Arc::new(PackfileStore::open_read_only(scope, PACK_NAME, digest));
     let path = writer.path().to_path_buf();
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(Sink { writer, stats: SinkStats::default(), broken: None });
+        Some(Sink { writer, reader, stats: SinkStats::default(), broken: None });
     Ok(path)
+}
+
+pub(super) fn sink_read(name: &str) -> Option<ReadOutcome> {
+    // Clone the read-only store handle out under the mutex so concurrent compile
+    // threads never hold `SINK` across disk I/O.
+    let reader = {
+        let sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&sink.as_ref()?.reader)
+    };
+    Some(reader.get_checked(&key_for_name(name)))
+}
+
+pub(super) fn sink_contains(name: &str) -> bool {
+    let reader = {
+        let sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+        sink.as_ref().map(|s| Arc::clone(&s.reader))
+    };
+    reader.is_some_and(|r| r.contains(&key_for_name(name)))
 }
 
 pub(super) fn sink_put(name: &str, blob: &[u8]) -> Option<bool> {
@@ -601,6 +624,35 @@ mod marker_tests {
         assert!(!store.contains(&key_for_name("after")));
         assert!(!recorded(&store, &IDENTITY, false, "record", &INPUTS));
         drop(store);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn shard_sink_reads_existing_blobs_from_main_store_while_parent_holds_lock() {
+        let dir = scope("sink-reads-main");
+        let _sink = super::tests::SINK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Parent holds the exclusive write lock with a previously cached blob.
+        let held = open_scope(&dir).unwrap();
+        assert!(!held.is_read_only());
+        held.put(key_for_name("cached-blob"), b"main-store-bytes".to_vec()).unwrap();
+        held.flush().unwrap();
+
+        open_shard_sink(&dir, "7-1").unwrap();
+        assert!(sink_contains("cached-blob"));
+        assert!(!sink_contains("missing-blob"));
+        assert_eq!(sink_read("cached-blob"), Some(ReadOutcome::Hit(b"main-store-bytes".to_vec())));
+        assert_eq!(sink_read("missing-blob"), Some(ReadOutcome::Miss));
+        // Only genuinely new blobs are written to the worker shard.
+        assert_eq!(sink_put("missing-blob", b"fresh-bytes"), Some(true));
+        let stats = close_shard_sink().unwrap().unwrap();
+        assert_eq!(stats.blobs, 1);
+        assert!(sink_read("cached-blob").is_none());
+
+        drop(held);
+        let merged = open_scope(&dir).unwrap();
+        assert_eq!(merged.get(&key_for_name("cached-blob")).as_deref(), Some(b"main-store-bytes".as_slice()));
+        assert_eq!(merged.get(&key_for_name("missing-blob")).as_deref(), Some(b"fresh-bytes".as_slice()));
+        drop(merged);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

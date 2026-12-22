@@ -274,7 +274,7 @@ pub(super) fn post_dominators(m: &Module, tree: &Tree) -> Vec<usize> {
     immediate_dominators(&order, &preds)
 }
 
-fn reverse_postorder(succ: &[Vec<usize>], root: usize, seen: &mut [bool]) -> Vec<usize> {
+pub(super) fn reverse_postorder(succ: &[Vec<usize>], root: usize, seen: &mut [bool]) -> Vec<usize> {
     let mut stack = vec![(root, 0)];
     let mut order = Vec::new();
     seen[root] = true;
@@ -293,7 +293,7 @@ fn reverse_postorder(succ: &[Vec<usize>], root: usize, seen: &mut [bool]) -> Vec
     order
 }
 
-fn immediate_dominators(order: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
+pub(super) fn immediate_dominators(order: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
     let mut number = vec![usize::MAX; preds.len()];
     for (rank, &b) in order.iter().enumerate() {
         number[b] = rank;

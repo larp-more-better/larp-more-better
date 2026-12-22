@@ -349,6 +349,14 @@ pub(crate) fn at(start: usize) -> Option<Arc<Readback>> {
     objects().get(&start).cloned()
 }
 
+pub(crate) fn overlaps(start: usize, len: usize) -> bool {
+    ANY.load(Ordering::Acquire)
+        && objects()
+            .range(..start.saturating_add(len))
+            .next_back()
+            .is_some_and(|(&at, rb)| at.saturating_add(rb.len) > start)
+}
+
 /// The readback object over exactly `[start, start + len)`.
 pub(crate) fn of(start: usize, len: usize) -> Option<Arc<Readback>> {
     at(start).filter(|r| r.len == len)

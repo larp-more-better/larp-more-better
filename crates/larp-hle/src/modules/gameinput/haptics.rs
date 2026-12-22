@@ -22,11 +22,20 @@
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
-//! Xbox build applies neither. The default is +8 dB: in play the group peaks
-//! around -5 dBFS, so +14 clips the loudest events, and +8 felt right on a
-//! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
-//! logs the group's state once and the levels and frame counts every few
-//! seconds.
+//! Xbox build applies neither. With the PS5 feel (`super::feel`) the title
+//! mixes at the PS5's gain and ours defaults to 0 dB; without it, +8 dB.
+//! `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1` logs the
+//! group's state once and the levels and frame counts every few seconds.
+//!
+//! A DualSense plays its actuators and speaker only in haptics mode: while a
+//! stream is open, its output reports leave the rumble-emulation bits clear
+//! (`super::playstation`) and the motors the title asks for play here as a
+//! low hum. Over Bluetooth, which has no audio endpoint, the actuators get
+//! 3 kHz samples in HID report 0x32. Both links are low-passed below the
+//! pad's fold-back (`super::band`) with the PS5 feel on.
+//!
+//! `dualsense-ps5.dll` in a mods folder does all of this itself: with it,
+//! nothing here is placed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
@@ -293,6 +302,7 @@ fn decibels_to_gain(raw: Option<&str>, default_db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+#[cfg(test)]
 fn gain_from_text(raw: Option<&str>) -> f32 {
     decibels_to_gain(raw, DEFAULT_GAIN_DB)
 }
@@ -301,8 +311,12 @@ fn speaker_gain_from_text(raw: Option<&str>) -> f32 {
     decibels_to_gain(raw, 0.0)
 }
 
-fn gain_from_env() -> f32 {
-    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
+#[cfg(windows)]
+fn gain_from_env(ps5_gain: bool) -> f32 {
+    decibels_to_gain(
+        std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
+        default_gain_db(ps5_gain),
+    )
 }
 
 #[cfg(windows)]
@@ -345,10 +359,13 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 let feedback = super::Feedback::current();
-                if feedback.enabled() {
+                if ENABLED.load(Ordering::Acquire) && feedback.enabled() {
                     take(group, feedback);
                 }
-            } else if group != 0 && PAD_GROUP.load(Ordering::Acquire) == group {
+            } else if SPEAKER.load(Ordering::Relaxed)
+                && group != 0
+                && PAD_GROUP.load(Ordering::Acquire) == group
+            {
                 take_speaker(group);
             }
         }
@@ -486,6 +503,10 @@ unsafe fn make_pad_group(manager: usize, create: CreateGroup, register: Register
             "haptics: made the Pad group (route 6, the pad speaker's sounds)"
         );
     }
+}
+
+fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
+    speaker_enabled
 }
 
 pub(super) fn speaker_live() -> bool {
@@ -690,13 +711,125 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
     });
 }
 
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static BLUETOOTH_STREAMING: AtomicBool = AtomicBool::new(false);
+static MOTORS: AtomicU32 = AtomicU32::new(0);
+static BAND: AtomicBool = AtomicBool::new(false);
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+
+/// File names the standalone DualSense PS5 mod goes by in a mods folder; it
+/// plays the haptics, the pad speaker and the PS5 feel itself.
+pub const DUALSENSE_MOD: [&str; 2] = ["dualsense-ps5.dll", "dualsense_ps5.dll"];
+
+/// Whether haptics stream to a DualSense on this link now: its output
+/// reports must then leave the rumble-emulation bits clear.
+pub(super) fn streaming(bluetooth: bool) -> bool {
+    if bluetooth {
+        BLUETOOTH_STREAMING.load(Ordering::Acquire)
+    } else {
+        PLAYING.load(Ordering::Acquire)
+    }
+}
+
+/// The motor speeds (heavy, light) the title asks of a streaming DualSense,
+/// played as a hum.
+pub(super) fn set_motors((heavy, light): (u16, u16)) {
+    MOTORS.store(u32::from(heavy >> 8) << 8 | u32::from(light >> 8), Ordering::Relaxed);
+}
+
+fn motors() -> (f32, f32) {
+    let m = MOTORS.load(Ordering::Relaxed);
+    (f32::from((m >> 8) as u8) / 255.0, f32::from(m as u8) / 255.0)
+}
+
+/// Leaves haptics, the pad speaker and the PS5 feel to [`DUALSENSE_MOD`].
+pub(super) fn defer_to_mod() {
+    DEFERRED.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn dualsense_mod_loaded() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    DUALSENSE_MOD.iter().any(|name| {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+    })
+}
+
+#[cfg(windows)]
+fn yields_to_mod() -> bool {
+    DEFERRED.load(Ordering::Acquire) || dualsense_mod_loaded()
+}
+
+#[derive(Default)]
+struct Hum {
+    t: u32,
+}
+
+impl Hum {
+    const HEAVY_HZ: f32 = 60.0;
+    const LIGHT_HZ: f32 = 160.0;
+    const LEVEL: f32 = 0.5;
+
+    fn add(&mut self, frames: &mut [[f32; 2]], (heavy, light): (f32, f32), scale: f32) -> bool {
+        if heavy == 0.0 && light == 0.0 {
+            self.t = 0;
+            return false;
+        }
+        let step = std::f32::consts::TAU / RATE as f32;
+        for frame in frames {
+            let t = self.t as f32 * step;
+            frame[0] += heavy * Self::LEVEL * scale * (Self::HEAVY_HZ * t).sin();
+            frame[1] += light * Self::LEVEL * scale * (Self::LIGHT_HZ * t).sin();
+            self.t = (self.t + 1) % (RATE / 20);
+        }
+        true
+    }
+}
+
+const BT_STEP: usize = 16;
+const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
+
+fn bluetooth_samples(
+    band: &mut super::band::Band,
+    frames: &[[f32; 2]; BT_BLOCK],
+    gain: f32,
+) -> [i8; super::playstation::HAPTICS_SAMPLES] {
+    let mut out = [0i8; super::playstation::HAPTICS_SAMPLES];
+    for (chunk, pair) in frames.chunks_exact(BT_STEP).zip(out.chunks_exact_mut(2)) {
+        let mut last = [0.0; 2];
+        for frame in chunk {
+            last = band.push([frame[0] * gain, frame[1] * gain]);
+        }
+        for (sample, value) in pair.iter_mut().zip(last) {
+            *sample = (value * 127.0).round() as i8;
+        }
+    }
+    out
+}
+
+fn default_gain_db(ps5_gain: bool) -> f32 {
+    if ps5_gain { 0.0 } else { DEFAULT_GAIN_DB }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_haptics(on: bool) {
+    ENABLED.store(on, Ordering::Release);
+    if on && HOOKED.load(Ordering::Acquire) && super::playstation::present() {
+        start_player();
+    } else if !on {
+        clear_pending();
+    }
+    wake_player();
+}
+
 /// Called by [`super::playstation`] when a PlayStation pad connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
 /// unplugged at startup, and wakes an already-running player thread immediately
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if ENABLED.load(Ordering::Acquire) && HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
         start_player();
         wake_player();
     }
@@ -724,6 +857,15 @@ pub(super) fn reset_for_test() {
     ACTIVE.store(false, Ordering::Release);
 }
 
+#[cfg(windows)]
+fn ps5_feel_enabled(
+    mode: super::playstation::Mode,
+    setting: Option<&str>,
+    sony_present: impl FnOnce() -> bool,
+) -> bool {
+    mode != super::playstation::Mode::Off && super::feel::wanted(setting, sony_present)
+}
+
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
 /// connects later; `LARP_DS_HAPTICS=0` disables it).
@@ -736,16 +878,31 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match setting {
-        HapticsSetting::Off => {
-            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
-            return;
-        }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
-            return;
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
+    ENABLED.store(setting != HapticsSetting::Off, Ordering::Release);
+    if yields_to_mod() {
+        tracing::info!(
+            "haptics: dualsense-ps5.dll is in the mods; its haptics, pad speaker and PS5 feel are used instead of ours"
+        );
+        return;
+    }
+    let mut sony_at_boot = None;
+    let mut sony_present = || *sony_at_boot.get_or_insert_with(super::playstation::present);
+    let pad_mode = super::playstation::mode();
+    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut sony_present);
+    let feel = if ps5_feel {
+        // SAFETY: the title is mapped and has yet to start.
+        unsafe { super::feel::install(base, size) }
+    } else {
+        super::feel::Placed::default()
+    };
+    tracing::info!(
+        ps5_gain = feel.gain,
+        engine_haptics = feel.engine,
+        shake_levels = feel.shake,
+        "haptics: DualSense PS5 feel"
+    );
+    if setting != HapticsSetting::ForceOn && pad_mode == super::playstation::Mode::Off {
+        return;
     }
     LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -788,7 +945,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
+    BAND.store(ps5_feel, Ordering::Relaxed);
+    GAIN.store(
+        gain_from_env(feel.gain).to_bits(),
+        Ordering::Relaxed,
+    );
     let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
     SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -816,13 +977,19 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    if !unsafe { hook_pad_speaker(base, size) } {
-        tracing::warn!(
-            "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
+    if should_hook_pad_speaker(speaker != HapticsSetting::Off) {
+        if !unsafe { hook_pad_speaker(base, size) } {
+            tracing::warn!(
+                "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
+            );
+        }
+    } else {
+        tracing::info!(
+            "haptics: pad speaker disabled (LARP_DS_SPEAKER=0); controller-speaker and police-radio audio stay on main output"
         );
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && sony_present()) {
         start_player();
     } else {
         tracing::info!(
@@ -832,7 +999,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 }
 
 #[cfg(windows)]
-unsafe fn alloc_near(base: usize) -> *mut u8 {
+pub(super) unsafe fn alloc_near(base: usize) -> *mut u8 {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
     };
@@ -858,7 +1025,7 @@ unsafe fn alloc_near(base: usize) -> *mut u8 {
 }
 
 #[cfg(windows)]
-unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
+pub(super) unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     let mut old = 0;
     unsafe {
@@ -878,7 +1045,7 @@ unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
 }
 
 #[cfg(windows)]
-fn absolute_jump(to: usize) -> [u8; 14] {
+pub(super) fn absolute_jump(to: usize) -> [u8; 14] {
     let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     j[6..].copy_from_slice(&(to as u64).to_le_bytes());
     j
@@ -1023,9 +1190,12 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
 #[cfg(windows)]
 mod player {
     use super::{
-        BACKLOG, GAIN, LOG, RATE, ROUTED, SPEAKER, SPEAKER_GAIN, STOPPING, clear_rings,
-        interleave, lock, lock_speaker, set_playing,
+        BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, GAIN, Hum, LOG, RATE, ROUTED, SPEAKER,
+        SPEAKER_GAIN, STOPPING, bluetooth_samples, clear_rings, interleave, lock, lock_speaker,
+        motors, set_playing,
     };
+    use super::super::band::Band;
+    use super::super::playstation::{BluetoothHaptics, haptics_report};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1078,13 +1248,17 @@ mod player {
                         tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
                     }
                 }
-                Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
-                    );
-                    announced = true;
+                Ok(None) => {
+                    if let Some(link) = BluetoothHaptics::open() {
+                        announced = false;
+                        play_bluetooth(&link);
+                    } else if !announced {
+                        tracing::warn!(
+                            "haptics: no 4-channel DualSense audio endpoint and no Bluetooth DualSense; looking again every few seconds"
+                        );
+                        announced = true;
+                    }
                 }
-                Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
             clear_rings();
@@ -1228,6 +1402,8 @@ mod player {
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut hum = Hum::default();
+            let mut band = Band::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -1272,7 +1448,8 @@ mod player {
                     }
                     (got, stats)
                 };
-                let (got_speaker, speaker_peak) = {
+                let speaker_enabled = SPEAKER.load(Ordering::Relaxed);
+                let (got_speaker, speaker_peak) = if speaker_enabled {
                     let mut guard = lock_speaker();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
@@ -1286,21 +1463,36 @@ mod player {
                         ring.peak = 0.0;
                     }
                     (got, peak)
+                } else {
+                    if let Some(ring) = lock_speaker().as_mut() {
+                        ring.clear();
+                    }
+                    (0, 0.0)
                 };
-                let got = got_haptics.max(got_speaker);
+                let motors = motors();
+                let humming = motors != (0.0, 0.0);
+                let got = got_haptics.max(got_speaker).max(if humming { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    let mut gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let speaker_gain = if SPEAKER.load(Ordering::Relaxed) {
                         f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed))
                     } else {
                         0.0
                     };
+                    frames[got_haptics..got].fill([0.0; 2]);
+                    hum.add(&mut frames[..got], motors, 1.0 / gain);
+                    if BAND.load(Ordering::Relaxed) {
+                        for frame in &mut frames[..got] {
+                            *frame = band.push([frame[0] * gain, frame[1] * gain]);
+                        }
+                        gain = 1.0;
+                    }
                     let out = &mut mixed[..got * channels];
                     interleave(
-                        &frames[..got_haptics],
+                        &frames[..got],
                         &speaker_frames[..got_speaker],
                         gain,
                         speaker_gain,
@@ -1341,6 +1533,62 @@ mod player {
             Ok(())
         }
     }
+
+    fn play_bluetooth(link: &BluetoothHaptics) {
+        const PERIOD: Duration = Duration::from_nanos(1_000_000_000 * BT_BLOCK as u64 / RATE as u64);
+        const FAILED_MAX: u32 = 20;
+        let mut band = Band::new();
+        let mut hum = Hum::default();
+        let mut frames = [[0f32; 2]; BT_BLOCK];
+        let (mut counter, mut failed, mut ticks) = (0u8, 0u32, 0u32);
+        let mut flowing = false;
+        let mut next = Instant::now();
+        tracing::info!("haptics: playing on the Bluetooth DualSense's actuators (report 0x32)");
+        while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else if now - next > PERIOD * 4 {
+                next = now;
+            }
+            next += PERIOD;
+            ticks = ticks.wrapping_add(1);
+            if ticks % 100 == 0 && !link.connected() {
+                break;
+            }
+            let enabled = super::super::Feedback::current().enabled();
+            BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
+            if !enabled {
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
+                continue;
+            }
+            let got = {
+                let mut guard = lock();
+                let Some(ring) = guard.as_mut() else {
+                    break;
+                };
+                ring.trim(BACKLOG);
+                flowing = ring.len >= if flowing { 1 } else { BT_BLOCK * 3 / 2 };
+                if flowing { ring.pop_into(&mut frames) } else { 0 }
+            };
+            frames[got..].fill([0.0; 2]);
+            let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+            hum.add(&mut frames, motors(), 1.0 / gain);
+            let samples = bluetooth_samples(&mut band, &frames, gain);
+            failed = if link.send(&haptics_report(counter, &samples, link.length())) {
+                0
+            } else {
+                failed + 1
+            };
+            counter = counter.wrapping_add(1);
+        }
+        BLUETOOTH_STREAMING.store(false, Ordering::Release);
+        if failed >= FAILED_MAX {
+            tracing::warn!("haptics: the Bluetooth DualSense stopped taking haptics reports");
+        }
+    }
 }
 
 /// Hooks the mixer when `LARP_DS_HAPTICS` is on (default on when a PlayStation
@@ -1361,6 +1609,91 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_motors_hum_on_the_actuators_only_while_they_run() {
+        let mut hum = Hum::default();
+        let mut frames = [[0.0f32; 2]; 480];
+        assert!(!hum.add(&mut frames, (0.0, 0.0), 1.0));
+        assert!(frames.iter().all(|f| *f == [0.0, 0.0]));
+        assert!(hum.add(&mut frames, (1.0, 0.0), 0.5));
+        let peak = |c: usize| frames.iter().fold(0f32, |m, f| m.max(f[c].abs()));
+        assert!((peak(0) - Hum::LEVEL * 0.5).abs() < 0.01);
+        assert_eq!(peak(1), 0.0);
+        assert_eq!(hum.t, 480 % (RATE / 20));
+        assert!(!hum.add(&mut frames, (0.0, 0.0), 1.0));
+        assert_eq!(hum.t, 0);
+    }
+
+    #[test]
+    fn set_motors_keeps_the_high_bytes_heavy_first() {
+        set_motors((0xFF00, 0x8000));
+        let (heavy, light) = motors();
+        assert_eq!(heavy, 1.0);
+        assert!((light - 128.0 / 255.0).abs() < 1e-6);
+        set_motors((0, 0));
+        assert_eq!(motors(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn each_link_streams_on_its_own_flag() {
+        BLUETOOTH_STREAMING.store(true, Ordering::Release);
+        assert!(streaming(true));
+        BLUETOOTH_STREAMING.store(false, Ordering::Release);
+        assert!(!streaming(true));
+    }
+
+    #[test]
+    fn bluetooth_samples_are_band_limited_signed_bytes_every_sixteenth_frame() {
+        let mut band = super::super::band::Band::new();
+        let quiet = [[0.0f32; 2]; BT_BLOCK];
+        assert_eq!(bluetooth_samples(&mut band, &quiet, 4.0), [0; super::super::playstation::HAPTICS_SAMPLES]);
+        let loud = [[1.0f32, -1.0]; BT_BLOCK];
+        let mut last = [0i8; super::super::playstation::HAPTICS_SAMPLES];
+        for _ in 0..4 {
+            last = bluetooth_samples(&mut band, &loud, 1.0);
+        }
+        assert!(last.chunks_exact(2).all(|pair| pair[0] >= 126 && pair[1] <= -126));
+        assert_eq!(BT_BLOCK, 512);
+    }
+
+    #[test]
+    fn with_the_ps5_gain_in_the_title_ours_defaults_to_unity() {
+        assert_eq!(default_gain_db(true), 0.0);
+        assert_eq!(default_gain_db(false), DEFAULT_GAIN_DB);
+        assert_eq!(decibels_to_gain(None, default_gain_db(true)), 1.0);
+        assert!((decibels_to_gain(Some("6"), default_gain_db(true)) - 10f32.powf(0.3)).abs() < 1e-6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn haptics_yield_to_the_mod_once_it_is_planned() {
+        assert!(!yields_to_mod());
+        defer_to_mod();
+        assert!(yields_to_mod());
+    }
+
+    #[test]
+    fn the_mod_is_known_by_both_of_its_file_names() {
+        assert!(DUALSENSE_MOD.contains(&"dualsense-ps5.dll"));
+        assert!(DUALSENSE_MOD.contains(&"dualsense_ps5.dll"));
+    }
+
+    #[test]
+    fn the_saved_haptics_gain_reaches_the_pad_in_decibels() {
+        use crate::settings::lmb_config::{LmbDocument, StartupEnv, build_startup_plan};
+        let exported = |gain: i64| {
+            let doc = LmbDocument::parse(&format!("[controls]\nds_haptics_gain = {gain}\n"));
+            build_startup_plan(&doc, false).resolve(|_| false).into_iter().find_map(|change| match change {
+                StartupEnv::Menu("LARP_HAPTICS_GAIN_DB", value) => Some(value),
+                _ => None,
+            })
+        };
+        assert_eq!(gain_from_text(exported(-6).as_deref()), 10f32.powf(-6.0 / 20.0));
+        assert_eq!(gain_from_text(exported(12).as_deref()), 10f32.powf(12.0 / 20.0));
+        assert_eq!(exported(0), None);
+        assert_eq!(gain_from_text(exported(0).as_deref()), 10f32.powf(DEFAULT_GAIN_DB / 20.0));
+    }
 
     #[test]
     fn ring_keeps_order_and_drops_oldest() {
@@ -1452,6 +1785,28 @@ mod tests {
             "retry wait should wake promptly on USB reconnect or shutdown"
         );
         waker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabling_and_reenabling_haptics_updates_mixer_capture() {
+        let old = ENABLED.load(Ordering::Acquire);
+        for on in [false, true] {
+            set_haptics(on);
+            assert_eq!(ENABLED.load(Ordering::Acquire), on);
+        }
+        set_haptics(old);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dualsense_off_disables_even_explicit_ps5_feel() {
+        use super::super::playstation::Mode;
+
+        assert!(!super::ps5_feel_enabled(Mode::Off, Some("1"), || panic!("no pad probe while disabled")));
+        assert!(super::ps5_feel_enabled(Mode::Auto, Some("1"), || false));
+        assert!(super::ps5_feel_enabled(Mode::Auto, None, || true));
+        assert!(!super::ps5_feel_enabled(Mode::Auto, None, || false));
     }
 
     #[test]
@@ -2042,5 +2397,25 @@ mod tests {
             }
             unsafe { VirtualFree(page, 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn speaker_off_skips_pad_speaker_hook_and_mutes_radio_and_supports_plus_12db() {
+        assert!(!should_hook_pad_speaker(false));
+        assert!(should_hook_pad_speaker(true));
+        // +12 dB speaker gain (#141): 10^(12/20) ~= 3.98107
+        let gain_12 = speaker_gain_from_text(Some("12"));
+        assert!((gain_12 - 10f32.powf(12.0 / 20.0)).abs() < 1e-4, "got {gain_12}");
+        let gain_plus12 = speaker_gain_from_text(Some("+12.0"));
+        assert!((gain_plus12 - gain_12).abs() < 1e-4);
+        // When SPEAKER is off, interleave writes silence to channels 1 & 2 even if buffer has samples.
+        let mut out = [99.0f32; 8];
+        interleave(&[[0.25, -0.25], [0.5, -0.5]], &[[0.8, 0.8], [-0.8, -0.8]], 1.0, 0.0, 4, &mut out);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[4], 0.0);
+        assert_eq!(out[5], 0.0);
+        assert_eq!(out[2], 0.25);
+        assert_eq!(out[3], -0.25);
     }
 }

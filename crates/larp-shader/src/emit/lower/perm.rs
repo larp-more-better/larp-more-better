@@ -340,6 +340,7 @@ mod tests {
                 slot_views: l.slot_views,
                 flat_tables: l.flat_tables,
                 promo_cbvs: l.promo_cbvs,
+                static_views: l.static_views,
             }
         }
 

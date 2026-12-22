@@ -238,6 +238,10 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    let _ = larp_gpu::shader_cache::flush_timeout(larp_gpu::shader_cache::EXIT_FLUSH_TIMEOUT);
+    larp_gpu::nvtex_store::shutdown();
+    super::lifecycle::report_exit();
+    larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     host::exit(code)
 }
 
@@ -245,6 +249,7 @@ pub extern "C" fn exit(code: i32) -> ! {
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
     super::gameinput::shutdown();
+    crate::settings::boot::release_lock();
     host::abort()
 }
 
@@ -253,6 +258,7 @@ pub extern "C" fn abort() -> ! {
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
     super::gameinput::shutdown();
+    crate::settings::boot::release_lock();
     host::abort()
 }
 
@@ -320,9 +326,11 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
-    if process as isize == -1 {
+    if process as isize == -1 || host::is_current_process(process) {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        super::xgamesave::drain_on_exit();
+        larp_gpu::nvtex_store::shutdown();
         super::lifecycle::report_exit();
         larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     }
@@ -588,6 +596,11 @@ mod host {
     pub(super) fn abort() -> ! {
         // SAFETY: see above.
         unsafe { crt_abort() }
+    }
+
+    pub(super) fn is_current_process(process: *mut c_void) -> bool {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessId};
+        unsafe { GetProcessId(process) == GetCurrentProcessId() }
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {

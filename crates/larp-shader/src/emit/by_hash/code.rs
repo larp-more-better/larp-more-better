@@ -1904,6 +1904,13 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // Ultrawide 16-pixel lighting tiles: CS_ShadowRenderTiledMiscHairAlphaPPPC_9945271c_Wrapped.
     Code { len: 72448, fnv: 0x9f01b41d71619e8d, from: 0xcc, to: 0xd4, every_host: true, words: &[0xbf82465d, 0xbf800000] },
     Code { len: 72448, fnv: 0x9f01b41d71619e8d, from: 0x11a44, to: 0x11a60, every_host: true, words: &[0x9380ff01, 0x00080000, 0xbf0d9e01, 0xbf840001, 0xbe801d88, 0xbf078000, 0xbf82b99d] },
+    Code { len: 34048, fnv: 0x1e7759296a0c3ea4, from: 0x6bc8, to: 0x6bd4, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
+    Code { len: 34240, fnv: 0xb45b79d06f097bca, from: 0x6ca8, to: 0x6cb4, every_host: true, words: &[0x7e0c0f07, 0xd7460006, 0x04190306] },
+    Code { len: 65472, fnv: 0xb1ff1c277dc854c6, from: 0xd468, to: 0xd474, every_host: true, words: &[0x7e0c0f07, 0xd7460006, 0x04190306] },
+    Code { len: 30464, fnv: 0xc46ae4d2728f03c6, from: 0x5de0, to: 0x5dec, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
+    Code { len: 57152, fnv: 0x819b5549368af520, from: 0xb3f8, to: 0xb404, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
+    Code { len: 65216, fnv: 0x4c0445eed7734714, from: 0xd370, to: 0xd37c, every_host: true, words: &[0x7e000f07, 0xd7460000, 0x04010300] },
+    Code { len: 14976, fnv: 0xaaea44c8ba0b0c9e, from: 0x4ac, to: 0x4b8, every_host: true, words: &[0x7e220f0f, 0xd7460011, 0x04450311] },
 
 ]
 }

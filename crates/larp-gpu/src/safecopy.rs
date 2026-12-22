@@ -271,6 +271,68 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
     ".p2align 4",
+    ".globl larp_read_in_place_small",
+    ".def larp_read_in_place_small; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_small",
+    "larp_read_in_place_small:",
+    ".seh_endprologue",
+    "test r8, r8",
+    "jz 8f",
+    ".globl larp_read_in_place_small_at",
+    "larp_read_in_place_small_at:",
+    "cmp r8, 16",
+    "jae 4f",
+    "cmp r8, 8",
+    "jae 3f",
+    "cmp r8, 4",
+    "jae 2f",
+    "mov r10, r8",
+    "shr r10, 1",
+    "movzx eax, byte ptr [rdx]",
+    "movzx r9d, byte ptr [rdx + r10]",
+    "movzx r11d, byte ptr [rdx + r8 - 1]",
+    "mov byte ptr [rcx], al",
+    "mov byte ptr [rcx + r10], r9b",
+    "mov byte ptr [rcx + r8 - 1], r11b",
+    "jmp 8f",
+    "2:",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "jmp 8f",
+    "3:",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "jmp 8f",
+    "4:",
+    "cmp r8, 32",
+    "ja 5f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "vmovdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "jmp 8f",
+    "5:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    ".globl larp_read_in_place_small_end",
+    "larp_read_in_place_small_end:",
+    "vzeroupper",
+    "8:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_small_fault",
+    "larp_read_in_place_small_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
     ".globl larp_read_16_safe",
     ".def larp_read_16_safe; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_16_safe",
@@ -299,6 +361,7 @@ unsafe extern "C" {
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_fast(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_16_safe(dst: *mut u8, src: *const u8) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
@@ -310,9 +373,52 @@ unsafe extern "C" {
     static larp_read_in_place_fast_at: u8;
     static larp_read_in_place_fast_end: u8;
     static larp_read_in_place_fast_fault: u8;
+    static larp_read_in_place_small_at: u8;
+    static larp_read_in_place_small_end: u8;
+    static larp_read_in_place_small_fault: u8;
     static larp_read_16_safe_at: u8;
     static larp_read_16_safe_end: u8;
     static larp_read_16_safe_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+const SMALL_COPY_BELOW: usize = 64;
+
+#[cfg(target_arch = "x86_64")]
+fn parse_vex128(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        ["1", "on", "true", "yes"].iter().any(|on| value.eq_ignore_ascii_case(on))
+    })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+static SMALL_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, target_arch = "x86_64"))]
+static VEX128_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(target_arch = "x86_64")]
+fn vex128_small_copy() -> bool {
+    #[cfg(test)]
+    match VEX128_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_vex128(std::env::var("LARP_SAFECOPY_VEX128").ok().as_deref());
+        tracing::info!(on, "LARP_SAFECOPY_VEX128 small in-place copies");
+        on
+    })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn set_vex128_small_copy(on: bool) -> bool {
+    let was = vex128_small_copy();
+    VEX128_FORCED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    was
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -322,6 +428,11 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     let avx2 = *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
     let fast = avx2 && crate::w4::guest_read_fast();
     crate::w4::guest_read(len, fast);
+    if avx2 && len < SMALL_COPY_BELOW && vex128_small_copy() {
+        #[cfg(test)]
+        SMALL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return unsafe { larp_read_in_place_small(dst, src, len) };
+    }
     if fast {
         return unsafe { larp_read_in_place_fast(dst, src, len) };
     }
@@ -382,6 +493,12 @@ fn install() {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_fast_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            let small_at = std::ptr::addr_of!(larp_read_in_place_small_at) as usize;
+            let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+            if rip >= small_at && rip < small_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             EXCEPTION_CONTINUE_SEARCH
         }
     }
@@ -418,7 +535,12 @@ pub(crate) fn is_in_place_rip(rip: u64) -> bool {
         let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
         let fast_at = std::ptr::addr_of!(larp_read_in_place_fast_at) as usize;
         let fast_end = std::ptr::addr_of!(larp_read_in_place_fast_end) as usize;
-        (r >= at && r < end) || (r >= avx2_at && r < avx2_end) || (r >= fast_at && r < fast_end)
+        let small_at = std::ptr::addr_of!(larp_read_in_place_small_at) as usize;
+        let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+        (r >= at && r < end)
+            || (r >= avx2_at && r < avx2_end)
+            || (r >= fast_at && r < fast_end)
+            || (r >= small_at && r < small_end)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -674,6 +796,51 @@ pub(crate) fn read_16_aligned_safe(src: *const u8, dst: &mut Aligned16, own_memo
     }
 }
 
+/// Software-prefetches the leading cache lines of `[src, src + len)` into L1d
+/// (`_MM_HINT_T0`) so batch copy loops overlap DDR5/L3 load latency across items.
+///
+/// On x86-64, `PREFETCHT0` is a fault-free architectural hint that never traps,
+/// faults, or consumes `PAGE_GUARD` on unmapped or protected pages.
+#[inline(always)]
+pub(crate) fn prefetch_range(src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: `_mm_prefetch` emits `prefetcht0`, a read hint that never faults on any
+        // virtual address and never sets PTE Dirty bits (a TLB walk on mapped pages may set
+        // PTE Accessed bits only); `wrapping_add` avoids pointer-in-bounds preconditions.
+        unsafe {
+            _mm_prefetch(src.cast::<i8>(), _MM_HINT_T0);
+            if len <= 64 {
+                _mm_prefetch(src.wrapping_add(len - 1).cast::<i8>(), _MM_HINT_T0);
+            } else if len <= 128 {
+                _mm_prefetch(src.wrapping_add(64).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(src.wrapping_add(len - 1).cast::<i8>(), _MM_HINT_T0);
+            } else {
+                _mm_prefetch(src.wrapping_add(64).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(src.wrapping_add(128).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(
+                    src.wrapping_add((len - 1).min(192)).cast::<i8>(),
+                    _MM_HINT_T0,
+                );
+                // Hardware stream prefetchers stop at 4 KiB virtual page boundaries;
+                // pre-trigger the next 4 KiB page's dTLB walk + DRAM activate when straddling.
+                let page_off = (src as usize) & 4095;
+                if len > 4096 - page_off {
+                    _mm_prefetch(src.wrapping_add(4096 - page_off).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = src;
+    }
+}
+
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -924,6 +1091,132 @@ mod tests {
     }
 
     #[test]
+    fn vex128_small_copy_defaults_off_and_parses_on_spellings() {
+        assert!(!parse_vex128(None));
+        for value in ["1", " on ", "TRUE", "\tYes\n"] {
+            assert!(parse_vex128(Some(value)), "{value:?}");
+        }
+        for value in ["", "0", "off", "false", "no", "2", "enabled"] {
+            assert!(!parse_vex128(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_small_copy_writes_each_byte_asked_and_no_other() {
+        if !has_avx2() {
+            return;
+        }
+        let source = pattern(256);
+        for len in 0..SMALL_COPY_BELOW {
+            for dst_at in 0..40 {
+                let src_at = (dst_at * 5 + len) % 37;
+                let mut got = vec![0xEEu8; len + 96];
+                let mut want = got.clone();
+                want[dst_at..dst_at + len].copy_from_slice(&source[src_at..src_at + len]);
+                let failed = unsafe { larp_read_in_place_small(got.as_mut_ptr().add(dst_at), source.as_ptr().add(src_at), len) };
+                assert_eq!(failed, 0);
+                assert!(got == want, "len {len} dst {dst_at} src {src_at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_small_copy_touches_nothing_past_its_ranges_and_fails_cleanly_past_them() {
+        if !has_avx2() {
+            return;
+        }
+        ensure_installed();
+        let mut from = Fenced::new(1);
+        let mut to = Fenced::new(1);
+        let bytes = pattern(PAGE);
+        from.open().copy_from_slice(&bytes);
+        let mut ours = vec![0u8; 256];
+        for len in 1..SMALL_COPY_BELOW {
+            ours.fill(0xEE);
+            assert_eq!(unsafe { larp_read_in_place_small(ours.as_mut_ptr().add(3), from.ending(len), len) }, 0, "len {len}");
+            assert!(ours[3..3 + len] == bytes[PAGE - len..], "len {len}");
+            assert!(ours[..3].iter().chain(&ours[3 + len..]).all(|&b| b == 0xEE), "len {len}");
+            to.open().fill(0xEE);
+            assert_eq!(unsafe { larp_read_in_place_small(to.ending(len), bytes.as_ptr().add(1), len) }, 0, "len {len}");
+            let written = to.open();
+            assert!(written[PAGE - len..] == bytes[1..1 + len], "len {len}");
+            assert!(written[..PAGE - len].iter().all(|&b| b == 0xEE), "len {len}");
+            for over in [1, len.div_ceil(2), len, 40] {
+                ours.fill(0xEE);
+                let read_over = unsafe { larp_read_in_place_small(ours.as_mut_ptr(), from.ending(len).add(over), len) };
+                assert_eq!(read_over, 1, "a read {over} past the source, len {len}");
+                assert!(ours.iter().all(|&b| b == 0xEE), "a faulting read wrote, len {len} over {over}");
+                let write_over = unsafe { larp_read_in_place_small(to.ending(len).add(over), bytes.as_ptr(), len) };
+                assert_eq!(write_over, 1, "a write {over} past the destination, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_in_place_copies_every_length_to_128_with_the_small_copy_on_and_off() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = DISPATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_installed();
+        let source = pattern(512);
+        let was = set_vex128_small_copy(false);
+        for on in [false, true] {
+            set_vex128_small_copy(on);
+            let before = SMALL_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+            for len in 0..=128 {
+                for dst_at in [0, 1, 7, 16, 31] {
+                    let src_at = (dst_at * 3 + len) % 29;
+                    let mut got = vec![0xEEu8; len + 64];
+                    let mut want = got.clone();
+                    want[dst_at..dst_at + len].copy_from_slice(&source[src_at..src_at + len]);
+                    let failed = unsafe { read_in_place(got.as_mut_ptr().add(dst_at), source.as_ptr().add(src_at), len) };
+                    assert_eq!(failed, 0, "on {on} len {len}");
+                    assert!(got == want, "on {on} len {len} dst {dst_at} src {src_at}");
+                }
+            }
+            let small = SMALL_COPIES.load(std::sync::atomic::Ordering::Relaxed) - before;
+            match (on, has_avx2()) {
+                (true, true) => assert!(small >= 5 * SMALL_COPY_BELOW as u64, "{small}"),
+                _ => assert_eq!(small, 0),
+            }
+        }
+        set_vex128_small_copy(was);
+    }
+
+    #[test]
+    fn the_small_copy_is_the_readers_copy_when_on_and_faults_cleanly_under_our_write() {
+        if !has_avx2() {
+            return;
+        }
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = DISPATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_installed();
+        let mut from = Fenced::new(1);
+        let mut to = Fenced::new(1);
+        let bytes = pattern(PAGE);
+        from.open().copy_from_slice(&bytes);
+        let _remap = crate::watch::title_memory_remapping(to.base as usize, 2 * PAGE);
+        drop(_remap);
+        let was = set_vex128_small_copy(true);
+        let small_at = std::ptr::addr_of!(larp_read_in_place_small_at) as u64;
+        let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as u64;
+        assert!(small_at < small_end && is_in_place_rip(small_at) && is_in_place_rip(small_end - 1));
+        assert!(!is_in_place_rip(small_end));
+        let mut ours = vec![0u8; PAGE];
+        for len in [1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63] {
+            assert!(copy_known(from.ending(len), ours.as_mut_ptr(), len), "len {len}");
+            assert!(ours[..len] == bytes[PAGE - len..], "len {len}");
+            assert!(!copy_known(from.ending(len).wrapping_add(1), ours.as_mut_ptr(), len), "len {len}");
+            let at = to.ending(len);
+            let (over, inside) = crate::watch::our_write(to.base as usize, 2 * PAGE, || {
+                (write_in_place(at.wrapping_add(1), bytes.as_ptr(), len), write_in_place(at, bytes.as_ptr(), len))
+            });
+            assert!(inside && !over, "len {len}");
+            assert!(to.open()[PAGE - len..] == bytes[..len], "len {len}");
+        }
+        set_vex128_small_copy(was);
+    }
+
+    #[test]
     fn the_fast_copy_is_the_readers_copy_when_asked_and_faults_cleanly_under_our_write() {
         if !has_avx2() {
             return;
@@ -1088,6 +1381,124 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_range_and_fast_copy_preserve_guard_pages_and_recover_on_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        ensure_installed();
+
+        // 3 pages: pages 0..2 RW, page 2 protected with PAGE_READWRITE | PAGE_GUARD.
+        let alloc = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                3 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!alloc.is_null());
+        struct GuardFree(*mut u8);
+        impl Drop for GuardFree {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+        let _free = GuardFree(alloc);
+
+        let bytes = pattern(2 * PAGE);
+        unsafe { std::slice::from_raw_parts_mut(alloc, 2 * PAGE).copy_from_slice(&bytes) };
+        let guard_page = unsafe { alloc.add(2 * PAGE) };
+        let mut old = 0u32;
+        assert!(
+            unsafe {
+                VirtualProtect(
+                    guard_page.cast(),
+                    PAGE,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                )
+            } != 0
+        );
+
+        // 1) `prefetch_range` on null, freed (`MEM_FREE`), and directly on a `PAGE_GUARD` page
+        //    must neither fault nor consume the one-shot `PAGE_GUARD` bit (runs even without AVX2).
+        prefetch_range(std::ptr::null(), 0);
+        prefetch_range(std::ptr::null(), 4096);
+        let temp = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!temp.is_null());
+        unsafe { VirtualFree(temp.cast(), 0, MEM_RELEASE) };
+        prefetch_range(temp, 96);
+        prefetch_range(temp, 4096);
+
+        prefetch_range(guard_page, 64);
+        prefetch_range(guard_page, 96);
+        prefetch_range(guard_page, 512);
+
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+        let got = unsafe { VirtualQuery(guard_page.cast(), &mut mbi, mbi_size) };
+        assert_eq!(got, mbi_size);
+        assert_ne!(
+            mbi.Protect & PAGE_GUARD,
+            0,
+            "prefetch_range must not consume PAGE_GUARD"
+        );
+
+        if !has_avx2() {
+            let ok = unsafe { VirtualProtect(guard_page.cast(), PAGE, PAGE_NOACCESS, &mut old) };
+            assert_ne!(ok, 0);
+            prefetch_range(guard_page, 96);
+            return;
+        }
+
+        // 2) `prefetch_range` + fast copies (1..=8192 B, including 65..=128 and 129..=192)
+        //    ending right at the PAGE_GUARD boundary must copy exact bytes and keep PAGE_GUARD.
+        let mut dst = vec![0xCCu8; 2 * PAGE + 64];
+        for len in [
+            1usize, 64, 96, 128, 129, 160, 192, 256, 511, 512, 1024, 4096, 8192,
+        ] {
+            for dst_off in [0usize, 7, 19, 31] {
+                dst.fill(0xCC);
+                let src_end = unsafe { alloc.add(2 * PAGE - len) };
+                prefetch_range(src_end, len);
+                let dst_ptr = unsafe { dst.as_mut_ptr().add(dst_off) };
+                let rc = unsafe { larp_read_in_place_fast(dst_ptr, src_end, len) };
+                assert_eq!(rc, 0, "len={len} dst_off={dst_off}");
+                assert_eq!(&dst[dst_off..dst_off + len], &bytes[2 * PAGE - len..]);
+                let got = unsafe { VirtualQuery(guard_page.cast(), &mut mbi, mbi_size) };
+                assert_eq!(got, mbi_size);
+                assert_ne!(
+                    mbi.Protect & PAGE_GUARD,
+                    0,
+                    "prefetch_range + fast copy len={len} dst={dst_off} touched PAGE_GUARD"
+                );
+            }
+        }
+
+        // 3) Switch tail fence to PAGE_NOACCESS and verify `prefetch_range` fault-freedom
+        //    on `PAGE_NOACCESS` plus partial-fault recovery in `larp_read_in_place_fast`.
+        assert!(unsafe { VirtualProtect(guard_page.cast(), PAGE, PAGE_NOACCESS, &mut old) } != 0);
+        prefetch_range(guard_page, 64);
+        prefetch_range(guard_page, 96);
+        prefetch_range(guard_page, 512);
+        for len in [512usize, 1024, 4096] {
+            for over in [1usize, 64, 384] {
+                let bad_src = unsafe { alloc.add(2 * PAGE - len + over) };
+                let rc = unsafe { larp_read_in_place_fast(dst.as_mut_ptr(), bad_src, len) };
+                assert_eq!(rc, 1, "VEH fault recovery failed (len={len}, over={over})");
+            }
+        }
+    }
+
+    #[test]
     fn read_16_safe_catches_guard_page_toctou_without_terminating() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc,
@@ -1148,5 +1559,317 @@ mod tests {
             }
         }
         println!("W4_GUEST_READ_SUM base_ns={:.2} fast_ns={:.2}", sums[0], sums[1]);
+    }
+
+    #[test]
+    #[ignore = "timing"]
+    fn cold_dram_and_hot_cache_scatter_bench() {
+        assert!(has_avx2(), "AVX2 required for safecopy benchmark");
+        let _w4_guard = crate::w4::TEST_GATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = DISPATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_installed();
+
+        assert!(crate::w4::guest_read_fast(), "shipping default must enable guest_read_fast");
+        const ARENA_BYTES: usize = 256 << 20; // 256 MiB (> 96 MiB V-Cache & > 64 MiB L3)
+        const EVICT_BYTES: usize = 192 << 20; // 192 MiB eviction buffer (2x 96 MiB V-Cache)
+        const SCRATCH_RING: usize = 32 << 10; // 32 KiB hot destination scratch ring
+        const PREFETCH_AHEAD: usize = 6;
+        const SAMPLES: usize = 7;
+
+        // Allocate 256 MiB arena via VirtualAlloc (64 KiB aligned for `titleviews`).
+        // Does not touch `crate::regions` or override shipping `LARP_W4_GUEST_READ_FAST` default.
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let arena_ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                ARENA_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!arena_ptr.is_null(), "VirtualAlloc 256 MiB failed");
+        struct ArenaFree(*mut u8);
+        impl Drop for ArenaFree {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+        let _arena_free = ArenaFree(arena_ptr);
+
+        let words =
+            unsafe { std::slice::from_raw_parts_mut(arena_ptr.cast::<u64>(), ARENA_BYTES / 8) };
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for w in words.iter_mut() {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            *w = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        }
+
+        let arena_base = arena_ptr as usize;
+        crate::titleviews::title_memory_view(arena_base, ARENA_BYTES, 0x57A6_E299, 0);
+        struct BenchViewCleanup(usize, usize);
+        impl Drop for BenchViewCleanup {
+            fn drop(&mut self) {
+                crate::titleviews::views_gone(self.0, self.1);
+            }
+        }
+        let _view_cleanup = BenchViewCleanup(arena_base, ARENA_BYTES);
+
+        let mut evict = vec![0x5Au64; EVICT_BYTES / 8];
+        let mut flush_caches = |round: u64| {
+            let mut sum = round;
+            let mut i = 0usize;
+            while i < evict.len() {
+                let v = unsafe { std::ptr::read_volatile(evict.as_ptr().add(i)) };
+                sum = sum.wrapping_add(v);
+                unsafe { std::ptr::write_volatile(evict.as_mut_ptr().add(i), v.wrapping_add(1)) };
+                i += 8;
+            }
+            std::hint::black_box(sum);
+        };
+
+        let mut dst_buf = vec![0u8; SCRATCH_RING + (64 << 10)];
+        {
+            let was = crate::w4::set_stats(true);
+            let before = crate::w4::counted(crate::w4::Count::GuestReadsFast);
+            let _step = step();
+            crate::host::copy_mapped(dst_buf.as_mut_ptr(), arena_ptr.cast_const(), 64, false);
+            let delta = crate::w4::counted(crate::w4::Count::GuestReadsFast) - before;
+            crate::w4::set_stats(was);
+            assert_eq!(delta, 1, "copy_mapped must take larp_read_in_place_fast_at");
+        }
+
+        let make_offsets = |max_len: usize, count: usize, seed: u64| -> Vec<usize> {
+            let total_pages = (ARENA_BYTES - max_len - 4096) / 4096;
+            let mut pages: Vec<usize> = (0..total_pages).collect();
+            let mut s = seed | 1;
+            for i in (1..pages.len()).rev() {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let j = (s.wrapping_mul(0x2545_F491_4F6C_DD1D) as usize) % (i + 1);
+                pages.swap(i, j);
+            }
+            pages
+                .into_iter()
+                .take(count)
+                .enumerate()
+                .map(|(k, p)| p * 4096 + 192 + ((k * 37) & 63))
+                .collect()
+        };
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+
+        // 1) Cold-DRAM deferred `Step::Fill` submission batch A/B (`host::copy_mapped` ->
+        //    `safecopy::read` -> `larp_read_in_place_fast_at`): no prefetch vs lookahead 6.
+        for &(size, count) in &[
+            (64usize, 8192usize),
+            (256, 8192),
+            (1024, 8192),
+            (4096, 4096),
+            (16384, 2048),
+        ] {
+            let offsets = make_offsets(size, count, 0xBA7C_0000 ^ (size as u64));
+            let mut base_samples = Vec::with_capacity(SAMPLES);
+            let mut pref_samples = Vec::with_capacity(SAMPLES);
+            for s in 0..SAMPLES {
+                flush_caches(100 + s as u64);
+                let started = std::time::Instant::now();
+                for (i, &off) in offsets.iter().enumerate() {
+                    let dst_off = (i * 256) & (SCRATCH_RING - 1);
+                    let _step = step();
+                    crate::host::copy_mapped(
+                        unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                        unsafe { arena_ptr.add(off) },
+                        size,
+                        false,
+                    );
+                }
+                base_samples.push(started.elapsed().as_nanos() as f64 / count as f64);
+                std::hint::black_box(&dst_buf);
+
+                flush_caches(200 + s as u64);
+                let started = std::time::Instant::now();
+                for &off in offsets.iter().take(PREFETCH_AHEAD) {
+                    prefetch_range(unsafe { arena_ptr.add(off) }, size);
+                }
+                for (i, &off) in offsets.iter().enumerate() {
+                    if let Some(&next_off) = offsets.get(i + PREFETCH_AHEAD) {
+                        prefetch_range(unsafe { arena_ptr.add(next_off) }, size);
+                    }
+                    let dst_off = (i * 256) & (SCRATCH_RING - 1);
+                    let _step = step();
+                    crate::host::copy_mapped(
+                        unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                        unsafe { arena_ptr.add(off) },
+                        size,
+                        false,
+                    );
+                }
+                pref_samples.push(started.elapsed().as_nanos() as f64 / count as f64);
+                std::hint::black_box(&dst_buf);
+            }
+            let base_ns = median(base_samples);
+            let pref_ns = median(pref_samples);
+            let base_gbps = (size as f64) / base_ns;
+            let pref_gbps = (size as f64) / pref_ns;
+            let speedup_pct = (base_ns / pref_ns - 1.0) * 100.0;
+            println!(
+                "BENCH_AB suite=COLD_BATCH_COPY_MAPPED size={size} count={count} \
+                 base_ns={base_ns:.2} base_gbps={base_gbps:.3} \
+                 pref_ns={pref_ns:.2} pref_gbps={pref_gbps:.3} speedup_pct={speedup_pct:+.1}"
+            );
+        }
+
+        // 2) Mixed copy-size distribution (50% 64B, 25% 256B, 12.5% 1KiB, 8.5% 4KiB, 4% 16KiB).
+        {
+            let count = 8192usize;
+            let offsets = make_offsets(16384, count, 0xABCD_1234);
+            let sizes: Vec<usize> = (0..count)
+                .map(|i| match i % 200 {
+                    0..=99 => 64,
+                    100..=149 => 256,
+                    150..=174 => 1024,
+                    175..=191 => 4096,
+                    _ => 16384,
+                })
+                .collect();
+            let avg_bytes = sizes.iter().sum::<usize>() as f64 / count as f64;
+            let mut base_samples = Vec::with_capacity(SAMPLES);
+            let mut pref_samples = Vec::with_capacity(SAMPLES);
+            for s in 0..SAMPLES {
+                flush_caches(300 + s as u64);
+                let started = std::time::Instant::now();
+                for i in 0..count {
+                    let dst_off = (i * 256) & (SCRATCH_RING - 1);
+                    let _step = step();
+                    crate::host::copy_mapped(
+                        unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                        unsafe { arena_ptr.add(offsets[i]) },
+                        sizes[i],
+                        false,
+                    );
+                }
+                base_samples.push(started.elapsed().as_nanos() as f64 / count as f64);
+
+                flush_caches(400 + s as u64);
+                let started = std::time::Instant::now();
+                for k in 0..PREFETCH_AHEAD.min(count) {
+                    prefetch_range(unsafe { arena_ptr.add(offsets[k]) }, sizes[k]);
+                }
+                for i in 0..count {
+                    if i + PREFETCH_AHEAD < count {
+                        let next_src = unsafe { arena_ptr.add(offsets[i + PREFETCH_AHEAD]) };
+                        prefetch_range(next_src, sizes[i + PREFETCH_AHEAD]);
+                    }
+                    let dst_off = (i * 256) & (SCRATCH_RING - 1);
+                    let _step = step();
+                    crate::host::copy_mapped(
+                        unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                        unsafe { arena_ptr.add(offsets[i]) },
+                        sizes[i],
+                        false,
+                    );
+                }
+                pref_samples.push(started.elapsed().as_nanos() as f64 / count as f64);
+            }
+            let base_ns = median(base_samples);
+            let pref_ns = median(pref_samples);
+            let base_gbps = avg_bytes / base_ns;
+            let pref_gbps = avg_bytes / pref_ns;
+            let speedup_pct = (base_ns / pref_ns - 1.0) * 100.0;
+            println!(
+                "BENCH_AB suite=COLD_BATCH_COPY_MAPPED size=MIXED count={count} \
+                 base_ns={base_ns:.2} base_gbps={base_gbps:.3} \
+                 pref_ns={pref_ns:.2} pref_gbps={pref_gbps:.3} speedup_pct={speedup_pct:+.1}"
+            );
+        }
+
+        // 3) Hot-L1 (16 KiB) & Hot-L2 (256 KiB) A/B measuring actual `prefetch_range` overhead
+        //    on warm cache hits (interleaved A-B-B-A across `copy_known` and `safecopy::read`).
+        for &(suite, ws_bytes) in &[
+            ("HOT_L1_BATCH_AB", 16 << 10),
+            ("HOT_L2_BATCH_AB", 256 << 10),
+        ] {
+            let mask = (ws_bytes / 2) - 1;
+            for &size in &[64usize, 96, 256, 1024, 4096] {
+                let iters = if size <= 1024 {
+                    131_072usize
+                } else {
+                    32_768usize
+                };
+                for i in 0..1024 {
+                    let off = (i * 64) & mask;
+                    assert!(read(
+                        unsafe { arena_ptr.add(off) },
+                        dst_buf.as_mut_ptr(),
+                        size
+                    ));
+                }
+                let mut base_samples = Vec::with_capacity(SAMPLES);
+                let mut pref_samples = Vec::with_capacity(SAMPLES);
+                for s in 0..SAMPLES {
+                    let run_base = |dst_buf: &mut [u8]| {
+                        let started = std::time::Instant::now();
+                        for i in 0..iters {
+                            let off = (i * 64) & mask;
+                            let dst_off = (i * 128) & 4095;
+                            let ok = read(
+                                unsafe { arena_ptr.add(off) },
+                                unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                                size,
+                            );
+                            std::hint::black_box(ok);
+                        }
+                        started.elapsed().as_nanos() as f64 / iters as f64
+                    };
+                    let run_pref = |dst_buf: &mut [u8]| {
+                        let started = std::time::Instant::now();
+                        for k in 0..PREFETCH_AHEAD {
+                            let off = (k * 64) & mask;
+                            prefetch_range(unsafe { arena_ptr.add(off) }, size);
+                        }
+                        for i in 0..iters {
+                            let next_off = ((i + PREFETCH_AHEAD) * 64) & mask;
+                            prefetch_range(unsafe { arena_ptr.add(next_off) }, size);
+                            let off = (i * 64) & mask;
+                            let dst_off = (i * 128) & 4095;
+                            let ok = read(
+                                unsafe { arena_ptr.add(off) },
+                                unsafe { dst_buf.as_mut_ptr().add(dst_off) },
+                                size,
+                            );
+                            std::hint::black_box(ok);
+                        }
+                        started.elapsed().as_nanos() as f64 / iters as f64
+                    };
+                    if s % 2 == 0 {
+                        base_samples.push(run_base(&mut dst_buf));
+                        pref_samples.push(run_pref(&mut dst_buf));
+                    } else {
+                        pref_samples.push(run_pref(&mut dst_buf));
+                        base_samples.push(run_base(&mut dst_buf));
+                    }
+                }
+                let base_ns = median(base_samples);
+                let pref_ns = median(pref_samples);
+                let base_gbps = (size as f64) / base_ns;
+                let pref_gbps = (size as f64) / pref_ns;
+                let delta_pct = (base_ns / pref_ns - 1.0) * 100.0;
+                println!(
+                    "BENCH_AB suite={suite} size={size} count={iters} \
+                     base_ns={base_ns:.2} base_gbps={base_gbps:.3} \
+                     pref_ns={pref_ns:.2} pref_gbps={pref_gbps:.3} speedup_pct={delta_pct:+.1}"
+                );
+            }
+        }
     }
 }

@@ -28,10 +28,10 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 
 /// Distinct 16x-promoted forms of the anisotropic entries in [`TITLE`]
 /// (`TITLE[10]`, `TITLE[14]`, `TITLE[16]`/`TITLE[17]`, `TITLE[18]`), primed
-/// immediately after [`TITLE`] at places `27..31` only when opt-in
-/// `LARP_ANISO_16=1` is latched for this run. Assigning separate places isolates
-/// promoted blobs from default-off blobs (affected pipelines recompile once on
-/// first opt-in run, then hit cache with zero per-run fallback). Append only.
+/// immediately after [`TITLE`] at places `27..31` only when
+/// `LARP_ANISO_16` is latched for this run. Assigning separate places isolates
+/// promoted blobs (affected pipelines recompile once on
+/// first run, then hit cache with zero per-run fallback). Append only.
 const TITLE_ANISO16: [Words; 4] = [
     [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
     [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
@@ -61,7 +61,7 @@ unsafe impl Send for Made {}
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 pub(crate) fn parse_aniso16(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    value.is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 pub(crate) fn aniso16_enabled() -> bool {

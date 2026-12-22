@@ -69,6 +69,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Experimental horizontal first-person field of view at 16:9 in whole
+    /// degrees, 60 to 120 (`larp_hle::settings::first_person_fov`); `None` leaves the title's own.
+    FirstPersonFov,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -107,6 +110,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
         }
     }
 
@@ -132,6 +136,7 @@ impl Target {
             | Target::HdrTonemap { .. }
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::Language => false,
         }
     }
@@ -210,6 +215,19 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+impl Setting {
+    /// Effective timing for a specific choice text (e.g. `frame_generator = skodar|xess` requires a restart).
+    pub fn when_for_choice(&self, choice_text: &str) -> When {
+        if self.target == Target::FrameGenerator && choice_text.eq_ignore_ascii_case("skodar") {
+            When::Start("Skodar hooks Streamline before the host device is made")
+        } else if self.target == Target::FrameGenerator && choice_text.eq_ignore_ascii_case("xess") {
+            When::Start("XeSS frame generation owns the swap chain from startup")
+        } else {
+            self.when
+        }
+    }
+}
+
 const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
@@ -281,8 +299,12 @@ pub const SETTINGS: &[Setting] = &[
             c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -443,9 +465,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Skodar (NVIDIA Streamline swap chain; takes effect on next start). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, Intel XeSS FG, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Skodar (retired alias for NVIDIA Streamline DLSS-G). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0), c("xess", 6.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -473,10 +495,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "vram_limit",
         page: Page::Picture,
         label: "Video memory limit",
-        about: "Holds the layer to a share of the card's own memory (50% to 90%): kept textures and pools stay under it.",
+        about: "Holds the layer to a share of the card's own memory (50% to 95%): kept textures and pools stay under it.",
         target: Target::VramLimit,
         choices: &[
             c("off", 0.0),
+            c("95%", 95.0),
             c("90%", 90.0),
             c("85%", 85.0),
             c("80%", 80.0),
@@ -514,7 +537,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "nvapi_cvv",
         page: Page::Picture,
         label: "NVAPI CPU-Visible VRAM (CVV)",
-        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
+        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. Windows 10 or pre-24H2 Windows 11 ReBAR RTX 30/40/50). Off by default; takes effect on next start.",
         target: Target::NvapiCvv,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
@@ -536,7 +559,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "HDR peak brightness",
         about: "The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (run Windows HDR Calibration for it to be right), or the launcher's HDR peak.",
         target: Target::HdrTonemap { field: 1 },
-        choices: &[c("display", 0.0), c("100", 100.0), c("125", 125.0), c("150", 150.0), c("175", 175.0), c("200", 200.0), c("225", 225.0), c("250", 250.0), c("275", 275.0), c("300", 300.0), c("325", 325.0), c("350", 350.0), c("375", 375.0), c("400", 400.0), c("425", 425.0), c("450", 450.0), c("475", 475.0), c("500", 500.0), c("525", 525.0), c("550", 550.0), c("575", 575.0), c("600", 600.0), c("625", 625.0), c("650", 650.0), c("675", 675.0), c("700", 700.0), c("725", 725.0), c("750", 750.0), c("775", 775.0), c("800", 800.0), c("825", 825.0), c("850", 850.0), c("875", 875.0), c("900", 900.0), c("925", 925.0), c("950", 950.0), c("975", 975.0), c("1000", 1000.0), c("1025", 1025.0), c("1050", 1050.0), c("1075", 1075.0), c("1100", 1100.0), c("1125", 1125.0), c("1150", 1150.0), c("1175", 1175.0), c("1200", 1200.0), c("1225", 1225.0), c("1250", 1250.0), c("1275", 1275.0), c("1300", 1300.0), c("1325", 1325.0), c("1350", 1350.0), c("1375", 1375.0), c("1400", 1400.0), c("1425", 1425.0), c("1450", 1450.0), c("1475", 1475.0), c("1500", 1500.0), c("1525", 1525.0), c("1550", 1550.0), c("1575", 1575.0), c("1600", 1600.0), c("1625", 1625.0), c("1650", 1650.0), c("1675", 1675.0), c("1700", 1700.0), c("1725", 1725.0), c("1750", 1750.0), c("1775", 1775.0), c("1800", 1800.0), c("1825", 1825.0), c("1850", 1850.0), c("1875", 1875.0), c("1900", 1900.0), c("1925", 1925.0), c("1950", 1950.0), c("1975", 1975.0), c("2000", 2000.0), c("2100", 2100.0), c("2200", 2200.0), c("2300", 2300.0), c("2400", 2400.0), c("2500", 2500.0), c("2600", 2600.0), c("2700", 2700.0), c("2800", 2800.0), c("2900", 2900.0), c("3000", 3000.0), c("3100", 3100.0), c("3200", 3200.0), c("3300", 3300.0), c("3400", 3400.0), c("3500", 3500.0), c("3600", 3600.0), c("3700", 3700.0), c("3800", 3800.0), c("3900", 3900.0), c("4000", 4000.0), c("5000", 5000.0), c("6000", 6000.0), c("7000", 7000.0), c("8000", 8000.0), c("9000", 9000.0), c("10000", 10000.0)],
+        choices: &[c("display", 0.0), c("100", 100.0), c("125", 125.0), c("150", 150.0), c("175", 175.0), c("200", 200.0), c("225", 225.0), c("250", 250.0), c("275", 275.0), c("300", 300.0), c("325", 325.0), c("350", 350.0), c("375", 375.0), c("400", 400.0), c("425", 425.0), c("450", 450.0), c("475", 475.0), c("500", 500.0), c("525", 525.0), c("550", 550.0), c("575", 575.0), c("600", 600.0), c("625", 625.0), c("650", 650.0), c("675", 675.0), c("700", 700.0), c("725", 725.0), c("750", 750.0), c("775", 775.0), c("800", 800.0), c("825", 825.0), c("850", 850.0), c("875", 875.0), c("900", 900.0), c("925", 925.0), c("950", 950.0), c("975", 975.0), c("1000", 1000.0), c("1025", 1025.0), c("1050", 1050.0), c("1075", 1075.0), c("1100", 1100.0), c("1125", 1125.0), c("1150", 1150.0), c("1175", 1175.0), c("1200", 1200.0), c("1225", 1225.0), c("1250", 1250.0), c("1275", 1275.0), c("1300", 1300.0), c("1325", 1325.0), c("1350", 1350.0), c("1375", 1375.0), c("1400", 1400.0), c("1425", 1425.0), c("1450", 1450.0), c("1475", 1475.0), c("1500", 1500.0), c("1525", 1525.0), c("1550", 1550.0), c("1575", 1575.0), c("1600", 1600.0), c("1625", 1625.0), c("1650", 1650.0), c("1675", 1675.0), c("1700", 1700.0), c("1725", 1725.0), c("1750", 1750.0), c("1775", 1775.0), c("1800", 1800.0), c("1825", 1825.0), c("1850", 1850.0), c("1875", 1875.0), c("1900", 1900.0), c("1925", 1925.0), c("1950", 1950.0), c("1975", 1975.0), c("2000", 2000.0), c("2100", 2100.0), c("2200", 2200.0), c("2300", 2300.0), c("2400", 2400.0), c("2500", 2500.0), c("2600", 2600.0), c("2700", 2700.0), c("2800", 2800.0), c("2900", 2900.0), c("3000", 3000.0), c("3100", 3100.0), c("3200", 3200.0), c("3300", 3300.0), c("3400", 3400.0), c("3500", 3500.0), c("3600", 3600.0), c("3700", 3700.0), c("3800", 3800.0), c("3900", 3900.0), c("4000", 4000.0), c("4100", 4100.0), c("4200", 4200.0), c("4300", 4300.0), c("4400", 4400.0), c("4500", 4500.0), c("4600", 4600.0), c("4700", 4700.0), c("4800", 4800.0), c("4900", 4900.0), c("5000", 5000.0), c("5100", 5100.0), c("5200", 5200.0), c("5300", 5300.0), c("5400", 5400.0), c("5500", 5500.0), c("5600", 5600.0), c("5700", 5700.0), c("5800", 5800.0), c("5900", 5900.0), c("6000", 6000.0), c("6100", 6100.0), c("6200", 6200.0), c("6300", 6300.0), c("6400", 6400.0), c("6500", 6500.0), c("6600", 6600.0), c("6700", 6700.0), c("6800", 6800.0), c("6900", 6900.0), c("7000", 7000.0), c("7100", 7100.0), c("7200", 7200.0), c("7300", 7300.0), c("7400", 7400.0), c("7500", 7500.0), c("7600", 7600.0), c("7700", 7700.0), c("7800", 7800.0), c("7900", 7900.0), c("8000", 8000.0), c("8100", 8100.0), c("8200", 8200.0), c("8300", 8300.0), c("8400", 8400.0), c("8500", 8500.0), c("8600", 8600.0), c("8700", 8700.0), c("8800", 8800.0), c("8900", 8900.0), c("9000", 9000.0), c("9100", 9100.0), c("9200", 9200.0), c("9300", 9300.0), c("9400", 9400.0), c("9500", 9500.0), c("9600", 9600.0), c("9700", 9700.0), c("9800", 9800.0), c("9900", 9900.0), c("10000", 10000.0)],
         when: When::Now,
         env: Some("LARP_HDR_PEAK_NITS"),
     },
@@ -761,6 +784,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV (Experimental)",
+        about: "Experimental. Base horizontal field of view in first person, measured at 16:9; default keeps the game's own. Zoom and aiming keep their ratio. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[c("60", 60.0), c("61", 61.0), c("62", 62.0), c("63", 63.0), c("64", 64.0), c("65", 65.0), c("66", 66.0), c("67", 67.0), c("68", 68.0), c("69", 69.0), c("70", 70.0), c("71", 71.0), c("72", 72.0), c("73", 73.0), c("74", 74.0), c("75", 75.0), c("76", 76.0), c("77", 77.0), c("78", 78.0), c("79", 79.0), c("80", 80.0), c("81", 81.0), c("82", 82.0), c("83", 83.0), c("84", 84.0), c("85", 85.0), c("86", 86.0), c("87", 87.0), c("88", 88.0), c("89", 89.0), c("90", 90.0), c("91", 91.0), c("92", 92.0), c("93", 93.0), c("94", 94.0), c("95", 95.0), c("96", 96.0), c("97", 97.0), c("98", 98.0), c("99", 99.0), c("100", 100.0), c("101", 101.0), c("102", 102.0), c("103", 103.0), c("104", 104.0), c("105", 105.0), c("106", 106.0), c("107", 107.0), c("108", 108.0), c("109", 109.0), c("110", 110.0), c("111", 111.0), c("112", 112.0), c("113", 113.0), c("114", 114.0), c("115", 115.0), c("116", 116.0), c("117", 117.0), c("118", 118.0), c("119", 119.0), c("120", 120.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -857,6 +890,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -877,7 +911,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
-    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
+    untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms). The High End PC preset uses High because Ultra can flicker on sand and mud.", 0x508, Kind::I32, QUALITY, When::Reset),
     untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
@@ -901,6 +935,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -908,7 +943,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of the shadows of see-through surfaces: low is a quarter, medium and ultra a half, high the full one.", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
@@ -924,6 +959,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -939,3 +975,48 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, QUALITY, SETTINGS, Setting, Target, When};
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is not an option"))
+    }
+
+    #[test]
+    fn the_hidden_lighting_and_raymarch_quality_fields_are_offered_at_the_title_offsets() {
+        for (key, at) in [
+            ("ambient_lighting_quality", 0x494),
+            ("particle_lighting_quality", 0x578),
+            ("volumetrics_raymarch_quality", 0x5e4),
+        ] {
+            let s = option(key);
+            assert_eq!(s.target, Target::Field { at, kind: Kind::I32 }, "{key}");
+            assert_eq!(s.choices, QUALITY, "{key}");
+            assert_eq!(s.when, When::Reset, "{key}");
+        }
+    }
+
+    #[test]
+    fn no_two_options_share_a_block_field() {
+        let mut fields: Vec<usize> = SETTINGS
+            .iter()
+            .filter_map(|s| match s.target {
+                Target::Field { at, .. } => Some(at),
+                _ => None,
+            })
+            .collect();
+        let all = fields.len();
+        fields.sort_unstable();
+        fields.dedup();
+        assert_eq!(fields.len(), all);
+    }
+
+    #[test]
+    fn see_through_shadow_levels_keep_the_title_numbering() {
+        let s = option("shadow_alpha_shadow_quality");
+        let values: Vec<(&str, f64)> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)]);
+    }
+}

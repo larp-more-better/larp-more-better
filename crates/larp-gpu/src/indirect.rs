@@ -37,9 +37,9 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
-use crate::host::{HostList, host};
+use crate::host::{FastMap, HostList, host};
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
@@ -101,6 +101,77 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedMax(budget[8], given.x, was);
         }
         eff_count = 0;
+    }
+    // Zero-GS TOPO(19) indirect argument expansion (no budget atomics or group sync):
+    //   bit 4 (16): DRAW 3 -> 6 triangle-list vertices per rect (ExpandTriangles)
+    //   bit 6 (64): DRAW -> 24-byte [CONSTANT(rects, svert, sinst), DISPATCH_MESH(gx, gy, gz)]
+    if ((has_count & 80u) != 0) {
+        if ((has_count & 1u) != 0) {
+            eff_count = min(eff_count, count_buf[count_offset / 4u]);
+        }
+        if (id.x < eff_count) {
+            uint stride_words = stride / 4u;
+            uint src_at = (args_offset / 4u) + id.x * stride_words;
+            uint raw_vcount = src_args[src_at];
+            uint icount = src_args[src_at + 1u];
+            if (raw_vcount >= MOST_DRAW) {
+                raw_vcount = 0;
+                icount = 0;
+            }
+            uint rects = raw_vcount / 3u;
+            if ((has_count & 64u) != 0) {
+                uint dst_at = id.x * 7u;
+                uint gx = 0;
+                uint gy = 0;
+                uint gz = 0;
+                uint inst_word = 0;
+                if (rects > 0u && icount > 0u) {
+                    uint groups = (rects + 9u) / 10u;
+                    if (groups <= 65535u && icount <= 65535u) {
+                        gx = groups;
+                        gy = icount;
+                        gz = 1u;
+                    } else if (groups <= 65535u) {
+                        // High-instance Z-fold mode (word 2 bit 31 = 1): iid = gz * 65535 + gy < icount.
+                        gx = groups;
+                        gy = 65535u;
+                        gz = (icount + 65534u) / 65535u;
+                        inst_word = 0x80000000u;
+                    } else if (icount <= 65535u) {
+                        gx = 65535u;
+                        gy = icount;
+                        gz = (groups + 65534u) / 65535u;
+                    }
+                    // Keep X, Y, Z <= 65535 and X * Y * Z <= D3D12 Tier 1 DispatchMesh limit (2^22).
+                    if (gz > 65535u || gx == 0u || gy == 0u || gz == 0u
+                        || (gx > (1u << 22) / max(gy, 1u))
+                        || ((gx * gy) > (1u << 22) / max(gz, 1u))) {
+                        gx = 0;
+                        gy = 0;
+                        gz = 0;
+                    }
+                }
+                // Zero-IA D3D12 SV_VertexID & SV_InstanceID are always 0-based;
+                // word 3 carries total_instances to clamp partial Z-fold slices.
+                dst_args[dst_at] = rects;
+                dst_args[dst_at + 1u] = 0u;
+                dst_args[dst_at + 2u] = inst_word;
+                dst_args[dst_at + 3u] = icount;
+                dst_args[dst_at + 4u] = gx;
+                dst_args[dst_at + 5u] = gy;
+                dst_args[dst_at + 6u] = gz;
+            } else {
+                uint dst_at = id.x * stride_words;
+                dst_args[dst_at] = rects * 6u;
+                dst_args[dst_at + 1u] = icount;
+                dst_args[dst_at + 2u] = 0u;
+                dst_args[dst_at + 3u] = 0u;
+                for (uint off = 4u; off < stride_words; off += 1u) {
+                    dst_args[dst_at + off] = src_args[src_at + off];
+                }
+            }
+        }
+        return;
     }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
@@ -453,6 +524,986 @@ const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+/// Zero-GS `TOPO(19)` indirect `DRAW` expansion (`3 -> 6` vertices per rect).
+const RECT_EXPAND_DRAW: u32 = 16;
+/// Zero-GS `TOPO(19)` indirect `DRAW` -> 24-byte `[CONSTANT(3 DW), DISPATCH_MESH]` expansion.
+const RECT_EXPAND_MESH_DRAW: u32 = 64;
+/// Byte stride of one `[CONSTANT(total_rects, base_rect, base_inst_flags, total_instances), DISPATCH_MESH]` record.
+pub(crate) const RECT_MESH_RECORD_BYTES: u32 = 28;
+
+/// Scales a console `TOPO(19)` (`RECTANGLES`) vertex count or start offset
+/// (`3` vertices per rectangle) to a host `TRIANGLELIST` count (`6` vertices per
+/// rectangle, 2 triangles).
+pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
+    (count / 3).saturating_mul(6)
+}
+
+/// Computes `(groups_x, groups_z)` for `rect_list_ms` (`10` rects/group,
+/// `group_id = gz * 65535 + gx`). Returns `(0, 0)` when `rects == 0`.
+#[cfg(test)]
+pub(crate) fn rect_mesh_groups(rects: u32) -> (u32, u32) {
+    if rects == 0 {
+        return (0, 0);
+    }
+    let groups = rects.div_ceil(larp_shader::emit::RECT_MS_GROUP_RECTS);
+    if groups <= larp_shader::emit::RECT_MS_MAX_GROUPS_X {
+        (groups, 1)
+    } else {
+        let gx = larp_shader::emit::RECT_MS_MAX_GROUPS_X;
+        let gz = groups.div_ceil(gx).min(64);
+        (gx, gz)
+    }
+}
+
+/// Records a fast zero-GS compute pass that expands `TOPO(19)` indirect `DRAW`
+/// records (`3 -> 6` vertices per rect) into device-local scratch memory
+/// followed by [`crate::barriers::Wait::ClampAfter`].
+pub(crate) fn expand_rect_draw(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    let spec = (0, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1, stride));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(stride).checked_mul(u64::from(records))?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, RECT_EXPAND_DRAW)
+        .then_some((dst, at, stride))
+}
+
+/// Records a fast zero-GS compute pass that converts `TOPO(19)` indirect `DRAW`
+/// records into 24-byte `[CONSTANT(total_rects, start_vertex, start_instance),
+/// DISPATCH_MESH(gx, gy, gz)]` records for `rect_list_ms`, followed by
+/// [`crate::barriers::Wait::ClampAfter`].
+pub(crate) fn expand_rect_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64, u32)> {
+    let spec = (0, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if records == 0 {
+        return Some((src.0.clone(), src.1, RECT_MESH_RECORD_BYTES));
+    }
+    let (c, budget) = (clamp()?, list.budget()?);
+    let dst_bytes = u64::from(RECT_MESH_RECORD_BYTES)
+        .checked_mul(u64::from(records))
+        .filter(|&b| b <= u64::from(u32::MAX))?;
+    let (dst, at) = list.indirect_slot(dst_bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, RECT_EXPAND_MESH_DRAW)
+        .then_some((dst, at, RECT_MESH_RECORD_BYTES))
+}
+
+/// Dedicated zero-GS `TOPO(19)` batched indirect `DRAW` expansion compute
+/// shader supporting BOTH `RectMode::MeshShader` (`28`-byte `[CONSTANT(4 DW),
+/// DISPATCH_MESH(gx, gy, gz)]`) AND `RectMode::ExpandTriangles` (`stride`-byte
+/// `3 -> 6` vertex expansion). Compiles lazily on first batched pre-pass (`0`
+/// cost when `LARP_ZERO_GS_RECT=off`) and touches no budget UAV, so pre-pass
+/// command lists incur zero `budget()` setup/readback overhead.
+///
+/// Written for both Microsoft `D3DCompile` and Wine `vkd3d-shader`.
+const RECT_BATCH_SOURCE: &str = r#"
+cbuffer RectBatch : register(b0) {
+    uint entry_count;
+    // Bit 0: direct single-job mode (no table lookup);
+    // Bit 1: direct mode has_count;
+    // Bit 2: direct mode is_mesh (28B MeshShader record vs stride-byte Draw record).
+    uint flags;
+    // Table mode: starting entry index in `batch_table`. Direct mode: `src_offset / 4`.
+    uint base_word_off;
+    // Direct mode: `stride / 4`.
+    uint stride_words;
+    // Direct mode: `count_offset / 4`.
+    uint count_word_off;
+    // Direct mode: `dst_offset / 4`.
+    uint dst_word_off;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> count_buf : register(t1);
+StructuredBuffer<uint> batch_table : register(t2);
+RWStructuredBuffer<uint> dst_args : register(u0);
+
+static const uint MOST_DRAW = 1u << 23;
+
+void write_rect_record(uint src_at, uint dst_at, uint sw, bool is_mesh) {
+    uint raw_vcount = src_args[src_at];
+    uint icount = src_args[src_at + 1u];
+    if (raw_vcount >= MOST_DRAW) {
+        raw_vcount = 0u;
+        icount = 0u;
+    }
+    uint rects = raw_vcount / 3u;
+    if (is_mesh) {
+        uint gx = 0u;
+        uint gy = 0u;
+        uint gz = 0u;
+        uint inst_word = 0u;
+        if (rects > 0u && icount > 0u) {
+            uint groups = (rects + 9u) / 10u;
+            if (groups <= 65535u && icount <= 65535u) {
+                gx = groups;
+                gy = icount;
+                gz = 1u;
+            } else if (groups <= 65535u) {
+                gx = groups;
+                gy = 65535u;
+                gz = (icount + 65534u) / 65535u;
+                inst_word = 0x80000000u;
+            } else if (icount <= 65535u) {
+                gx = 65535u;
+                gy = icount;
+                gz = (groups + 65534u) / 65535u;
+            }
+            if (gz > 65535u || gx == 0u || gy == 0u || gz == 0u
+                || (gx > (1u << 22) / max(gy, 1u))
+                || ((gx * gy) > (1u << 22) / max(gz, 1u))) {
+                gx = 0u;
+                gy = 0u;
+                gz = 0u;
+            }
+        }
+        dst_args[dst_at] = rects;
+        dst_args[dst_at + 1u] = 0u;
+        dst_args[dst_at + 2u] = inst_word;
+        dst_args[dst_at + 3u] = icount;
+        dst_args[dst_at + 4u] = gx;
+        dst_args[dst_at + 5u] = gy;
+        dst_args[dst_at + 6u] = gz;
+    } else {
+        dst_args[dst_at] = rects * 6u;
+        dst_args[dst_at + 1u] = icount;
+        dst_args[dst_at + 2u] = 0u;
+        dst_args[dst_at + 3u] = 0u;
+        for (uint off = 4u; off < sw; off += 1u) {
+            dst_args[dst_at + off] = src_args[src_at + off];
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if ((flags & 1u) != 0u) {
+        uint eff_count = entry_count;
+        if ((flags & 2u) != 0u) {
+            eff_count = min(eff_count, count_buf[count_word_off]);
+        }
+        if (id.x < eff_count) {
+            bool is_mesh = (flags & 4u) != 0u;
+            uint src_at = base_word_off + id.x * stride_words;
+            uint dst_stride_w = is_mesh ? 7u : stride_words;
+            uint dst_at = dst_word_off + id.x * dst_stride_w;
+            write_rect_record(src_at, dst_at, stride_words, is_mesh);
+        }
+        return;
+    }
+    if (id.x < entry_count) {
+        uint base = (base_word_off + id.x) * 6u;
+        uint src_at = batch_table[base + 0u];
+        uint dst_at = batch_table[base + 1u];
+        uint sw = batch_table[base + 2u];
+        uint rec_idx = batch_table[base + 3u];
+        uint cnt_at = batch_table[base + 4u];
+        uint rec_flags = batch_table[base + 5u];
+        bool active_rec = ((rec_flags & 1u) == 0u) || (rec_idx < count_buf[cnt_at]);
+        if (active_rec) {
+            bool is_mesh = (rec_flags & 2u) != 0u;
+            write_rect_record(src_at, dst_at, sw, is_mesh);
+        }
+    }
+}
+"#;
+
+/// Per-record table entry width in `u32` words
+/// (`[src_at, dst_at, stride_words, rec_idx, cnt_at, rec_flags]`).
+const RECT_BATCH_ENTRY_WORDS: usize = 6;
+/// Maximum `max_count` per job packed into the upload batch table; larger single
+/// jobs still share the same pre-pass PSO bind & single trailing barrier via direct mode.
+const MAX_TABLE_RECORDS_PER_JOB: u32 = 256;
+
+struct RectBatchExpand {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signature and pipeline state objects are free-threaded.
+unsafe impl Send for RectBatchExpand {}
+// SAFETY: as above.
+unsafe impl Sync for RectBatchExpand {}
+
+fn rect_batch_expand() -> Option<&'static RectBatchExpand> {
+    static BATCH: std::sync::OnceLock<Option<RectBatchExpand>> = std::sync::OnceLock::new();
+    BATCH
+        .get_or_init(|| match make_rect_batch() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(error = %e, "zero-gs rect batch PSO unavailable; falling back to inline expansion");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// Returns whether the dedicated zero-GS batched rect-expansion compute PSO
+/// compiled cleanly and is ready to record a wave pre-pass. Checked before a
+/// wave opens so PSO failure fails closed onto inline `expand_rect_mesh`/`expand_rect_draw`.
+pub(crate) fn rect_batch_available() -> bool {
+    rect_batch_expand().is_some()
+}
+
+fn make_rect_batch() -> windows::core::Result<RectBatchExpand> {
+    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+    make_rect_batch_for(device)
+}
+
+fn make_rect_batch_for(device: &ID3D12Device) -> windows::core::Result<RectBatchExpand> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: source string lives through D3DCompile; out pointers are ours.
+    let compiled = unsafe {
+        D3DCompile(
+            RECT_BATCH_SOURCE.as_ptr().cast(),
+            RECT_BATCH_SOURCE.len(),
+            s!("rect_batch"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: error blob bytes belong to `errors`.
+            let text = unsafe {
+                std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast::<u8>(),
+                    errors.GetBufferSize(),
+                )
+            };
+            tracing::warn!(
+                "zero-gs rect batch: shader did not compile: {}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        return Err(e);
+    }
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(0, 6),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: compiled DXBC blob is live and valid.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok(RectBatchExpand { root, pso })
+    }
+}
+
+/// Output record byte stride for a zero-GS `TOPO(19)` indirect `DRAW` expansion
+/// (`28` bytes for `RectMode::MeshShader`, `stride` for `RectMode::ExpandTriangles`).
+#[inline]
+fn rect_dst_stride(mesh: bool, stride: u32) -> Option<u32> {
+    if stride < 16 || !stride.is_multiple_of(4) {
+        return None;
+    }
+    Some(if mesh { RECT_MESH_RECORD_BYTES } else { stride })
+}
+
+/// One queued zero-GS `TOPO(19)` indirect `DRAW` expansion job waiting to run
+/// in a wave's batched pre-pass command list.
+pub(crate) struct RectExpandJob {
+    mesh: bool,
+    src_shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    src_addr: u64,
+    src_len: u64,
+    src: ID3D12Resource,
+    src_offset: u64,
+    count_shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    count: Option<(ID3D12Resource, u64)>,
+    dst: ID3D12Resource,
+    dst_offset: u64,
+    stride: u32,
+    records: u32,
+}
+
+impl RectExpandJob {
+    /// Schedules deferred shadow refreshes/holds on `prepass` so CPU-written
+    /// indirect argument and count buffers are uploaded before the batched
+    /// compute dispatch reads them.
+    pub(crate) fn refresh_on(&self, prepass: &HostList) {
+        if let Some(shadow) = &self.src_shadow {
+            shadow.refresh(
+                prepass,
+                self.src_addr,
+                self.src_len,
+                crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, self.src_len),
+            );
+        }
+        if let Some((shadow, addr)) = &self.count_shadow {
+            shadow.refresh(
+                prepass,
+                *addr,
+                4,
+                crate::askwhy::Ask::sized(crate::askwhy::Who::Indirect, 4),
+            );
+        }
+    }
+}
+
+/// Deduplication key for identical expansion jobs within a single hazard-free wave.
+type RectExpandKey = (bool, usize, u64, usize, u64, u32, u32);
+
+/// Per-command-list accumulator for contiguous zero-GS `TOPO(19)` indirect
+/// `DRAW` argument expansions. Empty (`0` heap allocations) whenever
+/// `LARP_ZERO_GS_RECT=off` or no rect wave is open.
+#[derive(Default)]
+pub(crate) struct RectExpandWave {
+    prepass: Option<Box<HostList>>,
+    jobs: Vec<RectExpandJob>,
+    dedup: FastMap<RectExpandKey, usize>,
+    draws_enqueued: usize,
+}
+
+impl Drop for RectExpandWave {
+    fn drop(&mut self) {
+        self.discard_prepass();
+    }
+}
+
+impl RectExpandWave {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_prepass(&self) -> bool {
+        self.prepass.is_some()
+    }
+
+    pub(crate) fn arm_prepass(&mut self, prepass: Box<HostList>) {
+        self.discard_prepass();
+        self.prepass = Some(prepass);
+    }
+
+    pub(crate) fn clear_prepass_owner(&self) {
+        if let Some(prepass) = self.prepass.as_deref() {
+            prepass.clear_recorder_owner();
+        }
+    }
+
+    pub(crate) fn discard_prepass(&mut self) {
+        if let Some(prepass) = self.prepass.take() {
+            prepass.close();
+            prepass.release();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.discard_prepass();
+        self.jobs.clear();
+        self.dedup.clear();
+        self.draws_enqueued = 0;
+    }
+
+    pub(crate) fn take_sealed(&mut self) -> (Option<Box<HostList>>, Vec<RectExpandJob>) {
+        self.dedup.clear();
+        self.draws_enqueued = 0;
+        (self.prepass.take(), std::mem::take(&mut self.jobs))
+    }
+
+    /// Enqueues a zero-GS `TOPO(19)` non-indexed indirect `DRAW` expansion
+    /// (`mesh = true` for `RectMode::MeshShader`, `false` for `RectMode::ExpandTriangles`)
+    /// into this wave and returns its pre-allocated scratch `(dst_buf, dst_offset, dst_stride)`.
+    /// Identical requests within the same hazard-free wave reuse the same scratch slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue(
+        &mut self,
+        list: &HostList,
+        src: (&std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64),
+        count: Option<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+        mesh: bool,
+        stride: u32,
+        records: u32,
+    ) -> Option<(ID3D12Resource, u64, u32)> {
+        let dst_stride = rect_dst_stride(mesh, stride)?;
+        validate_layout((0, stride, records), src.3, count.map(|(_, _, off)| off))?;
+        if records == 0 {
+            return Some((src.0.buffer.clone(), src.3, dst_stride));
+        }
+        // Validate 4-byte GPU VA alignment upfront so no unrecordable job can enter the wave.
+        // SAFETY: live D3D12 buffer resources.
+        let src_va = unsafe { src.0.buffer.GetGPUVirtualAddress() };
+        if !src_va.is_multiple_of(4)
+            || count.is_some_and(|(s, _, _)| !unsafe { s.buffer.GetGPUVirtualAddress() }.is_multiple_of(4))
+        {
+            return None;
+        }
+        let key: RectExpandKey = (
+            mesh,
+            src.0.buffer.as_raw() as usize,
+            src.3,
+            count.map_or(0, |(s, _, _)| s.buffer.as_raw() as usize),
+            count.map_or(0, |(_, _, off)| off),
+            stride,
+            records,
+        );
+        if let Some(&idx) = self.dedup.get(&key) {
+            self.draws_enqueued += 1;
+            let existing = &self.jobs[idx];
+            return Some((existing.dst.clone(), existing.dst_offset, dst_stride));
+        }
+        let dst_bytes = u64::from(dst_stride)
+            .checked_mul(u64::from(records))
+            .filter(|&b| b <= u64::from(u32::MAX))?;
+        let (dst, dst_offset) = list.indirect_slot(dst_bytes)?;
+        let idx = self.jobs.len();
+        self.jobs.push(RectExpandJob {
+            mesh,
+            src_shadow: Some(std::sync::Arc::clone(src.0)),
+            src_addr: src.1,
+            src_len: src.2,
+            src: src.0.buffer.clone(),
+            src_offset: src.3,
+            count_shadow: count.map(|(s, addr, _)| (std::sync::Arc::clone(s), addr)),
+            count: count.map(|(s, _, off)| (s.buffer.clone(), off)),
+            dst: dst.clone(),
+            dst_offset,
+            stride,
+            records,
+        });
+        self.dedup.insert(key, idx);
+        self.draws_enqueued += 1;
+        Some((dst, dst_offset, dst_stride))
+    }
+
+    /// Raw-resource enqueue helper for unit tests that build D3D12 buffers
+    /// directly without wrapping them in `crate::shadow::Shadow`.
+    #[cfg(test)]
+    pub(crate) fn enqueue_raw(
+        &mut self,
+        list: &HostList,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        mesh: bool,
+        stride: u32,
+        records: u32,
+    ) -> Option<(ID3D12Resource, u64, u32)> {
+        let dst_stride = rect_dst_stride(mesh, stride)?;
+        validate_layout((0, stride, records), src.1, count.map(|(_, off)| off))?;
+        if records == 0 {
+            return Some((src.0.clone(), src.1, dst_stride));
+        }
+        // SAFETY: live D3D12 buffer resources.
+        let src_va = unsafe { src.0.GetGPUVirtualAddress() };
+        if !src_va.is_multiple_of(4)
+            || count.is_some_and(|(b, _)| !unsafe { b.GetGPUVirtualAddress() }.is_multiple_of(4))
+        {
+            return None;
+        }
+        let key: RectExpandKey = (
+            mesh,
+            src.0.as_raw() as usize,
+            src.1,
+            count.map_or(0, |(b, _)| b.as_raw() as usize),
+            count.map_or(0, |(_, off)| off),
+            stride,
+            records,
+        );
+        if let Some(&idx) = self.dedup.get(&key) {
+            self.draws_enqueued += 1;
+            let existing = &self.jobs[idx];
+            return Some((existing.dst.clone(), existing.dst_offset, dst_stride));
+        }
+        let dst_bytes = u64::from(dst_stride)
+            .checked_mul(u64::from(records))
+            .filter(|&b| b <= u64::from(u32::MAX))?;
+        let (dst, dst_offset) = list.indirect_slot(dst_bytes)?;
+        let idx = self.jobs.len();
+        self.jobs.push(RectExpandJob {
+            mesh,
+            src_shadow: None,
+            src_addr: 0,
+            src_len: 0,
+            src: src.0.clone(),
+            src_offset: src.1,
+            count_shadow: None,
+            count: count.map(|(b, off)| (b.clone(), off)),
+            dst: dst.clone(),
+            dst_offset,
+            stride,
+            records,
+        });
+        self.dedup.insert(key, idx);
+        self.draws_enqueued += 1;
+        Some((dst, dst_offset, dst_stride))
+    }
+}
+
+/// Summary of one batched zero-GS indirect rect pre-pass recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RectBatchStats {
+    pub(crate) unique_jobs: usize,
+    pub(crate) table_entries: usize,
+    pub(crate) dispatches: usize,
+    pub(crate) barriers: usize,
+    pub(crate) used_direct_fallback: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RectBatchInput {
+    mesh: bool,
+    src_base: u64,
+    src_offset: u64,
+    count_base: Option<u64>,
+    count_offset: u64,
+    dst_base: u64,
+    dst_offset: u64,
+    stride: u32,
+    records: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlannedTableGroup {
+    src_base: u64,
+    count_base: Option<u64>,
+    dst_base: u64,
+    first_entry: u32,
+    entry_count: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlannedDirectPass {
+    src_gpu: u64,
+    count_gpu: u64,
+    dst_gpu: u64,
+    constants: [u32; 6],
+    records: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlannedRectBatch {
+    table_words: Vec<u32>,
+    table_groups: Vec<PlannedTableGroup>,
+    direct_passes: Vec<PlannedDirectPass>,
+}
+
+/// Pure planner that coalesces zero-GS indirect rect expansion jobs sharing
+/// `(src_base, dst_base)` (and compatible `count_base`) into batched table
+/// groups, falling back to direct-mode dispatches for large `records` or >4 GiB
+/// buffer offsets.
+fn plan_rect_batch_passes(inputs: &[RectBatchInput]) -> Option<PlannedRectBatch> {
+    struct AccumGroup {
+        src_base: u64,
+        count_base: Option<u64>,
+        dst_base: u64,
+        entries: Vec<[u32; RECT_BATCH_ENTRY_WORDS]>,
+    }
+    let mut groups: Vec<AccumGroup> = Vec::new();
+    let mut direct_passes: Vec<PlannedDirectPass> = Vec::new();
+
+    for &inp in inputs {
+        if inp.records == 0 {
+            continue;
+        }
+        let dst_stride = rect_dst_stride(inp.mesh, inp.stride)?;
+        let src_bytes = validate_layout(
+            (0, inp.stride, inp.records),
+            inp.src_offset,
+            inp.count_base.map(|_| inp.count_offset),
+        )?;
+        let dst_bytes = u64::from(dst_stride)
+            .checked_mul(u64::from(inp.records))
+            .filter(|&b| b <= u64::from(u32::MAX))?;
+        if !inp.src_base.is_multiple_of(4)
+            || !inp.dst_base.is_multiple_of(4)
+            || !inp.dst_offset.is_multiple_of(4)
+            || inp.count_base.is_some_and(|b| !b.is_multiple_of(4))
+        {
+            return None;
+        }
+        let src_fits_u32 =
+            inp.src_offset.checked_add(src_bytes).is_some_and(|end| end <= u64::from(u32::MAX));
+        let dst_fits_u32 =
+            inp.dst_offset.checked_add(dst_bytes).is_some_and(|end| end <= u64::from(u32::MAX));
+        let cnt_fits_u32 = inp.count_base.is_none_or(|_| {
+            inp.count_offset.checked_add(4).is_some_and(|end| end <= u64::from(u32::MAX))
+        });
+
+        if inp.records <= MAX_TABLE_RECORDS_PER_JOB && src_fits_u32 && dst_fits_u32 && cnt_fits_u32 {
+            let grp_idx = if let Some(idx) = groups.iter().position(|g| {
+                g.src_base == inp.src_base
+                    && g.dst_base == inp.dst_base
+                    && (g.count_base == inp.count_base
+                        || inp.count_base.is_none()
+                        || g.count_base.is_none())
+            }) {
+                if groups[idx].count_base.is_none() && inp.count_base.is_some() {
+                    groups[idx].count_base = inp.count_base;
+                }
+                idx
+            } else {
+                groups.push(AccumGroup {
+                    src_base: inp.src_base,
+                    count_base: inp.count_base,
+                    dst_base: inp.dst_base,
+                    entries: Vec::new(),
+                });
+                groups.len() - 1
+            };
+            let src_stride_words = inp.stride / 4;
+            let dst_stride_words = dst_stride / 4;
+            let src_word0 = (inp.src_offset as u32) / 4;
+            let dst_word0 = (inp.dst_offset as u32) / 4;
+            let (cnt_word, mut rec_flags) = match inp.count_base {
+                Some(_) => ((inp.count_offset as u32) / 4, 1u32),
+                None => (0u32, 0u32),
+            };
+            if inp.mesh {
+                rec_flags |= 2u32;
+            }
+            let entries = &mut groups[grp_idx].entries;
+            entries.reserve(inp.records as usize);
+            for rec_idx in 0..inp.records {
+                let src_off = rec_idx.checked_mul(src_stride_words)?;
+                let dst_off = rec_idx.checked_mul(dst_stride_words)?;
+                entries.push([
+                    src_word0.checked_add(src_off)?,
+                    dst_word0.checked_add(dst_off)?,
+                    src_stride_words,
+                    rec_idx,
+                    cnt_word,
+                    rec_flags,
+                ]);
+            }
+        } else {
+            direct_passes.push(build_direct_pass(inp)?);
+        }
+    }
+
+    let total_entries: usize = groups.iter().map(|g| g.entries.len()).sum();
+    let total_words = total_entries.checked_mul(RECT_BATCH_ENTRY_WORDS)?;
+    let mut table_words = Vec::with_capacity(total_words);
+    let mut table_groups = Vec::with_capacity(groups.len());
+    let mut cursor = 0u32;
+    for g in groups {
+        let entry_count = u32::try_from(g.entries.len()).ok()?;
+        let next_cursor = cursor.checked_add(entry_count)?;
+        for entry in g.entries {
+            table_words.extend_from_slice(&entry);
+        }
+        table_groups.push(PlannedTableGroup {
+            src_base: g.src_base,
+            count_base: g.count_base,
+            dst_base: g.dst_base,
+            first_entry: cursor,
+            entry_count,
+        });
+        cursor = next_cursor;
+    }
+    Some(PlannedRectBatch {
+        table_words,
+        table_groups,
+        direct_passes,
+    })
+}
+
+/// Converts one validated `RectBatchInput` into a self-contained direct-mode
+/// pass (`flags = 1 | (has_count ? 2 : 0) | (is_mesh ? 4 : 0)`) requiring zero
+/// upload table memory.
+fn build_direct_pass(inp: RectBatchInput) -> Option<PlannedDirectPass> {
+    if inp.records == 0 {
+        return None;
+    }
+    let dst_stride = rect_dst_stride(inp.mesh, inp.stride)?;
+    let src_bytes = validate_layout(
+        (0, inp.stride, inp.records),
+        inp.src_offset,
+        inp.count_base.map(|_| inp.count_offset),
+    )?;
+    let dst_bytes = u64::from(dst_stride)
+        .checked_mul(u64::from(inp.records))
+        .filter(|&b| b <= u64::from(u32::MAX))?;
+    if !inp.src_base.is_multiple_of(4)
+        || !inp.dst_base.is_multiple_of(4)
+        || !inp.dst_offset.is_multiple_of(4)
+        || inp.count_base.is_some_and(|b| !b.is_multiple_of(4))
+    {
+        return None;
+    }
+    let src_fits_u32 =
+        inp.src_offset.checked_add(src_bytes).is_some_and(|end| end <= u64::from(u32::MAX));
+    let dst_fits_u32 =
+        inp.dst_offset.checked_add(dst_bytes).is_some_and(|end| end <= u64::from(u32::MAX));
+    let cnt_fits_u32 = inp.count_base.is_none_or(|_| {
+        inp.count_offset.checked_add(4).is_some_and(|end| end <= u64::from(u32::MAX))
+    });
+    let (src_gpu, src_word_off) = if src_fits_u32 {
+        (inp.src_base, (inp.src_offset as u32) / 4)
+    } else {
+        (inp.src_base.checked_add(inp.src_offset)?, 0u32)
+    };
+    let (dst_gpu, dst_word_off) = if dst_fits_u32 {
+        (inp.dst_base, (inp.dst_offset as u32) / 4)
+    } else {
+        (inp.dst_base.checked_add(inp.dst_offset)?, 0u32)
+    };
+    let mesh_bit = if inp.mesh { 4u32 } else { 0u32 };
+    let (count_gpu, count_word_off, direct_flags) = match inp.count_base {
+        Some(cb) if cnt_fits_u32 => (cb, (inp.count_offset as u32) / 4, 3u32 | mesh_bit),
+        Some(cb) => (cb.checked_add(inp.count_offset)?, 0u32, 3u32 | mesh_bit),
+        None => (src_gpu, 0u32, 1u32 | mesh_bit),
+    };
+    Some(PlannedDirectPass {
+        src_gpu,
+        count_gpu,
+        dst_gpu,
+        constants: [
+            inp.records,
+            direct_flags,
+            src_word_off,
+            inp.stride / 4,
+            count_word_off,
+            dst_word_off,
+        ],
+        records: inp.records,
+    })
+}
+
+/// Records all queued `jobs` of one zero-GS indirect rect wave into `list`
+/// using one PSO bind, one table-driven `Dispatch(ceil(N/64), 1, 1)` per
+/// distinct `(src_base, count_base, dst_base)` group, and one
+/// [`crate::barriers::clamp_after`] barrier per distinct scratch `dst` buffer.
+///
+/// Fail-closed: if batch planning fails or upload scratch for the batch table
+/// is unavailable, falls back to zero-allocation per-job direct-mode passes so
+/// every valid enqueued scratch slot is guaranteed written.
+pub(crate) fn record_rect_expand_batch(
+    list: &HostList,
+    jobs: &[RectExpandJob],
+) -> Option<RectBatchStats> {
+    record_rect_expand_batch_inner(list, jobs, false)
+}
+
+fn record_rect_expand_batch_inner(
+    list: &HostList,
+    jobs: &[RectExpandJob],
+    force_table_scratch_fail: bool,
+) -> Option<RectBatchStats> {
+    if jobs.is_empty() {
+        return Some(RectBatchStats {
+            unique_jobs: 0,
+            table_entries: 0,
+            dispatches: 0,
+            barriers: 0,
+            used_direct_fallback: false,
+        });
+    }
+    let batch = rect_batch_expand()?;
+    let mut inputs = Vec::with_capacity(jobs.len());
+    let mut had_bad_job = false;
+    let mut unique_dsts: Vec<&ID3D12Resource> = Vec::new();
+    let mut kept_raws: Vec<usize> = Vec::new();
+    let mut keep_once = |res: &ID3D12Resource| {
+        let raw = res.as_raw() as usize;
+        if !kept_raws.contains(&raw) {
+            kept_raws.push(raw);
+            list.keep(res);
+        }
+    };
+
+    for job in jobs {
+        let valid_spec = rect_dst_stride(job.mesh, job.stride).is_some()
+            && validate_layout(
+                (0, job.stride, job.records),
+                job.src_offset,
+                job.count.as_ref().map(|(_, off)| *off),
+            )
+            .is_some();
+        if !valid_spec {
+            had_bad_job = true;
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    mesh = job.mesh,
+                    stride = job.stride,
+                    src_offset = job.src_offset,
+                    records = job.records,
+                    "zero-gs rect batch: skipping invalid job and using direct fallback for remaining slots (said once)"
+                );
+            });
+            continue;
+        }
+        // SAFETY: live D3D12 buffer resources.
+        let (src_base, dst_base) =
+            unsafe { (job.src.GetGPUVirtualAddress(), job.dst.GetGPUVirtualAddress()) };
+        let (count_base, count_offset) = match &job.count {
+            Some((buf, off)) => {
+                keep_once(buf);
+                // SAFETY: live D3D12 buffer resource.
+                (Some(unsafe { buf.GetGPUVirtualAddress() }), *off)
+            }
+            None => (None, 0),
+        };
+        keep_once(&job.src);
+        keep_once(&job.dst);
+        let dst_raw = job.dst.as_raw() as usize;
+        if !unique_dsts.iter().any(|d| d.as_raw() as usize == dst_raw) {
+            unique_dsts.push(&job.dst);
+        }
+        inputs.push(RectBatchInput {
+            mesh: job.mesh,
+            src_base,
+            src_offset: job.src_offset,
+            count_base,
+            count_offset,
+            dst_base,
+            dst_offset: job.dst_offset,
+            stride: job.stride,
+            records: job.records,
+        });
+    }
+
+    if inputs.is_empty() {
+        return Some(RectBatchStats {
+            unique_jobs: 0,
+            table_entries: 0,
+            dispatches: 0,
+            barriers: 0,
+            used_direct_fallback: had_bad_job,
+        });
+    }
+
+    let mut used_direct_fallback = had_bad_job;
+    let (table_groups, table_gpu, table_entries, direct_passes) =
+        match (!had_bad_job).then(|| plan_rect_batch_passes(&inputs)).flatten() {
+            Some(plan) => {
+                let maybe_table_gpu = if plan.table_words.is_empty() {
+                    Ok(None)
+                } else if force_table_scratch_fail {
+                    Err(())
+                } else {
+                    match (plan.table_words.len() as u64)
+                        .checked_mul(4)
+                        .and_then(|bytes| list.scratch(bytes).map(|(gpu, ptr)| (bytes, gpu, ptr)))
+                    {
+                        Some((table_bytes, gpu, cpu_ptr)) => {
+                            // SAFETY: `cpu_ptr` points to `table_bytes` writable mapped upload
+                            // bytes kept alive by `list` until reset.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    plan.table_words.as_ptr().cast::<u8>(),
+                                    cpu_ptr,
+                                    table_bytes as usize,
+                                );
+                            }
+                            Ok(Some(gpu))
+                        }
+                        None => Err(()),
+                    }
+                };
+                match maybe_table_gpu {
+                    Ok(tgpu) => (
+                        plan.table_groups,
+                        tgpu,
+                        plan.table_words.len() / RECT_BATCH_ENTRY_WORDS,
+                        plan.direct_passes,
+                    ),
+                    Err(()) => {
+                        used_direct_fallback = true;
+                        let direct: Vec<PlannedDirectPass> =
+                            inputs.iter().copied().filter_map(build_direct_pass).collect();
+                        (Vec::new(), None, 0, direct)
+                    }
+                }
+            }
+            None => {
+                used_direct_fallback = true;
+                let direct: Vec<PlannedDirectPass> =
+                    inputs.iter().copied().filter_map(build_direct_pass).collect();
+                (Vec::new(), None, 0, direct)
+            }
+        };
+
+    let dispatches = table_groups.len() + direct_passes.len();
+    if dispatches == 0 {
+        return Some(RectBatchStats {
+            unique_jobs: inputs.len(),
+            table_entries: 0,
+            dispatches: 0,
+            barriers: 0,
+            used_direct_fallback,
+        });
+    }
+
+    crate::barriers::flush_for_dispatch(list);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, dispatches as u64);
+
+    // SAFETY: open command list; live root signature, PSO, source/count/table/dst buffers.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&batch.root);
+        l.SetPipelineState(&batch.pso);
+        if let Some(tgpu) = table_gpu {
+            l.SetComputeRootShaderResourceView(3, tgpu);
+            for g in &table_groups {
+                let constants = [g.entry_count, 0u32, g.first_entry, 0u32, 0u32, 0u32];
+                l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, g.src_base);
+                l.SetComputeRootShaderResourceView(2, g.count_base.unwrap_or(g.src_base));
+                l.SetComputeRootUnorderedAccessView(4, g.dst_base);
+                l.Dispatch(g.entry_count.div_ceil(64), 1, 1);
+            }
+        }
+        for p in &direct_passes {
+            l.SetComputeRoot32BitConstants(0, 6, p.constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, p.src_gpu);
+            l.SetComputeRootShaderResourceView(2, p.count_gpu);
+            l.SetComputeRootShaderResourceView(3, table_gpu.unwrap_or(p.src_gpu));
+            l.SetComputeRootUnorderedAccessView(4, p.dst_gpu);
+            l.Dispatch(p.records.div_ceil(64), 1, 1);
+        }
+    }
+    list.mark_work();
+    for dst in &unique_dsts {
+        crate::barriers::clamp_after(list, dst);
+    }
+
+    Some(RectBatchStats {
+        unique_jobs: inputs.len(),
+        table_entries,
+        dispatches,
+        barriers: unique_dsts.len(),
+        used_direct_fallback,
+    })
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
@@ -530,11 +1581,14 @@ pub(crate) fn take_smart_split_stats() -> [u64; 2] {
 /// By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
+    ("0f303afc7d91c03a", OverKind::ByContent),
+    ("1a90e86251be0059", OverKind::ByContent),
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile16x16x4),        // TemporalResolve1_Alpha: 4 * ceil(W/16) * ceil(H/16)
     ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
     ("71883e40620a567a", OverKind::Tile16x16x4),        // TemporalResolve2_Opaque_FrameStatistics: 4 * ceil(W/16) * ceil(H/16)
+    ("731a39171b568298", OverKind::ByContent),
     ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
     ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
@@ -860,8 +1914,34 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 }
 
 #[cfg(test)]
+pub(crate) fn test_make_clamp(
+    device: &ID3D12Device,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let c = make_from(device, SOURCE)?;
+    Ok((c.root, c.pso))
+}
+
+#[cfg(test)]
+pub(crate) fn test_make_rect_batch(
+    device: &ID3D12Device,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let b = make_rect_batch_for(device)?;
+    Ok((b.root, b.pso))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_scattering_and_trail_passes_split_in_parts() {
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert!(OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert_eq!(split_parts(hash), Some(SPLIT), "{hash}");
+        }
+    }
 
     #[test]
     fn c53_smart_split_resolution_bounds() {
@@ -982,5 +2062,276 @@ mod render_res_smart_split_tests {
 
         // Fallback when DLSS is inactive: still uses swapchain output.
         assert_eq!(resolve_smart_split_dims((3840, 2160), None, true), (3840, 2160));
+    }
+
+    #[test]
+    fn expand_rect_vertices_scales_three_to_six() {
+        assert_eq!(expand_rect_vertices(0), 0);
+        assert_eq!(expand_rect_vertices(1), 0);
+        assert_eq!(expand_rect_vertices(2), 0);
+        assert_eq!(expand_rect_vertices(3), 6);
+        assert_eq!(expand_rect_vertices(6), 12);
+        assert_eq!(expand_rect_vertices(9), 18);
+        assert_eq!(expand_rect_vertices(300), 600);
+        assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn rect_mesh_groups_packs_1d_and_2d_bounds() {
+        assert_eq!(rect_mesh_groups(0), (0, 0));
+        assert_eq!(rect_mesh_groups(1), (1, 1));
+        assert_eq!(rect_mesh_groups(10), (1, 1));
+        assert_eq!(rect_mesh_groups(11), (2, 1));
+        assert_eq!(rect_mesh_groups(32_400), (3_240, 1));
+        assert_eq!(rect_mesh_groups(655_350), (65_535, 1));
+        assert_eq!(rect_mesh_groups(655_351), (65_535, 2));
+    }
+
+    #[test]
+    fn indirect_clamp_hlsl_compiles_with_rect_expand_branches() {
+        let mut code: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        // SAFETY: SOURCE is static UTF-8 HLSL and entry/target are NUL-terminated ASCII.
+        let res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                None,
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = res {
+            let msg = errors
+                .map(|b| {
+                    // SAFETY: D3DCompile error blob contains ASCII bytes of length GetBufferSize.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                    };
+                    String::from_utf8_lossy(slice).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("indirect::SOURCE cs_5_1 compile failed: {e:?}: {msg}");
+        }
+        let blob = code.expect("compiled bytecode blob");
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn rect_batch_hlsl_compiles_for_mesh_and_expand_triangles() {
+        let mut code: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        // SAFETY: RECT_BATCH_SOURCE is static UTF-8 HLSL and entry/target are NUL-terminated ASCII.
+        let res = unsafe {
+            D3DCompile(
+                RECT_BATCH_SOURCE.as_ptr().cast(),
+                RECT_BATCH_SOURCE.len(),
+                None,
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if let Err(e) = res {
+            let msg = errors
+                .map(|b| {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(
+                            b.GetBufferPointer().cast::<u8>(),
+                            b.GetBufferSize(),
+                        )
+                    };
+                    String::from_utf8_lossy(slice).into_owned()
+                })
+                .unwrap_or_default();
+            panic!("indirect::RECT_BATCH_SOURCE cs_5_1 compile failed: {e:?}: {msg}");
+        }
+        assert!(unsafe { code.expect("compiled bytecode").GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn plan_rect_batch_coalesces_90_mesh_and_64_expand_into_single_dispatch_and_direct_fallback() {
+        // 90 distinct offsets in one shadow buffer (sub=492 MeshShader pattern) -> 1 table group!
+        let mesh_inputs: Vec<RectBatchInput> = (0..90u64)
+            .map(|k| RectBatchInput {
+                mesh: true,
+                src_base: 0x1000_0000,
+                src_offset: k * 16,
+                count_base: Some(0x2000_0000),
+                count_offset: k * 4,
+                dst_base: 0x3000_0000,
+                dst_offset: k * u64::from(RECT_MESH_RECORD_BYTES),
+                stride: 16,
+                records: 1,
+            })
+            .collect();
+        let plan_mesh = plan_rect_batch_passes(&mesh_inputs).expect("mesh batch plan");
+        assert_eq!(plan_mesh.table_groups.len(), 1);
+        assert_eq!(plan_mesh.table_groups[0].entry_count, 90);
+        assert!(plan_mesh.direct_passes.is_empty());
+        assert_eq!(plan_mesh.table_words.len(), 90 * RECT_BATCH_ENTRY_WORDS);
+        // Verify rec_flags has bit 0 (has_count) + bit 1 (is_mesh) = 3, and dst_at advances by 7 dwords.
+        assert_eq!(plan_mesh.table_words[5], 3);
+        assert_eq!(plan_mesh.table_words[RECT_BATCH_ENTRY_WORDS + 1], 7);
+
+        // 64 distinct ExpandTriangles jobs (sub=232 pattern) -> 1 table group with is_mesh = 0.
+        let vs_inputs: Vec<RectBatchInput> = (0..64u64)
+            .map(|k| RectBatchInput {
+                mesh: false,
+                src_base: 0x1000_0000,
+                src_offset: k * 20,
+                count_base: None,
+                count_offset: 0,
+                dst_base: 0x3000_0000,
+                dst_offset: k * 20,
+                stride: 20,
+                records: 1,
+            })
+            .collect();
+        let plan_vs = plan_rect_batch_passes(&vs_inputs).expect("vs batch plan");
+        assert_eq!(plan_vs.table_groups.len(), 1);
+        assert_eq!(plan_vs.table_groups[0].entry_count, 64);
+        assert_eq!(plan_vs.table_words[5], 0);
+        assert_eq!(plan_vs.table_words[RECT_BATCH_ENTRY_WORDS + 1], 5);
+
+        // Mixed MeshShader + ExpandTriangles on the same (src_base, dst_base) coalesce into 1 dispatch!
+        let mixed = [mesh_inputs[0], vs_inputs[0]];
+        let plan_mixed = plan_rect_batch_passes(&mixed).expect("mixed plan");
+        assert_eq!(plan_mixed.table_groups.len(), 1);
+        assert_eq!(plan_mixed.table_groups[0].entry_count, 2);
+        assert_eq!(plan_mixed.table_words[5], 3);
+        assert_eq!(plan_mixed.table_words[RECT_BATCH_ENTRY_WORDS + 5], 0);
+
+        // Large single job (> MAX_TABLE_RECORDS_PER_JOB) routes to direct pass with mesh bit 4 set.
+        let big_mesh = build_direct_pass(RectBatchInput {
+            mesh: true,
+            src_base: 0x1000_0000,
+            src_offset: 64,
+            count_base: Some(0x2000_0000),
+            count_offset: 8,
+            dst_base: 0x3000_0000,
+            dst_offset: 28 * 10,
+            stride: 16,
+            records: MAX_TABLE_RECORDS_PER_JOB + 10,
+        })
+        .expect("direct mesh pass");
+        assert_eq!(big_mesh.constants[1], 1 | 2 | 4);
+        assert_eq!(big_mesh.constants[2], 16);
+        assert_eq!(big_mesh.constants[3], 4);
+        assert_eq!(big_mesh.constants[4], 2);
+        assert_eq!(big_mesh.constants[5], 70);
+    }
+
+    #[test]
+    fn rect_batch_gpu_writes_exact_mesh_and_expand_triangles_plus_direct_fallback() {
+        let Some(host) = host() else {
+            return;
+        };
+        let upload_u32s = |words: &[u32]| {
+            let bytes = (words.len() * 4).max(256) as u64;
+            let (buf, ptr) = host
+                .upload_buffer(crate::hostmem::Pool::Copies, bytes)
+                .expect("upload buffer");
+            unsafe {
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, words.len() * 4);
+            }
+            buf
+        };
+        let readback_u32s = |src: &ID3D12Resource, off: u64, count: usize| {
+            let bytes = (count * 4) as u64;
+            let rb = host
+                .read_back_buffer(crate::hostmem::Pool::ReadBack, bytes.max(256))
+                .expect("readback buffer");
+            let copy = host.new_list().expect("copy list");
+            copy.keep(src);
+            copy.keep(&rb);
+            copy.mark_work();
+            unsafe {
+                copy.list.CopyBufferRegion(&rb, 0, src, off, bytes);
+            }
+            copy.close();
+            host.execute(&[&copy]);
+            let mut out = vec![0u32; count];
+            unsafe {
+                let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                let range = D3D12_RANGE { Begin: 0, End: bytes as usize };
+                rb.Map(0, Some(&range), Some(&mut ptr)).expect("map");
+                std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), out.as_mut_ptr(), count);
+                let empty = D3D12_RANGE { Begin: 0, End: 0 };
+                rb.Unmap(0, Some(&empty));
+            }
+            copy.release();
+            out
+        };
+
+        // 3 records: 30 verts (10 rects, 2 inst -> gx=1, gy=2, gz=1),
+        //            63 verts (21 rects, 3 inst -> gx=3, gy=3, gz=1),
+        //            MOST_DRAW garbage (clamped to 0 rects, 0 inst -> gx=0, gy=0, gz=0).
+        let src_words = [
+            30u32, 2, 9, 5,
+            63, 3, 12, 7,
+            1u32 << 23, 4, 0, 0,
+        ];
+        let src_buf = upload_u32s(&src_words);
+        let cnt_buf = upload_u32s(&[2u32, 3u32, 0, 0]);
+
+        for force_direct in [false, true] {
+            let list = host.new_list().expect("list");
+            let mut wave = RectExpandWave::default();
+            // Enqueue 2 MeshShader records (counted=2, max=3) + 1 ExpandTriangles (uncounted, 3 records)
+            let (m_dst, m_off, m_stride) = wave
+                .enqueue_raw(&list, (&src_buf, 0), Some((&cnt_buf, 0)), true, 16, 3)
+                .expect("enqueue mesh");
+            assert_eq!(m_stride, RECT_MESH_RECORD_BYTES);
+            // Dedup hit: identical mesh job reuses exact same scratch slot.
+            let (m_dst2, m_off2, _) = wave
+                .enqueue_raw(&list, (&src_buf, 0), Some((&cnt_buf, 0)), true, 16, 3)
+                .expect("enqueue mesh dedup");
+            assert_eq!((m_dst.as_raw(), m_off), (m_dst2.as_raw(), m_off2));
+
+            // ExpandTriangles on same src_buf must NOT collide with MeshShader dedup key!
+            let (v_dst, v_off, v_stride) = wave
+                .enqueue_raw(&list, (&src_buf, 0), None, false, 16, 3)
+                .expect("enqueue vs");
+            assert_eq!(v_stride, 16);
+            assert_ne!(v_off, m_off);
+
+            let (_, jobs) = wave.take_sealed();
+            let stats = record_rect_expand_batch_inner(&list, &jobs, force_direct)
+                .expect("record batch");
+            assert_eq!(stats.used_direct_fallback, force_direct);
+            assert_eq!(stats.barriers, 1);
+            if !force_direct {
+                assert_eq!(stats.dispatches, 1, "mixed mesh+vs on shared src/dst -> 1 dispatch");
+            } else {
+                assert_eq!(stats.dispatches, 2, "direct fallback runs 1 dispatch per unique job");
+            }
+            list.close();
+            host.execute(&[&list]);
+
+            // Verify MeshShader active records 0 and 1 (record 2 was clipped by count=2).
+            let m_out = readback_u32s(&m_dst, m_off, 14);
+            assert_eq!(&m_out[0..7], &[10, 0, 0, 2, 1, 2, 1]);
+            assert_eq!(&m_out[7..14], &[21, 0, 0, 3, 3, 3, 1]);
+
+            // Verify ExpandTriangles records 0, 1, 2 (including MOST_DRAW clamp -> 0).
+            let v_out = readback_u32s(&v_dst, v_off, 12);
+            assert_eq!(&v_out[0..4], &[60, 2, 0, 0]);
+            assert_eq!(&v_out[4..8], &[126, 3, 0, 0]);
+            assert_eq!(&v_out[8..12], &[0, 0, 0, 0]);
+
+            list.release();
+        }
     }
 }

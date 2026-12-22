@@ -68,9 +68,27 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+#[cold]
+#[inline(never)]
+fn warn_once(done: &std::sync::atomic::AtomicBool, once: &std::sync::Once, f: impl FnOnce()) {
+    once.call_once(f);
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
+
 /// Asked of the host device once, and said.
+#[inline]
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
-    static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
+    if let Some(b) = BY_OFFSET.get() {
+        return b.as_ref();
+    }
+    by_offset_init(device)
+}
+
+#[cold]
+#[inline(never)]
+fn by_offset_init(device: &ID3D12Device) -> Option<&'static ByOffset> {
     BY_OFFSET
         .get_or_init(|| {
             if std::env::var("LARP_BYTE_VIEWS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
@@ -211,16 +229,19 @@ pub(crate) fn srv(
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
         if let Some(end) = element_view_end(view.FirstElement, view.NumElements, element) {
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    end = format_args!("{end:#x}"),
-                    first = view.FirstElement,
-                    count = view.NumElements,
-                    element,
-                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
-                );
-            });
+            if !DONE.load(std::sync::atomic::Ordering::Relaxed) {
+                warn_once(&DONE, &SAID, || {
+                    tracing::warn!(
+                        end = format_args!("{end:#x}"),
+                        first = view.FirstElement,
+                        count = view.NumElements,
+                        element,
+                        "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                    );
+                });
+            }
             let safe_desc = safe_null_buffer_desc(desc);
             // SAFETY: a null view of the same kind into a slot of a heap of ours.
             unsafe { device.CreateShaderResourceView(None, Some(&safe_desc), at) };
@@ -238,18 +259,21 @@ pub(crate) fn srv(
     let size = u64::from(view.NumElements) * element;
     let made = by_offset.create_view(buffer, desc, offset, size, at);
     if made.is_err() {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{offset:#x}"),
-                size = format_args!("{size:#x}"),
-                stride = view.StructureByteStride,
-                flags = view.Flags.0,
-                "buffer view by byte offset: refused, writing null view"
-            );
-        });
+        if !DONE.load(std::sync::atomic::Ordering::Relaxed) {
+            warn_once(&DONE, &SAID, || {
+                tracing::warn!(
+                    error = %windows::core::Error::from(made),
+                    format = desc.Format.0,
+                    offset = format_args!("{offset:#x}"),
+                    size = format_args!("{size:#x}"),
+                    stride = view.StructureByteStride,
+                    flags = view.Flags.0,
+                    "buffer view by byte offset: refused, writing null view"
+                );
+            });
+        }
         let safe_desc = safe_null_buffer_desc(desc);
         // SAFETY: a slot of our heap; a null resource is allowed with a desc.
         unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&safe_desc), at) };

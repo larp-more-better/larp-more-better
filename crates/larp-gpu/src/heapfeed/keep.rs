@@ -153,9 +153,7 @@ pub(crate) fn keep(buffer: ID3D12Resource, number: u64) -> Option<ID3D12Resource
     unsafe { buffer.Unmap(0, Some(&raw const nothing)) };
     let entry = Entry { buffer, data: data.cast(), len, sent_in: number, idle_sweeps: 0 };
     let (gone, back) = POOL.lock().unwrap_or_else(|e| e.into_inner()).put(entry, crate::host::finished());
-    for e in gone {
-        crate::host::retire(e.buffer);
-    }
+    crate::host::retire_release_many(gone.into_iter().map(|e| (e.len as usize, e.buffer)));
     back.map(|e| e.buffer)
 }
 
@@ -164,9 +162,7 @@ pub(super) fn sweep() {
         return;
     }
     let gone = POOL.lock().unwrap_or_else(|e| e.into_inner()).sweep(crate::host::finished());
-    for e in gone {
-        crate::host::retire(e.buffer);
-    }
+    crate::host::retire_release_many(gone.into_iter().map(|e| (e.len as usize, e.buffer)));
 }
 
 #[cfg(test)]

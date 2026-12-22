@@ -620,6 +620,20 @@ fn visit_shader_records<'a>(bytes: &'a [u8], mut visit: impl FnMut(&'a [u8])) ->
     whole as u64
 }
 
+/// Reads every distinct console shader container stored in a `created-shaders.bin` catalog.
+pub fn read_shader_containers(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    Catalog::visit(path, |bytes| {
+        let _ = visit_shaders(bytes, |full, container| {
+            if seen.insert(*full.as_bytes()) {
+                out.push(container.to_vec());
+            }
+        });
+    })?;
+    Ok(out)
+}
+
 pub(super) fn container_catalog() -> Arc<Catalog> {
     // Keep the writer from truncating a torn file while it is being mapped
     // and checked. Afterwards only a clean, append-only view can stay live.

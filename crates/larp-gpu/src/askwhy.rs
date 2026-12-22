@@ -991,3 +991,39 @@ mod on {
         }
     }
 }
+
+impl Who {
+    pub(crate) const fn short_name(self) -> &'static str {
+        match self {
+            Who::RootSrvSized => "root_srv_sized",
+            Who::RootSrv => "root_srv",
+            Who::RootCbv => "root_cbv",
+            Who::RootUav => "root_uav",
+            Who::Vertex => "vertex",
+            Who::Index => "index",
+            Who::TableSrv => "table_srv",
+            Who::TableUav => "table_uav",
+            Who::TableCbv => "table_cbv",
+            Who::TableOther => "table_other",
+            Who::HeapViews => "heap_views",
+            Who::Indirect => "indirect",
+            Who::CopySource => "copy_src",
+            Who::CopyDest => "copy_dst",
+            Who::Fill => "fill",
+            Who::RtRange => "rt_range",
+            Who::RtWhole => "rt_whole",
+        }
+    }
+}
+
+impl Ask {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) const fn short_name(&self) -> &'static str {
+        self.who.short_name()
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) const fn short_name(&self) -> &'static str {
+        "refresh"
+    }
+}

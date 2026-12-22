@@ -12,6 +12,8 @@ use super::{
     pred, resolve,
 };
 
+const MAX_GROUP_THREAD_INDEX: u64 = 1023;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Demand {
     #[default]
@@ -68,6 +70,10 @@ impl Module {
 
     /// A conservative unsigned upper bound for integer address expressions.
     pub(super) fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
+        self.bounded_max(v, bits, depth, false)
+    }
+
+    fn bounded_max(&self, v: V, bits: u32, depth: u32, group_threads: bool) -> u64 {
         if let Some((_, k)) = self.int_k(v) {
             return k;
         }
@@ -76,7 +82,7 @@ impl Module {
         if depth == 0 {
             return full;
         }
-        let bound = |x| self.unsigned_max(x, bits, depth - 1);
+        let bound = |x| self.bounded_max(x, bits, depth - 1, group_threads);
         let constant = |x| self.int_k(x).map(|(_, k)| k);
         let op = &self.insts[i as usize].op;
         match *op {
@@ -112,7 +118,7 @@ impl Module {
                 let Some(from) = self.int_bits(self.type_of(x)) else {
                     return full;
                 };
-                self.unsigned_max(x, from, depth - 1)
+                self.bounded_max(x, from, depth - 1, group_threads)
             }
             Op::Select(_, a, b) => {
                 let a_max = bound(a);
@@ -134,7 +140,11 @@ impl Module {
             }
             Op::Call(f, ref args) => {
                 let name = self.funcs[f as usize].name.as_str();
-                if name == "dx.op.legacyF32ToF16"
+                if group_threads
+                    && matches!(name, "dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32")
+                {
+                    MAX_GROUP_THREAD_INDEX.min(full)
+                } else if name == "dx.op.legacyF32ToF16"
                     && args.first().and_then(|&op| self.int_k(op)) == Some((32, 130))
                 {
                     0xFFFF
@@ -257,6 +267,18 @@ impl Module {
                 let cleared = possible & !k;
                 let count = u64::BITS - cleared.leading_zeros();
                 self.low_bits_zero(x, count, 4).then_some(x)
+            }
+            Op::Cast(Cast::FpToUi, V::Inst(inner)) => {
+                let Op::Cast(Cast::UiToFp, x) = self.insts[inner as usize].op else {
+                    return None;
+                };
+                let exact = matches!(self.types[self.insts[inner as usize].ty.0 as usize], TypeDef::Float)
+                    && self.type_of(x) == inst.ty
+                    && self.int_bits(inst.ty) == Some(32)
+                    && self.bounded_max(x, 32, 6, true) <= 0x00FF_FFFF;
+                let keep_conversion = crate::emit::by_hash::current_hash() == 0x51ad_a146_938b_49a2
+                    && crate::emit::native_blackwell_wave32();
+                (exact && !keep_conversion).then_some(x)
             }
             Op::Cast(outer @ (Cast::Trunc | Cast::ZExt | Cast::SExt), V::Inst(inner)) => {
                 let Op::Cast(extension @ (Cast::ZExt | Cast::SExt), x) =

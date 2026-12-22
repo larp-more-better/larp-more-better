@@ -27,6 +27,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
@@ -104,6 +105,7 @@ pub fn report_crashes() {
         larp_core::logging::flush(std::time::Duration::from_secs(2));
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -113,6 +115,32 @@ pub fn report_crashes() {
     }
     #[cfg(feature = "diagnostics")]
     crate::tls_watch::install();
+}
+
+pub(crate) fn handle_console_insns_first() {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    ADDED.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(console_insn_handler));
+    });
+}
+
+unsafe extern "system" fn console_insn_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } != EXCEPTION_ILLEGAL_INSTRUCTION {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if unsafe { crate::console_insn::emulate(&mut *pointers.ContextRecord) } != 0
+        || unsafe { emulate_amd_only(info) }
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// What the vectored handler reports as it happens.
@@ -130,8 +158,11 @@ const FATAL: [i32; 6] = [
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
 /// a spin loop around them works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
+    // SAFETY: the system passes valid exception pointers. The faulting
+    // instruction's first byte was readable when the CPU fetched it, and
+    // with it the rest of its page; that it still is rests on the title
+    // not unmapping or protecting code another of its threads is running
+    // (as `console_insn::emulate`, which reads it first, rests on it).
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
@@ -139,39 +170,36 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return false;
         }
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        // Only bytes inside the faulting instruction's page are read, by
+        // every form below: the next page may not be mapped, and an
+        // instruction the CPU refused may be one byte long.
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        match bytes[..n] {
+            [0x0f, 0x01, 0xfc, ..] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            [0x0f, 0x01, 0xfa, ..] => {}
+            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
+                if let Some(pass) = clwb_loop(&bytes[..n])
+                    && let Some(end) =
+                        clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
+                {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
-                    let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
-                    } else {
-                        base.wrapping_add(64)
-                    };
-                    let flags = cmp_flags(*base, limit);
+                    *gpr(context, pass.base) = end;
+                    let flags = cmp_flags(end, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -184,13 +212,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+/// Ice Lake lack: its length, or `None` for any other instruction or one
+/// that does not end inside `code` (the bytes read of the faulting page).
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
         return None;
     }
-    let modrm = code[at + 2];
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -198,7 +227,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -207,7 +236,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -228,6 +257,19 @@ struct ClwbLoop {
     limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
     len: usize,
+}
+
+/// The `base` a [`clwb_loop`] leaves when it ends without `add base, 0x40`
+/// carrying past `u64::MAX`, or `None` if it would (the loop is then left to
+/// the processor, its `clwb` done alone).
+fn clwb_loop_end(base: u64, limit: u64) -> Option<u64> {
+    let step = if base <= limit {
+        ((limit - base) / 64 + 1).checked_mul(64)?
+    } else {
+        64
+    };
+    let end = base.checked_add(step)?;
+    (end > limit).then_some(end)
 }
 
 fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
@@ -303,28 +345,32 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+/// the saved XMM registers; returns the instruction's length, or `None`
+/// for any other instruction or one that does not end inside `code` (the
+/// bytes read of the faulting page).
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let b = |i: usize| code.get(i).copied();
+    let prefix = b(0)?;
+    if !matches!(prefix, 0x66 | 0xf2) {
+        return None;
+    }
+    let (rex, at) = if b(1)? & 0xf0 == 0x40 {
+        (b(1)?, 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    if b(at)? != 0x0f || !matches!(b(at + 1)?, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = b(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = b(at + 1)? == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((b(at + 3)?, b(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
@@ -1220,10 +1266,11 @@ mod clwb_loop_tests {
     #[repr(align(16))]
     struct AlignedContext(CONTEXT);
 
-    #[test]
-    fn clwb_loop_does_not_overflow_near_u64_max() {
+    /// `base` and `limit` through one exception at the loop: the bytes
+    /// stepped over and `base` after.
+    fn run_loop(base: u64, limit: u64) -> (u64, u64) {
         // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
-        let mut code = AlignedCode([0u8; 32]);
+        let mut code = AlignedCode([0xcc; 32]);
         let loop_bytes = [
             0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
         ];
@@ -1234,8 +1281,8 @@ mod clwb_loop_tests {
 
         let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
         ctx.0.Rip = code.0.as_ptr() as u64;
-        ctx.0.Rax = 0;
-        ctx.0.Rdx = u64::MAX - 63;
+        ctx.0.Rax = base;
+        ctx.0.Rdx = limit;
 
         let mut ptrs = EXCEPTION_POINTERS {
             ExceptionRecord: &mut record,
@@ -1243,7 +1290,181 @@ mod clwb_loop_tests {
         };
 
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
-        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
-        assert_eq!(ctx.0.Rax, 0);
+        (ctx.0.Rip - code.0.as_ptr() as u64, ctx.0.Rax)
+    }
+
+    /// A loop whose last `add` would carry past `u64::MAX` is not done in
+    /// one (the processor would go round again from a small `base`): its
+    /// `clwb` alone is stepped over and the processor runs the rest.
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        assert_eq!(run_loop(0x1000, 0x1080), (13, 0x10c0));
+        assert_eq!(run_loop(0x10c0, 0x1080), (13, 0x1100));
+        assert_eq!(run_loop(0, u64::MAX - 63), (4, 0));
+        assert_eq!(run_loop(0, u64::MAX - 10), (4, 0));
+        assert_eq!(run_loop(u64::MAX - 16, 0x100), (4, u64::MAX - 16));
+    }
+
+    /// One exception at the last `code.len()` bytes of a page whose next
+    /// page is reserved and not committed: whether it was emulated, and the
+    /// bytes stepped over. A read past the page would fault here.
+    fn at_page_end(code: &[u8]) -> (bool, u64) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: two pages reserved, the first committed; released below.
+        let pages = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_NOACCESS) } as *mut u8;
+        assert!(!pages.is_null());
+        // SAFETY: the first page of the reservation.
+        assert!(!unsafe { VirtualAlloc(pages.cast(), 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: inside the committed page.
+        let start = unsafe { pages.add(0x1000 - code.len()) };
+        // SAFETY: as above, `code.len()` bytes to the page's end.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start, code.len()) };
+
+        // SAFETY: plain data, for which all zeros is a value.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: as above.
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = start as u64;
+        ctx.0.Rax = 0x1000;
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+        // SAFETY: valid exception pointers, and `Rip` at readable bytes
+        // that run to the end of their page, which is what the handler is
+        // given by the system.
+        let done = unsafe { emulate_amd_only(&mut ptrs) };
+        let stepped = ctx.0.Rip - start as u64;
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(pages.cast(), 0, MEM_RELEASE) };
+        (done, stepped)
+    }
+
+    /// A whole `clwb` in the last four bytes of a page is emulated: the
+    /// bytes left in the page are what is read, not a fixed count.
+    #[test]
+    fn a_clwb_at_the_end_of_a_page_is_emulated() {
+        assert_eq!(at_page_end(&[0x66, 0x0f, 0xae, 0x30]), (true, 4)); // clwb [rax]
+        assert_eq!(at_page_end(&[0x66, 0x41, 0x0f, 0xae, 0x31]), (true, 5)); // clwb [r9]
+    }
+
+    /// An instruction the CPU refused in the last bytes of a page, with
+    /// the next page not there, is read no further than the page: no fault
+    /// of the handler's own, and nothing emulated.
+    #[test]
+    fn a_short_refused_instruction_at_the_end_of_a_page_is_not_read_past() {
+        for code in [&[0x06][..], &[0x66], &[0x0f], &[0xf2], &[0x0f, 0x01], &[0x66, 0x0f], &[0x66, 0x41, 0x0f, 0x78]] {
+            assert_eq!(at_page_end(code), (false, 0), "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn clwb_loop_ends_are_checked() {
+        assert_eq!(clwb_loop_end(0x1000, 0x1080), Some(0x10c0));
+        assert_eq!(clwb_loop_end(0x10c0, 0x1080), Some(0x1100));
+        assert_eq!(clwb_loop_end(0, u64::MAX - 10), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 16, 0x100), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 63, u64::MAX), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 127, u64::MAX - 64), Some(u64::MAX - 63));
+    }
+
+    #[test]
+    fn clwb_lengths_stay_inside_the_bytes_read() {
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x31]), Some(5)); // clwb [r9]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4)); // clwb [rax]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70, 0x40]), Some(5)); // clwb [rax+0x40]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0]), Some(8)); // [rax+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5)); // clwb [rsp]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0]), Some(8)); // [rip+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x38]), None); // clflushopt, /7
+        assert_eq!(clwb_len(&[0x0f, 0xae, 0x30]), None); // xsaveopt, no 66
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xf0]), None); // register form
+        // Cut off by the end of the page: no length past the bytes read.
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34]), None);
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f]), None);
+        assert_eq!(clwb_len(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod console_insn_handler_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::NTSTATUS;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(64))]
+    struct Code([u8; 64]);
+
+    #[repr(align(16))]
+    struct Context(CONTEXT);
+
+    const EXTRQ_XMM9_LEN_8_INDEX_4: [u8; 7] = [0x66, 0x41, 0x0f, 0x78, 0xc1, 0x08, 0x04];
+    const UD2: [u8; 2] = [0x0f, 0x0b];
+    const XMM9: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    const XMM2: u128 = 0x5555_aaaa_5555_aaaa_1111_2222_3333_4444;
+
+    fn dispatch(code: NTSTATUS, bytes: &[u8]) -> (i32, Box<Context>, Box<Code>) {
+        let _globals = crate::console_insn::test_globals();
+        let mut text = Box::new(Code([0x90; 64]));
+        text.0[..bytes.len()].copy_from_slice(bytes);
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = code;
+        let mut ctx = Box::new(Context(unsafe { std::mem::zeroed() }));
+        ctx.0.Rip = text.0.as_ptr() as u64;
+        let xmm = unsafe { &mut ctx.0.Anonymous.FltSave.XmmRegisters };
+        for (i, value) in [(9, XMM9), (2, XMM2)] {
+            xmm[i] = M128A { Low: value as u64, High: (value >> 64) as i64 };
+        }
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+        let verdict = unsafe { console_insn_handler(&mut pointers) };
+        (verdict, ctx, text)
+    }
+
+    fn xmm(ctx: &Context, i: usize) -> u128 {
+        let r = unsafe { ctx.0.Anonymous.FltSave.XmmRegisters[i] };
+        u128::from(r.Low) | u128::from(r.High as u64) << 64
+    }
+
+    #[test]
+    fn other_exceptions_pass_through_untouched() {
+        for code in [EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_PRIV_INSTRUCTION] {
+            let (verdict, ctx, text) = dispatch(code, &EXTRQ_XMM9_LEN_8_INDEX_4);
+            assert_eq!(verdict, EXCEPTION_CONTINUE_SEARCH, "{code:#x}");
+            assert_eq!(ctx.0.Rip, text.0.as_ptr() as u64);
+            assert_eq!(xmm(&ctx, 9), XMM9);
+        }
+        assert_eq!(unsafe { console_insn_handler(std::ptr::null_mut()) }, EXCEPTION_CONTINUE_SEARCH);
+    }
+
+    #[test]
+    fn an_illegal_sse4a_instruction_is_done_and_execution_continues() {
+        let (verdict, ctx, text) = dispatch(EXCEPTION_ILLEGAL_INSTRUCTION, &EXTRQ_XMM9_LEN_8_INDEX_4);
+        assert_eq!(verdict, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.0.Rip, text.0.as_ptr() as u64 + EXTRQ_XMM9_LEN_8_INDEX_4.len() as u64);
+        assert_eq!(xmm(&ctx, 9), u128::from((XMM9 as u64 >> 4) & 0xff));
+        assert_eq!(xmm(&ctx, 2), XMM2);
+    }
+
+    #[test]
+    fn an_illegal_instruction_of_nobody_is_left_to_the_other_handlers() {
+        let (verdict, ctx, text) = dispatch(EXCEPTION_ILLEGAL_INSTRUCTION, &UD2);
+        assert_eq!(verdict, EXCEPTION_CONTINUE_SEARCH);
+        assert_eq!(ctx.0.Rip, text.0.as_ptr() as u64);
+        assert_eq!(xmm(&ctx, 9), XMM9);
+    }
+
+    #[test]
+    fn a_write_back_hint_is_skipped() {
+        let clwb_rax = [0x66, 0x0f, 0xae, 0x30];
+        let (verdict, ctx, text) = dispatch(EXCEPTION_ILLEGAL_INSTRUCTION, &clwb_rax);
+        assert_eq!(verdict, EXCEPTION_CONTINUE_EXECUTION);
+        assert_eq!(ctx.0.Rip, text.0.as_ptr() as u64 + 4);
     }
 }

@@ -16,6 +16,7 @@ larp-pe.workspace = true
 larp-formats.workspace = true
 larp-deflate.workspace = true
 larp-game.workspace = true
+larp-settings-core.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
@@ -58,6 +59,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+loom = "0.7"
 
 [features]
 # Debugging switches (scripted keys and the like).

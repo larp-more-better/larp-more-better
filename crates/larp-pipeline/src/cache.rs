@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 
 use crate::Converter;
-use crate::packfile::{PackfileStore, packfile_cache_enabled};
+use crate::packfile::{PackfileOptions, PackfileStore, packfile_cache_enabled};
 
 const SHADERS_PACK_NAME: &str = "shaders";
 const SHADERS_SCOPE_DOMAIN: &[u8] = b"larp-pipeline-shaders-pack-v1";
@@ -60,6 +60,22 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         Self::open_unchecked(root, use_packfile)
+    }
+
+    /// Opens (creating) a packfile-backed cache at `root` with custom [`PackfileOptions`].
+    pub fn open_with_packfile_options(
+        root: impl Into<PathBuf>,
+        options: PackfileOptions,
+    ) -> Result<Self> {
+        let root = root.into();
+        larp_core::ensure_outside_repo(&root)?;
+        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let store =
+            PackfileStore::open_with_options(&root, SHADERS_PACK_NAME, shaders_scope_digest(), options)?;
+        Ok(Cache {
+            root,
+            packfile: Some(Arc::new(store)),
+        })
     }
 
     fn open_unchecked(root: PathBuf, use_packfile: bool) -> Result<Self> {
@@ -196,6 +212,15 @@ impl Cache {
             pack.flush()?;
         }
         Ok(())
+    }
+
+    /// Flushes any queued packfile writes to disk, waiting at most `timeout`.
+    /// Returns `Ok(true)` if all queued writes were persisted, or `Ok(false)` on timeout.
+    pub fn flush_timeout(&self, timeout: std::time::Duration) -> Result<bool> {
+        if let Some(pack) = &self.packfile {
+            return pack.flush_timeout(timeout);
+        }
+        Ok(true)
     }
 
     /// Returns the cached output path for `input`, converting it first if needed.
@@ -595,5 +620,78 @@ mod tests {
         assert!(pack.get(key.as_bytes()).is_none());
         assert!(!cache.contains(&key));
         assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn flush_timeout_returns_false_within_budget_when_writer_is_stalled() {
+        use std::sync::Condvar;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-cache-stalled-flush-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = Arc::clone(&gate);
+        let e = Arc::clone(&entered);
+        let options = PackfileOptions {
+            before_batch: Some(crate::WriterHook(Arc::new(move || {
+                {
+                    let mut started = e.0.lock().unwrap();
+                    *started = true;
+                    e.1.notify_all();
+                }
+                let mut released = g.0.lock().unwrap();
+                while !*released {
+                    released = g.1.wait(released).unwrap();
+                }
+            }))),
+            ..PackfileOptions::default()
+        };
+
+        let cache = Cache::open_with_packfile_options(&dir, options).unwrap();
+        let pack = cache.packfile().unwrap();
+        pack.put([0x42; 32], b"queued-while-stalled".to_vec()).unwrap();
+
+        // Wait until the writer thread is parked inside before_batch.
+        {
+            let mut started = entered.0.lock().unwrap();
+            let (guard, _) = entered
+                .1
+                .wait_timeout_while(started, Duration::from_secs(5), |s| !*s)
+                .unwrap();
+            started = guard;
+            assert!(*started, "writer thread never entered before_batch");
+        }
+
+        let t0 = Instant::now();
+        let completed = cache.flush_timeout(Duration::from_millis(100)).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!completed, "flush_timeout must time out while writer is held");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded exit flush hung for {elapsed:?}"
+        );
+
+        // Release the stalled writer and confirm a subsequent flush persists cleanly.
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        assert!(cache.flush_timeout(Duration::from_secs(5)).unwrap());
+        drop(cache);
+
+        let reopened = Cache::open_with_packfile(&dir, true).unwrap();
+        assert_eq!(
+            reopened.packfile().unwrap().get(&[0x42; 32]).as_deref(),
+            Some(b"queued-while-stalled".as_slice())
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

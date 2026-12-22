@@ -8,11 +8,21 @@ pub(super) type Payload = Box<dyn Any + Send>;
 const BATCH: usize = 64;
 const HIGH_WATER: usize = 4096;
 const BYTE_WATERMARK: u128 = 64 * 1024 * 1024;
+// Zero is used for opaque batches that can hold buffers or slabs. Charge
+// one allocation-granularity unit per payload when its size is unknown.
+const UNKNOWN_PAYLOAD_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Backlog {
+    pub(super) ready_bytes: u128,
+    pub(super) unresolved_bytes: u128,
+    pub(super) estimated_bytes: u128,
+}
 
 #[derive(Default)]
 struct Submission {
     bytes: u128,
-    items: VecDeque<(usize, Payload)>,
+    items: VecDeque<(usize, bool, Payload)>,
 }
 
 #[derive(Default)]
@@ -22,6 +32,8 @@ struct Pending {
     queued: usize,
     ready_items: usize,
     ready_bytes: u128,
+    queued_bytes: u128,
+    estimated_bytes: u128,
     by_submission: BTreeMap<u64, Submission>,
 }
 
@@ -38,9 +50,15 @@ impl Pending {
         // Already-ready arrivals join the newest ready stamp, so a steady
         // stream of immediate releases cannot starve an older stamp.
         let at = at.max(self.finished);
+        let estimated = bytes == 0;
+        let bytes = if estimated { UNKNOWN_PAYLOAD_BYTES } else { bytes };
         let submission = self.by_submission.entry(at).or_default();
-        submission.items.push_back((bytes, item));
+        submission.items.push_back((bytes, estimated, item));
         submission.bytes += bytes as u128;
+        self.queued_bytes += bytes as u128;
+        if estimated {
+            self.estimated_bytes += bytes as u128;
+        }
         self.queued += 1;
         if at == self.finished {
             self.ready_items += 1;
@@ -73,9 +91,13 @@ impl Pending {
         {
             let submission = entry.get_mut();
             let take = submission.items.len().min(BATCH - batch.len());
-            for (bytes, item) in submission.items.drain(..take) {
+            for (bytes, estimated, item) in submission.items.drain(..take) {
                 submission.bytes -= bytes as u128;
                 self.ready_bytes -= bytes as u128;
+                self.queued_bytes -= bytes as u128;
+                if estimated {
+                    self.estimated_bytes -= bytes as u128;
+                }
                 batch.push(item);
             }
             self.queued -= take;
@@ -83,6 +105,14 @@ impl Pending {
             if submission.items.is_empty() {
                 entry.remove();
             }
+        }
+    }
+
+    fn backlog(&self) -> Backlog {
+        Backlog {
+            ready_bytes: self.ready_bytes,
+            unresolved_bytes: self.queued_bytes - self.ready_bytes,
+            estimated_bytes: self.estimated_bytes,
         }
     }
 }
@@ -121,6 +151,32 @@ impl Reaper {
     }
 
     #[inline(never)]
+    pub(super) fn defer_batch(
+        &self,
+        at: u64,
+        items: impl IntoIterator<Item = (usize, Payload)>,
+    ) -> usize {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return 0;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0usize;
+        let mut any_ready = false;
+        for (bytes, item) in iter {
+            if pending.defer(at, bytes, item) {
+                any_ready = true;
+            }
+            count += 1;
+        }
+        if any_ready {
+            self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
+            self.changed.notify_all();
+        }
+        count
+    }
+
+    #[inline(never)]
     pub(super) fn complete(&self, at: u64) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.complete(at);
@@ -133,6 +189,10 @@ impl Reaper {
     pub(super) fn waiting(&self) -> usize {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.queued
+    }
+
+    pub(super) fn backlog(&self) -> Backlog {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).backlog()
     }
 
     /// Called before the global submission lock. A large backlog of completed
@@ -237,14 +297,18 @@ mod tests {
     }
 
     #[test]
-    fn backpressure_counts_only_completed_items_and_known_bytes() {
+    fn backpressure_counts_only_completed_items_and_charges_unknown_bytes() {
         let mut pending = Pending::default();
         let bytes = BYTE_WATERMARK as usize;
+        let unknown_to_fill = bytes / UNKNOWN_PAYLOAD_BYTES;
+        assert!(unknown_to_fill < HIGH_WATER);
         pending.defer(1, 0, Box::new(()));
         pending.defer(2, bytes, Box::new(()));
-        for _ in 0..HIGH_WATER {
+        for _ in 0..unknown_to_fill {
             pending.defer(3, 0, Box::new(()));
         }
+        assert!(!pending.under_pressure());
+        assert_eq!(pending.backlog().unresolved_bytes, BYTE_WATERMARK * 2 + UNKNOWN_PAYLOAD_BYTES as u128);
 
         pending.complete(1);
         assert!(pending.ready());
@@ -262,12 +326,15 @@ mod tests {
         pending.complete(2);
         pending.complete(3);
         assert!(pending.under_pressure());
-        assert_eq!(pending.ready_items, HIGH_WATER);
-        assert_eq!(pending.ready_bytes, 0);
+        assert_eq!(pending.ready_items, unknown_to_fill);
+        assert_eq!(pending.backlog().ready_bytes, BYTE_WATERMARK);
+        assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK);
+        assert_eq!(pending.backlog().unresolved_bytes, 0);
         batch.clear();
         pending.take_ready(&mut batch);
         assert_eq!(batch.len(), BATCH);
-        assert_eq!(pending.ready_items, HIGH_WATER - BATCH);
+        assert_eq!(pending.ready_items, unknown_to_fill - BATCH);
+        assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK - (BATCH * UNKNOWN_PAYLOAD_BYTES) as u128);
         assert!(!pending.under_pressure());
     }
 
@@ -299,5 +366,28 @@ mod tests {
         reaper.complete(1);
         assert!(reaper.flush_ready(Duration::from_secs(5)));
         assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn defer_batch_enqueues_all_under_one_lock_and_tracks_bytes_and_pressure() {
+        let reaper = Reaper::start().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let n = BATCH * 2 + 7;
+        let enqueued = reaper.defer_batch(
+            5,
+            (0..n).map(|_| (1024usize, Box::new(CountDrop(drops.clone())) as Payload)),
+        );
+        assert_eq!(enqueued, n);
+        assert_eq!(reaper.waiting(), n);
+        assert_eq!(drops.load(Relaxed), 0);
+
+        // Empty batch is a no-op.
+        assert_eq!(reaper.defer_batch(5, std::iter::empty()), 0);
+        assert_eq!(reaper.waiting(), n);
+
+        reaper.complete(5);
+        assert!(reaper.flush_ready(Duration::from_secs(5)));
+        assert_eq!(drops.load(Relaxed), n);
+        assert_eq!(reaper.waiting(), 0);
     }
 }

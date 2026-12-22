@@ -109,7 +109,7 @@ fn let_go(section: Section) {
     let buffers: Vec<ID3D12Resource> = section.windows.into_values().flatten().collect();
     let heap = section.heap.flatten();
     if heap.is_some() || !buffers.is_empty() {
-        crate::host::retire((buffers, heap));
+        crate::host::retire_release(0, (buffers, heap));
     }
 }
 

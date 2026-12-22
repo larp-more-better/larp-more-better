@@ -40,8 +40,12 @@
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0x12b0005a30bc18a9, Rule::WaveWide),
     (0x2620618869072a85, Rule::WaveWide),
+    // CS_TransmissionVolumetrics (8x8 one-wave water transmission pass, RC9 waterline fix).
+    (0x6871d6e4b3ac9a10, Rule::WaveWide),
     (0x6f225b641c5b0708, Rule::WaveWide),
     (0x7168dd781ca7efb9, Rule::WaveWide),
+    // CS_TransmissionVolumetrics_VolumePortalsOnly (8x8 one-wave water transmission pass, RC9 waterline fix).
+    (0xa10179ab7eda0dc3, Rule::WaveWide),
     (0xa53a7977fe762268, Rule::WaveWide),
     (0xa893b565f10994b2, Rule::WaveWide),
     (0xb2711644ca5566cc, Rule::WaveWide),

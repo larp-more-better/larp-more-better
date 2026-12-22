@@ -59,6 +59,7 @@ static MEMO_V2_GATE: Gate = Gate::new("LARP_W4_MEMO_V2", false);
 static STAGE_ELIDE_GATE: Gate = Gate::new("LARP_W4_STAGE_ELIDE", true);
 static PLACED_SRV_CACHE_GATE: Gate = Gate::new("LARP_W4_PLACED_SRV_CACHE", true);
 static GUEST_READ_FAST_GATE: Gate = Gate::new("LARP_W4_GUEST_READ_FAST", true);
+static TABLE_REUSE_V3_GATE: Gate = Gate::new("LARP_TABLE_REUSE_V3", false);
 static STATS_GATE: Gate = Gate::new("LARP_W4_STATS", false);
 
 #[cfg(test)]
@@ -80,7 +81,7 @@ mod tests {
 
     #[test]
     fn default_off_gates_still_require_one() {
-        for gate in [&MEMO_V2_GATE, &STATS_GATE] {
+        for gate in [&MEMO_V2_GATE, &TABLE_REUSE_V3_GATE, &STATS_GATE] {
             assert!(!gate.parse(None));
             assert!(gate.parse(Some(" 1 ")));
             for value in ["0", "true", "on", "yes", "", "maybe"] {
@@ -128,6 +129,16 @@ pub(crate) fn guest_read_fast() -> bool {
 #[cfg(test)]
 pub(crate) fn set_guest_read_fast(on: bool) -> bool {
     GUEST_READ_FAST_GATE.set(on)
+}
+
+#[inline(always)]
+pub(crate) fn table_reuse_v3() -> bool {
+    TABLE_REUSE_V3_GATE.on()
+}
+
+#[cfg(test)]
+pub(crate) fn set_table_reuse_v3(on: bool) -> bool {
+    TABLE_REUSE_V3_GATE.set(on)
 }
 
 #[cfg(test)]

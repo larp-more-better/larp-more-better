@@ -104,6 +104,10 @@ fn recreate_ui_compare_stub(request: usize, title_flag: usize) -> Vec<u8> {
 }
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+pub fn supports(hash: &str) -> bool {
+    hash == RETAIL
+}
 const TITLE_SIZE: usize = 0x092d_7924;
 // Instruction locations in the retail executable, identified by their
 // RIP-relative references to the title's interface-size pair.
@@ -215,5 +219,16 @@ mod tests {
     #[test]
     fn native_5k2k_output_uses_the_default_centered_hud_stage() {
         assert_eq!(selected_virtual_size((5120, 2160)), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn native_3840x1600_output_uses_the_default_centered_hud_stage() {
+        assert_eq!(selected_virtual_size((3840, 1600)), Some((3840, 2160)));
+    }
+
+    #[test]
+    fn native_16_10_outputs_use_full_virtual_hud_stage() {
+        assert_eq!(selected_virtual_size((2560, 1600)), Some((3840, 2400)));
+        assert_eq!(selected_virtual_size((1920, 1200)), Some((3840, 2400)));
     }
 }

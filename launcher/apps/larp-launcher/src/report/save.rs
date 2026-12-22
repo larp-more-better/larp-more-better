@@ -347,6 +347,7 @@ mod tests {
             include_save,
             version: "v0.6.0",
             canaries: &["PersonalName", "OfficeHost"],
+            hardware: None,
         }
     }
 
@@ -399,7 +400,12 @@ mod tests {
             if entry.name().starts_with("save/") {
                 assert!(files.insert(entry.name().to_owned(), bytes).is_none());
             } else if matches!(entry.name(), "logs/play.log" | "logs/system.log") {
-                assert_eq!(bytes, b"fg_boot base=60\n");
+                let text = std::str::from_utf8(&bytes)?;
+                assert!(text.contains("fg_boot base=60"), "{text}");
+                assert!(
+                    !text.contains("PersonalName") && !text.contains("OfficeHost"),
+                    "{text}"
+                );
             }
         }
         if root.join("logs").exists() {
@@ -445,7 +451,7 @@ mod tests {
         for log in ["play.log", "system.log"] {
             fs::write(
                 root.join("logs").join(log),
-                b"fg_boot base=60 path=C:\\Users\\PersonalName\\game\nOfficeHost",
+                b"fg_boot base=60 path=C:\\Users\\PersonalName\\game\n\\\\OfficeHost\\share\\log",
             )?;
         }
         assert!(read_snapshot(root, false)?.is_empty());
@@ -634,6 +640,57 @@ mod tests {
         report.canaries = &canaries;
         assert!(build(report).unwrap_err().to_string().contains("privacy"));
         assert!(!root.join("reports").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn steam_id3_in_a_save_blocks_the_report_for_short_and_long_accounts() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("root");
+        let clean = binary_save(64 * 1024);
+        let blob = version(&config(&root), "slot", "v1", &[&clean], 1)?.join("0");
+        let entry = format!("save/{SCID}/{SLOT}/v1/0");
+        for account in [0, 7, 42, 9999, 123456789] {
+            let steam = d.path().join(format!("steam-{account}"));
+            fs::create_dir_all(steam.join("userdata").join(account.to_string()))?;
+            let owned = runtime_canaries(&root, std::slice::from_ref(&steam));
+            let canaries: Vec<_> = owned.iter().map(String::as_str).collect();
+            let blocked = patterns(&canaries)?;
+            for id in [
+                format!("[U:1:{account}]"),
+                format!("[u:1:{account}]"),
+                format!("[U:1:{account}:1]"),
+            ] {
+                for marker in [
+                    id.as_bytes().to_vec(),
+                    id.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ] {
+                    let leaked = [&clean[..1001], &marker, &clean[1001..]].concat();
+                    assert!(scan(&leaked, &blocked).is_err(), "{id}");
+                    fs::write(&blob, &leaked)?;
+                    let mut report = plan(&root, true);
+                    report.canaries = &canaries;
+                    let refused = build(report).unwrap_err().to_string();
+                    assert!(refused.contains("privacy"), "{id}: {refused}");
+                    assert!(!root.join("reports").exists(), "{id}");
+                }
+            }
+            fs::write(&blob, &clean)?;
+            scan(&clean, &blocked)?;
+            for include_save in [false, true] {
+                let mut report = plan(&root, include_save);
+                report.canaries = &canaries;
+                let mut zip = zip::ZipArchive::new(fs::File::open(build(report)?)?)?;
+                let mut saved = vec![];
+                if include_save {
+                    zip.by_name(&entry)?.read_to_end(&mut saved)?;
+                    assert_eq!(saved, clean, "{account}");
+                } else {
+                    assert!(zip.by_name(&entry).is_err(), "{account}");
+                }
+            }
+            fs::remove_dir_all(root.join("reports"))?;
+        }
         Ok(())
     }
 

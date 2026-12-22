@@ -981,6 +981,17 @@ pub(crate) fn structure_rt_sites(program: &Program) -> Result<Structured, Shader
     lanes.settle()
 }
 
+pub(crate) fn structure_wide_tests(
+    program: &Program,
+    wide: &HashSet<usize>,
+    tests: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    let _zone = larp_tracy::zone!("shader: structurise");
+    let mut lanes = Lanes::over(program, wide)?;
+    lanes.tests.clone_from(tests);
+    lanes.settle()
+}
+
 pub(crate) fn structure_wide_after(
     program: &Program,
     wide: &HashSet<usize>,
@@ -1058,6 +1069,7 @@ struct Lanes<'a> {
     wide: HashSet<usize>,
     /// Dense O(1) lookup mirror of [`Self::wide`] for [`Self::edge`].
     wide_bits: Vec<bool>,
+    tests: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -1148,6 +1160,7 @@ impl<'a> Lanes<'a> {
             active: HashSet::default(),
             wide: HashSet::default(),
             wide_bits: vec![false; blocks.len()],
+            tests: HashSet::default(),
             scc_every: HashSet::default(),
             wave_any: vec![None; blocks.len()],
             left: vec![None; blocks.len()],
@@ -1263,7 +1276,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
+                self.when[b] = Some(self.branch(b, last));
                 self.wave_any[b] = self.wave_kind(last);
             }
             // A branch a stripped form left out: the block only goes on, and the lane's
@@ -2031,17 +2044,23 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    fn branch(&mut self, b: usize, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => self.b.not(exec),
             "s_cbranch_execnz" => exec,
             n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc = match self.key(|r| inst.read(r), VCC) {
-                    Some(k) => self.mask(k).0,
+                let any = match self.key(|r| inst.read(r), VCC) {
+                    Some(k) if self.tests.contains(&b) => {
+                        let born = self.born(k.0);
+                        self.b.atom(Atom::Uniform(k.0), born)
+                    }
+                    Some(k) => {
+                        let vcc = self.mask(k).0;
+                        self.b.and(vcc, exec)
+                    }
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
                 if n.ends_with("nz") {
                     any
                 } else {

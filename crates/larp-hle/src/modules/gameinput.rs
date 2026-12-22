@@ -24,7 +24,10 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod band;
 mod feedback;
+mod feel;
+pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
 mod overlay;
 mod haptics;
@@ -37,6 +40,8 @@ mod ps5_trigger;
 pub(super) mod script;
 mod sdl;
 mod stats;
+mod touchpad;
+mod pad_camera;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -44,6 +49,14 @@ pub fn playstation_pad_present() -> bool {
         return false;
     }
     playstation::present()
+}
+
+pub(crate) fn set_touchpad_map(on: bool) {
+    touchpad::set_enabled(on);
+}
+
+pub(crate) fn set_pad_first_person(choice: u8) {
+    pad_camera::set_binding(choice);
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
@@ -94,6 +107,19 @@ pub fn install_dualsense_triggers() {
         install_console_ctrl_handler();
     }
 }
+
+pub use haptics::DUALSENSE_MOD;
+
+/// Leaves the haptics, the pad speaker and the PS5 feel to that mod; call
+/// before [`install_dualsense_triggers`] when it will load.
+pub fn defer_dualsense_haptics_to_mod() {
+    haptics::defer_to_mod();
+}
+
+#[cfg(windows)]
+pub(crate) use playstation::set_adaptive_triggers;
+#[cfg(windows)]
+pub(crate) use haptics::set_haptics;
 
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
@@ -170,7 +196,7 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+const POLL: Duration = Duration::from_millis(2);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -224,6 +250,8 @@ pub enum LastInput {
     Pad,
     /// DualSense / DualSense Edge / DualShock 4 via native HID or SDL.
     PlayStationPad,
+    /// Steam Controller or Steam Deck through SDL HIDAPI.
+    SteamPad,
 }
 
 impl LastInput {
@@ -232,6 +260,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::SteamPad => 4,
         }
     }
 
@@ -240,6 +269,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            4 => Some(Self::SteamPad),
             _ => None,
         }
     }
@@ -314,7 +344,7 @@ pub(super) fn note_kbm_activity() {
     note_input(LastInput::KeyboardMouse);
 }
 
-fn note_pad_activity(slot: usize, pad: &PadState, is_playstation: bool) {
+fn note_pad_activity(slot: usize, pad: &PadState, kind: LastInput) {
     ACTIVITY.observe(slot, pad, now());
     if pad.pressed() {
         if !HOST_PAD_USED.load(Ordering::Relaxed) {
@@ -322,11 +352,7 @@ fn note_pad_activity(slot: usize, pad: &PadState, is_playstation: bool) {
             tracing::debug!(slot, "input: first activity on a host pad");
         }
         if mixed_input_enabled() {
-            note_input(if is_playstation {
-                LastInput::PlayStationPad
-            } else {
-                LastInput::Pad
-            });
+            note_input(kind);
         }
     }
 }
@@ -496,7 +522,7 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
-        self.read_kind(slot, packet, down, pad, false);
+        self.read_kind(slot, packet, down, pad, LastInput::Pad);
     }
 
     fn read_kind(
@@ -505,7 +531,7 @@ impl Packets {
         packet: u32,
         down: u32,
         pad: &PadState,
-        is_playstation: bool,
+        kind: LastInput,
     ) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
@@ -526,7 +552,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        note_pad_activity(slot, pad, is_playstation);
+        note_pad_activity(slot, pad, kind);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
@@ -555,6 +581,12 @@ trait Source: Send {
     /// Identity of the connection sampled by the preceding `pad(slot)` call.
     fn connection(&self, _: usize) -> PadConnection {
         PadConnection::Synthetic
+    }
+    fn fingers(&self, _: usize) -> touchpad::Fingers {
+        [None; 2]
+    }
+    fn grips(&self, _: usize) -> u8 {
+        0
     }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
@@ -617,17 +649,14 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The HDR screenshot key, F11 (`larp_gpu::hdrshot`): only active when `LARP_HDR=1` so SDR `controls.ini` F11 bindings stay usable.
+/// The screenshot key, F11 (`larp_gpu::hdrshot`): active in both SDR and HDR unless `LARP_F11_SCREENSHOT=0`.
 fn hdr_shot_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    if !larp_gpu::hdr::hdr_enabled() {
+    if !larp_gpu::hdrshot::hotkey_enabled() {
         return keys;
     }
     const F11: u8 = 0x7A;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let held = keys.iter().any(|k| k.virtual_key == F11);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::hdrshot::key();
-    }
+    larp_gpu::hdrshot::key_state(held);
     keys.retain(|k| k.virtual_key != F11);
     keys
 }
@@ -692,97 +721,16 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-#[inline(never)]
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool) -> bool {
-    use crate::settings as menu;
-    let held = menu_held(pads, keys, overlay, menu::legacy_open());
-    let pad_pressed = pads.iter().flatten().any(PadState::pressed);
-    if pad_pressed || !keys.is_empty() {
-        menu::from_pad(pad_pressed && keys.is_empty());
-    }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let anything = !keys.is_empty() || pad_pressed;
-    menu::input_with_keys(held, anything, &raw_vks)
-}
-
 #[inline(never)]
 fn overlay_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) -> bool {
-    let (overlay, handed_reads) = overlay::frame(pads, keys);
-    let reads = (pads as &_, keys.as_slice());
-    let host = handed_reads.as_ref().map_or(reads, |(pads, keys)| (pads, keys.as_slice()));
-    let (menu_pads, menu_keys) = menu_reads(handed_reads.is_some(), host, reads);
-    menu_input(menu_pads, menu_keys, overlay) || larp_gpu::overlay::ingame::is_open()
+    overlay::frame(pads, keys);
+    crate::settings::first_person_key(first_person_held(keys));
+    larp_gpu::overlay::ingame::is_open()
 }
 
-fn menu_held(pads: &[Option<PadState>; PADS], keys: &[KeyState], overlay: bool, legacy_open: bool) -> u32 {
-    use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 15] = [
-        (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
-        (0x26, menu::UP),
-        (0x28, menu::DOWN),
-        (0x25, menu::LEFT),
-        (0x27, menu::RIGHT),
-        (0x0D, menu::CONFIRM),
-        (0x1B, menu::BACK),
-        (0x09, menu::NEXT_PAGE),
-        (0x21, menu::PREV_PAGE),
-        (0x22, menu::NEXT_PAGE),
-        (0x51, menu::PREV_PAGE),
-        (0x45, menu::NEXT_PAGE),
-        (0x20, menu::RESET),
-        (0x46, menu::RESET_ALL),
-    ];
-    const BUTTONS: [(u32, u32); 10] = [
-        (UP, menu::UP),
-        (DOWN, menu::DOWN),
-        (LEFT, menu::LEFT),
-        (RIGHT, menu::RIGHT),
-        (A, menu::CONFIRM),
-        (B, menu::BACK),
-        (LEFT_SHOULDER, menu::PREV_PAGE),
-        (RIGHT_SHOULDER, menu::NEXT_PAGE),
-        (X, menu::RESET),
-        (Y, menu::RESET_ALL),
-    ];
-    let mut held = KEYS
-        .iter()
-        .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action);
-    for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
-        const CHORD_VIEW_MENU: u32 = VIEW | MENU;
-        const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
-            || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
-        {
-            held |= menu::TOGGLE;
-        }
-        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
-            if on {
-                held |= action;
-            }
-        }
-    }
-    if (overlay || larp_gpu::overlay::ingame::bench()) && !legacy_open {
-        held &= !menu::TOGGLE;
-    }
-    held
-}
-
-type Reads<'a> = (&'a [Option<PadState>; PADS], &'a [KeyState]);
-
-fn menu_reads<'a>(handed: bool, host: Reads<'a>, left: Reads<'a>) -> Reads<'a> {
-    if handed { host } else { left }
+fn first_person_held(keys: &[KeyState]) -> bool {
+    const F7: u8 = 0x76;
+    keys.iter().any(|k| k.virtual_key == F7)
 }
 
 #[repr(C)]
@@ -1100,7 +1048,9 @@ impl Hub {
     #[inline(never)]
     fn poll(&self) {
         stats::poll_begins();
-        let (mut pads, connections, keys) = {
+        let touch_enabled = touchpad::enabled();
+        let camera_bind = pad_camera::binding();
+        let (mut pads, connections, keys, fingers, grips) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1121,14 +1071,64 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, connections, keys)
+            let fingers = std::array::from_fn(|slot| {
+                if !touch_enabled {
+                    return [None; 2];
+                }
+                match connections[slot] {
+                    Some(PadConnection::Hid(id)) => playstation::fingers(id),
+                    Some(PadConnection::Sdl(_)) => source.fingers(slot),
+                    _ => [None; 2],
+                }
+            });
+            let grips = std::array::from_fn(|slot| {
+                if camera_bind == pad_camera::Bind::SteamGrip { source.grips(slot) } else { 0 }
+            });
+            (pads, connections, keys, fingers, grips)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         let keys = hdr_shot_key(keys);
         let mut keys = bug_bundle_key(keys);
+        let raw_pads = pads;
         let blocked = overlay_input(&mut pads, &mut keys) || larp_gpu::pipeline::holding_input();
+        if touch_enabled {
+            let touch = touchpad::contact(connections, fingers);
+            if let Some(touch) = touch {
+                if !blocked && !script::host_input_isolated() && mouse::game_window_focused()
+                    && crate::mapmouse::is_map_active()
+                {
+                    touchpad::poll(Some(touch));
+                } else {
+                    touchpad::reset();
+                }
+            } else {
+                touchpad::poll(None);
+            }
+        }
+        if !blocked
+            && !script::host_input_isolated()
+            && mouse::game_window_focused()
+            && crate::mapmouse::is_map_active()
+            && connections.iter().zip(raw_pads.iter()).any(|(conn, pad)| {
+                conn.is_some()
+                    && pad.as_ref().is_some_and(|p| {
+                        [p.left_x, p.left_y, p.right_x, p.right_y]
+                            .iter()
+                            .any(|v| v.abs() > 0.25)
+                    })
+            })
+        {
+            crate::mapmouse::on_pad_stick();
+        }
+        if camera_bind != pad_camera::Bind::Off {
+            let in_play = !blocked && !script::host_input_isolated() && mouse::game_window_focused()
+                && crate::mousehook::pause_state() == larp_ingame_ui::GamePauseState::Playing;
+            if pad_camera::poll(camera_bind, connections, raw_pads, &mut pads, grips, in_play) {
+                crate::settings::toggle_first_person_session();
+            }
+        }
         #[cfg(windows)]
         mouse::refresh_overlay_cursor();
         if larp_gpu::framewarp::wanted() {
@@ -1523,6 +1523,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    larp_gpu::reflex::input_sampled();
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
     let mut state = hub.state();
@@ -2238,7 +2239,7 @@ mod host {
             // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
             if let Some((ps_id, ps_pad)) = self.playstation_pad(slot) {
                 ps_slot(slot, ps_id);
-                note_pad_activity(slot, &ps_pad, true);
+                note_pad_activity(slot, &ps_pad, super::LastInput::PlayStationPad);
                 if larp_gpu::framewarp::wanted() && super::LIVE_STICK[slot].1.load(Ordering::Relaxed) == 0 {
                     super::publish_stick(slot, Some(&ps_pad));
                 }
@@ -2864,7 +2865,7 @@ mod bench_lock_tests {
         let active_pad = PadState { left_x: 0.75, ..PadState::default() };
         let idle_pad = PadState::default();
 
-        note_pad_activity(0, &active_pad, false);
+        note_pad_activity(0, &active_pad, LastInput::Pad);
         let _ = state.poll_with_controls(
             &devices,
             [Some(active_pad), None, None, None],
@@ -2954,7 +2955,7 @@ mod bench_lock_tests {
         let stick = PadState { left_x: 0.6, ..PadState::default() };
         let poll = |state: &mut State, blocked: bool, isolated: bool| -> (PadState, Vec<KeyState>) {
             mouse::feed_mouse_for_test(true, 40);
-            note_pad_activity(0, &stick, false);
+            note_pad_activity(0, &stick, LastInput::Pad);
             let space = KeyState { virtual_key: 0x20, ..KeyState::default() };
             let _ = state.poll_with_controls(
                 &devices,

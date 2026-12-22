@@ -26,6 +26,7 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+mod steam;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Steam Controller and Deck button glyphs in the title icon movie.
+    Steam,
 }
 
 impl Style {
@@ -50,6 +53,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Steam => steam::steam(movie, glyph),
         }
     }
 }
@@ -558,16 +562,17 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::Steam) => b"platform_steam",
     }
 }
 
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [Option<Style>; 4] = [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Steam)];
 
 pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2", b"larp_look.L3"];
 
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
 
@@ -584,7 +589,7 @@ pub(crate) struct Exported {
     pub(crate) numbers: u64,
 }
 
-fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
+fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; LOOKS.len()])]) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -601,7 +606,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
-    let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
+    let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|index| {
+        abc.qname(b"", format!("larpLook{index}").as_bytes())
+    });
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -633,9 +640,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: LOOKS.len() as u32,
         max_stack: 8,
-        locals: 4,
+        locals: LOOKS.len() as u32 + 1,
         code,
     };
     let mut code = Code::new()
@@ -646,7 +653,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    for look in 1..LOOKS.len() {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -655,21 +662,11 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
             .strictequals()
             .setproperty(visible);
     }
-    code = code
-        .getlocal(0)
-        .getproperty(slots[0])
-        .getlocal(2)
-        .getlex(markers[1])
-        .strictequals()
-        .logical_not()
-        .getlocal(2)
-        .getlex(markers[2])
-        .strictequals()
-        .logical_not()
-        .bitand()
-        .convert_b()
-        .setproperty(visible)
-        .returnvoid();
+    code = code.getlocal(0).getproperty(slots[0]).pushtrue();
+    for &marker in &markers[1..] {
+        code = code.getlocal(2).getlex(marker).strictequals().logical_not().bitand();
+    }
+    code = code.convert_b().setproperty(visible).returnvoid();
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -687,10 +684,10 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        code = code.constructsuper(3).returnvoid();
+        code = code.constructsuper(LOOKS.len() as u32).returnvoid();
         let constructor = Body {
             parameters: 0,
-            max_stack: 4,
+            max_stack: LOOKS.len() as u32 + 1,
             locals: 1,
             code,
         };
@@ -743,7 +740,7 @@ pub(crate) fn with_alternates(
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
     }
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported

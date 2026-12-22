@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 pub(super) fn rtx50(gpu: &discover::Hardware) -> bool {
     static RTX50: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)GeForce RTX\s*50\d\d").unwrap());
-    gpu.gpu.as_deref().is_some_and(|name| RTX50.is_match(name))
+    gpu.arch_name() == "blackwell" || gpu.gpu.as_deref().is_some_and(|name| RTX50.is_match(name))
 }
 
 fn enabled(value: &str) -> bool {
@@ -62,14 +62,29 @@ fn menu_mfg(root: &Path) -> Option<bool> {
 #[derive(Default)]
 pub(super) struct Mfg {
     menu: Option<bool>,
-    installed: bool,
+    pub installed: bool,
     pub verified: bool,
     pub dual: bool,
     pub flag: Option<String>,
 }
 
 impl Mfg {
+    #[cfg(test)]
     pub(super) fn detect(root: &Path, mode: &str, env: &Map<String>, host: &Host) -> Self {
+        Self::detect_with_context(root, mode, env, host, false, false)
+    }
+
+    /// Detect MFG Unlocker state. Under `mode == "auto"`, strictly disables `mfg_unlocker`
+    /// whenever `skodar` OR `frame_warp` is active, even when `winmm.dll`/`MFGUnlocker.dll`
+    /// exists on disk.
+    pub(super) fn detect_with_context(
+        root: &Path,
+        mode: &str,
+        env: &Map<String>,
+        host: &Host,
+        skodar: bool,
+        frame_warp: bool,
+    ) -> Self {
         let local = host.local.as_deref();
         let auto = find_mfg(root, local, None);
         let menu = menu_mfg(root);
@@ -82,7 +97,10 @@ impl Mfg {
                 .get("LARP_MFG_UNLOCKER")
                 .filter(|s| !s.is_empty())
                 .cloned()
-                .or_else(|| (installed && menu.is_none() && !rtx50(&host.gpu)).then(|| "1".into())),
+                .or_else(|| {
+                    (installed && menu.is_none() && !rtx50(&host.gpu) && !skodar && !frame_warp)
+                        .then(|| "1".into())
+                }),
         };
         let explicit = env
             .get("LARP_MFG_UNLOCKER_DLL")
@@ -97,7 +115,10 @@ impl Mfg {
                 .get("LARP_MFG_UNLOCKER")
                 .or(flag.as_ref())
                 .filter(|v| !v.is_empty())
-                .map_or(installed && menu == Some(true), |s| enabled(s));
+                .map_or(
+                    installed && menu == Some(true) && !skodar && !frame_warp,
+                    |s| enabled(s),
+                );
         let beside = root.join("bin/winmm.dll");
         let dual = requested && selected.as_ref().is_some_and(|path| {
             beside.is_file()
@@ -113,7 +134,7 @@ impl Mfg {
     }
 }
 
-fn streamline(root: &Path, out: &Map<String>) -> bool {
+pub(super) fn streamline(root: &Path, out: &Map<String>) -> bool {
     let dirs = if let Some(dir) = out.get("LARP_STREAMLINE_DIR") {
         vec![PathBuf::from(dir)]
     } else {
@@ -149,10 +170,138 @@ pub(super) fn options(o: &Map<String>, out: &mut Map<String>, mfg: &Mfg) {
                 .or_insert_with(|| "0".into());
         }
         for key in ["hdr_paper_white", "hdr_tonemap", "hdr_max_nits"] {
-            if o[key] != "display" {
+            let val = o[key].trim();
+            if key == "hdr_max_nits"
+                && (val.is_empty()
+                    || val == "0"
+                    || val.eq_ignore_ascii_case("auto")
+                    || val.eq_ignore_ascii_case("display"))
+            {
+                continue;
+            }
+            if !val.eq_ignore_ascii_case("display") {
                 out.entry(format!("LARP_{}", key.to_ascii_uppercase()))
                     .or_insert_with(|| o[key].clone());
             }
+        }
+    }
+    if o.get("ds_speaker").is_some_and(|v| v == "off") {
+        out.entry("LARP_DS_SPEAKER".into())
+            .or_insert_with(|| "0".into());
+    }
+    if let Some(gain) = o.get("ds_speaker_gain").filter(|v| v.as_str() != "0") {
+        out.entry("LARP_DS_SPEAKER_GAIN_DB".into())
+            .or_insert_with(|| gain.clone());
+    }
+    if o.get("ds_police_radio").is_some_and(|v| v == "off") {
+        out.entry("LARP_DS_POLICE_RADIO".into())
+            .or_insert_with(|| "0".into());
+    }
+}
+
+/// Auto-pick the DLSS 5 Neural Rendering DLL build (`"fp8"` on Blackwell / RTX 50,
+/// `"fp16"` on RTX 20/30/40) and locate `nvngx_dlssnr.dll` across `bin/dlssnr/<build>`,
+/// `bin/dlssnr`, and `bin/dlss`.
+pub(super) fn resolve_dlss_nr_build(requested: &str, gpu: &discover::Hardware) -> &'static str {
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "fp8" => "fp8",
+        "fp16" => "fp16",
+        "standard" => "standard",
+        _ => {
+            if rtx50(gpu) {
+                "fp8"
+            } else {
+                "fp16"
+            }
+        }
+    }
+}
+
+pub(super) fn find_dlss_nr_dir(
+    root: &Path,
+    requested_build: &str,
+    gpu: &discover::Hardware,
+) -> Option<PathBuf> {
+    let build = resolve_dlss_nr_build(requested_build, gpu);
+    let mut candidates = vec![root.join("bin/dlssnr").join(build)];
+    if build == "fp8" {
+        candidates.push(root.join("bin/dlssnr/standard"));
+    }
+    candidates.push(root.join("bin/dlssnr"));
+    candidates.push(root.join("dlssnr").join(build));
+    candidates.push(root.join("dlssnr"));
+    candidates.push(root.join("bin/dlss-nr-compat"));
+    candidates.push(root.join("bin/dlss"));
+    candidates
+        .into_iter()
+        .find(|d| d.join("nvngx_dlssnr.dll").is_file())
+}
+
+pub(super) fn dlss_nr(
+    root: &Path,
+    o: &Map<String>,
+    gpu: &discover::Hardware,
+    out: &mut Map<String>,
+) {
+    if o.get("dlss_nr")
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+    {
+        out.entry("LARP_DLSS_NR".into())
+            .or_insert_with(|| "1".into());
+    }
+    if !out.get("LARP_DLSS_NR").is_some_and(|v| enabled(v)) {
+        return;
+    }
+    let build = match o.get("dlss_nr_build").map(String::as_str) {
+        Some("fp16") => "fp16",
+        Some("fp8") => "fp8",
+        Some("auto") => resolve_dlss_nr_build("auto", gpu),
+        _ => "standard",
+    };
+    out.entry("LARP_DLSS_NR_BUILD".into())
+        .or_insert_with(|| build.into());
+    for (opt_key, env_key) in [
+        ("dlss_nr_intensity", "LARP_DLSS_NR_INTENSITY"),
+        ("dlss_nr_structure", "LARP_DLSS_NR_STRUCTURE"),
+        ("dlss_nr_tone", "LARP_DLSS_NR_TONE"),
+        ("dlss_nr_skin", "LARP_DLSS_NR_SKIN"),
+    ] {
+        if let Some(v) = o.get(opt_key).filter(|s| !s.is_empty()) {
+            out.entry(env_key.into()).or_insert_with(|| v.clone());
+        }
+    }
+    if let Some(model) = o.get("dlss_nr_model").map(String::as_str) {
+        let code = match model {
+            "a" => "0",
+            "b" => "1",
+            _ => "2",
+        };
+        out.entry("LARP_DLSS_NR_MODEL".into())
+            .or_insert_with(|| code.into());
+    }
+    if let Some(net) = o.get("dlss_nr_network").filter(|s| !s.is_empty()) {
+        out.entry("LARP_DLSS_NR_PRESET".into())
+            .or_insert_with(|| net.clone());
+    }
+    if let Some(mask) = o.get("dlss_nr_automask").map(String::as_str) {
+        let val = if mask == "off" { "0" } else { "1" };
+        out.entry("LARP_DLSS_NR_AUTOMASK".into())
+            .or_insert_with(|| val.into());
+    }
+    if !out.contains_key("LARP_DLSS_NR_PATH") {
+        let candidates = [
+            root.join("bin/dlssnr").join(build),
+            root.join("bin/dlssnr"),
+            root.join("bin/dlss"),
+        ];
+        if let Some(dir) = candidates
+            .into_iter()
+            .find(|d| d.join("nvngx_dlssnr.dll").is_file())
+        {
+            out.insert(
+                "LARP_DLSS_NR_PATH".into(),
+                dir.to_string_lossy().into_owned(),
+            );
         }
     }
 }
@@ -171,7 +320,7 @@ pub(super) fn adapter_defaults(gpu: &discover::Hardware, out: &mut Map<String>) 
     }
 }
 
-fn has_pack(dir: &Path, scopes: bool) -> bool {
+pub(super) fn has_pack(dir: &Path, scopes: bool) -> bool {
     if no_link(dir).is_err() {
         return false;
     }
@@ -275,11 +424,20 @@ pub(super) fn finish(
         setting("frame_generation")
     };
     let multi = matches!(multiplier.as_str(), "3x" | "4x" | "5x" | "6x");
+    let skodar = out
+        .get("LARP_FRAME_GENERATOR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&generator)
+        .eq_ignore_ascii_case("skodar");
+    let warp = out.get("LARP_FRAME_WARP").is_some_and(|s| warp_enabled(s));
     static RTX40: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)GeForce RTX\s+40\d\d").unwrap());
     if mfg.menu.is_none()
         && o["mfg_unlocker"] == "auto"
         && multi
+        && !skodar
+        && !warp
         && !env.contains_key("LARP_MFG_UNLOCKER")
         && !out.contains_key("LARP_MFG_UNLOCKER")
         && h.gpu
@@ -308,19 +466,12 @@ pub(super) fn finish(
     {
         out.insert("LARP_FRAME_GENERATOR".into(), "mvfg".into());
     }
-    let warp = out.get("LARP_FRAME_WARP").is_some_and(|s| warp_enabled(s));
     if warp && xess && !env.contains_key("LARP_XESS_FG") {
         out.insert("LARP_XESS_FG".into(), "off".into());
     }
     if out.contains_key("LARP_FG_BACKEND") || env.contains_key("LARP_FG_BACKEND") {
         return;
     }
-    let skodar = out
-        .get("LARP_FRAME_GENERATOR")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&generator)
-        .eq_ignore_ascii_case("skodar");
     if warp || skodar && requested && streamline(root, out) {
         out.insert("LARP_FG_BACKEND".into(), "native".into());
     } else if !skodar && o["streamline"] != "off" && !xess {

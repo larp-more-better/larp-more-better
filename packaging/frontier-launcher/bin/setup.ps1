@@ -341,7 +341,7 @@ function Get-SystemStatus($Adapters, $Modules, [string]$Checks) {
                     $v = ([int]$Matches[1] % 10) * 10000 + [int]$Matches[2]
                     $version = ($v / 100).ToString('F2', [Globalization.CultureInfo]::InvariantCulture)
                 }
-                $old = $version -match '^(\d{3})\.\d+$' -and [int]$Matches[1] -lt 572
+                $old = $version -match '^(\d{3})\.(\d{2})$' -and (([int]$Matches[1] * 100 + [int]$Matches[2]) -lt 62101)
             }
             $stale = $false
             if ($adapter.DriverDate) {
@@ -354,7 +354,7 @@ function Get-SystemStatus($Adapters, $Modules, [string]$Checks) {
                 } catch { }
             }
             if ($old -or $stale) {
-                $why = if ($old) { 'below 572.00' } else { 'over 180 days old' }
+                $why = if ($old) { 'below 621.01' } else { 'over 180 days old' }
                 $warnings += "Update the $name driver ($version is $why)."
             }
         }
@@ -495,8 +495,152 @@ function Get-ShaderHeapMb([string]$ExePath = '') {
 }
 
 function Get-WantedShaderHeapMb {
-    $vram = Get-NvidiaVramGB
-    if ($vram -gt 0 -and $vram -le 8.5) { 1024 } else { 2048 }
+    return 2048
+}
+
+function Format-ShaderHeapManualCommand([string]$ExePath = '', [int]$Mb = 2048) {
+    $resolvedExe = if ($ExePath) { $ExePath } else { Join-Path $SetupBin 'larp.exe' }
+    $binDir = ''
+    $leaf = ''
+    if ($resolvedExe -match '^(.*)[\\/]([^\\/]+)$') {
+        $binDir = $Matches[1]
+        $leaf = $Matches[2]
+    } else {
+        $binDir = $SetupBin
+        $leaf = if ($resolvedExe) { $resolvedExe } else { 'larp.exe' }
+    }
+    if (-not $binDir) { $binDir = $SetupBin }
+    if (-not $leaf) { $leaf = 'larp.exe' }
+    $quotedDir = if ($binDir -match '["`$]') {
+        "'" + $binDir.Replace("'", "''") + "'"
+    } else {
+        "`"$binDir`""
+    }
+    $exeCall = if ($leaf -match '^[A-Za-z0-9._-]+$') {
+        ".\$leaf"
+    } else {
+        "& '.\" + $leaf.Replace("'", "''") + "'"
+    }
+    return "Set-Location -LiteralPath $quotedDir; $exeCall nv-profile --mb $Mb"
+}
+
+function Test-ShaderHeapPromptBypass {
+    foreach ($name in @('LARP_SKIP_NV_PROFILE_PROMPT', 'LARP_ALLOW_LOW_NV_HEAP', 'CI')) {
+        $v = [Environment]::GetEnvironmentVariable($name)
+        if ($v -and $v.Trim() -match '^(1|true|yes|on)$') { return $true }
+    }
+    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $k = [string]$entry.Key
+        $v = [string]$entry.Value
+        if (-not $v -or -not $v.Trim()) { continue }
+        if ($k -imatch '^LARP_BENCH_' -or $k -ieq 'LARP_INPUT_SCRIPT') { return $true }
+    }
+    return $false
+}
+
+function Format-ShaderHeapWarningBanner([string]$ExePath = '', [int]$HaveMb = 0, [int]$WantMb = 2048) {
+    $leaf = if ($ExePath -match '([^\\/]+)$') { $Matches[1] } else { 'larp.exe' }
+    $cur = if ($HaveMb -gt 0) { "$HaveMb MiB" } else { '512 MiB (NVIDIA driver default)' }
+    $cmd = Format-ShaderHeapManualCommand -ExePath $ExePath -Mb $WantMb
+    $lines = @(
+        '================================================================================',
+        '!!! REQUIRED NVIDIA SETUP MISSING -- BUILD WILL NOT WORK PROPERLY WITHOUT THIS !!!',
+        "NVIDIA Shader Heap is NOT set to $WantMb MiB for $leaf (currently $cur).",
+        "THIS BUILD WILL BE UNSTABLE (crashes, 0x887A0005 Device Lost, broken rendering,",
+        "or pipeline failures) WITHOUT ``nv-profile --mb $WantMb``.",
+        '',
+        'Fix once in an Administrator PowerShell (copy-paste this exact command):',
+        "  $cmd",
+        '================================================================================'
+    )
+    return ($lines -join "`r`n")
+}
+
+function Format-ShaderHeapWarningDialogText([string]$ExePath = '', [int]$HaveMb = 0, [int]$WantMb = 2048) {
+    $leaf = if ($ExePath -match '([^\\/]+)$') { $Matches[1] } else { 'larp.exe' }
+    $cur = if ($HaveMb -gt 0) { "$HaveMb MiB" } else { '512 MiB (NVIDIA driver default)' }
+    $cmd = Format-ShaderHeapManualCommand -ExePath $ExePath -Mb $WantMb
+    $lines = @(
+        'REQUIRED NVIDIA SETUP MISSING:',
+        "NVIDIA Shader Heap is NOT set to $WantMb MiB for $leaf (currently $cur).",
+        '',
+        'THIS BUILD WILL NOT WORK PROPERLY WITHOUT IT -- expect crashes (0x887A0005 Device Lost), broken rendering, or pipeline failures.',
+        '',
+        'Choose how to proceed:',
+        '',
+        "- YES (Recommended): Apply $WantMb MiB NVIDIA Shader Heap now (1 Windows Admin prompt).",
+        "- NO: Continue Anyway (Acknowledge Risk) -- launch knowing this build will be unstable (crashes / broken rendering / pipeline failures) without nv-profile --mb $WantMb.",
+        '- CANCEL: Stop launch so you can run it manually from an Administrator PowerShell:',
+        '',
+        $cmd
+    )
+    return ($lines -join "`r`n")
+}
+
+function Show-ShaderHeapWarningPrompt([string]$ExePath = '', [int]$HaveMb = 0, [int]$WantMb = 2048) {
+    $text = Format-ShaderHeapWarningDialogText -ExePath $ExePath -HaveMb $HaveMb -WantMb $WantMb
+    $title = "REQUIRED NVIDIA SETUP MISSING -- $WantMb MiB Shader Heap"
+    $isWin = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    if ($isWin -and [Environment]::UserInteractive) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+            $res = [System.Windows.Forms.MessageBox]::Show($text, $title, 'YesNoCancel', 'Warning', 'Button1')
+            if ($res -eq 'Yes') { return 'Retry' }
+            if ($res -eq 'No') { return 'ContinueAnyway' }
+            return 'Cancel'
+        } catch { }
+    }
+    try {
+        $answer = Read-Host 'Press [R] to Apply 2048 MiB (Admin, Recommended), [I] to Ignore & Continue Anyway (UNSTABLE), or [C] to Cancel [R/i/c]'
+        if ($null -eq $answer) { return 'Cancel' }
+        $t = $answer.Trim().ToLowerInvariant()
+        if ($t -in @('r', 'retry', 'y', 'yes')) { return 'Retry' }
+        if ($t -in @('i', 'ignore', 'continue', 'n', 'no')) { return 'ContinueAnyway' }
+    } catch { }
+    return 'Cancel'
+}
+
+function Invoke-ShaderHeapMissingGuard(
+    [string]$ExePath = '',
+    [int]$HaveMb = 0,
+    [int]$WantMb = 2048,
+    [scriptblock]$RetryAction = $null,
+    [scriptblock]$PromptAction = $null
+) {
+    $leaf = if ($ExePath -match '([^\\/]+)$') { $Matches[1] } else { 'larp.exe' }
+    $cmd = Format-ShaderHeapManualCommand -ExePath $ExePath -Mb $WantMb
+    Write-Host (Format-ShaderHeapWarningBanner -ExePath $ExePath -HaveMb $HaveMb -WantMb $WantMb)
+    if (Test-ShaderHeapPromptBypass) {
+        Write-Host "WARNING: NVIDIA shader heap prompt bypassed for $leaf (automated or explicit env bypass active)."
+        return 'Bypassed'
+    }
+    while ($true) {
+        $choice = if ($PromptAction) {
+            & $PromptAction $ExePath $HaveMb $WantMb
+        } else {
+            Show-ShaderHeapWarningPrompt -ExePath $ExePath -HaveMb $HaveMb -WantMb $WantMb
+        }
+        if ($choice -eq 'Retry') {
+            $ok = if ($RetryAction) {
+                [bool](& $RetryAction)
+            } else {
+                [bool](Set-ShaderHeap -Yes -ExePath $ExePath)
+            }
+            if ($ok) {
+                Write-Host "NVIDIA shader heap: verified $WantMb MiB for $leaf."
+                return 'Applied'
+            }
+            Write-Host (Format-ShaderHeapWarningBanner -ExePath $ExePath -HaveMb $HaveMb -WantMb $WantMb)
+            continue
+        }
+        if ($choice -eq 'ContinueAnyway') {
+            Write-Host "WARNING: User acknowledged risk and chose to continue WITHOUT $WantMb MiB NVIDIA Shader Heap for $leaf. Expect crashes, broken rendering, or pipeline failures until applied: $cmd"
+            return 'ContinueAnyway'
+        }
+        Write-Host "Launch cancelled: $WantMb MiB NVIDIA Shader Heap is required for $leaf. Run this in an Administrator PowerShell, then relaunch:"
+        Write-Host "  $cmd"
+        return 'Cancel'
+    }
 }
 
 function Set-ShaderHeap([switch]$Yes, [string]$ExePath = '') {
@@ -505,10 +649,19 @@ function Set-ShaderHeap([switch]$Yes, [string]$ExePath = '') {
     $have = Get-ShaderHeapMb -ExePath $ExePath
     $leaf = if ($ExePath) { Split-Path -Leaf $ExePath } else { 'larp.exe' }
     if ($have -ge $mb) { Write-Host "Shader heap: already $have MiB for $leaf"; return $true }
+    $hasBanner = [bool](Get-Command Format-ShaderHeapWarningBanner -ErrorAction SilentlyContinue)
+    $fallbackCmd = "Set-Location -LiteralPath `"$SetupBin`"; .\$leaf nv-profile --mb $mb"
     if (-not $Yes) {
-        Write-Host "Shader heap: $(if ($have) { "$have MiB" } else { "the driver's 512 MiB" }) now; $mb MiB stops the Device Removed crashes."
-        $answer = Read-Host "Set it to $mb MiB? Windows asks for administrator rights once [Y/n]"
-        if ($answer -match '^(n|no)$') { Write-Host 'Shader heap: left as it is.'; return $false }
+        if ($hasBanner) {
+            Write-Host (Format-ShaderHeapWarningBanner -ExePath $ExePath -HaveMb $have -WantMb $mb)
+        } else {
+            Write-Host "REQUIRED NVIDIA SETUP MISSING: Shader heap is below $mb MiB for $leaf. Manual command: $fallbackCmd"
+        }
+        $answer = Read-Host "REQUIRED: Set NVIDIA shader heap to $mb MiB for $leaf? Windows asks for administrator rights once [Y/n]"
+        if ($answer -match '^(n|no)$') {
+            Write-Host "WARNING: Shader heap left below $mb MiB for $leaf -- this build will be unstable (crashes / broken rendering / pipeline failures)."
+            return $false
+        }
     }
     $larp = Join-Path $SetupBin 'larp.exe'
     [string[]]$nvArgs = @('nv-profile', '--mb', "$mb")
@@ -522,9 +675,19 @@ function Set-ShaderHeap([switch]$Yes, [string]$ExePath = '') {
             Write-Host "Shader heap: $now MiB for $leaf (an NVIDIA profile; it stays until the profile is deleted)"
             return $true
         }
-        Write-Host "Shader heap: not set (exit $($p.ExitCode)). From an administrator PowerShell: & `"$larp`" $($nvArgs -join ' ')"
+        Write-Host "Shader heap: NOT SET (exit $($p.ExitCode))."
+        if ($hasBanner) {
+            Write-Host (Format-ShaderHeapWarningBanner -ExePath $ExePath -HaveMb $now -WantMb $mb)
+        } else {
+            Write-Host "From an administrator PowerShell: $fallbackCmd"
+        }
     } catch {
-        Write-Host "Shader heap: not set ($($_.Exception.Message))."
+        Write-Host "Shader heap: NOT SET ($($_.Exception.Message))."
+        if ($hasBanner) {
+            Write-Host (Format-ShaderHeapWarningBanner -ExePath $ExePath -HaveMb $have -WantMb $mb)
+        } else {
+            Write-Host "From an administrator PowerShell: $fallbackCmd"
+        }
     }
     return $false
 }

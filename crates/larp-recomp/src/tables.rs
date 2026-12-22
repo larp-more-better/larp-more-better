@@ -657,6 +657,124 @@ unsafe extern "win64" fn recomp_copy_cbv_gated(table_base: *mut u8, entry: u32, 
     }
 }
 
+const TABLE_SPAN_MAX: usize = 0x8000;
+
+unsafe fn table_span(layout: *const u8) -> usize {
+    unsafe {
+        let count = *layout.add(0x0b) as usize + *layout.add(0x0d) as usize + *layout.add(0x0f) as usize;
+        let entries = layout.add(0x18) as *const u32;
+        (0..count)
+            .map(|i| (((entries.add(i).read_unaligned() >> 11) & 0x7fe0) as usize) + 32)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+unsafe fn shadow_fill(ctx: *mut u8, layout: *const u8, out: *mut u8, base: usize, tl: TableLayout) -> Option<usize> {
+    unsafe {
+        let srv_count = *layout.add(0x0b) as usize;
+        let uav_count = *layout.add(0x0d) as usize;
+        let cbv_count = *layout.add(0x0f) as usize;
+        let mut entries = layout.add(0x18) as *const u32;
+        let put = |entry: u32, src: *const u8| {
+            let rec = (src as *const [u64; 4]).read_unaligned();
+            (out.add(((entry >> 11) & 0x7fe0) as usize) as *mut [u64; 4]).write_unaligned(rec);
+        };
+        let groups = [
+            (srv_count, Some(tl.srv_dirty_sub), tl.srv_ptr_sub, 0x18usize, NULL_SRV_TABLE_RVA, true),
+            (uav_count, None, tl.uav_ptr_sub, 0x18, NULL_UAV_TABLE_RVA, true),
+            (cbv_count, Some(tl.cbv_dirty_sub), tl.cbv_ptr_sub, 0x38, NULL_CBV_PTR_RVA, false),
+        ];
+        for (count, dirty_sub, ptr_sub, desc_at, null_rva, indexed_null) in groups {
+            for _ in 0..count {
+                let entry = entries.read_unaligned();
+                entries = entries.add(1);
+                let slot = (entry & 0x7ff) as usize;
+                if let Some(sub) = dirty_sub
+                    && *(ctx.wrapping_sub(sub) as *const u16).add(slot) != 0
+                {
+                    return Some(slot);
+                }
+                let obj = *(ctx.wrapping_sub(ptr_sub) as *const *const u8).add(slot);
+                let src = if !obj.is_null() {
+                    *(obj.add(desc_at) as *const *const u8)
+                } else if indexed_null {
+                    *((base + null_rva) as *const *const u8).add(null_desc_index(entry))
+                } else {
+                    *((base + null_rva) as *const *const u8)
+                };
+                put(entry, src);
+            }
+        }
+        None
+    }
+}
+
+thread_local! {
+    static FILL_SHADOW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) unsafe fn check_fill(
+    site: usize,
+    ctx: *mut u8,
+    layout: *const u8,
+    table_dst: *mut u8,
+    base: usize,
+    gfx: bool,
+    original: impl FnOnce(),
+) -> Option<usize> {
+    let tl = if gfx { GFX_LAYOUT } else { CMP_LAYOUT };
+    let span = unsafe { table_span(layout) }.min(TABLE_SPAN_MAX);
+    FILL_SHADOW.with(|shadow| {
+        let mut shadow = shadow.borrow_mut();
+        shadow.resize(TABLE_SPAN_MAX, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(table_dst, shadow.as_mut_ptr(), span);
+            original();
+            let title = std::slice::from_raw_parts(table_dst, span);
+            match shadow_fill(ctx, layout, shadow.as_mut_ptr(), base, tl) {
+                Some(slot) => super::check::fields(site, &[(slot, 0, 1)]),
+                None => super::check::bytes(site, title, &shadow[..span]),
+            }
+        }
+    })
+}
+
+type FillFn = unsafe extern "win64" fn(*mut u8, *const u8, *mut u8);
+
+pub(crate) unsafe fn check_fill_with(site: usize, ctx: *mut u8, layout: *const u8, table_dst: *mut u8, base: usize, gfx: bool, original: usize) {
+    let f: FillFn = unsafe { std::mem::transmute(original) };
+    unsafe { check_fill(site, ctx, layout, table_dst, base, gfx, || f(ctx, layout, table_dst)) };
+}
+
+unsafe fn gated_args(table: *mut u8, entry: u32, obj: *const u8, base: usize, kind: usize) -> (*mut u8, *const u8) {
+    unsafe {
+        let stride = *((base + DESC_STRIDE_RVA) as *const u32);
+        let slot_off = ((entry >> 16) & 0x3ff).wrapping_mul(stride) as usize;
+        if kind == super::check::COPY_CBV {
+            let src = if !obj.is_null() { *(obj.add(0x38) as *const *const u8) } else { *((base + NULL_CBV_PTR_RVA) as *const *const u8) };
+            return (table.add(slot_off), src);
+        }
+        let null_rva = if kind == super::check::COPY_SRV { NULL_SRV_TABLE_RVA } else { NULL_UAV_TABLE_RVA };
+        let src = if !obj.is_null() {
+            *(obj.add(0x18) as *const *const u8)
+        } else {
+            *((base + null_rva) as *const *const u8).add(null_desc_index(entry))
+        };
+        ((*(table.add(0x10) as *const *mut u8)).add(slot_off), src)
+    }
+}
+
+pub(crate) unsafe fn check_copy(kind: usize, table: *mut u8, entry_or_ptr: usize, obj: *const u8, base: usize, original: usize) {
+    unsafe {
+        let entry = if kind == super::check::COPY_CBV { entry_or_ptr as u32 } else { *(entry_or_ptr as *const u32) };
+        let (dst, src) = gated_args(table, entry, obj, base, kind);
+        let f: unsafe extern "win64" fn(*mut u8, usize, *const u8) = std::mem::transmute(original);
+        f(table, entry_or_ptr, obj);
+        super::check::bytes(kind, std::slice::from_raw_parts(dst, 32), std::slice::from_raw_parts(src, 32));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Installer.
 
@@ -692,8 +810,9 @@ pub(crate) unsafe fn install(
         },
     ];
 
+    let bridged = primary.iter().filter(|t| super::bridge::host_claimed(t.offset)).count();
     // Pre-verify both primary targets before modifying either.
-    for target in &primary {
+    for target in primary.iter().filter(|t| !super::bridge::host_claimed(t.offset)) {
         // SAFETY: delegated to caller.
         let check = unsafe { super::verify_target(base, size, target) };
         if check != RecompStatus::Done {
@@ -715,7 +834,11 @@ pub(crate) unsafe fn install(
         }
         tracing::info!(func = target.name, offset = format_args!("{:#x}", target.offset), "surgical recomp [tables]: replaced");
     }
-    ACTIVE.store(true, Release);
+    if bridged == 0 {
+        ACTIVE.store(true, Release);
+    } else {
+        tracing::info!(bridged, "surgical recomp [tables]: fills run inside the host table-fill hooks; render binds call the title entry");
+    }
 
     let persistent = [
         FunctionTarget {
@@ -759,6 +882,57 @@ mod tests {
 
     /// Serializes unit tests that swap process-global `IMAGE_BASE`/`MARKS_PTR`.
     static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_fill_check_matches_the_title_and_reports_a_flipped_byte_at_its_offset() {
+        let mut ctx_buf = vec![0u8; 0x20000];
+        let ctx = unsafe { ctx_buf.as_mut_ptr().add(0x18000) };
+        let recs = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
+        let mut srv_obj = [0usize; 8];
+        srv_obj[0x18 / 8] = recs[0].as_ptr() as usize;
+        let mut uav_obj = [0usize; 8];
+        uav_obj[0x18 / 8] = recs[1].as_ptr() as usize;
+        let mut cbv_obj = [0usize; 8];
+        cbv_obj[0x38 / 8] = recs[2].as_ptr() as usize;
+        let slots = [(GFX_LAYOUT.srv_ptr_sub, 3usize, &srv_obj), (GFX_LAYOUT.uav_ptr_sub, 4, &uav_obj), (GFX_LAYOUT.cbv_ptr_sub, 5, &cbv_obj)];
+        for (sub, slot, obj) in slots {
+            unsafe { *(ctx.wrapping_sub(sub) as *mut usize).add(slot) = obj.as_ptr() as usize };
+        }
+        let dst_offs = [0x40usize, 0x80, 0x100];
+        let mut layout = [0u8; 0x18 + 12];
+        layout[0x0b] = 1;
+        layout[0x0d] = 1;
+        layout[0x0f] = 1;
+        for (i, (&(_, slot, _), off)) in slots.iter().zip(dst_offs).enumerate() {
+            let entry = slot as u32 | ((off as u32) << 11);
+            layout[0x18 + 4 * i..0x18 + 4 * i + 4].copy_from_slice(&entry.to_le_bytes());
+        }
+        let mut table = vec![0xeeu8; 0x8000];
+        let dst = table.as_mut_ptr();
+        let title = |flip: Option<usize>| {
+            move || unsafe {
+                for (rec, off) in recs.iter().zip(dst_offs) {
+                    std::ptr::copy_nonoverlapping(rec.as_ptr(), dst.add(off), 32);
+                }
+                if let Some(at) = flip {
+                    *dst.add(at) ^= 0x01;
+                }
+            }
+        };
+        let site = super::super::check::GFX_FILL;
+        let before = super::super::check::counts(site);
+        assert_eq!(unsafe { check_fill(site, ctx, layout.as_ptr(), dst, 0, true, title(None)) }, None);
+        table.fill(0xee);
+        assert_eq!(unsafe { check_fill(site, ctx, layout.as_ptr(), table.as_mut_ptr(), 0, true, title(Some(0x107))) }, Some(0x107));
+        assert_eq!(table[0x107], 0x33 ^ 0x01);
+        assert_eq!(table[0x40..0x60], [0x11; 32]);
+        unsafe { *(ctx.wrapping_sub(GFX_LAYOUT.srv_dirty_sub) as *mut u16).add(3) = 0x40 };
+        assert_eq!(unsafe { check_fill(site, ctx, layout.as_ptr(), table.as_mut_ptr(), 0, true, title(None)) }, Some(3));
+        let after = super::super::check::counts(site);
+        assert_eq!(after.calls - before.calls, 3);
+        assert_eq!(after.exact - before.exact, 1);
+        assert_eq!(after.mismatches - before.mismatches, 2);
+    }
 
     #[test]
     fn null_desc_index_matches_bextr_cmovs() {

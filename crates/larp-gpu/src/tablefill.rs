@@ -145,15 +145,18 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             at += 4;
             let k = word >> 16 & 0x3FF;
             if k >= count {
+                static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        layout = format_args!("{layout:#x}"),
-                        k,
-                        count,
-                        "descriptor tables: a layout names an entry past the table's size; left out (said once)"
-                    )
-                });
+                if !DONE.load(Relaxed) {
+                    warn_once(&DONE, &ONCE, || {
+                        tracing::warn!(
+                            layout = format_args!("{layout:#x}"),
+                            k,
+                            count,
+                            "descriptor tables: a layout names an entry past the table's size; left out (said once)"
+                        )
+                    });
+                }
                 continue;
             }
             out.push(k | class << CLASS_SHIFT);
@@ -209,12 +212,26 @@ impl Persistent {
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
 
+#[cold]
+#[inline(never)]
+fn warn_once(done: &std::sync::atomic::AtomicBool, once: &std::sync::Once, f: impl FnOnce()) {
+    once.call_once(f);
+    done.store(true, Relaxed);
+}
+
 /// The persistent tables, read from the title's array once the title has
 /// made its objects; none before (or without the front end's place of it).
+#[inline]
 fn persistent() -> Option<&'static Persistent> {
     if let Some(p) = PERSISTENT.get() {
         return Some(p);
     }
+    persistent_init()
+}
+
+#[cold]
+#[inline(never)]
+fn persistent_init() -> Option<&'static Persistent> {
     let [array, count, made, layout_at, table_at] = OBJECTS.each_ref().map(|a| a.load(Relaxed));
     // SAFETY: a byte of the title's image, which the front end placed.
     if array == 0 || count == 0 || made == 0 || unsafe { (made as *const u8).read_volatile() } == 0 {
@@ -265,6 +282,28 @@ pub(crate) fn any_writes() -> u64 {
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+}
+
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends.
+pub(crate) fn will_write(dst: u64, len: u64) {
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    let Some(p) = persistent() else {
+        return;
+    };
+    let end = dst.saturating_add(len);
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            crate::list::table_writing(t.index);
+        }
+    }
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each

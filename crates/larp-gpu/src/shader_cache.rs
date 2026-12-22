@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
+use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, CertManifestEntry, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, PromoCbv, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
@@ -26,6 +26,7 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+static CERT_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Sidecar file beside the shader cache listing pixel shader hashes learned from prior
 /// AMD device removals (`larp_shader::emit::set_learned_no_live_quads`), one 16-hex hash per line.
@@ -103,6 +104,7 @@ fn program_flags(container: &[u8]) -> u8 {
 }
 
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
+    crate::nvapi::qualify_rt_positions();
     let _ = crate::pipeline::cs_canon::cs_bank0();
     program_inputs_of(program_flags(container), &larp_shader::emit::rules_for(container), container)
 }
@@ -120,27 +122,111 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Translations served by migrating an older build's entry through a `VICCERT1` certificate.
+pub fn cert_hits() -> u64 {
+    CERT_HITS.load(Ordering::Relaxed)
+}
+
+/// Bounded flush budget used on title shutdown so a stalled storage writer
+/// never blocks `xgamesave::drain_on_exit()`.
+pub const EXIT_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Flushes queued translations in the shader packfile to disk (unbounded; for offline CLI tools).
+pub fn flush() {
+    let Some(cache) = CACHE.get() else { return };
+    if let Err(error) = cache.flush() {
+        tracing::warn!(%error, "shader cache: flush failed");
+    }
+    let (hits, misses) = counts();
+    let cert_hits = cert_hits();
+    tracing::info!(hits, misses, cert_hits, "shader cache: flushed");
+}
+
+/// Flushes queued translations in the shader packfile within `timeout`.
+/// Returns `true` when all queued entries are persisted, or `false` on timeout/error.
+pub fn flush_timeout(timeout: std::time::Duration) -> bool {
+    let Some(cache) = CACHE.get() else { return true };
+    flush_cache_timeout(cache, timeout)
+}
+
+fn flush_cache_timeout(cache: &Cache, timeout: std::time::Duration) -> bool {
+    let (hits, misses) = counts();
+    let cert_hits = cert_hits();
+    match cache.flush_timeout(timeout) {
+        Ok(true) => {
+            tracing::info!(hits, misses, cert_hits, "shader cache: flushed at exit");
+            true
+        }
+        Ok(false) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                hits,
+                misses,
+                cert_hits,
+                "shader cache: exit flush timed out; leaving remaining queued entries for next open"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                hits,
+                misses,
+                cert_hits,
+                "shader cache: exit flush failed"
+            );
+            false
+        }
+    }
+}
+
 const BUILD_DOMAIN: &[u8] = b"larp-shader-cache-build-v1";
 const HOST_PROFILE_DOMAIN: &[u8] = b"larp-shader-cache-host-profile-v1";
+const SELF_FORMAT_DOMAIN: &[u8] = b"larp-shader-cache-format-v1";
 const CERT_FILE: &str = "translations.viccert";
+const CERT_ENV: &str = "LARP_SHADER_CERT";
 const QUAD_MASK_ID: &str = "shader-quad-mask.dxil";
+const RR_STRIP_ID: &str = "shader-rr-strip.dxil";
+pub(crate) const RR_RAW_ID: &str = "shader-rr-raw.dxil";
+
+/// Explicit serialized record format version for [`encode`]/[`decode`] (`VSH4`,
+/// converter version 4). Bump ONLY when the on-disk record encoding changes;
+/// editing logs, comments, or helper code in `shader_cache.rs` must not re-key
+/// cached translations.
+pub const RECORD_FORMAT_VERSION: u32 = 4;
 
 static CERT: OnceLock<Option<Armed>> = OnceLock::new();
 static CERT_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn self_digest() -> [u8; 32] {
-    *blake3::hash(include_bytes!(concat!(env!("OUT_DIR"), "/shader_cache.normalized"))).as_bytes()
+    self_digest_for(MAGIC, RECORD_FORMAT_VERSION)
 }
 
-pub(crate) fn build() -> &'static [u8; 32] {
+fn self_digest_for(magic: &[u8; 4], format_version: u32) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(SELF_FORMAT_DOMAIN.len() as u64).to_le_bytes());
+    hash.update(SELF_FORMAT_DOMAIN);
+    hash.update(magic);
+    hash.update(&format_version.to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+pub fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+    let digest = BUILD.get_or_init(|| {
         // Resolve HDR join settings and device capabilities before capturing any host-dependent inputs.
         let _ = crate::hdr::hdr_enabled();
         let _ = crate::host::host();
+        crate::nvapi::qualify_rt_positions();
         assert!(larp_shader::emit::sites::host_rt_initialized());
         build_digest(&larp_shader::TRANSLATOR_DIGEST, &self_digest(), host_profile())
-    })
+    });
+    // Arm any matching translation certificate strictly AFTER `BUILD`, `HOST`, and `PROFILE`
+    // initializers have all returned, so certificate discovery can never re-enter `OnceLock`.
+    if CERT.get().is_none() && CERT_DIR.get().is_some() {
+        let _ = arm_default_cert_with(digest, host_profile());
+    }
+    digest
 }
 
 fn build_digest(translator: &[u8; 32], self_digest: &[u8; 32], host_profile: &[u8; 32]) -> [u8; 32] {
@@ -153,7 +239,7 @@ fn build_digest(translator: &[u8; 32], self_digest: &[u8; 32], host_profile: &[u
     *hash.finalize().as_bytes()
 }
 
-fn host_profile() -> &'static [u8; 32] {
+pub fn host_profile() -> &'static [u8; 32] {
     static PROFILE: OnceLock<[u8; 32]> = OnceLock::new();
     PROFILE.get_or_init(|| {
         let limit = larp_shader::emit::loop_limit();
@@ -167,9 +253,17 @@ fn host_profile() -> &'static [u8; 32] {
         hash.update(&(HOST_PROFILE_DOMAIN.len() as u64).to_le_bytes());
         hash.update(HOST_PROFILE_DOMAIN);
         // Epoch-2 shader cache salt: separates native 16-bit MS/PS + bit-29..30 packed_shifts + Stage B/C blobs from Epoch-1/LC2.
-        hash.update(b"epoch3-w32-d2s3-v1");
+        hash.update(b"epoch3-w32-d2s3s4-v2");
         let bank0 = crate::pipeline::cs_canon::cs_bank0();
-        hash.update(&[u8::from(bank0.s23()), u8::from(bank0.single_root())]);
+        hash.update(&[
+            u8::from(bank0.s23()),
+            u8::from(bank0.single_root()),
+            u8::from(larp_shader::emit::static_view_promo_enabled()),
+            u8::from(larp_shader::emit::ps_space4_enabled()),
+            u8::from(larp_shader::emit::native_blackwell_wave32()),
+            larp_shader::emit::e3_gfx_uldc_ps_s2_cap(),
+        ]);
+        hash.update(&(larp_shader::emit::cs_space4_min_insts() as u64).to_le_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -184,20 +278,34 @@ fn host_profile() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's (USER_ZERO #2811), AMD's (max/min & RTZ f16),
         // or supports SM 6.2 native 16-bit shader ops.
         hash.update(&[
+            u8::from(larp_shader::emit::sites::nvapi_op98()),
+            u8::from(larp_shader::emit::sites::triangle_positions_6_10()),
             u8::from(larp_shader::emit::host_nvidia()),
+            u8::from(larp_shader::emit::host_nvidia_windows()),
+            u8::from(larp_shader::emit::host_blackwell()),
             u8::from(larp_shader::emit::host_is_amd()),
             u8::from(larp_shader::emit::host_native_16bit()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
         ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         hash_switches(&mut hash, |name| std::env::var_os(name));
+        if let Some(digest) = larp_shader::emit::blackwell_reg_table_digest() {
+            hash.update(b"LARP_BLACKWELL_REG_TABLE_DIGEST=");
+            hash.update(&digest);
+        }
         // Active `LARP_NO_LIVE_QUADS` selection for this host (None on NVIDIA when unset).
         if let Some(value) = larp_shader::emit::no_live_quads_key() {
             hash.update(b"LARP_NO_LIVE_QUADS=");
             hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        if let Some(value) = std::env::var_os("LARP_CS_PROMO_CAP") {
+            hash.update(b"LARP_CS_PROMO_CAP=");
+            hash.update(value.as_encoded_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
@@ -254,14 +362,84 @@ fn arm_cert(cache_dir: &Path, cert_path: &Path, current_build: &[u8; 32], host_p
     armed
 }
 
+fn default_cert_candidates(cache_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(explicit) = std::env::var_os(CERT_ENV)
+        && !explicit.is_empty()
+    {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let beside = parent.join(CERT_FILE);
+        if beside.is_file() && !out.contains(&beside) {
+            out.push(beside);
+        }
+    }
+    let in_cache = cache_dir.join(CERT_FILE);
+    if in_cache.is_file() && !out.contains(&in_cache) {
+        out.push(in_cache);
+    }
+    out
+}
+
+fn arm_first_matching_cert(
+    cache_dir: &Path,
+    candidates: &[PathBuf],
+    current_build: &[u8; 32],
+    host_profile_digest: &[u8; 32],
+) -> Option<Armed> {
+    candidates
+        .iter()
+        .find_map(|path| arm_cert(cache_dir, path, current_build, host_profile_digest))
+}
+
+/// Disables automatic certificate arming for this process (used by `larp shader-cert manifest`
+/// so manifest generation always records genuine translations from the running binary).
+pub fn suppress_cert_arming() {
+    let _ = CERT.set(None);
+}
+
+fn arm_default_cert_with(current_build: &[u8; 32], profile: &[u8; 32]) -> usize {
+    let Some(cache_dir) = CERT_DIR.get() else {
+        return 0;
+    };
+    let candidates = default_cert_candidates(cache_dir);
+    if candidates.is_empty() {
+        let _ = CERT.set(None);
+        return 0;
+    }
+    if candidates.len() == 1 {
+        return apply_cert_if_present(cache_dir, &candidates[0], current_build, profile);
+    }
+    let armed = CERT.get_or_init(|| {
+        arm_first_matching_cert(cache_dir, &candidates, current_build, profile)
+    });
+    armed.as_ref().map_or(0, Armed::len)
+}
+
+/// Arms the first matching `VICCERT2` certificate from default locations
+/// (`LARP_SHADER_CERT`, beside the executable, or `<cache_dir>/translations.viccert`)
+/// once the host device is initialized. Returns the number of armed entries.
+pub fn arm_default_cert() -> usize {
+    if CERT_DIR.get().is_none() {
+        return 0;
+    }
+    // `build()` initializes `BUILD`, `HOST`, and `PROFILE`, then arms with ready-made digests.
+    let current_build = build();
+    let profile = host_profile();
+    arm_default_cert_with(current_build, profile)
+}
+
 fn armed_cert() -> Option<&'static Armed> {
-    CERT.get_or_init(|| {
-        let cache_dir = CERT_DIR.get()?;
-        let beside_exe = std::env::current_exe().ok()?.parent()?.join(CERT_FILE);
-        let path = [beside_exe, cache_dir.join(CERT_FILE)].into_iter().find(|p| p.is_file())?;
-        arm_cert(cache_dir, &path, build(), host_profile())
-    })
-    .as_ref()
+    if CERT.get().is_none() && CERT_DIR.get().is_some() {
+        let _ = arm_default_cert();
+    }
+    CERT.get().and_then(Option::as_ref)
 }
 
 fn hash_switches(hash: &mut blake3::Hasher, var: impl Fn(&str) -> Option<std::ffi::OsString>) {
@@ -289,7 +467,11 @@ fn rekeyed(
     if *build != armed.new_build {
         return None;
     }
-    let quad = if converter.id() == QUAD_MASK_ID { FLAG_QUAD_MASK } else { 0 };
+    let quad = match converter.id() {
+        "shader.dxil" => 0,
+        QUAD_MASK_ID => FLAG_QUAD_MASK,
+        _ => return None,
+    };
     let entry = armed.find(&CertLookup {
         container_blake3: *blake3::hash(container).as_bytes(),
         wave32: *wave32,
@@ -363,6 +545,15 @@ impl CacheEntry {
         Some(payload.get(12..)?.get(..len)?.to_vec())
     }
 
+    pub(crate) fn payload_blake3(&self) -> Option<[u8; 32]> {
+        let record = self.record()?;
+        if record.len() != self.len {
+            return None;
+        }
+        let payload = checked_payload(&self.key, &record)?;
+        Some(*blake3::hash(payload).as_bytes())
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(path: PathBuf, dxil: &[u8]) -> Self {
         let converter = Translate {
@@ -388,7 +579,7 @@ type Translation = (HostShader, Option<CacheEntry>);
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", || larp_shader::emit::rules_for(container), translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -396,14 +587,50 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<Translation, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", || larp_shader::emit::rules_for(container), translate)
+}
+
+pub(crate) fn host_shader_rr_stripped(container: &[u8], blend: larp_shader::emit::RrRtBlend) -> Result<Translation, String> {
+    let translate = move |c: &[u8]| larp_shader::emit::translate_rr_stripped(c, blend).map_err(|e| e.to_string());
+    translation(container, RR_STRIP_ID, || larp_shader::emit::rules_for_rr_stripped(container, blend), translate)
+}
+
+/// Translates (or reads from the shader cache) `container` and produces its exact
+/// `VICMAN1` manifest entry for deterministic `VICCERT1` certificate generation.
+pub fn manifest_entry(container: &[u8], quad_mask: bool) -> Result<CertManifestEntry, String> {
+    let (shader, entry) = if quad_mask {
+        host_shader_quad_masked(container)?
+    } else {
+        host_shader(container)?
+    };
+    let translated_blake3 = entry
+        .as_ref()
+        .and_then(CacheEntry::payload_blake3)
+        .unwrap_or_else(|| *blake3::hash(&encode(&shader)).as_bytes());
+    let flags = program_flags(container) | if quad_mask { FLAG_QUAD_MASK } else { 0 };
+    Ok(CertManifestEntry {
+        container_blake3: *blake3::hash(container).as_bytes(),
+        wave32: u8::from(larp_shader::emit::host_uses_wave32()),
+        flags,
+        rules: larp_shader::emit::rules_for(container),
+        translated_blake3,
+    })
+}
+
+/// The raw-reflections sibling of one of the five ray-generation programs, from the cache when there is one:
+/// an entry of its own under [`RR_RAW_ID`], and for the cull one per keep mask.
+pub(crate) fn host_shader_rr_raw(container: &[u8], raw: larp_shader::emit::RrRaw) -> Result<Translation, String> {
+    let translate = move |c: &[u8]| larp_shader::emit::translate_rr_raw(c, raw).map_err(|e| e.to_string());
+    translation(container, RR_RAW_ID, || larp_shader::emit::rules_for_rr_raw(container, raw), translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
+    rules: impl FnOnce() -> [u8; 32],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<Translation, String> {
+    crate::nvapi::qualify_rt_positions();
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -411,7 +638,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             program_flags(container),
-            &larp_shader::emit::rules_for(container),
+            &rules(),
             container,
             translate,
             &armed_cert,
@@ -442,8 +669,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 4 adds store provenance to the tagged translation record.
-        4
+        RECORD_FORMAT_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         let key = CacheKey::new(self, input);
@@ -452,6 +678,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
             rekeyed(armed, self, input, &key, |old| certified.cache.get_bytes(old))
         });
         if let Some(record) = certified {
+            CERT_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(record);
         }
         self.ran.store(true, Ordering::Relaxed);
@@ -685,6 +912,16 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(c.entry_idx));
         word(&mut out, c.max_bytes);
     }
+    word(&mut out, s.static_views.len() as u32);
+    for sv in &s.static_views {
+        word(&mut out, u32::from(sv.reg));
+        word(&mut out, u32::from(sv.table_slot));
+        word(&mut out, u32::from(sv.entry_idx));
+        word(&mut out, u32::from(sv.uav));
+        word(&mut out, u32::from(sv.shape));
+        word(&mut out, u32::from(sv.comp_ty));
+        word(&mut out, u32::from(sv.comp_count));
+    }
     word(&mut out, u32::from(s.global_sampler_regs));
     let stores = &s.store_provenance;
     word(&mut out, u32::from(stores.store_flags));
@@ -796,6 +1033,46 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             max_bytes: r.word()?,
         });
     }
+    let n = r.word()? as usize;
+    if n > larp_shader::emit::MAX_STATIC_SRVS_MAX + larp_shader::emit::MAX_STATIC_UAVS {
+        return None;
+    }
+    let mut static_views = Vec::with_capacity(n);
+    let mut seen_srv = 0u64;
+    let mut seen_uav = 0u64;
+    for _ in 0..n {
+        let reg = u8::try_from(r.word()?).ok()?;
+        let table_slot = u8::try_from(r.word()?).ok()?;
+        let entry_idx = u16::try_from(r.word()?).ok()?;
+        let uav = match r.word()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let cap = if uav {
+            larp_shader::emit::MAX_STATIC_UAVS
+        } else {
+            larp_shader::emit::MAX_STATIC_SRVS_MAX
+        };
+        if usize::from(reg) >= cap {
+            return None;
+        }
+        let seen = if uav { &mut seen_uav } else { &mut seen_srv };
+        let bit = 1u64 << reg;
+        if *seen & bit != 0 {
+            return None;
+        }
+        *seen |= bit;
+        static_views.push(larp_shader::emit::StaticView {
+            reg,
+            table_slot,
+            entry_idx,
+            uav,
+            shape: u8::try_from(r.word()?).ok()?,
+            comp_ty: u8::try_from(r.word()?).ok()?,
+            comp_count: u8::try_from(r.word()?).ok()?,
+        });
+    }
     let global_sampler_regs = match r.word()? {
         0 => false,
         1 if static_samplers.iter().all(|s| s.title_index().is_some()) => true,
@@ -843,6 +1120,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
         flat_tables,
         promo_cbvs,
+        static_views,
     };
     (r.0.is_empty() && numbered_as_its_dxil(&shader)).then_some(shader)
 }
@@ -928,7 +1206,7 @@ fn d3d12_shed_dxil_recreates_pso_and_matches_dispatch() {
 }
 
 #[cfg(test)]
-fn title_numbered(stage: HwStage) -> HostShader {
+pub(crate) fn title_numbered(stage: HwStage) -> HostShader {
     HostShader {
         stage,
         dxil: Vec::new(),
@@ -948,6 +1226,7 @@ fn title_numbered(stage: HwStage) -> HostShader {
         slot_views: Vec::new(),
         flat_tables: Vec::new(),
         promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
     }
 }
 
@@ -963,8 +1242,30 @@ fn store_provenance_survives_cache_round_trip_and_vsh3_is_rejected() {
         accesses_resources: true,
         written_table_uavs: vec![(3, 8, StoreKind::Buffer), (3, 16, StoreKind::Image)],
     };
+    shader.static_views = vec![
+        larp_shader::emit::StaticView {
+            reg: 0,
+            table_slot: 0,
+            entry_idx: 4,
+            uav: false,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        },
+        larp_shader::emit::StaticView {
+            reg: 0,
+            table_slot: 1,
+            entry_idx: 7,
+            uav: true,
+            shape: 11,
+            comp_ty: 0,
+            comp_count: 0,
+        },
+    ];
     let mut encoded = encode(&shader);
-    assert_eq!(decode(&encoded).unwrap().store_provenance, shader.store_provenance);
+    let decoded = decode(&encoded).unwrap();
+    assert_eq!(decoded.store_provenance, shader.store_provenance);
+    assert_eq!(decoded.static_views, shader.static_views);
     encoded[..4].copy_from_slice(b"VSH0");
     assert!(decode(&encoded).is_none());
 }
@@ -1170,7 +1471,10 @@ mod cert_tests {
         assert_eq!(dense("on"), unset);
         assert_ne!(dense("0"), unset);
         assert_eq!(dense("off"), dense("0"));
-        assert_ne!(profile(&[("LARP_FLM3", "1")]), unset);
+        assert_eq!(profile(&[("LARP_FLM3", "1")]), unset);
+        assert_eq!(profile(&[("LARP_FLM3", "on")]), unset);
+        assert_ne!(profile(&[("LARP_FLM3", "0")]), unset);
+        assert_eq!(profile(&[("LARP_FLM3", "off")]), profile(&[("LARP_FLM3", "0")]));
     }
 
     #[test]
@@ -1432,4 +1736,787 @@ fn a_compute_program_s_inputs_are_taken_once_the_compute_bank_is_settled() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&child.stderr));
+}
+
+#[cfg(test)]
+mod rr_strip_cache_tests {
+    use super::*;
+
+    const BUILD: [u8; 32] = [21; 32];
+    const STOCK_RULES: [u8; 32] = [0; 32];
+    const TEMPORAL_0_RULES: [u8; 32] = [30; 32];
+    const TEMPORAL_05_RULES: [u8; 32] = [31; 32];
+    const CONTAINER: &[u8] = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+
+    fn no_cert() -> Option<&'static Armed> {
+        None
+    }
+
+    fn never(_: &[u8]) -> Result<HostShader, String> {
+        panic!("a cached entry is served without translating")
+    }
+
+    fn lookup(cache: &Cache, id: &'static str, rules: &[u8; 32], translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync) -> HostShader {
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        cached(cache, id, &BUILD, wave32, 0, rules, CONTAINER, translate, &no_cert).unwrap().0
+    }
+
+    fn miss(cache: &Cache, id: &'static str, rules: &[u8; 32], shader: &HostShader) {
+        let ran = AtomicBool::new(false);
+        let served = lookup(cache, id, rules, |_| {
+            ran.store(true, Ordering::Relaxed);
+            Ok(shader.clone())
+        });
+        assert!(ran.load(Ordering::Relaxed), "{id}: served another variant's entry");
+        assert_eq!(&served, shader);
+    }
+
+    #[test]
+    fn stock_and_each_rr_strip_cap_keep_entries_of_their_own() {
+        let stock = larp_shader::emit::translate(CONTAINER).expect("the fixture translates");
+        let variant = |meetings| HostShader { lds_meetings: [meetings, 0], ..stock.clone() };
+        let (same_rules, temporal_0, temporal_05) = (variant(11), variant(12), variant(13));
+        assert!(![&same_rules, &temporal_0, &temporal_05].contains(&&stock));
+
+        let dir = std::env::temp_dir().join(format!("larp-rr-strip-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+        miss(&cache, "shader.dxil", &STOCK_RULES, &stock);
+        miss(&cache, RR_STRIP_ID, &STOCK_RULES, &same_rules);
+        miss(&cache, RR_STRIP_ID, &TEMPORAL_0_RULES, &temporal_0);
+        miss(&cache, RR_STRIP_ID, &TEMPORAL_05_RULES, &temporal_05);
+        cache.flush().unwrap();
+        drop(cache);
+
+        let cache = Cache::open(&dir).unwrap();
+        assert_eq!(lookup(&cache, "shader.dxil", &STOCK_RULES, never), stock);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &STOCK_RULES, never), same_rules);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &TEMPORAL_0_RULES, never), temporal_0);
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &TEMPORAL_05_RULES, never), temporal_05);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rr_raw_siblings_keep_entries_apart_from_stock_strip_and_each_keep_mask() {
+        const KEEP_444_RULES: [u8; 32] = [40; 32];
+        const KEEP_244_RULES: [u8; 32] = [41; 32];
+        assert_eq!(RR_RAW_ID, "shader-rr-raw.dxil");
+        let stock = larp_shader::emit::translate(CONTAINER).expect("the fixture translates");
+        let variant = |meetings| HostShader { lds_meetings: [meetings, 0], ..stock.clone() };
+        let (strip, keep_444, keep_244) = (variant(21), variant(22), variant(23));
+
+        let dir = std::env::temp_dir().join(format!("larp-rr-raw-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+        miss(&cache, "shader.dxil", &STOCK_RULES, &stock);
+        miss(&cache, RR_STRIP_ID, &KEEP_444_RULES, &strip);
+        miss(&cache, RR_RAW_ID, &KEEP_444_RULES, &keep_444);
+        miss(&cache, RR_RAW_ID, &KEEP_244_RULES, &keep_244);
+        cache.flush().unwrap();
+        drop(cache);
+
+        let cache = Cache::open(&dir).unwrap();
+        assert_eq!(lookup(&cache, "shader.dxil", &STOCK_RULES, never), stock, "making a raw sibling leaves the stock entry as it was");
+        assert_eq!(lookup(&cache, RR_STRIP_ID, &KEEP_444_RULES, never), strip);
+        assert_eq!(lookup(&cache, RR_RAW_ID, &KEEP_444_RULES, never), keep_444);
+        assert_eq!(lookup(&cache, RR_RAW_ID, &KEEP_244_RULES, never), keep_244);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn static_views_decode_rejects_oob_and_duplicate_regs() {
+    let console = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+    let mut shader = larp_shader::emit::translate(console).expect("cache test shader translates");
+
+    // Upper-bound PS SRV register (63) must round-trip cleanly.
+    shader.static_views = vec![larp_shader::emit::StaticView {
+        reg: (larp_shader::emit::MAX_STATIC_SRVS_MAX - 1) as u8,
+        table_slot: 0,
+        entry_idx: 0,
+        uav: false,
+        shape: 2,
+        comp_ty: 9,
+        comp_count: 4,
+    }];
+    assert_eq!(decode(&encode(&shader)).expect("reg 63 must decode").static_views, shader.static_views);
+
+    // Out-of-bounds SRV register (>= MAX_STATIC_SRVS_MAX) must be rejected.
+    shader.static_views = vec![larp_shader::emit::StaticView {
+        reg: larp_shader::emit::MAX_STATIC_SRVS_MAX as u8,
+        table_slot: 0,
+        entry_idx: 0,
+        uav: false,
+        shape: 2,
+        comp_ty: 9,
+        comp_count: 4,
+    }];
+    assert!(decode(&encode(&shader)).is_none());
+
+    // Out-of-bounds UAV register (>= MAX_STATIC_UAVS) must be rejected.
+    shader.static_views = vec![larp_shader::emit::StaticView {
+        reg: larp_shader::emit::MAX_STATIC_UAVS as u8,
+        table_slot: 0,
+        entry_idx: 0,
+        uav: true,
+        shape: 11,
+        comp_ty: 0,
+        comp_count: 0,
+    }];
+    assert!(decode(&encode(&shader)).is_none());
+
+    // Duplicate (uav, reg) must be rejected.
+    shader.static_views = vec![
+        larp_shader::emit::StaticView {
+            reg: 3,
+            table_slot: 0,
+            entry_idx: 1,
+            uav: false,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        },
+        larp_shader::emit::StaticView {
+            reg: 3,
+            table_slot: 0,
+            entry_idx: 2,
+            uav: false,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        },
+    ];
+    assert!(decode(&encode(&shader)).is_none());
+}
+
+
+#[cfg(test)]
+mod incremental_cert_tests {
+    use super::*;
+    use larp_pipeline::cert::{CertManifest, CertManifestEntry};
+    use std::sync::atomic::AtomicUsize;
+
+    const CONTAINER: &[u8] = include_bytes!("../../larp-shader/tests/mesh-fp16-io/ps-fp16-pack2.bin");
+
+    #[test]
+    fn self_digest_is_pinned_to_explicit_format_version() {
+        let mut h = blake3::Hasher::new();
+        h.update(&(SELF_FORMAT_DOMAIN.len() as u64).to_le_bytes());
+        h.update(SELF_FORMAT_DOMAIN);
+        h.update(b"VSH4");
+        h.update(&4u32.to_le_bytes());
+        let expected = *h.finalize().as_bytes();
+        assert_eq!(self_digest(), expected, "self_digest must stay pinned to VSH4 format v4");
+        assert_ne!(self_digest_for(b"VSH4", 5), expected, "bumping format version must re-key");
+        assert_ne!(self_digest_for(b"VSH5", 4), expected, "changing record magic must re-key");
+    }
+
+    #[test]
+    fn rekeyed_ignores_rr_strip_converter() {
+        let shader = larp_shader::emit::translate(CONTAINER).expect("fixture translates");
+        let payload = encode(&shader);
+        let old = [0x21; 32];
+        let new = [0x22; 32];
+        let profile = [0x23; 32];
+        let rules = [0x24; 32];
+        let cert = Cert {
+            old_build: old,
+            new_build: new,
+            host_profile_digest: profile,
+            entries: vec![larp_pipeline::cert::CertEntry {
+                container_blake3: *blake3::hash(CONTAINER).as_bytes(),
+                wave32: 1,
+                flags: 0,
+                rules_old: rules,
+                rules_new: rules,
+                translated_blake3: *blake3::hash(&payload).as_bytes(),
+            }],
+        };
+        let armed = cert.arm(&new, &profile).unwrap();
+        let rr = Translate {
+            id: RR_STRIP_ID,
+            translate: |_: &[u8]| -> Result<HostShader, String> { unreachable!() },
+            ran: AtomicBool::new(false),
+            certified: None,
+        };
+        let new_input = [&new[..], &[1u8, 0u8], &rules[..], CONTAINER].concat();
+        let new_key = CacheKey::new(&rr, &new_input);
+        let old_input = [&old[..], &[1u8, 0u8], &rules[..], CONTAINER].concat();
+        let old_key = CacheKey::new(&rr, &old_input);
+        let old_rec = [&record_tag(&old_key, &payload).as_bytes()[..], &payload].concat();
+        assert!(rekeyed(&armed, &rr, &new_input, &new_key, |_| Some(old_rec.clone())).is_none());
+    }
+
+    #[test]
+    fn default_cert_candidates_skips_corrupt_and_mismatched_to_arm_valid_cert() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-viccert-fallback-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old = [0x31; 32];
+        let new = [0x32; 32];
+        let profile = [0x33; 32];
+        let corrupt = dir.join("corrupt.viccert");
+        std::fs::write(&corrupt, b"NOT_A_VALID_CERT").unwrap();
+
+        let wrong_build = dir.join("wrong.viccert");
+        Cert {
+            old_build: old,
+            new_build: [0x99; 32],
+            host_profile_digest: profile,
+            entries: vec![],
+        }
+        .write_atomic(&wrong_build)
+        .unwrap();
+
+        let valid = dir.join("valid.viccert");
+        Cert {
+            old_build: old,
+            new_build: new,
+            host_profile_digest: profile,
+            entries: vec![larp_pipeline::cert::CertEntry {
+                container_blake3: [0x44; 32],
+                wave32: 1,
+                flags: 0,
+                rules_old: [0x55; 32],
+                rules_new: [0x55; 32],
+                translated_blake3: [0x66; 32],
+            }],
+        }
+        .write_atomic(&valid)
+        .unwrap();
+
+        let armed = arm_first_matching_cert(&dir, &[corrupt, wrong_build, valid], &new, &profile)
+            .expect("must skip corrupt and wrong-build certs to arm valid cert");
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed.old_build, old);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn producer_to_apply_cert_six_changed_out_of_twenty_preserves_rest_and_blobs() {
+        let base_shader = larp_shader::emit::translate(CONTAINER).expect("fixture translates");
+        let wave32 = larp_shader::emit::host_uses_wave32();
+        let old_build = [0x51; 32];
+        let new_build = [0x52; 32];
+        let profile = [0x53; 32];
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-viccert-20-6-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Synthesize 20 distinct containers; simulate 6 shaders changing under NEW.
+        let mut containers: Vec<Vec<u8>> = Vec::with_capacity(20);
+        let mut old_shaders: Vec<HostShader> = Vec::with_capacity(20);
+        let mut new_shaders: Vec<HostShader> = Vec::with_capacity(20);
+        let mut old_manifest_entries = Vec::with_capacity(20);
+        let mut new_manifest_entries = Vec::with_capacity(20);
+        let mut old_blob_names = Vec::with_capacity(20);
+
+        let cache = Cache::open_with_packfile(&dir, true).unwrap();
+        let no_cert = || -> Option<&'static Armed> { None };
+        for i in 0u32..20 {
+            let mut c = CONTAINER.to_vec();
+            c.extend_from_slice(&i.to_le_bytes());
+            let mut old_s = base_shader.clone();
+            old_s.lds_meetings = [i + 1, 0];
+            let mut new_s = old_s.clone();
+            if i < 6 {
+                // 6 changed shaders produce different translated output.
+                new_s.lds_meetings = [i + 1000, 1];
+            }
+            let rules_old = *blake3::hash(&[b'o', i as u8]).as_bytes();
+            let rules_new = *blake3::hash(&[b'n', i as u8]).as_bytes();
+            let old_s_clone = old_s.clone();
+            let (served, _) = cached(
+                &cache,
+                "shader.dxil",
+                &old_build,
+                wave32,
+                0,
+                &rules_old,
+                &c,
+                move |_| Ok(old_s_clone.clone()),
+                &no_cert,
+            )
+            .unwrap();
+            assert_eq!(served, old_s);
+            let old_payload = encode(&old_s);
+            let new_payload = encode(&new_s);
+            let c_hash = *blake3::hash(&c).as_bytes();
+            old_manifest_entries.push(CertManifestEntry {
+                container_blake3: c_hash,
+                wave32: u8::from(wave32),
+                flags: 0,
+                rules: rules_old,
+                translated_blake3: *blake3::hash(&old_payload).as_bytes(),
+            });
+            new_manifest_entries.push(CertManifestEntry {
+                container_blake3: c_hash,
+                wave32: u8::from(wave32),
+                flags: 0,
+                rules: rules_new,
+                translated_blake3: *blake3::hash(&new_payload).as_bytes(),
+            });
+            old_blob_names.push(crate::pipeline::test_blob_name_with_hdr(
+                "graphics",
+                b"root",
+                &[&old_s.dxil],
+                "state",
+                false,
+            ));
+            containers.push(c);
+            old_shaders.push(old_s);
+            new_shaders.push(new_s);
+        }
+        cache.flush().unwrap();
+        drop(cache);
+
+        // Emit translations.viccert deterministically from manifests and write atomically.
+        let old_m = CertManifest {
+            build: old_build,
+            host_profile_digest: profile,
+            entries: old_manifest_entries,
+        };
+        let new_m = CertManifest {
+            build: new_build,
+            host_profile_digest: profile,
+            entries: new_manifest_entries,
+        };
+        let (cert, stats) = Cert::from_manifests(&old_m, &new_m).unwrap();
+        assert_eq!(stats.certified, 14);
+        assert_eq!(stats.changed, 6);
+        let cert_path = dir.join(CERT_FILE);
+        cert.write_atomic(&cert_path).unwrap();
+
+        // Arm the cert on disk (exact arm_cert path called by apply_cert_if_present).
+        let armed: &'static Armed =
+            Box::leak(Box::new(arm_cert(&dir, &cert_path, &new_build, &profile).unwrap()));
+        assert_eq!(armed.len(), 14);
+        let serve = move || Some(armed);
+
+        // Reopen cache under NEW build and run all 20 shaders.
+        let cache = Cache::open_with_packfile(&dir, true).unwrap();
+        let retranslated = AtomicUsize::new(0);
+        let cert_hits_before = cert_hits();
+        for i in 0usize..20 {
+            let rules_new = *blake3::hash(&[b'n', i as u8]).as_bytes();
+            let expected = new_shaders[i].clone();
+            let (served, entry) = cached(
+                &cache,
+                "shader.dxil",
+                &new_build,
+                wave32,
+                0,
+                &rules_new,
+                &containers[i],
+                |_| {
+                    assert!(i < 6, "unchanged shader {i} must NOT be retranslated");
+                    retranslated.fetch_add(1, Ordering::Relaxed);
+                    Ok(expected.clone())
+                },
+                &serve,
+            )
+            .unwrap();
+            assert_eq!(served, new_shaders[i]);
+            assert_eq!(entry.unwrap().read_dxil().as_deref(), Some(&new_shaders[i].dxil[..]));
+            if i >= 6 {
+                let new_blob_name = crate::pipeline::test_blob_name_with_hdr(
+                    "graphics",
+                    b"root",
+                    &[&served.dxil],
+                    "state",
+                    false,
+                );
+                assert_eq!(
+                    new_blob_name, old_blob_names[i],
+                    "unchanged shader {i} must keep its compiled pipeline blob key"
+                );
+            }
+        }
+        assert_eq!(retranslated.load(Ordering::Relaxed), 6, "only the 6 changed shaders may retranslate");
+        assert!(cert_hits() >= cert_hits_before + 14, "14 unchanged shaders must migrate via VICCERT1");
+        cache.flush().unwrap();
+        drop(cache);
+
+        // Next boot under NEW serves all 20 directly without consulting the certificate or translating.
+        let cache = Cache::open_with_packfile(&dir, true).unwrap();
+        let panic_cert = || -> Option<&'static Armed> { panic!("already migrated; cert must not be consulted") };
+        for i in 0usize..20 {
+            let rules_new = *blake3::hash(&[b'n', i as u8]).as_bytes();
+            let (served, _) = cached(
+                &cache,
+                "shader.dxil",
+                &new_build,
+                wave32,
+                0,
+                &rules_new,
+                &containers[i],
+                |_| panic!("warm NEW cache must not translate shader {i}"),
+                &panic_cert,
+            )
+            .unwrap();
+            assert_eq!(served, new_shaders[i]);
+        }
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_length_corrupted_and_mixed_generation_cert_is_refused_before_arming() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-viccert-samelen-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old = [0x61; 32];
+        let new = [0x62; 32];
+        let profile = [0x63; 32];
+        let good = Cert {
+            old_build: old,
+            new_build: new,
+            host_profile_digest: profile,
+            entries: vec![
+                larp_pipeline::cert::CertEntry {
+                    container_blake3: [0x11; 32],
+                    wave32: 1,
+                    flags: 0,
+                    rules_old: [0x21; 32],
+                    rules_new: [0x31; 32],
+                    translated_blake3: [0x41; 32],
+                },
+                larp_pipeline::cert::CertEntry {
+                    container_blake3: [0x12; 32],
+                    wave32: 1,
+                    flags: 0,
+                    rules_old: [0x22; 32],
+                    rules_new: [0x32; 32],
+                    translated_blake3: [0x42; 32],
+                },
+            ],
+        };
+        let mut flipped = good.encode();
+        // Same-length 1-bit flip inside entry table while header & count remain intact.
+        flipped[larp_pipeline::cert::HEADER_LEN + 7] ^= 0x01;
+        let same_len_bad = dir.join("same-len-flipped.viccert");
+        std::fs::write(&same_len_bad, &flipped).unwrap();
+        assert!(
+            arm_cert(&dir, &same_len_bad, &new, &profile).is_none(),
+            "same-length 1-bit corrupted certificate must fail closed before arming"
+        );
+
+        // Mixed-generation splice: valid header for `new` + entries of equal length from `prev`.
+        let prev = Cert {
+            old_build: old,
+            new_build: [0x69; 32],
+            host_profile_digest: profile,
+            entries: vec![
+                larp_pipeline::cert::CertEntry {
+                    container_blake3: [0x11; 32],
+                    wave32: 1,
+                    flags: 0,
+                    rules_old: [0x21; 32],
+                    rules_new: [0x31; 32],
+                    translated_blake3: [0x99; 32],
+                },
+                good.entries[1],
+            ],
+        };
+        let good_bytes = good.encode();
+        let prev_bytes = prev.encode();
+        assert_eq!(good_bytes.len(), prev_bytes.len());
+        let mut mixed = Vec::with_capacity(good_bytes.len());
+        mixed.extend_from_slice(&good_bytes[..larp_pipeline::cert::HEADER_LEN]);
+        mixed.extend_from_slice(&prev_bytes[larp_pipeline::cert::HEADER_LEN..]);
+        let mixed_path = dir.join("mixed-gen.viccert");
+        std::fs::write(&mixed_path, &mixed).unwrap();
+        assert!(
+            arm_cert(&dir, &mixed_path, &new, &profile).is_none(),
+            "same-length mixed-generation certificate must fail closed before arming"
+        );
+
+        // Fallback still skips both same-length damaged files and arms a valid certificate.
+        let valid_path = dir.join("valid.viccert");
+        good.write_atomic(&valid_path).unwrap();
+        let armed = arm_first_matching_cert(&dir, &[same_len_bad, mixed_path, valid_path], &new, &profile)
+            .expect("must skip same-length damaged certs and arm the valid fallback");
+        assert_eq!(armed.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_build_and_cert_discovery_never_deadlock_across_cert_states() {
+        const CHILD_MODE: &str = "LARP_TEST_CERT_STARTUP_MODE";
+        const CHILD_DIR: &str = "LARP_TEST_CERT_STARTUP_DIR";
+        if let Ok(mode) = std::env::var(CHILD_MODE) {
+            let dir = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            match mode.as_str() {
+                "print-digests" => {
+                    let b = build();
+                    let p = host_profile();
+                    println!(
+                        "DIGESTS {} {}",
+                        larp_pipeline::cert::encode_hex(b),
+                        larp_pipeline::cert::encode_hex(p)
+                    );
+                }
+                "startup" => {
+                    use_shader_cache(dir);
+                    let _ = build();
+                    let armed = arm_default_cert();
+                    println!("STARTUP_OK armed={armed}");
+                }
+                other => panic!("unexpected child mode {other}"),
+            }
+            return;
+        }
+
+        let run_child_with_deadline = |mode: &str, dir: &Path| -> String {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shader_cache::incremental_cert_tests::startup_build_and_cert_discovery_never_deadlock_across_cert_states",
+                    "--nocapture",
+                ])
+                .env(CHILD_MODE, mode)
+                .env(CHILD_DIR, dir)
+                .env_remove(CERT_ENV)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn fresh startup child");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                match child.try_wait().expect("poll startup child") {
+                    Some(_) => {
+                        let out = child.wait_with_output().expect("collect child output");
+                        assert!(
+                            out.status.success(),
+                            "child mode={mode} failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        return String::from_utf8_lossy(&out.stdout).into_owned();
+                    }
+                    None if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("DEADLOCK: child mode={mode} did not finish within 20s");
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(25)),
+                }
+            }
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "larp-cert-startup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let probe_dir = root.join("probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        let probe_out = run_child_with_deadline("print-digests", &probe_dir);
+        let line = probe_out
+            .lines()
+            .find(|l| l.starts_with("DIGESTS "))
+            .expect("missing DIGESTS line");
+        let mut parts = line.split_whitespace();
+        let _ = parts.next();
+        let cur_build = larp_pipeline::cert::decode_hex_32(parts.next().unwrap()).unwrap();
+        let cur_profile = larp_pipeline::cert::decode_hex_32(parts.next().unwrap()).unwrap();
+
+        // (a) Valid matching certificate
+        let valid_dir = root.join("valid");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let mut old_build = cur_build;
+        old_build[0] ^= 0xff;
+        Cert {
+            old_build,
+            new_build: cur_build,
+            host_profile_digest: cur_profile,
+            entries: vec![larp_pipeline::cert::CertEntry {
+                container_blake3: [0x11; 32],
+                wave32: 1,
+                flags: 0,
+                rules_old: [0x22; 32],
+                rules_new: [0x33; 32],
+                translated_blake3: [0x44; 32],
+            }],
+        }
+        .write_atomic(&valid_dir.join(CERT_FILE))
+        .unwrap();
+        let out_valid = run_child_with_deadline("startup", &valid_dir);
+        assert!(out_valid.contains("STARTUP_OK armed=1"), "{out_valid}");
+
+        // (b) Stale (wrong new_build) certificate
+        let stale_dir = root.join("stale");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let mut stale_build = cur_build;
+        stale_build[1] ^= 0xff;
+        Cert {
+            old_build,
+            new_build: stale_build,
+            host_profile_digest: cur_profile,
+            entries: vec![],
+        }
+        .write_atomic(&stale_dir.join(CERT_FILE))
+        .unwrap();
+        let out_stale = run_child_with_deadline("startup", &stale_dir);
+        assert!(out_stale.contains("STARTUP_OK armed=0"), "{out_stale}");
+
+        // (c) Truncated certificate
+        let trunc_dir = root.join("truncated");
+        std::fs::create_dir_all(&trunc_dir).unwrap();
+        std::fs::write(trunc_dir.join(CERT_FILE), b"VICCERT2\x01\x02\x03").unwrap();
+        let out_trunc = run_child_with_deadline("startup", &trunc_dir);
+        assert!(out_trunc.contains("STARTUP_OK armed=0"), "{out_trunc}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exit_flush_returns_within_budget_when_writer_is_stalled() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-stalled-flush-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = Arc::clone(&gate);
+        let e = Arc::clone(&entered);
+        let options = larp_pipeline::PackfileOptions {
+            before_batch: Some(larp_pipeline::WriterHook(Arc::new(move || {
+                {
+                    let mut s = e.0.lock().unwrap();
+                    *s = true;
+                    e.1.notify_all();
+                }
+                let mut rel = g.0.lock().unwrap();
+                while !*rel {
+                    rel = g.1.wait(rel).unwrap();
+                }
+            }))),
+            ..larp_pipeline::PackfileOptions::default()
+        };
+
+        let cache = Cache::open_with_packfile_options(&dir, options).unwrap();
+        cache
+            .packfile()
+            .unwrap()
+            .put([0x77; 32], b"pending-translation".to_vec())
+            .unwrap();
+
+        {
+            let started = entered.0.lock().unwrap();
+            let (guard, _) = entered
+                .1
+                .wait_timeout_while(started, Duration::from_secs(5), |s| !*s)
+                .unwrap();
+            assert!(*guard, "shader packfile writer never entered before_batch");
+        }
+
+        let t0 = Instant::now();
+        let flushed = flush_cache_timeout(&cache, Duration::from_millis(120));
+        let elapsed = t0.elapsed();
+        assert!(!flushed, "bounded exit flush must report timeout when writer is stalled");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded exit flush blocked for {elapsed:?}"
+        );
+
+        {
+            let mut rel = gate.0.lock().unwrap();
+            *rel = true;
+            gate.1.notify_all();
+        }
+        assert!(flush_cache_timeout(&cache, Duration::from_secs(5)));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vsh4_codec_pins_distinct_field_values_and_layout() {
+        let mut shader = larp_shader::emit::translate(CONTAINER).expect("fixture translates");
+        shader.user_data = vec![
+            UserData { index: 1, slot: 2, root: RootType::Table, dword: 3, sparse: 4 },
+            UserData { index: 5, slot: 6, root: RootType::Constants, dword: 7, sparse: 8 },
+        ];
+        // Keep translated `samplers` / `static_samplers` consistent with `shader.dxil`
+        // so `decode()`'s `numbered_as_its_dxil` check succeeds.
+        shader.root_cbvs = vec![10, 11];
+        shader.root_srvs = vec![12, 13, 14];
+        shader.root_uavs = vec![15];
+        shader.root_indexed_views = vec![RootIndexedView {
+            table_slot: 1,
+            constant_slot: 2,
+            constant_dword: 3,
+            byte_offset: 4,
+            shift: 5,
+        }];
+        shader.half_views = vec![(7, 8)];
+        shader.half_accesses = 9;
+        shader.lds_meetings = [101, 202];
+        shader.constant_reads = vec![(3, 4, 5, 6)];
+        shader.slot_views = vec![(16, 17)];
+        shader.flat_tables = vec![(18, 19)];
+        shader.promo_cbvs = vec![PromoCbv {
+            reg: 2,
+            table_slot: 3,
+            entry_idx: 4,
+            max_bytes: 256,
+        }];
+        shader.static_views = vec![larp_shader::emit::StaticView {
+            reg: 1,
+            table_slot: 2,
+            entry_idx: 3,
+            uav: false,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        }];
+        shader.store_provenance = larp_shader::emit::StoreProvenance {
+            store_flags: larp_shader::emit::StoreProvenance::STORES_ROOT_UAV
+                | larp_shader::emit::StoreProvenance::STORES_FIXED_TABLE_BUF
+                | larp_shader::emit::StoreProvenance::STORES_FIXED_TABLE_IMG,
+            accesses_resources: true,
+            written_table_uavs: vec![
+                (1, 2, larp_shader::emit::StoreKind::Buffer),
+                (3, 4, larp_shader::emit::StoreKind::Image),
+            ],
+        };
+
+        let encoded = encode(&shader);
+        assert!(encoded.starts_with(b"VSH4"));
+        let decoded = decode(&encoded).expect("VSH4 fixture must decode");
+        assert_eq!(decoded, shader, "every distinct field must round-trip in exact slot order");
+
+        // Swapping any two same-width trailing fields must change the encoded bytes and decoded fields.
+        let mut swapped = shader.clone();
+        swapped.lds_meetings = [202, 101];
+        assert_ne!(encode(&swapped), encoded);
+        assert_eq!(decode(&encode(&swapped)).unwrap().lds_meetings, [202, 101]);
+    }
 }

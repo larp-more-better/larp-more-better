@@ -7,17 +7,11 @@ use std::path::Path;
 fn shadow_tile_classifiers_are_registered_for_native_translation() {
     let by_hash_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash");
     let stripped = std::fs::read_to_string(by_hash_dir.join("stripped_gone.rs")).unwrap();
-    let idle_lds = std::fs::read_to_string(by_hash_dir.join("idle_lds_reads.rs")).unwrap();
     let norm = |s: &str| s.replace('_', "").to_ascii_lowercase();
     let stripped_n = norm(&stripped);
-    let idle_n = norm(&idle_lds);
     assert!(
         stripped_n.contains("eae3498e6553afa8"),
         "eae3498e6553afa8 missing from stripped_gone.rs"
-    );
-    assert!(
-        idle_n.contains("eae3498e6553afa8"),
-        "eae3498e6553afa8 missing from idle_lds_reads.rs"
     );
     assert!(
         stripped_n.contains("b8f3f7979d6bbc50"),

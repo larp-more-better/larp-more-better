@@ -262,7 +262,7 @@ fn worker() {
         set_state(address, State::Making);
         let began = Instant::now();
         CREATED.set(false);
-        let copy = crate::shadow::find(address, len);
+        let copy = crate::shadow::find_ahead(address, len);
         let made = CREATED.get();
         let ns = began.elapsed().as_nanos() as u64;
         let Some(copy) = copy else {

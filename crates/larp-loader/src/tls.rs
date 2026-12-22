@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
 use iced_x86::{
@@ -50,6 +51,66 @@ static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Verified CRT `__dyn_tls_init` callback RVA (`u32::MAX`: none / elision inactive).
 static DYN_TLS_INIT_TARGET_RVA: AtomicU32 = AtomicU32::new(u32::MAX);
+
+static REWRITES: Mutex<Vec<Rewrite>> = Mutex::new(Vec::new());
+
+/// One run of title code [`redirect`] changed: the bytes it found at `at` and the bytes it wrote there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rewrite {
+    pub at: usize,
+    pub original: Box<[u8]>,
+    pub written: Box<[u8]>,
+}
+
+/// The runs where `now` differs from `orig` (both mapped at `at`), runs closer than one load apart joined into one.
+pub fn rewrites_between(at: usize, orig: &[u8], now: &[u8]) -> Vec<Rewrite> {
+    assert_eq!(orig.len(), now.len());
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for page in dirty_page_runs(orig, now, CODE_PAGE) {
+        for i in page.filter(|&i| orig[i] != now[i]) {
+            match runs.last_mut() {
+                Some(run) if i - run.end < LOAD_LEN => run.end = i + 1,
+                _ => runs.push(i..i + 1),
+            }
+        }
+    }
+    runs.into_iter()
+        .map(|run| Rewrite { at: at + run.start, original: orig[run.clone()].into(), written: now[run].into() })
+        .collect()
+}
+
+/// `live` (mapped at `at`) with every run of the sorted `log` whose written bytes still stand put back to its original bytes.
+pub fn before_rewrites(at: usize, live: &[u8], log: &[Rewrite]) -> Vec<u8> {
+    let end = at + live.len();
+    let mut view = live.to_vec();
+    let first = log.partition_point(|r| r.at + r.written.len() <= at);
+    for r in log[first..].iter().take_while(|r| r.at < end) {
+        let (lo, hi) = (r.at.max(at), (r.at + r.written.len()).min(end));
+        let (logged, here) = (lo - r.at..hi - r.at, lo - at..hi - at);
+        if live[here.clone()] == r.written[logged.clone()] {
+            view[here].copy_from_slice(&r.original[logged]);
+        }
+    }
+    view
+}
+
+/// The title's code at `at` as its image held it before [`redirect`] rewrote its TLS loads, read from the `live` bytes there.
+pub fn title_code_before_tls(at: usize, live: &[u8]) -> Vec<u8> {
+    before_rewrites(at, live, &REWRITES.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn record_rewrites(mut log: Vec<Rewrite>) {
+    log.sort_unstable_by_key(|r| r.at);
+    *REWRITES.lock().unwrap_or_else(PoisonError::into_inner) = log;
+}
+
+/// Rewrites every `mov r64, gs:[0x58]` in `code` (mapped at `at`) as a call into `thunks`, as the
+/// zero-index redirect does, and returns the loads patched with the runs it changed.
+pub fn redirect_loads(code: &mut [u8], at: usize, thunks: usize) -> Result<(usize, Vec<Rewrite>)> {
+    let orig = code.to_vec();
+    let patched = patch(code, at, thunks, &[])?;
+    Ok((patched, rewrites_between(at, &orig, code)))
+}
 
 /// Default-ON env parser (enabled unless explicitly set to `0`/`false`/`off`/`no`).
 fn env_default_on(name: &str) -> bool {
@@ -364,6 +425,28 @@ unsafe fn commit_dirty_pages<'a>(
     result
 }
 
+/// The calling thread's block of the title's static TLS: what the title's
+/// redirected `[gs:58h][0]` loads reach, taken from the slot
+/// [`title_tls_index`] names. `None` before the image is mapped, if it has
+/// no static TLS, or on a thread whose TLS array or block is not allocated;
+/// never another slot, since slot 0 belongs to another module and a title
+/// offset there lands past that module's block.
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()?;
+    let array: usize;
+    // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process, and
+    // `index` is the one the OS gave the title's image.
+    let block = unsafe { ((array + index as usize * 8) as *const usize).read() };
+    (block != 0).then_some(block)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -371,6 +454,7 @@ unsafe fn commit_dirty_pages<'a>(
 /// `base` is the image `info` describes, mapped and not yet running.
 pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     DYN_TLS_INIT_TARGET_RVA.store(u32::MAX, Ordering::Release);
+    record_rewrites(Vec::new());
     let Some(tls) = &info.tls else { return Ok(0) };
     // SAFETY: the TLS directory and the index it points to are in the image;
     // the OS relocated the pointer and wrote the index.
@@ -391,6 +475,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     // Fast path: when both flags are explicitly disabled, preserve exact MT5 behavior.
     if !elide_on && !keep_idx_on {
         let mut patched = 0;
+        let mut log = Vec::new();
         for section in info
             .sections
             .iter()
@@ -408,14 +493,17 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
             }
             // SAFETY: writable now, and no title code runs yet.
             let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
-            let res = patch(code, start, thunks, &[]);
+            let res = redirect_loads(code, start, thunks);
             // SAFETY: restoring the protection we changed; flushing our own code.
             unsafe {
                 VirtualProtect(start as _, len, old, &mut old);
                 FlushInstructionCache(GetCurrentProcess(), start as _, len);
             }
-            patched += res?;
+            let (count, runs) = res?;
+            patched += count;
+            log.extend(runs);
         }
+        record_rewrites(log);
         // SAFETY: see `index_at`; `.data` is writable.
         unsafe { index_at.write(0) };
         tracing::info!(
@@ -482,6 +570,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
                 .map(|((start_va, _, orig), bytes)| (*start_va, orig.as_slice(), bytes.as_slice())),
         )?
     };
+    record_rewrites(
+        owned_sections
+            .iter()
+            .zip(&planned.sections)
+            .flat_map(|((start_va, _, orig), bytes)| rewrites_between(*start_va, orig, bytes))
+            .collect(),
+    );
 
     if !planned.keep_idx_active {
         // SAFETY: see `index_at`; `.data` is writable.
@@ -3413,6 +3508,53 @@ mod tests {
 
     /// `mov rax, gs:[0x58]`
     const LOAD_RAX: [u8; LOAD_LEN] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0];
+
+    #[test]
+    fn the_zero_index_redirect_logs_each_load_it_rewrites() {
+        let at = 0x7ff6_1000_0000;
+        let loads = [5, CODE_PAGE - 4, 2 * CODE_PAGE + 100];
+        let mut code = vec![0x90; 3 * CODE_PAGE];
+        for off in loads {
+            code[off..off + LOAD_LEN].copy_from_slice(&LOAD_RAX);
+        }
+        let orig = code.clone();
+        let (patched, log) = redirect_loads(&mut code, at, at + 4 * CODE_PAGE).unwrap();
+        assert_eq!(patched, loads.len());
+        assert_eq!(log.iter().map(|r| r.at).collect::<Vec<_>>(), loads.map(|off| at + off));
+        for r in &log {
+            assert_eq!(r.written[0], 0xE8);
+            assert_eq!(&r.original[..], &LOAD_RAX[..r.original.len()]);
+        }
+        assert_ne!(code, orig);
+        assert_eq!(before_rewrites(at, &code, &log), orig);
+    }
+
+    #[test]
+    fn the_rewrite_log_gives_back_the_original_code_and_nothing_a_later_write_changed() {
+        let at = 0x7ff6_2000_0000;
+        let mut orig: Vec<u8> = (0..3 * CODE_PAGE).map(|i| (i * 7 % 251) as u8).collect();
+        for off in [5, CODE_PAGE - 4, 2 * CODE_PAGE + 100] {
+            orig[off..off + LOAD_LEN].copy_from_slice(&LOAD_RAX);
+        }
+        let mut planned = orig.clone();
+        redirect_loads(&mut planned[..2 * CODE_PAGE], at, at + 4 * CODE_PAGE).unwrap();
+        planned[CODE_PAGE + 40..CODE_PAGE + 45].copy_from_slice(&[0x0F, 0x1F, 0x44, 0x00, 0x00]);
+        planned[2 * CODE_PAGE + 100] = 0xE8;
+        planned[2 * CODE_PAGE + 3000] ^= 0x01;
+        let log = rewrites_between(at, &orig, &planned);
+        assert_eq!(before_rewrites(at, &planned, &log), orig);
+        for lo in (0..planned.len()).step_by(37) {
+            let hi = (lo + 85).min(planned.len());
+            assert_eq!(before_rewrites(at + lo, &planned[lo..hi], &log), orig[lo..hi], "{lo:#x}");
+        }
+        let near_a_run = |i: usize| log.iter().any(|r| i + 4 >= r.at - at && i < r.at - at + r.written.len() + 4);
+        for i in (0..planned.len()).filter(|&i| near_a_run(i) || i % 509 == 0) {
+            let mut tampered = planned.clone();
+            tampered[i] ^= 0x5A;
+            let view = before_rewrites(at, &tampered, &log);
+            assert_ne!(view, orig, "a write at {i:#x} slipped through");
+        }
+    }
 
     fn decode_slice(bytes: &[u8], ip: u64) -> (Vec<Instruction>, HashMap<u64, usize>) {
         let mut dec = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);

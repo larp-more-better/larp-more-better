@@ -1,6 +1,8 @@
 //! Surgical recompilation of hot title functions in native Rust
 //! (`LARP_RECOMP=1|2`, a module list such as `LARP_RECOMP=lookup,spatial`,
-//! or per-subsystem overrides such as `LARP_RECOMP_SYNC=1`). Off by default.
+//! or per-subsystem overrides such as `LARP_RECOMP_SYNC=1`). Off by default
+//! except [`occlusion`] (`CPreScanGraph` AVX-512/AVX2+FMA software occlusion,
+//! default on; `LARP_OCCLUSION_AVX512=0` or `LARP_RECOMP=0` disables).
 //!
 //! Instead of lifting the entire x86-64 PE image to C/IR (the binary is already
 //! native x86-64), this module replaces selected hot graphics/allocator/sync
@@ -37,6 +39,8 @@
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
+pub mod bridge;
+pub mod check;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -47,8 +51,20 @@ pub mod lod;
 pub mod lookup;
 pub mod mem;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod occlusion;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
+pub mod sga_device_tap;
+pub mod sga_live;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod sga_record;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod sga_step3;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod sga_step4;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod sga_step4b;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -75,7 +91,7 @@ pub enum RecompStatus {
 
 /// Which surgical recompilation subsystems are requested by environment
 /// switches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     /// Replace graphics, compute, and persistent descriptor-table fillers.
     pub tables: bool,
@@ -103,10 +119,39 @@ pub struct Config {
     pub jobs: bool,
     /// Replace streaming slot cache & script GC handle release/flush (`stream_gc` module).
     pub stream_gc: bool,
+    /// Replace `CPreScanGraph` (#12) CPU software occlusion rasterizer & triangle binner
+    /// (`occlusion` module, AVX-512 with AVX2+FMA fallback; default on;
+    /// `LARP_OCCLUSION_AVX512=0` or `LARP_RECOMP=0` disables).
+    pub occlusion: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
     pub skip_same: bool,
+    /// Modules run in `=check` parity mode instead of being replaced
+    /// (`check::CHECK_TABLES | CHECK_RENDER | CHECK_RING`).
+    pub check: u8,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            tables: false,
+            ring: false,
+            readback: 0,
+            sync: false,
+            render: false,
+            lookup: false,
+            alloc: false,
+            lod: false,
+            spatial: false,
+            core_rt: false,
+            jobs: false,
+            stream_gc: false,
+            occlusion: true,
+            skip_same: false,
+            check: 0,
+        }
+    }
 }
 
 impl Config {
@@ -124,6 +169,8 @@ impl Config {
             || self.core_rt
             || self.jobs
             || self.stream_gc
+            || self.occlusion
+            || self.check != 0
     }
 
     /// Parse configuration from environment-style values.
@@ -166,6 +213,7 @@ impl Config {
                         cfg.core_rt = true;
                         cfg.jobs = true;
                         cfg.stream_gc = true;
+                        cfg.occlusion = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -180,6 +228,7 @@ impl Config {
                         cfg.core_rt = true;
                         cfg.jobs = true;
                         cfg.stream_gc = true;
+                        cfg.occlusion = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -194,6 +243,7 @@ impl Config {
                         cfg.core_rt = false;
                         cfg.jobs = false;
                         cfg.stream_gc = false;
+                        cfg.occlusion = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -207,6 +257,10 @@ impl Config {
                     "core" | "core_rt" => cfg.core_rt = true,
                     "jobs" => cfg.jobs = true,
                     "stream" | "stream_gc" => cfg.stream_gc = true,
+                    "occlusion" | "occ" => cfg.occlusion = true,
+                    "tables:check" | "descriptors:check" => cfg.check |= check::CHECK_TABLES,
+                    "render:check" | "bind:check" => cfg.check |= check::CHECK_RENDER,
+                    "ring:check" | "constants:check" => cfg.check |= check::CHECK_RING,
                     _ => {}
                 }
             }
@@ -257,15 +311,17 @@ impl Config {
     /// `LARP_RECOMP_RING`, `LARP_RECOMP_READBACK`, `LARP_RECOMP_SYNC`,
     /// `LARP_RECOMP_RENDER`, `LARP_RECOMP_LOOKUP`, `LARP_RECOMP_ALLOC`,
     /// `LARP_RECOMP_LOD`, `LARP_RECOMP_SPATIAL`, `LARP_RECOMP_CORE`,
-    /// `LARP_RECOMP_JOBS`, `LARP_RECOMP_STREAM`, `LARP_RECOMP_SKIP_SAME`) from
-    /// the process environment. An unset master leaves all modules off unless
-    /// a per-module override enables them.
+    /// `LARP_RECOMP_JOBS`, `LARP_RECOMP_STREAM`, `LARP_RECOMP_OCCLUSION`,
+    /// `LARP_OCCLUSION_AVX512`, `LARP_RECOMP_SKIP_SAME`) from the process
+    /// environment. An unset master enables `occlusion` by default
+    /// (`LARP_OCCLUSION_AVX512=0`, `LARP_RECOMP_OCCLUSION=0`, or `LARP_RECOMP=0`
+    /// disables it) and leaves other modules off unless explicitly enabled.
     pub fn from_env() -> Self {
         Self::from_vars(|k| std::env::var(k).ok())
     }
 
     fn from_vars(get: impl Fn(&str) -> Option<String>) -> Self {
-        Self::parse(
+        let mut cfg = Self::parse(
             get("LARP_RECOMP").as_deref(),
             get("LARP_RECOMP_TABLES").as_deref(),
             get("LARP_RECOMP_RING").as_deref(),
@@ -280,8 +336,33 @@ impl Config {
             get("LARP_RECOMP_JOBS").as_deref(),
             get("LARP_RECOMP_STREAM").as_deref(),
             get("LARP_RECOMP_SKIP_SAME").as_deref(),
-        )
+        );
+        if let Some(v) = get("LARP_RECOMP_OCCLUSION").as_deref().and_then(parse_bool) {
+            cfg.occlusion = v;
+        }
+        if let Some(v) = get("LARP_OCCLUSION_AVX512").as_deref().and_then(parse_bool) {
+            cfg.occlusion = v;
+        }
+        if let Some(v) = get("LARP_RECOMP_CHECK").as_deref().and_then(parse_check) {
+            cfg.check = v;
+        }
+        cfg
     }
+}
+
+fn parse_check(s: &str) -> Option<u8> {
+    let mut bits = 0;
+    for part in s.split([',', ';', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        bits |= match part.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" | "all" => check::CHECK_TABLES | check::CHECK_RENDER | check::CHECK_RING,
+            "0" | "off" | "false" | "no" | "none" => return Some(0),
+            "tables" | "descriptors" => check::CHECK_TABLES,
+            "render" | "bind" => check::CHECK_RENDER,
+            "ring" | "constants" => check::CHECK_RING,
+            _ => return None,
+        };
+    }
+    Some(bits)
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -337,6 +418,8 @@ pub struct Applied {
     pub jobs_replaced: usize,
     /// Streaming slot cache & script GC handle functions replaced (out of 3).
     pub stream_gc_replaced: usize,
+    /// `CPreScanGraph` software occlusion functions replaced (out of 4).
+    pub occlusion_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -502,15 +585,22 @@ fn target_tls_ready(offset: usize, title_index: Option<u32>) -> bool {
         render::INDIRECT_DRAW_DISPATCH_RVA, render::INDIRECT_DRAW_OFFSET_RVA, ring::RING_BUMP_FAST_RVA,
         ring::RING_INC_USERS_RVA, ring::RING_ALLOC_GFX_RVA, ring::RING_ALLOC_CMP_RVA,
         ring::RING_RELEASE_PAGE_RVA, ring::SET_BOUND_SRV_ENC_RVA, ring::SET_BOUND_SRV_DIR_RVA,
-        ring::SET_BOUND_CBV_DIR_RVA, spatial::SPATIAL_RADIUS_CULL_RVA,
-        spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, sync::NODE_SPIN_LOCK_RVA, sync::NODE_SPIN_TRY_LOCK_RVA,
+        ring::SET_BOUND_CBV_DIR_RVA,
+        occlusion::OCC_TRANSFORM_AND_BIN_MESH_RVA, occlusion::OCC_SETUP_AND_BIN_TRIANGLE_RVA,
+        occlusion::OCC_RASTERIZE_SMALL_RVA, occlusion::OCC_RASTERIZE_LARGE_RVA,
+        spatial::SPATIAL_RADIUS_CULL_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, sync::NODE_SPIN_LOCK_RVA, sync::NODE_SPIN_TRY_LOCK_RVA,
         sync::CRIT_SECTION_UNLOCK_RVA, sync::MPMC_PRIORITY_POP_RVA, sync::MPMC_PRIORITY_PUSH_RVA,
         sync::MPMC_DRAIN_QUEUE_RVA, sync::MARK_STREAMING_BIT_RVA, sync::MARK_STREAMING_RAW_RVA,
         sync::RWLOCK_REL_WRITE_RVA, sync::RWLOCK_REL_SHARED_DIRECT_RVA, tables::GFX_TABLE_FILL_RVA,
         tables::CMP_TABLE_FILL_RVA, tables::COPY_SRV_GATED_RVA, tables::COPY_CBV_GATED_RVA,
         tables::COPY_UAV_GATED_RVA,
     ];
-    title_index.is_some() || TLS_INDEPENDENT.contains(&offset)
+    title_index.is_some()
+        || TLS_INDEPENDENT.contains(&offset)
+        || sga_record::is_native_rva(offset)
+        || sga_step3::is_native_rva(offset)
+        || sga_step4::is_native_rva(offset)
+        || sga_step4b::is_native_rva(offset)
 }
 
 /// Verifies `target.prologue` at `base + target.offset` without modifying
@@ -547,6 +637,15 @@ pub(crate) unsafe fn verify_target(base: usize, size: usize, target: &FunctionTa
 pub(crate) unsafe fn install_detour(base: usize, size: usize, pool: &mut DetourPool, target: &FunctionTarget) -> RecompStatus {
     // SAFETY: delegated to caller. Report an existing host hook as Differs
     // even when no title TLS slot is available.
+    if bridge::host_claimed(target.offset) {
+        bridge::publish(target.offset, target.replacement);
+        tracing::info!(
+            func = target.name,
+            offset = format_args!("{:#x}", target.offset),
+            "surgical recomp: entry owned by a host detour; replacement published into its slot"
+        );
+        return RecompStatus::Done;
+    }
     let verified = unsafe { verify_target(base, size, target) };
     if verified != RecompStatus::Done {
         return verified;
@@ -561,11 +660,49 @@ pub(crate) unsafe fn install_detour(base: usize, size: usize, pool: &mut DetourP
     let Some(jump) = encode_jmp_rel32(at, stub_addr) else {
         return RecompStatus::Failed("detour stub out of rel32 reach");
     };
+    let mut saved = [0u8; 5];
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, saved.as_mut_ptr(), 5) };
     // SAFETY: verified >= 5 bytes inside mapped image, no thread running yet.
     match unsafe { write_code_bytes(at, &jump) } {
-        Ok(()) => RecompStatus::Done,
+        Ok(()) => {
+            bridge::record_owned(target.offset, &saved, target.replacement);
+            RecompStatus::Done
+        }
         Err(why) => RecompStatus::Failed(why),
     }
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn install_wrapper(
+    base: usize,
+    size: usize,
+    target: &FunctionTarget,
+    original: &std::sync::atomic::AtomicUsize,
+) -> RecompStatus {
+    const PATCH_MAX: usize = 24;
+    if bridge::publish(target.offset, target.replacement) {
+        return RecompStatus::Done;
+    }
+    let verified = unsafe { verify_target(base, size, target) };
+    if verified != RecompStatus::Done {
+        return verified;
+    }
+    let ends = unsafe { larp_loader::function_ends(base, &[target.offset as u32]) };
+    let Some(end) = ends.first().copied().flatten() else {
+        return RecompStatus::Failed("function end not found");
+    };
+    let at = base + target.offset;
+    let len = PATCH_MAX.min(end as usize - target.offset);
+    let mut before = [0u8; PATCH_MAX];
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, before.as_mut_ptr(), len) };
+    if let Err(error) = unsafe { larp_loader::detour_found(at, base + end as usize, target.replacement, original) } {
+        tracing::warn!(func = target.name, offset = format_args!("{:#x}", target.offset), %error, "surgical recomp: wrapper refused");
+        return RecompStatus::Failed("entry cannot be relocated");
+    }
+    let live = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    let patched = live.iter().zip(&before).rposition(|(a, b)| a != b).map_or(5, |i| (i + 1).max(5));
+    bridge::record_owned(target.offset, &before[..patched], target.replacement);
+    RecompStatus::Done
 }
 
 /// Cumulative counters flushed in coarse batches from thread-local counters
@@ -749,7 +886,8 @@ pub unsafe fn apply_with_config(
     mem_cbs: mem::Callbacks,
     cfg: Config,
 ) -> Applied {
-    if !cfg.any() {
+    let gut = mem_cbs.on_place != 0;
+    if !cfg.any() && !gut {
         return Applied::default();
     }
     let Some(mut pool) = DetourPool::new(base) else {
@@ -761,7 +899,7 @@ pub unsafe fn apply_with_config(
     sync::init_base(base);
     alloc::init_base(base);
     let mut applied = Applied::default();
-    if cfg.tables {
+    if cfg.tables && cfg.check & check::CHECK_TABLES == 0 {
         // SAFETY: delegated to caller.
         let (primary_ok, persistent) = unsafe { tables::install(base, size, marks_addr, cfg.skip_same, &mut pool) };
         applied.tables_active = primary_ok;
@@ -781,7 +919,7 @@ pub unsafe fn apply_with_config(
             tracing::warn!("surgical recomp [tables]: prologue verification failed; falling back to descriptor_sites");
         }
     }
-    if cfg.ring {
+    if cfg.ring && cfg.check & check::CHECK_RING == 0 {
         // SAFETY: delegated to caller.
         let (replaced, entries_owned) = unsafe { ring::install(base, size, cbv_min_align, &mut pool) };
         applied.ring_replaced = replaced;
@@ -795,9 +933,12 @@ pub unsafe fn apply_with_config(
             tracing::warn!("surgical recomp [ring]: prologue verification failed; leaving title ring untouched");
         }
     }
-    if cfg.readback > 0 {
+    if cfg.readback > 0 || gut {
         // SAFETY: delegated to caller.
         let mem_ok = unsafe { mem::install(base, size, mem_cbs, &mut pool) };
+        if gut && !mem_ok {
+            tracing::error!("surgical recomp [mem]: prologue verification failed; LARP_GUT_UMA has no Heap 0/2 seam and serves nothing");
+        }
         applied.mem_active = mem_ok;
         applied.readback_mode = if mem_ok { cfg.readback } else { 0 };
         if mem_ok {
@@ -815,11 +956,11 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 13 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
+            println!("surgical recomp [sync]: {replaced} of {} lock/MPMC/RWLock/streaming-bit functions replaced in Rust", sync::TARGET_RANGES.len());
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
     }
-    if cfg.render {
+    if cfg.render && cfg.check & check::CHECK_RENDER == 0 {
         // SAFETY: delegated to caller.
         let replaced = unsafe { render::apply(base, size, &mut pool) };
         applied.render_replaced = replaced;
@@ -891,6 +1032,20 @@ pub unsafe fn apply_with_config(
             tracing::info!(replaced, "surgical recomp [stream_gc]: active");
         }
     }
+    if cfg.occlusion {
+        // SAFETY: delegated to caller.
+        let (replaced, isa) = unsafe { occlusion::apply(base, size, &mut pool) };
+        applied.occlusion_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [occlusion]: {replaced} of 4 CPreScanGraph software occlusion functions replaced in Rust ({isa}, default on; LARP_OCCLUSION_AVX512=0 turns it off)");
+            tracing::info!(replaced, isa, "surgical recomp [occlusion]: active (default on; LARP_OCCLUSION_AVX512=0 turns it off)");
+        }
+    }
+    if cfg.check != 0 {
+        let placed = unsafe { check::install(base, size, cfg.check) };
+        println!("surgical recomp [check]: {placed} entries run title and Rust side by side (modules={:#x})", cfg.check);
+        tracing::info!(placed, modules = cfg.check, "surgical recomp [check]: active");
+    }
     applied
 }
 
@@ -903,8 +1058,11 @@ mod tests {
         let config = |master: Option<&str>| {
             Config::from_vars(|k| master.filter(|_| k == "LARP_RECOMP").map(str::to_owned))
         };
+        let off = Config { occlusion: false, ..Config::default() };
         assert_eq!(config(None), Config::default());
-        assert_eq!(config(None), config(Some("0")));
+        assert!(config(None).occlusion);
+        assert_eq!(config(Some("0")), off);
+        assert!(!config(Some("0")).any());
         let cpu = Config {
             sync: true, lookup: true, alloc: true, lod: true, spatial: true,
             core_rt: true, jobs: true, stream_gc: true, ..Config::default()
@@ -941,12 +1099,62 @@ mod tests {
         }
         for offset in [
             alloc::ALIGN_UP_REL_RVA, core_rt::COPY_CSTRING_BOUNDED_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_RVA,
-            lookup::OPEN_HASH_LOOKUP_U32_RVA, mem::ALLOC_HEAP0OR2_RVA, render::CLEAR_BOUND_SLOTS_RVA,
+            lookup::OPEN_HASH_LOOKUP_U32_RVA, mem::ALLOC_HEAP0OR2_RVA,
+            occlusion::OCC_TRANSFORM_AND_BIN_MESH_RVA, occlusion::OCC_SETUP_AND_BIN_TRIANGLE_RVA,
+            occlusion::OCC_RASTERIZE_SMALL_RVA, occlusion::OCC_RASTERIZE_LARGE_RVA,
+            render::CLEAR_BOUND_SLOTS_RVA,
             ring::RING_INC_USERS_RVA, spatial::SPATIAL_RADIUS_CULL_RVA, sync::MPMC_PRIORITY_POP_RVA,
             tables::GFX_TABLE_FILL_RVA,
         ] {
             assert!(target_tls_ready(offset, None), "offset {offset:#x}");
         }
+    }
+
+    #[test]
+    fn occlusion_env_switches_are_default_on_with_kill_switches() {
+        let vars = |pairs: &[(&str, &str)]| {
+            Config::from_vars(|k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+        };
+        let only_occ = Config { occlusion: true, ..Config::default() };
+        let all_off = Config { occlusion: false, ..Config::default() };
+        assert_eq!(vars(&[]), only_occ);
+        assert!(vars(&[]).occlusion);
+        assert!(vars(&[]).any());
+        assert_eq!(vars(&[("LARP_OCCLUSION_AVX512", "0")]), all_off);
+        assert!(!vars(&[("LARP_OCCLUSION_AVX512", "0")]).any());
+        assert_eq!(vars(&[("LARP_RECOMP_OCCLUSION", "0")]), all_off);
+        for off_val in ["0", "off", "false", "none"] {
+            assert_eq!(vars(&[("LARP_RECOMP", off_val)]), all_off, "LARP_RECOMP={off_val}");
+        }
+        assert_eq!(vars(&[("LARP_RECOMP", "0"), ("LARP_OCCLUSION_AVX512", "1")]), only_occ);
+        assert_eq!(vars(&[("LARP_RECOMP", "0"), ("LARP_RECOMP_OCCLUSION", "1")]), only_occ);
+        assert!(vars(&[("LARP_RECOMP", "1")]).occlusion);
+        assert!(vars(&[("LARP_RECOMP", "2")]).occlusion);
+        assert_eq!(vars(&[("LARP_RECOMP", "occlusion")]), only_occ);
+        assert_eq!(vars(&[("LARP_RECOMP", "occ")]), only_occ);
+        assert!(!vars(&[("LARP_RECOMP", "1"), ("LARP_OCCLUSION_AVX512", "0")]).occlusion);
+        assert!(!vars(&[("LARP_RECOMP", "1"), ("LARP_RECOMP_OCCLUSION", "0")]).occlusion);
+        assert!(!vars(&[("LARP_RECOMP", "2"), ("LARP_OCCLUSION_AVX512", "0")]).occlusion);
+        assert_eq!(vars(&[("LARP_RECOMP", "occlusion"), ("LARP_OCCLUSION_AVX512", "0")]), all_off);
+    }
+
+    #[test]
+    fn check_mode_comes_from_the_master_tokens_or_its_own_switch() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            Config::from_vars(move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+        };
+        let all = check::CHECK_TABLES | check::CHECK_RENDER | check::CHECK_RING;
+        assert_eq!(vars(&[]).check, 0);
+        assert!(!vars(&[("LARP_RECOMP", "0")]).any());
+        assert_eq!(vars(&[("LARP_RECOMP_CHECK", "1")]).check, all);
+        assert!(vars(&[("LARP_RECOMP", "0"), ("LARP_RECOMP_CHECK", "1")]).any());
+        assert_eq!(vars(&[("LARP_RECOMP_CHECK", "render,ring")]).check, check::CHECK_RENDER | check::CHECK_RING);
+        assert_eq!(vars(&[("LARP_RECOMP", "tables:check,render:check,ring:check")]).check, all);
+        let mixed = vars(&[("LARP_RECOMP", "tables,render:check")]);
+        assert!(mixed.tables && !mixed.render);
+        assert_eq!(mixed.check, check::CHECK_RENDER);
+        assert_eq!(vars(&[("LARP_RECOMP", "tables:check"), ("LARP_RECOMP_CHECK", "0")]).check, 0);
+        assert_eq!(vars(&[("LARP_RECOMP", "ring:check"), ("LARP_RECOMP_CHECK", "bogus")]).check, check::CHECK_RING);
     }
 
     #[test]
@@ -966,7 +1174,9 @@ mod tests {
                 core_rt: false,
                 jobs: false,
                 stream_gc: false,
+                occlusion: true,
                 skip_same: false,
+                check: 0,
             }
         );
         assert_eq!(
@@ -984,7 +1194,9 @@ mod tests {
                 core_rt: true,
                 jobs: true,
                 stream_gc: true,
+                occlusion: true,
                 skip_same: false,
+                check: 0,
             }
         );
         assert_eq!(
@@ -1002,7 +1214,9 @@ mod tests {
                 core_rt: true,
                 jobs: true,
                 stream_gc: true,
+                occlusion: true,
                 skip_same: false,
+                check: 0,
             }
         );
         assert_eq!(
@@ -1020,7 +1234,9 @@ mod tests {
                 core_rt: true,
                 jobs: true,
                 stream_gc: true,
+                occlusion: true,
                 skip_same: true,
+                check: 0,
             }
         );
         assert_eq!(
@@ -1038,7 +1254,9 @@ mod tests {
                 core_rt: false,
                 jobs: true,
                 stream_gc: false,
+                occlusion: true,
                 skip_same: false,
+                check: 0,
             }
         );
         assert_eq!(
@@ -1056,7 +1274,9 @@ mod tests {
                 core_rt: true,
                 jobs: true,
                 stream_gc: true,
+                occlusion: false,
                 skip_same: false,
+                check: 0,
             }
         );
     }
@@ -1233,6 +1453,10 @@ mod tests {
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
             ("vic_SpatialRadiusCullAvx2", spatial::SPATIAL_RADIUS_CULL_RVA, spatial::SPATIAL_RADIUS_CULL_PROLOGUE),
             ("CULL_AdvanceSpatialGridIterator", spatial::ADVANCE_SPATIAL_GRID_ITER_RVA, spatial::ADVANCE_SPATIAL_GRID_ITER_PROLOGUE),
+            ("OCC_TransformAndBinMesh", occlusion::OCC_TRANSFORM_AND_BIN_MESH_RVA, occlusion::OCC_TRANSFORM_AND_BIN_MESH_PROLOGUE),
+            ("OCC_SetupAndBinTriangle", occlusion::OCC_SETUP_AND_BIN_TRIANGLE_RVA, occlusion::OCC_SETUP_AND_BIN_TRIANGLE_PROLOGUE),
+            ("OCC_RasterizeSmallTriangles", occlusion::OCC_RASTERIZE_SMALL_RVA, occlusion::OCC_RASTERIZE_SMALL_PROLOGUE),
+            ("OCC_RasterizeLargeTriangles", occlusion::OCC_RASTERIZE_LARGE_RVA, occlusion::OCC_RASTERIZE_LARGE_PROLOGUE),
             ("Title_SetTlsBitsetPlaneFlags", core_rt::SET_TLS_BITSET_PLANE_FLAGS_RVA, core_rt::SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE),
             ("Title_PushAndCopyFivePlaneBitset", core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA, core_rt::PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE),
             ("Title_ClearFivePlaneBitsetArray", core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA, core_rt::CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE),

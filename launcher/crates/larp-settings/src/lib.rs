@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
+pub use semver;
 pub use serde_json::Value;
 use sha2::{Digest, Sha256};
 pub type Map<T> = std::collections::BTreeMap<String, T>;
@@ -79,7 +80,9 @@ pub fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
 }
 pub mod conflicts;
 pub mod legacy;
+pub mod lmb_config;
 pub mod pacing;
+pub mod preset_io;
 pub mod resolve;
 pub mod restart;
 pub mod store;

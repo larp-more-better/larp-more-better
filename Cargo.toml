@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+larp-settings-core = { path = "crates/larp-settings-core" }
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
@@ -26,6 +27,7 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-ui = { path = "crates/larp-ui" }
 larp-ui-d3d12 = { path = "crates/larp-ui-d3d12" }
 larp-ingame-ui = { path = "crates/larp-ingame-ui" }
+larp-weather = { path = "crates/larp-weather" }
 
 # External crates
 anyhow = "1.0.104"
@@ -82,6 +84,10 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.larp-ingame-ui]
+opt-level = 2
+
+# Keep the pipeline contract matrix fast in the test profile.
+[profile.test.package.larp-settings-core]
 opt-level = 2
 
 [profile.release]

@@ -93,10 +93,10 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -507,6 +507,11 @@ pub(crate) struct Hosted {
     /// for `crate::texlevels` too.
     present: std::sync::atomic::AtomicU32,
     heap: AtomicU64,
+    common_layout: bool,
+    waits_until_sent: AtomicBool,
+    untile_ticket: AtomicU64,
+    direct_write_until: AtomicU64,
+    bg_gate: AtomicU64,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -553,6 +558,20 @@ pub(crate) enum Maker {
     Slot = 2,
 }
 
+pub(crate) struct DirectWriteGuard(Arc<Hosted>);
+
+impl DirectWriteGuard {
+    pub(crate) fn record_sent(&self, submission: u64) {
+        self.0.direct_write_until.fetch_max(submission, AcqRel);
+    }
+}
+
+impl Drop for DirectWriteGuard {
+    fn drop(&mut self) {
+        self.0.bg_gate.fetch_sub(Hosted::DIRECT_PENDING_ONE, AcqRel);
+    }
+}
+
 impl Hosted {
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
@@ -577,6 +596,11 @@ impl Hosted {
             rest: SHADER_READ,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             heap: AtomicU64::new(0),
+            common_layout: false,
+            waits_until_sent: AtomicBool::new(false),
+            untile_ticket: AtomicU64::new(0),
+            direct_write_until: AtomicU64::new(0),
+            bg_gate: AtomicU64::new(0),
         }
     }
 
@@ -604,11 +628,112 @@ impl Hosted {
             rest: self.rest,
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
             heap: AtomicU64::new(heap),
+            common_layout: self.common_layout,
+            waits_until_sent: AtomicBool::new(self.waits_until_sent.load(Relaxed)),
+            untile_ticket: AtomicU64::new(0),
+            direct_write_until: AtomicU64::new(0),
+            bg_gate: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn heap(&self) -> u64 {
         self.heap.load(Relaxed)
+    }
+
+    /// True if any registry entry, queued upload, or active direct write still
+    /// references this hosted mip texture (never safe to trim while true).
+    pub(crate) fn is_busy(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.queued.load(Acquire) != 0
+            || self.entries.load(Acquire) != 0
+            || self.direct_write_until.load(Acquire) != 0
+    }
+
+    pub(crate) fn common_layout(&self) -> bool {
+        self.common_layout
+    }
+
+    const DIRECT_LOCKED: u64 = 1 << 63;
+    const DIRECT_PENDING_ONE: u64 = 1 << 32;
+    const DIRECT_PENDING_MASK: u64 = 0x7FFF_FFFF_0000_0000;
+    const BG_ACTIVE_MASK: u64 = 0x0000_0000_FFFF_FFFF;
+
+    pub(crate) fn set_untile_ticket(&self, ticket: u64) {
+        self.untile_ticket.fetch_max(ticket, AcqRel);
+    }
+
+    pub(crate) fn has_bg_untile(&self) -> bool {
+        self.untile_ticket.load(Acquire) != 0 || (self.bg_gate.load(Acquire) & Self::BG_ACTIVE_MASK) != 0
+    }
+
+    pub(crate) fn untile_ready(&self, completed: u64) -> bool {
+        if completed == u64::MAX {
+            return true;
+        }
+        if (self.bg_gate.load(Acquire) & Self::BG_ACTIVE_MASK) != 0 {
+            return false;
+        }
+        let ticket = self.untile_ticket.load(Acquire);
+        ticket == 0 || completed >= ticket
+    }
+
+    /// Atomically enters a background `COMPUTE` submission window on `self` iff no `DIRECT` write
+    /// is currently queued in `MIPS.ops`, in flight on `DIRECT`, or permanently sealed at change end.
+    /// Single-atomic RMW coherence on `bg_gate` plus post-CAS `direct_write_until` check guarantees
+    /// `COMPUTE` and `DIRECT` never write `self` concurrently while allowing later reads of an open
+    /// change (e.g. mip 0 after an earlier `< 256 KiB` tail-mip CPU `Op::Upload` retires) to use `COMPUTE`.
+    pub(crate) fn try_begin_bg_submit(&self) -> bool {
+        let until = self.direct_write_until.load(Acquire);
+        if until != 0 && crate::host::finished() < until {
+            return false;
+        }
+        let entered = self
+            .bg_gate
+            .fetch_update(AcqRel, Acquire, |v| {
+                (v & (Self::DIRECT_LOCKED | Self::DIRECT_PENDING_MASK) == 0).then_some(v + 1)
+            })
+            .is_ok();
+        if !entered {
+            return false;
+        }
+        let until_after = self.direct_write_until.load(Acquire);
+        if until_after != 0 && crate::host::finished() < until_after {
+            self.end_bg_submit();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn end_bg_submit(&self) {
+        self.bg_gate.fetch_sub(1, AcqRel);
+    }
+
+    /// Scoped `DIRECT` write guard attached to `Op::Upload` so an un-drained or in-flight CPU tail
+    /// upload blocks concurrent `COMPUTE` writes without permanently disabling `COMPUTE` for later
+    /// reads of the same open mip change once the `DIRECT` submission finishes.
+    pub(crate) fn begin_direct_write(hosted: &Arc<Hosted>) -> DirectWriteGuard {
+        hosted.bg_gate.fetch_add(Self::DIRECT_PENDING_ONE, AcqRel);
+        DirectWriteGuard(hosted.clone())
+    }
+
+    /// Permanently seals `self` against future background `COMPUTE` writes at change completion
+    /// (`Op::Copy` in `mips::advance` or `Mode::Direct` `Op::Untile`); any already-started background
+    /// submission holds `OpQueue::take_ready` via `untile_ready` until its `COMPUTE` ticket retires.
+    pub(crate) fn lock_for_direct(&self) {
+        self.bg_gate.fetch_or(Self::DIRECT_LOCKED, AcqRel);
+    }
+
+    pub(crate) fn waits_until_sent(&self) -> bool {
+        self.waits_until_sent.load(Acquire)
+    }
+
+    /// Propagates deferred-drain wait state onto a destination texture `self` receiving `Op::Copy`
+    /// from `source` (covers non-`for_handle` test/non-common textures when `source` has an unretired
+    /// background untile ticket or wait flag).
+    pub(crate) fn inherit_bg_wait(&self, source: &Hosted) {
+        if source.waits_until_sent() || source.has_bg_untile() {
+            self.waits_until_sent.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -627,6 +752,11 @@ impl Hosted {
             rest: SHADER_READ,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             heap: AtomicU64::new(heap),
+            common_layout: false,
+            waits_until_sent: AtomicBool::new(false),
+            untile_ticket: AtomicU64::new(0),
+            direct_write_until: AtomicU64::new(0),
+            bg_gate: AtomicU64::new(0),
         })
     }
 
@@ -637,7 +767,13 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        if crate::untile_sw4kb::background_active() {
+            hosted.common_layout = true;
+            hosted.waits_until_sent = AtomicBool::new(true);
+            hosted.rest = D3D12_RESOURCE_STATE_COMMON;
+        }
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -686,7 +822,7 @@ impl Hosted {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 crate::host::host()?;
                 use crate::host::slow_submit::{Detail, measure};
-                let Some((texture, bytes)) = measure(Detail::TexCreate, || crate::resource::placed_host_texture(&self.title)) else {
+                let Some((texture, bytes)) = measure(Detail::TexCreate, || crate::resource::placed_host_texture_with(&self.title, self.common_layout)) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
@@ -781,7 +917,7 @@ impl Drop for Hosted {
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
-        crate::host::retire(texture);
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 
@@ -849,14 +985,14 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
             self.forget_slot(handle);
             return;
         };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
         // A mip change often rebinds the same slot at the same address.
         // Preserve the reverse index and its allocation in this common case.
         if let Some(old) = self.by_handle.get_mut(&handle)
@@ -1103,6 +1239,7 @@ fn read_late(late: &Late, by_drain: bool) {
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
+    let mut reserved = Reservation { epoch, bytes: if by_drain { 0 } else { f.total }, undo: unreserve_queued };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
@@ -1112,6 +1249,7 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
+    reserved.bytes = 0;
     if !settle_reading(
         &late.state,
         &late.settled,
@@ -1158,29 +1296,111 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+struct Reservation {
+    epoch: u64,
+    bytes: u64,
+    undo: fn(u64, u64),
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            (self.undo)(self.epoch, self.bytes);
+        }
+    }
+}
+
+fn unreserve_queued(epoch: u64, bytes: u64) {
+    with_queue(|q| q.unreserve(epoch, bytes));
+}
+
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+    let shards = texture_shards();
+    if !shards.is_empty() {
+        shards[shard_index(late.address, shards.len())].push(late.clone());
+    }
+}
+
+#[derive(Default)]
+struct Shard {
+    waiting: Mutex<VecDeque<Arc<Late>>>,
+    ready: Condvar,
+}
+
+impl Shard {
+    fn push(&self, late: Arc<Late>) {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back(late);
+        self.ready.notify_one();
+    }
+
+    fn pop(&self) -> Arc<Late> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(late) = waiting.pop_front() {
+                return late;
             }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+            waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn run(&self) {
+        crate::host::frame_thread();
+        loop {
+            let late = self.pop();
+            read_on_reader(&late, || read_late(&late, false));
+        }
+    }
+}
+
+fn read_on_reader(late: &Late, read: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).is_ok() {
+        return;
+    }
+    let mut state = late.state();
+    if matches!(*state, Bytes::Reading) {
+        *state = Bytes::Waiting;
+    }
+    drop(state);
+    late.settled.notify_all();
+    tracing::warn!("texture events: a reader panicked, the drain reads those bytes");
+}
+
+fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
+    setting
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or(if logical <= 12 { 2 } else { (logical / 4).clamp(2, 4) })
+}
+
+fn shard_index(address: u64, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
+}
+
+fn texture_shards() -> &'static [Arc<Shard>] {
+    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let count = texture_threads(logical, std::env::var("LARP_TEXEVENT_THREADS").ok().as_deref());
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(Shard::default());
+            let reader = shard.clone();
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(move || reader.run()) {
+                Ok(_) => shards.push(shard),
+                Err(e) => tracing::warn!("texture events: reader {i} did not start: {e}"),
             }
         }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
-    }
+        if shards.is_empty() {
+            tracing::warn!("texture events: no texture reader, the drains read the textures' bytes");
+        }
+        shards
+    })
 }
 
 struct Arena {
@@ -1756,8 +1976,9 @@ fn filled_watch() {
             promoted += 1;
             hosted.queued.fetch_add(1, Relaxed);
             let late = Late::new(hosted.clone(), shape.clone(), address);
-            with_queue(|q| q.push_upload(late.clone(), frame, false));
-            send_late(&late);
+            if with_queue(|q| q.push_upload(late.clone(), frame, false)) {
+                send_late(&late);
+            }
         });
         // After queueing an upload (heavier path), check budget right away.
         if began.elapsed().as_micros() as u64 >= WATCH_BUDGET_US {
@@ -1978,9 +2199,10 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.push_upload(late.clone(), frame, false));
-        let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
-        send_late(&late);
+        if with_queue(|q| q.push_upload(late.clone(), frame, false)) {
+            let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
+            send_late(&late);
+        }
     });
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
@@ -2003,6 +2225,16 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_mirror(handle: u64) -> bool {
+    with_registry(|r| r.written.remove(&handle));
+    with_queue(|q| {
+        let before = q.mirrors.len();
+        q.mirrors.retain(|&h| h != handle);
+        q.mirrors.len() != before
+    })
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2261,6 +2493,9 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record.
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2347,8 +2582,16 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) enum HoldFor {
+    Draw,
+    Write,
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    /// The published descriptor is current. Leave both made keys intact.
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2535,21 +2778,24 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 #[inline(never)]
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
     {
-        if for_draw {
-            add(HELD_BINDS, 1);
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Hold::Keep;
         }
-        return Hold::Keep;
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let entry = r.entries.get(&address);
@@ -2561,13 +2807,19 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let waiting_only = entry.is_none();
+        let candidate = entry.or_else(|| {
+            r.waiting
+                .get(&address)
+                .and_then(|w| w.iter().find(|e| e.key == new_key))
+        });
+        let Some(new) = candidate.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
                 r.show(handle, view, &texture);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2590,6 +2842,18 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        if may_skip
+            && class == SHOWED_SAME
+            && !released
+            && !waiting_only
+            && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2627,13 +2891,16 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
-        if !keep {
+        let linger_while_waiting = waiting_only && !keep && released && showing.is_some();
+        if !keep && !linger_while_waiting {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, waiting_only, linger_while_waiting, diag))))
+    }) else {
+        return Hold::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
-    let (new, class, early, keep, diag) = match found {
+    let (new, class, early, keep, waiting_only, linger_while_waiting, diag) = match found {
         Ok(found) => found,
         Err(released) => {
             // No texture to show: the making reads null (and counts why),
@@ -2687,6 +2954,34 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             add(HELD_BINDS, 1);
         }
         return Hold::Keep;
+    }
+    if waiting_only {
+        let held = held.get_or_insert_with(self::held);
+        match held.get_mut(&handle) {
+            Some(h) => {
+                (h.key, h.hosted, h.due) = (key, new, false);
+                h.nothing &= !linger_while_waiting;
+            }
+            None => {
+                held.insert(
+                    handle,
+                    Held {
+                        key,
+                        hosted: new,
+                        started: crate::host::started(),
+                        frame: crate::frame::current(),
+                        due: false,
+                        nothing: !linger_while_waiting,
+                    },
+                );
+                HOLDING.fetch_add(1, Relaxed);
+            }
+        }
+        if linger_while_waiting {
+            add(LINGER_KEPT, 1);
+            return Hold::Keep;
+        }
+        return Hold::Make(None, texture);
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
@@ -3061,6 +3356,21 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
     true
 }
 
+/// Ends a freed-slot hold ([`freed_held`]) when the title writes a view
+/// into the slot through the placed-buffer fast path, which skips
+/// `HostHeap::make_from`.
+#[inline]
+pub(crate) fn freed_written(handle: u64) {
+    if FREED_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let mut all = freed();
+    if all.remove(&handle).is_some() {
+        FREED_COUNT.fetch_sub(1, Relaxed);
+        add(FREED_WRITTEN, 1);
+    }
+}
+
 /// The mip handle `handle` was released (`crate::mips::release`): its
 /// entry leaves, and the slots showing its texture show a released texture
 /// from here on ([`linger`]).
@@ -3094,15 +3404,22 @@ pub(crate) fn handle_released(handle: u64) {
 /// submission in its drain among them.
 ///
 /// A texture already sent (a kept one drained before) replaces the entry
-/// at once, and those waiting before it are passed over; so does any
-/// texture at a handle with no entry yet (its first: no older texture to
-/// show; the records written before it are its creation view, null).
+/// at once, and those waiting before it are passed over; so does a
+/// non-background texture at a handle with no entry yet (its first: no
+/// older texture to show; the records written before it are its creation
+/// view, null). In background `COMMON` mode an unsent texture waits even
+/// with no prior entry so no view exposes it before its drain settles.
 /// Either way a staged view of the handle is made again at its next use.
 pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
-        let waits = hosted.sent.load(Relaxed) == 0 && r.entries.contains_key(&handle);
+        let waits = hosted.sent.load(Relaxed) == 0
+            && (hosted.common_layout
+                || hosted.waits_until_sent()
+                || hosted.has_bg_untile()
+                || r.entries.contains_key(&handle)
+                || r.waiting.contains_key(&handle));
         hosted.enter();
         let entry = Entry {
             key,
@@ -3190,12 +3507,13 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
     }
     // (The handle's entry leaves only at its release, which takes
     // those waiting with it.)
-    let Some(shown) = r.entries.get_mut(&handle) else {
-        entry.hosted.leave();
-        return false;
-    };
     r.max_size = r.max_size.max(entry.shape.size as u64);
-    std::mem::replace(shown, entry).hosted.leave();
+    match r.entries.get_mut(&handle) {
+        Some(shown) => std::mem::replace(shown, entry).hosted.leave(),
+        None => {
+            r.entries.insert(handle, entry);
+        }
+    }
     add(HANDLE_SENT, 1);
     true
 }
@@ -3279,6 +3597,311 @@ mod registry_tests {
     }
 
     #[test]
+    fn waiting_initial_handle_holds_old_slot_and_cleans_up_on_release_before_fence() {
+        let h_old = crate::mips::HANDLE | (1 << 24) | 0x7101;
+        let h_bg = crate::mips::HANDLE | (1 << 24) | 0x7102;
+        let h_rel = crate::mips::HANDLE | (1 << 24) | 0x7103;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+
+        // 1. Old handle is live and already sent.
+        let old_tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        old_tex.set_sent(1);
+        handle_shows(h_old, key, 0, shape.clone(), old_tex.clone());
+        assert!(with_registry(|r| r.entries.contains_key(&h_old) && !r.waiting.contains_key(&h_old)));
+
+        // 2. New initial handle with an in-flight background untile ticket stays in `waiting` (NOT `entries`).
+        let bg_tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        bg_tex.set_untile_ticket(42);
+        handle_shows(h_bg, key, 0, shape.clone(), bg_tex.clone());
+        assert!(with_registry(|r| !r.entries.contains_key(&h_bg) && r.waiting.contains_key(&h_bg)));
+
+        // Bind a title descriptor slot first to `h_old`, then swap the title slot to `h_bg` while `bg_tex` is still waiting.
+        let mut backing = [0u64; 4];
+        let slot = backing.as_mut_ptr() as u64;
+        let make_view = |addr: u64| {
+            let mut words = [0u32; 16];
+            words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
+            View::Placed(false, std::sync::Arc::new(key), std::sync::Arc::new(words))
+        };
+        let view_old = make_view(h_old);
+        let record_key_old = 0x101u64;
+        slot_writing(slot, record_key_old);
+        match hold(slot, record_key_old, &view_old, HoldFor::Write) {
+            Hold::Make(Some(_), found) => assert!(found.texture.is_ok()),
+            _ => panic!("expected Hold::Make for ready h_old"),
+        }
+
+        // Swapping the own slot to unretired `h_bg` (`Whole -> Whole`, `SHOWED_MOVED`) must return `Hold::Keep`
+        // (preserving `old_tex` with zero null flash and zero premature uninitialized VRAM bind!).
+        let view_bg = make_view(h_bg);
+        let record_key_bg = 0x102u64;
+        slot_writing(slot, record_key_bg);
+        assert!(matches!(hold(slot, record_key_bg, &view_bg, HoldFor::Write), Hold::Keep));
+
+        // Once the background untile fence retires and `handles_sent` publishes `h_bg`, `h_bg` promotes into `entries`.
+        bg_tex.set_sent(1);
+        handles_sent(&[(h_bg, bg_tex.clone())]);
+        assert!(with_registry(|r| r.entries.contains_key(&h_bg) && !r.waiting.contains_key(&h_bg)));
+        assert!(due().contains(&slot));
+        match hold(slot, record_key_bg, &view_bg, HoldFor::Write) {
+            Hold::Make(Some(_), found) => {
+                let (made_tex, _) = found.texture.expect("h_bg is now live in entries");
+                assert!(Arc::ptr_eq(&made_tex, &bg_tex));
+            }
+            _ => panic!("expected Hold::Make for retired h_bg"),
+        }
+
+        // 3. Release-before-fence: `h_rel` enters `waiting`, then `handle_released(h_rel)` runs BEFORE `handles_sent`.
+        // `waiting` must be cleaned up immediately and a late `handles_sent` must NOT resurrect `h_rel`!
+        let rel_tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        rel_tex.set_untile_ticket(99);
+        handle_shows(h_rel, key, 0, shape, rel_tex.clone());
+        assert!(with_registry(|r| !r.entries.contains_key(&h_rel) && r.waiting.contains_key(&h_rel)));
+        handle_released(h_rel);
+        assert!(rel_tex.left.load(Relaxed), "released waiting texture must be marked left");
+        assert!(with_registry(|r| !r.entries.contains_key(&h_rel) && !r.waiting.contains_key(&h_rel)));
+        handles_sent(&[(h_rel, rel_tex)]);
+        assert!(with_registry(|r| !r.entries.contains_key(&h_rel) && !r.waiting.contains_key(&h_rel)));
+
+        // Clean up test handles.
+        handle_released(h_old);
+        handle_released(h_bg);
+        with_registry(|r| r.forget_slot(slot));
+    }
+
+    #[test]
+    fn split_bg_untile_and_direct_write_never_marks_sent_before_shows_or_direct_completion() {
+        let h_cur = crate::mips::HANDLE | (1 << 24) | 0x7201;
+        let h_next = crate::mips::HANDLE | (1 << 24) | 0x7202;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+
+        let cur_tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        cur_tex.set_sent(1);
+        handle_shows(h_cur, key, 0, shape.clone(), cur_tex);
+
+        // Simulate P1-1: Read 1 drains `Op::BgUntile(next_tex)` BEFORE `exchange -> handle_shows`
+        // and BEFORE Read 2's `DIRECT` `Op::Upload` / `Op::Copy` in submission 50 (`finished() == 0`).
+        // `mips_send` only calls `drained()` (never `set_sent`) when `Shows` is absent!
+        let next_tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        next_tex.set_untile_ticket(7);
+        next_tex.drained();
+        assert_eq!(next_tex.sent.load(Relaxed), 0, "BgUntile drain without Shows must NOT burn sent");
+
+        // Verify single-atomic `bg_gate` ownership: while `try_begin_bg_submit` is active, `untile_ready`
+        // is false; once `lock_for_direct` is set, future `try_begin_bg_submit` calls are rejected.
+        assert!(next_tex.try_begin_bg_submit());
+        assert!(!next_tex.untile_ready(100), "in-progress bg submit holds dependent DIRECT ops");
+        next_tex.end_bg_submit();
+        assert!(next_tex.untile_ready(7));
+        next_tex.lock_for_direct();
+        assert!(!next_tex.try_begin_bg_submit(), "DIRECT lock prevents further COMPUTE submits");
+
+        handle_shows(h_next, key, 0, shape, next_tex.clone());
+        assert!(
+            with_registry(|r| !r.entries.contains_key(&h_next) && r.waiting.contains_key(&h_next)),
+            "handle_shows must still enter waiting because sent == 0"
+        );
+
+        // When `Op::Shows` drains ahead of `in_flight_sub > finished() + 1`, `set_sent(in_flight_sub)`
+        // ensures `hold` keeps the old texture until `in_flight_sub - 1` finishes on `DIRECT`!
+        let in_flight_sub = crate::host::finished().saturating_add(50);
+        next_tex.set_sent(in_flight_sub);
+        handles_sent(&[(h_next, next_tex.clone())]);
+
+        let mut backing = [0u64; 4];
+        let slot = backing.as_mut_ptr() as u64;
+        let make_view = |addr: u64| {
+            let mut words = [0u32; 16];
+            words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
+            View::Placed(false, std::sync::Arc::new(key), std::sync::Arc::new(words))
+        };
+        slot_writing(slot, 0x201);
+        assert!(matches!(hold(slot, 0x201, &make_view(h_cur), HoldFor::Write), Hold::Make(Some(_), _)));
+        slot_writing(slot, 0x202);
+        assert!(
+            matches!(hold(slot, 0x202, &make_view(h_next), HoldFor::Write), Hold::Keep),
+            "slot must hold old texture while submission 50 has not finished"
+        );
+
+        // Clean up test handles and slot hold.
+        handle_released(h_cur);
+        handle_released(h_next);
+        let _ = due();
+        tried(slot);
+        with_registry(|r| r.forget_slot(slot));
+    }
+
+    #[test]
+    fn direct_write_guard_blocks_bg_submit_while_pending_or_in_flight_and_unlocks_once_finished() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let tex = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+
+        // 1. Queued un-drained Op::Upload guard blocks background submit; dropping without sending unlocks.
+        let g1 = Hosted::begin_direct_write(&tex);
+        assert!(!tex.try_begin_bg_submit(), "queued DIRECT upload must block concurrent COMPUTE submit");
+        drop(g1);
+        assert!(tex.try_begin_bg_submit(), "cancelled/unsubmitted guard drop must unlock COMPUTE submit");
+        tex.end_bg_submit();
+
+        // 2. Sent on an already-finished submission (`<= finished()`) unlocks immediately on drop.
+        let done_sub = crate::host::finished();
+        let g2 = Hosted::begin_direct_write(&tex);
+        g2.record_sent(done_sub);
+        drop(g2);
+        assert!(tex.try_begin_bg_submit(), "retired DIRECT upload must allow subsequent COMPUTE submit");
+        tex.end_bg_submit();
+
+        // 3. Sent on an in-flight submission (`> finished()`) keeps COMPUTE blocked after guard drop.
+        let future_sub = done_sub.saturating_add(50);
+        let g3 = Hosted::begin_direct_write(&tex);
+        g3.record_sent(future_sub);
+        drop(g3);
+        assert!(!tex.try_begin_bg_submit(), "in-flight DIRECT upload must block COMPUTE until finished()");
+    }
+
+    #[test]
+    fn kept_texture_behind_deferred_copy_waits_for_fresh_handle_and_blocks_copied_slot_until_sent() {
+        let h_other = crate::mips::HANDLE | (1 << 24) | 0x7301;
+        let h_fresh = crate::mips::HANDLE | (1 << 24) | 0x7302;
+        let key_other = [3, 0, 0, 0, 32, 0, 32, 0x10001, 28, 1, 0, 1, 0, 0];
+        let key_kept = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape_other = Arc::new(make_shape(&key_other, 0, true).unwrap());
+        let shape_kept = Arc::new(make_shape(&key_kept, 0, true).unwrap());
+
+        let other_tex = Arc::new(Hosted::described(Default::default(), key_other, MIP_HANDLE));
+        other_tex.set_sent(1);
+        handle_shows(h_other, key_other, 0, shape_other, other_tex);
+
+        // Source texture `x_tex` has an unretired background untile ticket; kept texture `k_tex`
+        // has NO background ticket of its own (`untile_ticket == 0`), only a deferred `Op::Copy(x_tex -> k_tex)`.
+        let x_tex = Arc::new(Hosted::described(Default::default(), key_kept, MIP_HANDLE));
+        x_tex.set_untile_ticket(17);
+        let k_tex = Arc::new(Hosted::described(Default::default(), key_kept, MIP_HANDLE));
+        k_tex.inherit_bg_wait(&x_tex);
+
+        // Fresh handle `h_fresh` picks `k_tex` from `Store` -> must enter `waiting`, NOT `entries`!
+        handle_shows(h_fresh, key_kept, 0, shape_kept, k_tex.clone());
+        assert!(
+            with_registry(|r| !r.entries.contains_key(&h_fresh) && r.waiting.contains_key(&h_fresh)),
+            "kept texture behind deferred Copy must enter waiting for fresh handle"
+        );
+
+        let mut backing = [0u64; 4];
+        let slot = backing.as_mut_ptr() as u64;
+        let make_view = |addr: u64, res_key: [u32; 14]| {
+            let mut words = [0u32; 16];
+            words[..12].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, addr as u32, (addr >> 32) as u32]);
+            View::Placed(false, std::sync::Arc::new(res_key), std::sync::Arc::new(words))
+        };
+        // First bind `slot` to `h_other`, then copy `h_fresh`'s descriptor into `slot` WITHOUT `slot_writing`
+        // (`SHOWED_COPIED` / `SHOWED_OTHER` class!). `hold` must NOT return `k_tex` while `k_tex` is waiting!
+        slot_writing(slot, 0x301);
+        assert!(matches!(hold(slot, 0x301, &make_view(h_other, key_other), HoldFor::Write), Hold::Make(Some(_), _)));
+        let view_fresh = make_view(h_fresh, key_kept);
+        match hold(slot, 0x302, &view_fresh, HoldFor::Write) {
+            Hold::Make(None, found) => assert!(
+                found.texture.is_err(),
+                "SHOWED_COPIED slot must not expose unfilled kept texture before Op::Copy drains"
+            ),
+            other => panic!("expected Hold::Make(None, Err(Creation)) while waiting, got {}", matches!(other, Hold::Keep)),
+        }
+
+        // Once `Op::Copy(x_tex -> k_tex)` and `Op::Shows(h_fresh, k_tex)` drain and `k_tex` settles,
+        // `due()` flips the `SHOWED_COPIED` slot to `k_tex`.
+        k_tex.set_sent(1);
+        handles_sent(&[(h_fresh, k_tex.clone())]);
+        assert!(due().contains(&slot));
+        match hold(slot, 0x302, &view_fresh, HoldFor::Write) {
+            Hold::Make(Some(_), found) => {
+                let (made, _) = found.texture.expect("k_tex is now live");
+                assert!(Arc::ptr_eq(&made, &k_tex));
+            }
+            _ => panic!("expected Hold::Make(Some, Ok(k_tex)) after handles_sent"),
+        }
+
+        handle_released(h_other);
+        handle_released(h_fresh);
+        with_registry(|r| r.forget_slot(slot));
+    }
+
+    #[test]
+    fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
+        let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
+        let slots = [0u64; 8];
+        let slot = slots.as_ptr() as u64;
+        let other = slot + 32;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 7]);
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let view = View::placed(false, key, desc);
+        let insert = |r: &mut Registry| {
+            let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            hosted.set_sent(1);
+            assert!(r.entries.insert(address, Entry {
+                key, first: 0, serial: 1, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }).is_none());
+        };
+        let record = 1 << 32 | 42;
+        let drain = |same_key, force_level_refresh| {
+            hold(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
+        };
+        with_registry(|r| {
+            insert(r);
+            let found = find(r, &view);
+            r.show(slot, &view, &found);
+            r.show(other, &view, &found);
+        });
+        let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
+        assert!(matches!(drain(true, false), Hold::Unchanged));
+        assert_eq!(order(), [slot, other]);
+        assert!(matches!(drain(true, true), Hold::Make(..)));
+        assert_eq!(order(), [other, slot]);
+        assert!(matches!(drain(false, false), Hold::Make(..)));
+        assert!(matches!(hold(slot, record, &view, HoldFor::Write), Hold::Make(..)));
+
+        with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        let hosted = with_registry(|r| r.entries[&address].hosted.clone());
+        hosted.ready.store(false, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        hosted.set_sent(1);
+        held().insert(slot, Held {
+            key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
+        });
+        HOLDING.fetch_add(1, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Keep));
+        held().get_mut(&slot).unwrap().due = true;
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        assert!(!held().contains_key(&slot));
+
+        with_registry(|r| {
+            let shown = r.by_handle.remove(&slot).unwrap();
+            let at = r.by_address.get(&address).unwrap().iter().position(|(h, _)| *h == slot).unwrap();
+            let (_, old) = r.by_address.get_mut(&address).unwrap().remove(at);
+            r.lingering.insert(slot, (shown, old));
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.remove_entry(address);
+            insert(r);
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.forget_slot(slot);
+            r.forget_slot(other);
+            r.remove_entry(address);
+        });
+    }
+
+    #[test]
     fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
         let mut registry = Registry::default();
         let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
@@ -3316,7 +3939,22 @@ mod registry_tests {
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
-    use super::{collect_slots_showing, distinct_handles};
+    use super::{collect_slots_showing, distinct_drain_requests, distinct_handles};
+
+    #[test]
+    fn a_forced_refresh_takes_a_slot_from_the_mirrors_of_its_drain() {
+        let mut mirrors = vec![5, 2, 5, 3];
+        let mut remakes = vec![2, 7, 3, 7];
+        distinct_drain_requests(&mut mirrors, &mut remakes);
+        assert_eq!(mirrors, [5]);
+        assert_eq!(remakes, [2, 7, 3]);
+
+        let mut mirrors = vec![9, 4, 9, 1];
+        let mut remakes = Vec::new();
+        distinct_drain_requests(&mut mirrors, &mut remakes);
+        assert_eq!(mirrors, [9, 4, 1]);
+        assert!(remakes.is_empty());
+    }
 
     #[test]
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
@@ -3374,7 +4012,22 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
     with_registry(|r| {
-        let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
+        let mut gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
+        if !r.waiting.is_empty() && end > crate::mips::HANDLE {
+            if len == 1 {
+                if gone.is_empty() && r.waiting.contains_key(&start) {
+                    gone.push(start);
+                }
+            } else {
+                let mut extra = Vec::new();
+                for &a in r.waiting.keys() {
+                    if (start..end).contains(&a) && gone.binary_search(&a).is_err() {
+                        extra.push(a);
+                    }
+                }
+                gone.extend(extra);
+            }
+        }
         for a in &gone {
             r.remove_entry(*a);
             told(*a);
@@ -3418,10 +4071,11 @@ impl Queue {
             .filter(|p| Arc::ptr_eq(&p.late.hosted, hosted))
     }
 
-    fn push_upload(&mut self, late: Arc<Late>, frame: u64, drain_only: bool) {
+    fn push_upload(&mut self, late: Arc<Late>, frame: u64, drain_only: bool) -> bool {
         let behind_deferred = self.latest(&late.hosted).is_some_and(|p| p.drain_only || p.behind_deferred);
         late.hosted.last_upload.store(self.uploads.len(), Relaxed);
         self.uploads.push(Pending { late, drain_only, behind_deferred, frame });
+        !(drain_only || behind_deferred)
     }
 
     /// Only the newest upload for this texture can cover a later write:
@@ -3492,6 +4146,115 @@ fn ours_with(at: usize, len: usize, background: bool, mut send: impl FnMut(&Arc<
     // If release or the drain won the race, begin_read rejects this Arc.
     for late in dispatch {
         send(&late);
+    }
+}
+
+#[cfg(test)]
+mod reader_shard_tests {
+    use super::*;
+
+    fn late(address: u64) -> Arc<Late> {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        Late::new(Hosted::for_test(0), Arc::new(make_shape(&key, 0, false).unwrap()), address)
+    }
+
+    #[test]
+    fn texture_reader_sizing_and_routing() {
+        assert_eq!(texture_threads(12, None), 2);
+        assert_eq!(texture_threads(16, None), 4);
+        assert_eq!(texture_threads(32, None), 4);
+        assert_eq!(texture_threads(12, Some(" 1 ")), 1);
+        assert_eq!(texture_threads(12, Some("8")), 8);
+        for invalid in ["0", "9", "bogus"] {
+            assert_eq!(texture_threads(12, Some(invalid)), 2);
+        }
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 8), 1);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let index = shard_index(page, count);
+                assert!(index < count);
+                assert_eq!(shard_index(page + 0xfff, count), index);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_spread_aligned_addresses_across_available_readers() {
+        for expected in [&[10, 6][..], &[6, 5, 5], &[6, 2, 4, 4], &[0, 1, 2, 2, 6, 1, 2, 2]] {
+            let mut hits = vec![0; expected.len()];
+            for i in 0..16 {
+                hits[shard_index(0x1000_0000 + i * 0x1_0000, expected.len())] += 1;
+            }
+            assert_eq!(hits, expected);
+        }
+    }
+
+    #[test]
+    fn texture_shards_keep_each_address_in_send_order() {
+        let shards = [Shard::default(), Shard::default()];
+        let (a, b, c) = (0x1000_0000, 0x1001_0000, 0x1006_0000);
+        let events = [a, b, c, a, b, a].map(late);
+        for event in &events {
+            shards[shard_index(event.address, shards.len())].push(event.clone());
+        }
+        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
+            assert_eq!(shards[index].waiting.lock().unwrap().len(), expected.len());
+            for &i in expected {
+                assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_panic_hands_the_read_back_to_the_drain() {
+        let quiet = late(0x1000);
+        read_on_reader(&quiet, || assert!(quiet.begin_read(false)));
+        assert!(matches!(*quiet.state(), Bytes::Reading));
+
+        let failed = late(0x2000);
+        read_on_reader(&failed, || {
+            assert!(failed.begin_read(false));
+            panic!("simulated reader failure");
+        });
+        assert!(matches!(*failed.state(), Bytes::Waiting));
+        assert!(failed.begin_read(true));
+
+        let released = late(0x3000);
+        read_on_reader(&released, || {
+            assert!(released.begin_read(false));
+            drop_for_release(&released.state, &released.settled);
+            panic!("simulated reader failure");
+        });
+        assert!(matches!(*released.state(), Bytes::Dropped));
+        assert!(!released.begin_read(true));
+    }
+
+    #[test]
+    fn a_waiting_drain_wakes_when_a_reader_panics() {
+        let event = late(0x1000);
+        let (started, reading) = std::sync::mpsc::sync_channel(0);
+        let (resume, go) = std::sync::mpsc::sync_channel::<()>(0);
+        let reader = {
+            let event = event.clone();
+            std::thread::spawn(move || {
+                read_on_reader(&event, || {
+                    assert!(event.begin_read(false));
+                    started.send(()).unwrap();
+                    go.recv().unwrap();
+                    panic!("simulated reader failure");
+                })
+            })
+        };
+        reading.recv().unwrap();
+        let drain = {
+            let event = event.clone();
+            std::thread::spawn(move || event.begin_read(true))
+        };
+        resume.send(()).unwrap();
+        assert!(drain.join().unwrap());
+        reader.join().unwrap();
+        assert!(matches!(*event.state(), Bytes::Reading));
     }
 }
 
@@ -3590,6 +4353,37 @@ mod own_write_tests {
     }
 
     #[test]
+    fn a_read_queued_behind_a_drain_only_read_stays_with_the_drain() {
+        let (mut q, h, shape) = (Queue::default(), Hosted::for_test(0), shape());
+        assert!(q.push_upload(Late::new(h.clone(), shape.clone(), 1), 0, false));
+        assert!(q.own_write(1, &h, &shape, false).is_none());
+        assert!(q.uploads[1].drain_only);
+        assert!(!q.push_upload(Late::new(h.clone(), shape.clone(), 1), 0, false));
+        assert!(!q.push_upload(Late::new(h.clone(), shape.clone(), 1), 0, false));
+        assert!(q.push_upload(Late::new(Hosted::for_test(0), shape.clone(), 1), 0, false));
+    }
+
+    #[test]
+    fn a_read_that_unwinds_gives_its_reserved_bytes_back_once() {
+        thread_local! {
+            static UNDONE: std::cell::Cell<(u64, u64, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        fn note(epoch: u64, bytes: u64) {
+            UNDONE.with(|u| u.set((epoch, bytes, u.get().2 + 1)));
+        }
+        let unwound = std::panic::catch_unwind(|| {
+            let _reserved = Reservation { epoch: 3, bytes: 64, undo: note };
+            panic!("a reader panics mid read");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(UNDONE.with(std::cell::Cell::get), (3, 64, 1));
+        let mut settled = Reservation { epoch: 4, bytes: 64, undo: note };
+        settled.bytes = 0;
+        drop(settled);
+        assert_eq!(UNDONE.with(std::cell::Cell::get), (3, 64, 1));
+    }
+
+    #[test]
     fn write_during_read_gets_a_later_copy_even_if_the_old_reader_finishes_last() {
         let (mut q, h, shape) = (Queue::default(), Hosted::for_test(0), shape());
         let first = q.own_write(1, &h, &shape, true).unwrap();
@@ -3612,6 +4406,40 @@ mod own_write_tests {
         assert!(matches!(*q.uploads[0].late.state(), Bytes::Read(_, 1)));
         assert!(matches!(*q.uploads[1].late.state(), Bytes::Read(_, 2)));
         assert!(q.own_write(1, &h, &shape, true).is_some());
+    }
+
+    #[test]
+    fn freed_written_clears_freed_hold() {
+        const CHILD: &str = "LARP_TEST_FREED_WRITTEN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "texevents::own_write_tests::freed_written_clears_freed_hold"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        let handle = 0xDEAD_BEEF_1234_5678u64;
+        let before = FREED_COUNT.load(Relaxed);
+        freed().insert(
+            handle,
+            Freed {
+                began: 1,
+                frame: 1,
+                showed: Hosted::for_test(0),
+            },
+        );
+        FREED_COUNT.fetch_add(1, Relaxed);
+        assert!(freed_held(handle, None, false));
+        freed_written(handle);
+        assert!(!freed_held(handle, None, false));
+        assert_eq!(FREED_COUNT.load(Relaxed), before);
+        freed_written(handle);
+        assert_eq!(FREED_COUNT.load(Relaxed), before);
     }
 }
 
@@ -4643,6 +5471,14 @@ impl Upload {
 
 /// First occurrence in drain order. The small case needs no hash table.
 /// No slot or address is remembered across a drain or a publication.
+fn distinct_drain_requests(mirrors: &mut Vec<u64>, remakes: &mut Vec<u64>) {
+    if remakes.is_empty() {
+        distinct_handles(mirrors, None);
+    } else {
+        distinct_handles(remakes, Some(mirrors));
+    }
+}
+
 fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
     let total = first.len() + second.as_ref().map_or(0, |v| v.len());
     if total <= 1 {
@@ -4754,7 +5590,11 @@ pub(crate) fn take() -> Option<Drained> {
     // Both lists are processed as `By::Drain` after all uploads, with no
     // publication in between. Keep each slot's first request. Uploads,
     // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
+    if crate::perf_flags::batch_remake() {
+        distinct_drain_requests(&mut mirrors, &mut remakes);
+    } else {
+        distinct_handles(&mut mirrors, Some(&mut remakes));
+    }
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();

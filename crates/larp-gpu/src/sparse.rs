@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`NORMAL_IDLE_US`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -77,7 +77,32 @@ use windows::core::Interface;
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+const NORMAL_IDLE_US: u64 = 2_000_000;
+/// Shortened idle grace (`0.5 s`) when over VRAM budget or at pressure >= 3 (`7132b81`).
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn idle_timeout_for(pressure: u32, over_budget: impl FnOnce() -> bool) -> u64 {
+    if pressure >= 3 || over_budget() {
+        PRESSURE_IDLE_US
+    } else {
+        NORMAL_IDLE_US
+    }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(crate::cardmem::pressure_level(), || {
+        crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
+            || crate::cardmem::figures_readonly(false).is_some_and(|f| f.over_budget())
+    })
+}
+
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if oldest == u64::MAX || now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    let wait = timeout();
+    (now.saturating_sub(oldest) >= wait).then(|| now.saturating_sub(wait))
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,7 +212,10 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 }
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Pending new chunk mappings or dead buffers that must run immediately.
+static URGENT: AtomicBool = AtomicBool::new(false);
+/// Timestamp (`now_us`) of the oldest idle mapped chunk, or `u64::MAX` when none.
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -298,32 +326,48 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
-/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
-/// 19.5 GiB (covers 20/24/32 GB GPUs while keeping 8-16 GB GPUs on sparse
-/// tile-mapped buffers so 256 MiB geometry pools do not pin unused VRAM).
-const GEOMETRY_WHOLE_VRAM: u64 = 19_968 << 20;
+/// Whole buffers need space both in local memory and in host backing.
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
+    crate::heaps::large_card(dedicated_vram) && physical_ram >= 20 << 30
+}
 
-#[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_physical_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static PHYSICAL_RAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PHYSICAL_RAM.get_or_init(|| {
+        // SAFETY: plain data filled by GlobalMemoryStatusEx.
+        let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 { memory.ullTotalPhys } else { 0 }
+    })
+}
+
+#[test]
+fn whole_geometry_needs_both_vram_and_host_ram() {
+    assert!(!geometry_whole_fits(24 << 30, 16 << 30));
+    assert!(!geometry_whole_fits(24 << 30, (20 << 30) - 1));
+    assert!(!geometry_whole_fits((19_968 << 20) - 1, 64 << 30));
+    assert!(geometry_whole_fits(19_968 << 20, 20 << 30));
+    assert!(geometry_whole_fits(32 << 30, 64 << 30));
 }
 
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
+    /// ([`Class::tier`]), for streamed geometry when both memory tiers fit, or
     /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if class == Class::Geometry {
             let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
+            let ram = geometry_physical_ram();
+            if geometry_whole_fits(vram, ram) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(
                         vram_mb = vram >> 20,
-                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 19.5 GiB)"
+                        ram_mb = ram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM (dedicated VRAM >= 19.5 GiB and physical RAM >= 20 GiB)"
                     );
                 });
                 return None;
@@ -418,7 +462,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+            URGENT.store(true, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
     }
@@ -443,7 +487,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                URGENT.store(true, Ordering::Release);
                 None
             }
         };
@@ -483,7 +527,9 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            if let Some(&(oldest, _, _)) = idle.front() {
+                NEXT_IDLE_US.store(oldest, Ordering::Release);
+            }
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -503,13 +549,19 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`NORMAL_IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    let urgent = URGENT.load(Ordering::Acquire);
+    let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+    if !urgent && oldest == u64::MAX {
         return;
     }
     let now = crate::host::now_us();
+    let cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+    if !urgent && cutoff.is_none() {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among these updates.
     let (mut geometry_mapped, mut geometry_unmapped) = (false, false);
@@ -537,7 +589,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if cutoff.is_none_or(|last| at > last) {
                 break;
             }
             idle.pop_front();
@@ -570,7 +622,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     if geometry_mapped || geometry_unmapped {
         host.geometry_tiles_behind_copies();
@@ -822,4 +875,26 @@ fn tile_runs_preserve_every_virtual_and_physical_mapping() {
     assert_eq!(expand(&runs), expand(&merged));
     assert_eq!(Class::Positions.tile_kind(), crate::heaps::Kind::CardRtTiles);
     assert_eq!(Class::Geometry.tile_kind(), crate::heaps::Kind::CardTiles);
+}
+
+#[test]
+fn sparse_idle_timeout_shortens_to_half_second_under_pressure_or_over_budget() {
+    assert_eq!(idle_timeout_for(0, || false), NORMAL_IDLE_US);
+    assert_eq!(idle_timeout_for(2, || false), NORMAL_IDLE_US);
+    assert_eq!(idle_timeout_for(0, || true), PRESSURE_IDLE_US);
+    assert_eq!(idle_timeout_for(3, || unreachable!()), PRESSURE_IDLE_US);
+    assert_eq!(idle_timeout_for(4, || unreachable!()), PRESSURE_IDLE_US);
+}
+
+#[test]
+fn pending_idle_wake_tracks_pressure_boundaries_without_requeueing() {
+    let at = 100;
+    assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
+    assert_eq!(idle_cutoff(at + NORMAL_IDLE_US, u64::MAX, || unreachable!()), None);
+    let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
+    assert_eq!(cutoff(500_000, false), None);
+    assert_eq!(cutoff(500_000, true), Some(at));
+    assert_eq!(cutoff(1_999_999, false), None);
+    assert_eq!(cutoff(2_000_000, false), Some(at));
+    assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
 }

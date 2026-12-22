@@ -72,7 +72,8 @@ function Test-FrameGenerationEnabled([string]$Multiplier, [string]$XessMultiplie
 }
 
 function Get-DefaultRrMode([string]$upscaler, [string]$mode) {
-    if ($upscaler -eq 'dlss-rr' -and $mode -in '', 'default') { 'balanced' }
+    # rr_mode = default follows upscaler_mode in the engine; never force balanced (#147).
+    $null
 }
 
 $script:GameSettingsLocksHeld = @{}
@@ -362,7 +363,7 @@ $MovedToGame = [ordered]@{
     vram_limit     = @('menu', 'vram_limit', { param($v) if ($v -eq 'off') { 'off' } else { "$v%" } })
 }
 $GameSizes = @('3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720', '2560x1080', '3440x1440', '3840x1600',
-    '5120x2160', '3840x1080', '5120x1440', '7680x2160', '1920x1200', '2560x1600', '2880x1800', '3840x2400')
+    '5120x1440', '5120x2160')
 function Move-OptionsToGame([string]$optionsIni, [string]$gameIni) {
     if (-not (Test-Path -LiteralPath $optionsIni)) { return @() }
     $lines = [System.Collections.Generic.List[string]]::new()

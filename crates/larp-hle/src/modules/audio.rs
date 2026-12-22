@@ -921,6 +921,49 @@ struct Slot {
     state: AtomicU8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PumpWait {
+    Idle,
+    Active { sleep_ms: u64 },
+}
+
+impl PumpWait {
+    fn poll_at_most(&mut self, sleep_ms: u64) {
+        *self = Self::Active {
+            sleep_ms: match *self {
+                Self::Idle => sleep_ms,
+                Self::Active { sleep_ms: prior } => prior.min(sleep_ms),
+            },
+        };
+    }
+}
+
+/// Use published output as the deadline. Queued PCM still needs a producer
+/// turn when the mixer cannot take the voice lock.
+fn ring_wait_ms(context: Context, _ring: &MutexGuard<'_, Taken>) -> u64 {
+    let word0 = context.get(0);
+    let word1 = context.get(1);
+    let size = (word0 >> 22) & 31;
+    if size == 0 {
+        return 2;
+    }
+    let write = (word0 >> 27) % size;
+    let read = (context.get(9) & 31) % size;
+    let ready = if write == read && word1 >> 31 == 0 {
+        size
+    } else {
+        (write + size - read) % size
+    };
+    let lead_ms = u64::from(ready) * SAMPLES_PER_BLOCK as u64 * 1000
+        / (u64::from(xma_rate(word1)) * xma_channels(word1) as u64);
+    match lead_ms {
+        0..=3 => 1,
+        4..=15 => 2,
+        16..=19 => 4,
+        _ => 8,
+    }
+}
+
 struct Xma {
     /// Host address of the context array.
     array: usize,
@@ -1002,13 +1045,21 @@ impl ContextWords {
     }
 
     fn channels(&self) -> usize {
-        1 + self.field(1, 29, 1) as usize
+        xma_channels(self.0[1])
     }
 
     fn rate(&self) -> u32 {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        RATES[self.field(1, 27, 2) as usize]
+        xma_rate(self.0[1])
     }
+}
+
+fn xma_channels(format: u32) -> usize {
+    1 + ((format >> 29) & 1) as usize
+}
+
+fn xma_rate(format: u32) -> u32 {
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    RATES[((format >> 27) & 3) as usize]
 }
 
 /// Decode from a private snapshot without holding `ring`. Changes to
@@ -1188,9 +1239,9 @@ impl Xma {
 
     /// Fill enabled contexts owned by `worker` (`index % workers == worker`)
     /// one block per round, releasing the voice's lock between blocks.
-    fn pump_partition(&self, worker: usize, workers: usize, busy: &mut Vec<u32>) {
+    fn pump_partition(&self, worker: usize, workers: usize, busy: &mut Vec<u32>) -> PumpWait {
         if self.array == 0 {
-            return;
+            return PumpWait::Idle;
         }
         let start = Instant::now();
         let stride = workers.max(1);
@@ -1200,6 +1251,7 @@ impl Xma {
         }));
         let mut active = 0;
         let mut first = true;
+        let mut wait = PumpWait::Idle;
         let tuning = tuning();
         // Each round keeps contexts that published a block or decoded ahead;
         // 64 rounds cover the deepest ring (31 blocks) and the longest lead
@@ -1220,6 +1272,9 @@ impl Xma {
                 if state == SLOT_DRAINED {
                     let ring = lock(&slot.ring);
                     if context.field(0, 20, 2) == 0 {
+                        // Input-valid bits live in guest memory. A title
+                        // refill can set them without an XMA command.
+                        wait.poll_at_most(8);
                         return false;
                     }
                     drop(ring);
@@ -1236,14 +1291,26 @@ impl Xma {
                     SLOT_ACTIVE
                 };
                 slot.state.store(next_state, Ordering::Release);
+                if !more {
+                    let sleep_ms = if next_state == SLOT_DRAINED && context.field(0, 20, 2) == 0 {
+                        8
+                    } else {
+                        ring_wait_ms(context, &lock(&slot.ring))
+                    };
+                    wait.poll_at_most(sleep_ms);
+                }
                 more
             });
             first = false;
+        }
+        if !busy.is_empty() {
+            wait.poll_at_most(1);
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        wait
     }
 }
 
@@ -1610,6 +1677,23 @@ impl WorkerWake {
             self.thread.unpark();
         }
     }
+
+    fn wait(&self, wait: PumpWait) {
+        if self.dirty.load(Ordering::Acquire) {
+            return;
+        }
+        // The SeqCst parked store and dirty load pair with the producer's
+        // dirty store and parked load. Either we see dirty or the producer
+        // sees parked and gives us a token, even if park has yet to begin.
+        self.parked.store(true, Ordering::SeqCst);
+        if !self.dirty.load(Ordering::SeqCst) {
+            match wait {
+                PumpWait::Idle => std::thread::park(),
+                PumpWait::Active { sleep_ms } => std::thread::park_timeout(Duration::from_millis(sleep_ms)),
+            }
+        }
+        self.parked.store(false, Ordering::Release);
+    }
 }
 
 static NO_AUDIO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1699,16 +1783,8 @@ fn wake_decoder_slot(slot: u32) {
                         voice_log(&xma());
                     }
                     let active_workers = count_ref.load(Ordering::Acquire);
-                    xma().pump_partition(worker, active_workers, &mut busy);
-                    if wake.dirty.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    wake.parked.store(true, Ordering::SeqCst);
-                    if !wake.dirty.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                    wake.parked.store(false, Ordering::Release);
+                    let wait = xma().pump_partition(worker, active_workers, &mut busy);
+                    wake.wait(wait);
                 }
             }) {
                 Ok(handle) => {
@@ -1726,7 +1802,13 @@ fn wake_decoder_slot(slot: u32) {
                 }
             }
         }
-        count.store(out.len().max(1), Ordering::Release);
+        if out.len() != wanted {
+            count.store(out.len().max(1), Ordering::Release);
+            // A worker may already be parked after checking its old partition.
+            for wake in &out {
+                wake.wake();
+            }
+        }
         let ring_tuning = tuning();
         tracing::info!(
             workers = out.len(),
@@ -2043,6 +2125,126 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xma_inactive_partition_parks_but_drained_context_polls_guest_refills() {
+        let mut words = [0u32; 32];
+        let xma = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default(), Slot::default()],
+        };
+        let mut busy = Vec::new();
+        assert_eq!(Xma::EMPTY.pump_partition(0, 2, &mut busy), PumpWait::Idle);
+        xma.slots[1].state.store(SLOT_DRAINED, Ordering::Release);
+        assert_eq!(xma.pump_partition(0, 2, &mut busy), PumpWait::Idle);
+        assert_eq!(xma.pump_partition(1, 2, &mut busy), PumpWait::Active { sleep_ms: 8 });
+    }
+
+    #[test]
+    fn xma_idle_worker_wakes_at_the_scan_to_park_boundary() {
+        use std::sync::{Arc, mpsc};
+        const ROUNDS: u32 = 3_000;
+        let (wake_tx, wake_rx) = mpsc::sync_channel(0);
+        let (done_tx, done_rx) = mpsc::channel();
+        let published = Arc::new(AtomicU32::new(0));
+        let producer = published.clone();
+        let worker = std::thread::spawn(move || {
+            let wake = Arc::new(WorkerWake {
+                thread: std::thread::current(),
+                parked: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+            });
+            wake_tx.send(wake.clone()).unwrap();
+            for round in 1..=ROUNDS {
+                loop {
+                    wake.dirty.store(false, Ordering::SeqCst);
+                    if published.load(Ordering::Acquire) >= round {
+                        break;
+                    }
+                    wake.wait(PumpWait::Idle);
+                }
+                done_tx.send(round).unwrap();
+            }
+        });
+        let wake = wake_rx.recv().unwrap();
+        for round in 1..=ROUNDS {
+            if round % 2 == 0 {
+                std::thread::yield_now();
+            }
+            producer.store(round, Ordering::Release);
+            wake.wake();
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), round);
+        }
+        worker.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "idle worker CPU timing"]
+    fn xma_idle_worker_polling_vs_park() {
+        use std::sync::{Arc, mpsc};
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        let thread_cpu = || {
+            let blank = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut created, mut exited, mut kernel, mut user) = (blank, blank, blank, blank);
+            // SAFETY: the handle names this thread; the outputs are live stack storage.
+            assert_ne!(unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) }, 0);
+            let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+        };
+        for timed_poll in [true, false] {
+            let (wake_tx, wake_rx) = mpsc::sync_channel(0);
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let worker = std::thread::spawn(move || {
+                let wake = Arc::new(WorkerWake {
+                    thread: std::thread::current(),
+                    parked: AtomicBool::new(false),
+                    dirty: AtomicBool::new(false),
+                });
+                let mut scans = 0;
+                let mut busy = Vec::new();
+                let start = thread_cpu();
+                wake_tx.send(wake.clone()).unwrap();
+                while !worker_stop.load(Ordering::Acquire) {
+                    let wait = Xma::EMPTY.pump_partition(0, 1, &mut busy);
+                    scans += 1;
+                    wake.wait(if timed_poll { PumpWait::Active { sleep_ms: 2 } } else { wait });
+                }
+                (scans, thread_cpu().saturating_sub(start))
+            });
+            let wake = wake_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            stop.store(true, Ordering::Release);
+            wake.wake();
+            let (scans, cpu) = worker.join().unwrap();
+            println!("XMA_IDLE timed_poll={timed_poll} scans={scans} thread_cpu_ms={:.3}", cpu.as_secs_f64() * 1000.0);
+        }
+    }
+
+    #[test]
+    fn xma_adaptive_wait_uses_the_lowest_published_lead() {
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        let mutex = Mutex::new(Taken::default());
+        let ring = lock(&mutex);
+        context.set(0, 16 << 22);
+        context.set(1, 3 << 27);
+        assert_eq!(ring_wait_ms(context, &ring), 8); // Full mono ring.
+        context.set(1, (1 << 31) | (3 << 27));
+        assert_eq!(ring_wait_ms(context, &ring), 1); // Empty with equal cursors.
+        context.set(0, (7 << 27) | (16 << 22));
+        assert_eq!(ring_wait_ms(context, &ring), 4);
+        context.set(1, (1 << 31) | (1 << 29) | (3 << 27));
+        assert_eq!(ring_wait_ms(context, &ring), 2); // Same blocks, stereo.
+        let mut wait = PumpWait::Idle;
+        wait.poll_at_most(8);
+        wait.poll_at_most(1);
+        wait.poll_at_most(4);
+        assert_eq!(wait, PumpWait::Active { sleep_ms: 1 });
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {

@@ -306,12 +306,67 @@ fn push(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-pub fn normalized(text: &str) -> Vec<u8> {
+fn tracing_call_end(t: &[String], i: usize) -> Option<usize> {
+    if t.get(i).map(String::as_str) != Some("tracing")
+        || t.get(i + 1).map(String::as_str) != Some("::")
+        || !matches!(
+            t.get(i + 2).map(String::as_str),
+            Some("trace" | "debug" | "info" | "warn" | "error")
+        )
+        || t.get(i + 3).map(String::as_str) != Some("!")
+        || !matches!(t.get(i + 4).map(String::as_str), Some("(" | "[" | "{"))
+    {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (k, tok) in t.iter().enumerate().skip(i + 4) {
+        match tok.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let end = k + 1;
+                    return Some(if t.get(end).map(String::as_str) == Some(";") {
+                        end + 1
+                    } else {
+                        end
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn without_tracing(t: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        if let Some(end) = tracing_call_end(&t, i) {
+            i = end;
+        } else {
+            out.push(t[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn encode_tokens(tokens: Vec<String>) -> Vec<u8> {
     let mut out = Vec::new();
-    for tok in code_tokens(text) {
+    for tok in tokens {
         push(&mut out, tok.as_bytes());
     }
     out
+}
+
+pub fn normalized(text: &str) -> Vec<u8> {
+    encode_tokens(code_tokens(text))
+}
+
+pub fn normalized_without_tracing(text: &str) -> Vec<u8> {
+    encode_tokens(without_tracing(code_tokens(text)))
 }
 
 pub fn digest_input<'a>(
@@ -323,6 +378,19 @@ pub fn digest_input<'a>(
     for (path, text) in files {
         push(&mut out, path.as_bytes());
         push(&mut out, &normalized(text));
+    }
+    out
+}
+
+pub fn digest_input_without_tracing<'a>(
+    domain: &[u8],
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push(&mut out, domain);
+    for (path, text) in files {
+        push(&mut out, path.as_bytes());
+        push(&mut out, &normalized_without_tracing(text));
     }
     out
 }

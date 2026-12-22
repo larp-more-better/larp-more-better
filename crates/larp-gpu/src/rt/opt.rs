@@ -40,7 +40,17 @@ fn enabled(name: &str) -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+#[inline]
 fn switches() -> &'static Switches {
+    if let Some(s) = SWITCHES.get() {
+        return s;
+    }
+    switches_init()
+}
+
+#[cold]
+#[inline(never)]
+fn switches_init() -> &'static Switches {
     SWITCHES.get_or_init(|| {
         let s = Switches {
             memo: enabled("LARP_OPT_RT_PREBUILD_MEMO"),

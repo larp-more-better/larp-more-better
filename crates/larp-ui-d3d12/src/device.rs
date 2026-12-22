@@ -406,10 +406,11 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        if self.idle().is_ok() {
-            unsafe {
-                let _ = CloseHandle(self.event);
-            }
+        let _ = self.idle();
+        // Always release the Win32 event handle on teardown; the kernel keeps
+        // the underlying KEVENT alive if a pending fence wait still references it.
+        unsafe {
+            let _ = CloseHandle(self.event);
         }
     }
 }

@@ -98,6 +98,7 @@ const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -492,7 +493,7 @@ fn prepare_dispatch_resources<T>(
     PreparedResources { host, moved, stated }
 }
 
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, force_reset_gen: u64) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
@@ -556,7 +557,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
             crate::barriers::flush(list);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            result = Some(context.record(title.reset != 0, |handle, reset| {
+            result = Some(context.record(title.reset != 0 || force_reset_gen != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 list.foreign(|| unsafe { (api.dispatch)(handle, &d.header) })
@@ -572,6 +573,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                      motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
                 );
             }
+        }
+        if crate::mv_flicker::enabled() && matches!(result, Some((ffx::OK, _))) {
+            crate::mv_flicker::inspect_hdr(
+                list,
+                state,
+                prepared.host[0],
+                prepared.host[OUTPUT],
+                title.render,
+                title.upscale,
+                ctx_flags & HDR != 0,
+            );
         }
         for &(i, from, to) in prepared.moved.iter().rev() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
@@ -592,6 +604,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
+        if reset {
+            crate::dlss::note_fsr_reset(force_reset_gen);
+        }
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
@@ -611,6 +626,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
                 vectors_jittered: ctx_flags & MV_JITTERED != 0,
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                synced_view: None,
             },
         );
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);

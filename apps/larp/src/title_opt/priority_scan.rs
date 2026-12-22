@@ -84,6 +84,10 @@ fn code_matches(code: &[u8]) -> bool {
 }
 
 pub(super) fn install(base: usize, info: &larp_pe::ImageInfo) {
+    if larp_recomp::bridge::recomp_owns(SCAN_RVA) {
+        tracing::info!("priority scan skipped: owned by surgical recomp [sync]");
+        return;
+    }
     let end = SCAN_RVA + CODE_LEN;
     let mapped_code = end <= info.size_of_image as usize
         && info.sections.iter().any(|s| {

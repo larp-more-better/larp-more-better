@@ -28,9 +28,11 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod achievements;
 pub mod crashguard;
 pub mod firstperson;
 pub mod rtultra;
+pub mod rrtitle;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
@@ -39,9 +41,12 @@ mod registry;
 pub mod rainrange;
 pub mod recguard;
 pub mod runtime;
+pub mod scriptevents;
 pub mod mapmouse;
+pub mod native_pause;
 pub mod settings;
 pub mod spin_floor;
+pub mod water_order;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -64,6 +69,8 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::framewarp;
+pub use larp_gpu::nr;
 pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
@@ -79,6 +86,7 @@ pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
 pub use larp_gpu::streamed;
+pub use larp_gpu::list::{thin_drain, thin_on};
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;

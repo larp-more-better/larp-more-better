@@ -126,6 +126,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Per-title achievements store (`crate::achievements`): beside `settings.ini`
+    /// and `saves/`.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name("achievements.json")
+    }
 }
 
 /// Each element of an XML text as its path from the root (`Game/TitleId`)
@@ -179,6 +185,7 @@ fn elements(text: &str) -> Vec<(String, String)> {
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 
 pub fn set_title(title: Title) {
+    crate::achievements::bind_title(&title);
     *TITLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(title);
 }
 

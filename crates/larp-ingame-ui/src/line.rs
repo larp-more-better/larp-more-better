@@ -18,6 +18,13 @@ impl<const N: usize> Line<N> {
         self.len = 0;
     }
 
+    /// Removes and returns the last character.
+    pub fn pop(&mut self) -> Option<char> {
+        let c = self.as_str().chars().next_back()?;
+        self.len -= c.len_utf8();
+        Some(c)
+    }
+
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
@@ -26,6 +33,20 @@ impl<const N: usize> Line<N> {
         let mut l = Self::new();
         let _ = fmt::Write::write_fmt(&mut l, args);
         l
+    }
+}
+
+impl<const N: usize> PartialEq for Line<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl<const N: usize> Eq for Line<N> {}
+
+impl<const N: usize> core::hash::Hash for Line<N> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
     }
 }
 

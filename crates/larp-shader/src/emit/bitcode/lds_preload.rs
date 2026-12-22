@@ -3143,8 +3143,10 @@ mod tests {
         // if Shader::finish() failed to clear `self.lds = None` when `strip_dead_lds` returned 0,
         // `both_on` would panic out-of-bounds indexing `self.globals[0]`.
         let run = |dead: bool, e2: bool| {
-            crate::emit::with_rayquery_dead_lds(dead, || {
-                crate::emit::with_w5_e2_lds_preload(e2, || make().finish())
+            crate::emit::with_write_only_lds_strip(dead, || {
+                crate::emit::with_rayquery_dead_lds(dead, || {
+                    crate::emit::with_w5_e2_lds_preload(e2, || make().finish())
+                })
             })
         };
         let both_off = run(false, false);

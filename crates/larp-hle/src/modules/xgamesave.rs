@@ -22,7 +22,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -59,6 +59,7 @@ pub const UPDATE_TOO_BIG: HRESULT = 0x8083_0005_u32 as i32;
 pub const QUOTA_EXCEEDED: HRESULT = 0x8083_0006_u32 as i32;
 pub const BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
 pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Per user and title, as documented.
 const QUOTA: u64 = 256 << 20;
@@ -69,10 +70,135 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+struct Saves {
+    next: u64,
+    serving: u64,
+    worker: bool,
+    pending: std::collections::VecDeque<Submission>,
+}
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+struct Submission {
+    ticket: u64,
+    update: Update,
+    is_cancelled: Box<dyn FnOnce() -> bool + Send>,
+    complete: Box<dyn FnOnce(HRESULT) + Send>,
+}
+
+static SAVES: Mutex<Saves> = Mutex::new(Saves {
+    next: 0,
+    serving: 0,
+    worker: false,
+    pending: std::collections::VecDeque::new(),
+});
+static READY: Condvar = Condvar::new();
+
+fn saves() -> std::sync::MutexGuard<'static, Saves> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Saves {
+    fn reserve(&mut self) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        ticket
+    }
+}
+
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        saves().serving += 1;
+        READY.notify_all();
+    }
+}
+
+fn saves_lock() -> Turn {
+    let mut state = saves();
+    let ticket = state.reserve();
+    while state.serving != ticket {
+        state = READY.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    Turn
+}
+
+fn drain(timeout: std::time::Duration) -> bool {
+    use std::sync::TryLockError;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut target = None;
+    loop {
+        let state = match SAVES.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(state) = state
+            && state.serving >= *target.get_or_insert(state.next)
+        {
+            return true;
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+pub(super) fn drain_on_exit() {
+    if !drain(std::time::Duration::from_secs(5)) {
+        tracing::warn!("game save: queued saves still unwritten after 5 s at exit; they may be lost");
+    }
+}
+
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        saves().worker = false;
+        READY.notify_all();
+    }
+}
+
+fn save_worker() {
+    let _worker = WorkerGuard;
+    loop {
+        let mut state = saves();
+        while !state.pending.front().is_some_and(|job| job.ticket == state.serving) {
+            state = READY.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let job = state.pending.pop_front().expect("front checked above");
+        drop(state);
+        let turn = Turn;
+        let Submission { update, is_cancelled, complete, .. } = job;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (!is_cancelled()).then(|| update.submit(&turn))
+        }));
+        let hr = match result {
+            Ok(Some(hr)) => hr,
+            Ok(None) => continue,
+            Err(_) => E_FAIL,
+        };
+        drop(turn);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| complete(hr)));
+    }
+}
+
+fn async_gamesave_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::word_in("LARP_ASYNC_GAMESAVE", value, &["0", "off", "false", "no", "1", "on", "true", "yes"])
+        .is_none_or(|word| !matches!(word, "0" | "off" | "false" | "no"))
+}
+
+fn async_gamesave() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        larp_loader::set_before_detach(drain_on_exit);
+        let on = async_gamesave_enabled(std::env::var_os("LARP_ASYNC_GAMESAVE").as_deref());
+        tracing::info!(on, "game save: submits written off the title thread (LARP_ASYNC_GAMESAVE)");
+        on
+    })
 }
 
 /// Runs `f` while no save is being written: the bug bundle reads the newest one under it.
@@ -358,6 +484,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -443,8 +570,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
-    fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+    fn submit(&self, _turn: &Turn) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -520,11 +646,224 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
     let update = Update { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
-    assert_eq!(update.submit(), S_OK);
+    assert_eq!(update.submit(&saves_lock()), S_OK);
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+fn test_root(tag: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-{tag}-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    root
+}
+
+#[cfg(test)]
+fn test_block() -> Box<AsyncBlock> {
+    Box::new(AsyncBlock { queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4] })
+}
+
+#[cfg(test)]
+#[test]
+fn queued_submits_own_their_data_and_precede_reads_and_deletes() {
+    use xasync::{E_PENDING, XAsyncGetStatus};
+
+    let root = test_root("fifo");
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let update = Update {
+        dir: c.dir.clone(), name: c.name.clone(), display: None,
+        changes: vec![("a".into(), Some(vec![1])), ("b".into(), Some(vec![1]))],
+    };
+    let (mut a, mut b, mut error) = (test_block(), test_block(), test_block());
+    let (first, second, failed) = (&raw mut *a, &raw mut *b, &raw mut *error);
+    let busy = saves_lock();
+    let handle = give(update.clone());
+    assert_eq!(submit_async(&OBJECT, handle, first), S_OK);
+    close_update(&OBJECT, handle);
+    let mut next = update.clone();
+    next.changes = vec![("b".into(), Some(vec![2]))];
+    assert_eq!(submit_async(&OBJECT, &next, second), S_OK);
+    next.name = "wrong slot".into();
+    assert_eq!(submit_async(&OBJECT, &next, failed), S_OK);
+    assert_eq!(XAsyncGetStatus(first, false), E_PENDING);
+    assert_eq!(XAsyncGetStatus(second, false), E_PENDING);
+    assert_eq!(XAsyncGetStatus(failed, false), E_PENDING);
+    assert!(!c.dir.exists());
+    assert!(!drain(std::time::Duration::from_millis(10)));
+    drop(busy);
+
+    let result = read(&c, None);
+    assert_eq!(XAsyncGetStatus(first, false), S_OK);
+    assert_eq!(XAsyncGetStatus(second, false), S_OK);
+    assert_eq!(XAsyncGetStatus(failed, true), NO_ACCESS);
+    assert_eq!(submit_result(&OBJECT, first), S_OK);
+    assert_eq!(submit_result(&OBJECT, failed), NO_ACCESS);
+    assert_eq!(result.unwrap(), vec![("a".into(), vec![1]), ("b".into(), vec![2])]);
+
+    let busy = saves_lock();
+    assert_eq!(submit_async(&OBJECT, &update, first), S_OK);
+    drop(busy);
+    let deleted = delete(&root, &c.name);
+    assert_eq!(XAsyncGetStatus(first, true), S_OK);
+    assert_eq!(deleted, S_OK);
+    assert_eq!(read(&c, None), Err(BLOB_NOT_FOUND));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn container_queries_wait_for_queued_submits() {
+    let root = test_root("query");
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let update = Update {
+        dir: c.dir.clone(), name: c.name.clone(), display: Some("Slot".into()),
+        changes: vec![("checkpoint".into(), Some(vec![5; 3]))],
+    };
+    let mut block = test_block();
+    let busy = saves_lock();
+    assert_eq!(submit_async(&OBJECT, &update, &raw mut *block), S_OK);
+    drop(busy);
+    extern "system" fn found(info: *const ContainerInfo, seen: *mut c_void) -> bool {
+        let info = unsafe { &*info };
+        unsafe { *seen.cast::<(u32, u64)>() = (info.blob_count, info.total_size) };
+        true
+    }
+    let mut seen = (0u32, 0u64);
+    report(&root, |n| n == "slot", (&raw mut seen).cast(), found);
+    assert_eq!(seen, (1, 3));
+    assert_eq!(xasync::XAsyncGetStatus(&raw mut *block, true), S_OK);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_a_queued_submit_skips_the_write_and_releases_its_turn() {
+    let root = test_root("cancel");
+    let update = Update {
+        dir: container_dir(&root, "slot"), name: "slot".into(), display: None,
+        changes: vec![("checkpoint".into(), Some(vec![1]))],
+    };
+    let mut block = test_block();
+    let ptr = &raw mut *block;
+    let busy = saves_lock();
+    assert_eq!(submit_async(&OBJECT, &update, ptr), S_OK);
+    xasync::XAsyncCancel(ptr);
+    drop(busy);
+    let _next = saves_lock();
+    assert_eq!(xasync::XAsyncGetStatus(ptr, false), xasync::E_ABORT);
+    assert!(!update.dir.exists());
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn panicking_jobs_complete_and_do_not_stop_the_worker() {
+    let root = test_root("panic");
+    let update = Update {
+        dir: container_dir(&root, "slot"), name: "slot".into(), display: None,
+        changes: Vec::new(),
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    let (panic_result, next_result, last_result) = (send.clone(), send.clone(), send);
+    let jobs: Vec<(Box<dyn FnOnce() -> bool + Send>, Box<dyn FnOnce(HRESULT) + Send>)> = vec![
+        (Box::new(|| panic!("test cancellation panic")), Box::new(move |hr| panic_result.send((0, hr)).unwrap())),
+        (Box::new(|| false), Box::new(move |hr| next_result.send((1, hr)).unwrap())),
+        (Box::new(|| false), Box::new(|_| panic!("test completion panic"))),
+        (Box::new(|| false), Box::new(move |hr| last_result.send((3, hr)).unwrap())),
+    ];
+    let busy = saves_lock();
+    let mut state = saves();
+    if !state.worker {
+        std::thread::Builder::new().name("game-save".into()).spawn(save_worker).unwrap();
+        state.worker = true;
+    }
+    for (i, (is_cancelled, complete)) in jobs.into_iter().enumerate() {
+        let mut update = update.clone();
+        update.changes = vec![("checkpoint".into(), Some(vec![i as u8]))];
+        let ticket = state.reserve();
+        state.pending.push_back(Submission { ticket, update, is_cancelled, complete });
+    }
+    drop(state);
+    drop(busy);
+
+    let timeout = std::time::Duration::from_secs(10);
+    assert_eq!(receive.recv_timeout(timeout), Ok((0, E_FAIL)));
+    assert_eq!(receive.recv_timeout(timeout), Ok((1, S_OK)));
+    assert_eq!(receive.recv_timeout(timeout), Ok((3, S_OK)));
+    let c = Container { dir: update.dir.clone(), name: update.name.clone() };
+    assert_eq!(read(&c, None).unwrap(), vec![("checkpoint".into(), vec![3])]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn spawn_failure_allows_immediate_callback_to_reenter_saves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "system" fn callback(_: *mut AsyncBlock) {
+        let _turn = saves_lock();
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let mut queue = std::ptr::null();
+    assert_eq!(xasync::XTaskQueueCreate(0, 3, &mut queue), S_OK);
+    let mut block = AsyncBlock { queue, context: std::ptr::null_mut(), callback: Some(callback), internal: [0; 4] };
+    assert_eq!(spawn_failed(saves(), &raw mut block), S_OK);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(submit_result(&OBJECT, &raw mut block), NO_ACCESS);
+    xasync::XTaskQueueCloseHandle(queue);
+}
+
+#[cfg(test)]
+#[test]
+fn drain_times_out_even_with_the_queue_locked() {
+    let _locked = saves();
+    assert!(!drain(std::time::Duration::from_millis(10)));
+}
+
+#[cfg(test)]
+#[test]
+fn drain_on_exit_writes_every_queued_save_before_returning() {
+    let root = test_root("drain");
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let mut blocks: Vec<Box<AsyncBlock>> = (0..4).map(|_| test_block()).collect();
+    let busy = saves_lock();
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let update = Update {
+            dir: c.dir.clone(), name: c.name.clone(), display: None,
+            changes: vec![(format!("blob{i}"), Some(vec![i as u8; 4]))],
+        };
+        assert_eq!(submit_async(&OBJECT, &update, &raw mut **block), S_OK);
+    }
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(busy);
+    });
+    drain_on_exit();
+    let landed = current_named(&c.dir, &c.name).unwrap().expect("drained saves are on disk");
+    assert_eq!(landed.blobs, ["blob0", "blob1", "blob2", "blob3"]);
+    for block in &mut blocks {
+        assert_eq!(xasync::XAsyncGetStatus(&raw mut **block, true), S_OK);
+    }
+    release.join().unwrap();
+    let expected: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("blob{i}"), vec![i as u8; 4])).collect();
+    assert_eq!(read(&c, None).unwrap(), expected);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn async_gamesave_defaults_on_and_has_a_kill_switch() {
+    use std::ffi::OsStr;
+    assert!(async_gamesave_enabled(None));
+    for on in ["", "1", "on", "TRUE", "yes", "bogus"] {
+        assert!(async_gamesave_enabled(Some(OsStr::new(on))), "{on}");
+    }
+    for off in ["0", "off", "False", " no "] {
+        assert!(!async_gamesave_enabled(Some(OsStr::new(off))), "{off}");
+    }
 }
 
 /// Deletes a container: renamed away (one step), then removed.
@@ -935,9 +1274,41 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+fn spawn_failed(state: std::sync::MutexGuard<'_, Saves>, block: *mut AsyncBlock) -> HRESULT {
+    drop(state);
+    xasync::finished(block, (&raw const SUBMIT).cast(), NO_ACCESS)
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !async_gamesave() {
+        let hr = update.submit(&saves_lock());
+        return xasync::finished(block, identity, hr);
+    }
+    let mut state = saves();
+    if !state.worker {
+        if std::thread::Builder::new().name("game-save".into()).spawn(save_worker).is_err() {
+            return spawn_failed(state, block);
+        }
+        state.worker = true;
+    }
+    let (is_cancelled, complete) = match xasync::begin_deferred(block, identity) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    let ticket = state.reserve();
+    state.pending.push_back(Submission {
+        ticket,
+        update,
+        is_cancelled: Box::new(is_cancelled),
+        complete: Box::new(complete),
+    });
+    drop(state);
+    READY.notify_all();
+    S_OK
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();

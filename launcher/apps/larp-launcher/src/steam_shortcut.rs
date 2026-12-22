@@ -1,7 +1,7 @@
 use super::*;
 use art::SLOTS;
 const MAX: u64 = 16 << 20;
-const NAME: &str = "Compatibility Launcher (larp)";
+const NAME: &str = "LMB Launcher (Larp More Better)";
 #[derive(Clone, Debug, PartialEq)]
 enum Data {
     Object(Vec<Node>),
@@ -116,7 +116,13 @@ impl VdfDoc {
         v
     }
     fn upsert(&mut self, exe: &Path, grid: &Path, proton: bool) -> Result<u32> {
-        ensure!(exe.is_absolute() && exe.file_name().is_some_and(|x| x == "larp-launcher.exe"));
+        ensure!(
+            exe.is_absolute()
+                && exe
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        );
         let path = exe.to_str().context("path")?;
         ensure!(!path.contains(['"', '\0', '\n']));
         let quoted = format!("\"{path}\"");
@@ -502,6 +508,14 @@ pub fn fixture(root: &Path) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supports_renamed_launcher_exe() {
+        let mut d = VdfDoc::parse(EMPTY).unwrap();
+        let r = std::env::current_dir().unwrap();
+        let exe = r.join("Play GTA VI.exe");
+        let id = d.upsert(&exe, &r, false).unwrap();
+        assert!(id & 0x80000000 != 0);
+    }
     #[test]
     fn five_slots() {
         let d = tempfile::tempdir().unwrap();

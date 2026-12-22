@@ -602,7 +602,7 @@ fn waits_on_card(doing: Doing) -> bool {
     matches!(doing, Doing::CardWait | Doing::CardSubmit)
 }
 
-fn notes() -> impl Iterator<Item = (Doing, u64)> {
+fn slot_notes() -> impl Iterator<Item = (Doing, u64)> {
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     SLOT[..taken].iter().map(|s| (Doing::from(s.what.load(Relaxed)), s.since.load(Relaxed)))
 }
@@ -699,7 +699,7 @@ fn keep_lease() {
             crate::frame::current(),
             crate::host::submitting_phase(),
             SAMPLE.pressure(now),
-            card_ms(now, notes()),
+            card_ms(now, slot_notes()),
         );
     }
 }

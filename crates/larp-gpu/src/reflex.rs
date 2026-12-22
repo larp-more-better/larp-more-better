@@ -60,17 +60,22 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::core::Interface;
 
+pub use crate::nvapi::{OutOfBandQueue, notify_out_of_band_queue};
+
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
-const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
 const SLEEP: u32 = 0x852C_D1D2;
 const SET_LATENCY_MARKER: u32 = 0xD998_4C05;
+const SET_ASYNC_FRAME_MARKER: u32 = crate::nvapi::ID_SET_ASYNC_FRAME_MARKER;
+const GET_LATENCY: u32 = crate::nvapi::ID_GET_LATENCY;
+const GET_SLEEP_STATUS: u32 = crate::nvapi::ID_GET_SLEEP_STATUS;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
 #[repr(C)]
@@ -95,24 +100,106 @@ struct Marker {
     reserved: [u8; 56],
 }
 
-const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
+/// `NV_ASYNC_FRAME_MARKER_PARAMS_V1` for `NvAPI_D3D12_SetAsyncFrameMarker` (`0x13c98f73`).
+#[repr(C)]
+struct AsyncMarker {
+    version: u32,
+    frame: u64,
+    kind: u32,
+    present_frame: u64,
+    reserved: [u8; 56],
+}
+
+/// `NV_GET_SLEEP_STATUS_PARAMS_V1` for `NvAPI_D3D_GetSleepStatus` (`0xaef96ca1`, 136 B / `0x0001_0088`).
+#[repr(C)]
+pub(crate) struct SleepStatus {
+    pub(crate) version: u32,
+    pub(crate) low_latency_mode: u8,
+    pub(crate) fs_vrr: u8,
+    pub(crate) cpl_vsync_on: u8,
+    pub(crate) sleep_interval_us: u32,
+    pub(crate) use_game_sleep: u8,
+    pub(crate) fullscreen_iflip: u8,
+    pub(crate) fg_multiplier: u8,
+    pub(crate) dfg_control: u8,
+    pub(crate) dfg_frame_time_target_us: u32,
+    pub(crate) reserved: [u8; 114],
+}
+
+/// Per-frame entry inside `NV_LATENCY_RESULT_PARAMS` (64-frame ring).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct FrameReport {
+    pub(crate) frame: u64,
+    pub(crate) input_sample: u64,
+    pub(crate) simulation_start: u64,
+    pub(crate) simulation_end: u64,
+    pub(crate) submit_start: u64,
+    pub(crate) submit_end: u64,
+    pub(crate) present_start: u64,
+    pub(crate) present_end: u64,
+    pub(crate) driver_start: u64,
+    pub(crate) driver_end: u64,
+    pub(crate) os_queue_start: u64,
+    pub(crate) os_queue_end: u64,
+    pub(crate) gpu_start: u64,
+    pub(crate) gpu_end: u64,
+    pub(crate) gpu_active_us: u32,
+    pub(crate) gpu_frame_us: u32,
+    pub(crate) camera_constructed: u64,
+    pub(crate) cross_adapter_copy_us: u32,
+    pub(crate) generated_frame_us: u32,
+    pub(crate) reserved: [u8; 104],
+}
+
+/// `NV_LATENCY_RESULT_PARAMS` v1 (`NvAPI_D3D_GetLatency`, `0x1a587f9c`).
+#[repr(C)]
+pub(crate) struct LatencyResult {
+    pub(crate) version: u32,
+    pub(crate) frames: [FrameReport; 64],
+    pub(crate) reserved: [u8; 32],
+}
+
+const _: () = assert!(
+    size_of::<SleepMode>() == 44
+        && size_of::<Marker>() == 88
+        && size_of::<AsyncMarker>() == 88
+        && size_of::<SleepStatus>() == 136
+        && size_of::<FrameReport>() == 240
+        && size_of::<LatencyResult>() == 15_400
+);
 
 /// A structure's version word: its size, and version 1 above it.
 const fn version<T>() -> u32 {
     size_of::<T>() as u32 | 1 << 16
 }
 
-/// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+/// `NV_LATENCY_MARKER_TYPE` (synchronous device/PCL markers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-enum Kind {
+pub enum Kind {
     SimulationStart = 0,
     SimulationEnd = 1,
     SubmitStart = 2,
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    PcLatencyPing = 8,
 }
+
+/// `NV_LATENCY_MARKER_TYPE` async out-of-band queue markers (`9..=12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AsyncKind {
+    OutOfBandRenderSubmitStart = 9,
+    OutOfBandRenderSubmitEnd = 10,
+    OutOfBandPresentStart = 11,
+    OutOfBandPresentEnd = 12,
+}
+
+type AsyncMarkerFn = unsafe extern "C" fn(*mut c_void, *mut AsyncMarker) -> i32;
+type GetLatencyFn = unsafe extern "C" fn(*mut c_void, *mut LatencyResult) -> i32;
+type GetSleepStatusFn = unsafe extern "C" fn(*mut c_void, *mut SleepStatus) -> i32;
 
 struct Api {
     /// Through Streamline (`crate::slfg`, whose frame generation needs its
@@ -123,6 +210,9 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    async_marker: Option<AsyncMarkerFn>,
+    get_latency: Option<GetLatencyFn>,
+    get_sleep_status: Option<GetSleepStatusFn>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -153,7 +243,6 @@ static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 const BACKEND_UNLOADED: u8 = 0;
 const BACKEND_NVAPI: u8 = 1;
-const BACKEND_SKODAR: u8 = 2;
 const BACKEND_STREAMLINE: u8 = 3;
 const EPOCH_MASK: u64 = (1 << 24) - 1;
 const SLEEP_REFUSALS_TO_LATCH: u32 = 3;
@@ -326,14 +415,13 @@ fn backend() -> u8 {
         Some(Ok(api)) => Some(api.streamline),
         _ => None,
     };
-    backend_from(loaded, crate::slfg::reflex_ready(), crate::skodar::reflex_ready(), crate::pacing::active())
+    backend_from(loaded, crate::slfg::reflex_ready(), crate::pacing::active())
 }
 
-fn backend_from(loaded: Option<bool>, sl_ready: bool, skodar_ready: bool, paced: bool) -> u8 {
+fn backend_from(loaded: Option<bool>, sl_ready: bool, paced: bool) -> u8 {
     match loaded {
-        Some(true) if skodar_ready => BACKEND_SKODAR,
         Some(true) => BACKEND_STREAMLINE,
-        Some(false) if paced && (sl_ready || skodar_ready) => BACKEND_UNLOADED,
+        Some(false) if paced && sl_ready => BACKEND_UNLOADED,
         Some(false) => BACKEND_NVAPI,
         None => BACKEND_UNLOADED,
     }
@@ -359,7 +447,6 @@ static BACKEND_MISMATCH: AtomicBool = AtomicBool::new(false);
 fn backend_name(backend: u8) -> &'static str {
     match backend {
         BACKEND_NVAPI => "nvapi",
-        BACKEND_SKODAR => "skodar_sl",
         BACKEND_STREAMLINE => "streamline",
         _ => "unloaded",
     }
@@ -424,7 +511,7 @@ fn wanted_now() -> u8 {
         }
         return Mode::Off as u8;
     }
-    if wanted == Mode::Off as u8 && (crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready())) && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {
@@ -493,6 +580,10 @@ fn reset_driver() {
     revoke_driver_credit();
     SLEEP_REFUSED.store(false, Relaxed);
     SLEEP_REFUSALS.store(0, Relaxed);
+    CPU_BYPASS_ACTIVE.store(false, Relaxed);
+    if let Ok(mut bypass) = CPU_BYPASS_STATE.lock() {
+        bypass.reset();
+    }
 }
 
 #[inline(never)]
@@ -542,13 +633,28 @@ fn publish_driver(driver: &Driver, before: &Driver, want: Setting, api: Option<&
     }
 }
 
+fn parse_use_markers(value: Option<&str>) -> u8 {
+    u8::from(parse_sleep_enabled(value))
+}
+
+fn use_markers_flag() -> u8 {
+    static USE_MARKERS: OnceLock<u8> = OnceLock::new();
+    *USE_MARKERS.get_or_init(|| {
+        let v = parse_use_markers(std::env::var("LARP_REFLEX_USE_MARKERS").ok().as_deref());
+        if v == 0 {
+            tracing::info!("Reflex: bUseMarkersToOptimize=0 (LARP_REFLEX_USE_MARKERS=0)");
+        }
+        v
+    })
+}
+
 fn sleep_mode(on: bool, boost: bool, interval_us: u32) -> SleepMode {
     SleepMode {
         version: version::<SleepMode>(),
         low_latency: u8::from(on),
         boost: u8::from(boost),
         minimum_interval_us: interval_us,
-        use_markers: 1,
+        use_markers: use_markers_flag(),
         use_min_queue_time: 0,
         reserved: [0; 30],
     }
@@ -564,7 +670,82 @@ fn nvapi_set(set: SetSleepMode, device: usize, s: Setting) -> i32 {
     let mut mode = sleep_mode(s.on(), s.mode == Mode::Boost as u8, s.interval_us);
     // SAFETY: the host device and a structure of the version it names. The
     // mode is the device's: a swap chain made later takes it.
-    unsafe { set(device as *mut c_void, &mut mode) }
+    let status = unsafe { set(device as *mut c_void, &mut mode) };
+    note_refused("NvAPI_D3D_SetSleepMode", status, &SLEEP_MODE_STATUS_SAID);
+    status
+}
+
+static SLEEP_MODE_STATUS_SAID: AtomicI32 = AtomicI32::new(0);
+static SLEEP_STATUS_SAID: AtomicI32 = AtomicI32::new(0);
+static MARKER_STATUS_SAID: AtomicI32 = AtomicI32::new(0);
+static ASYNC_STATUS_SAID: AtomicI32 = AtomicI32::new(0);
+
+fn note_refused(call: &'static str, status: i32, said: &AtomicI32) {
+    if status != 0 && said.swap(status, Relaxed) != status {
+        tracing::warn!(call, status, "Reflex: NVAPI refused a call (NvAPI_Status)");
+    }
+}
+
+const ASYNC_REFUSALS_BEFORE_OFF: u64 = 64;
+
+fn async_markers_give_up(refused_in_a_row: u64, ever_accepted: bool) -> bool {
+    !ever_accepted && refused_in_a_row >= ASYNC_REFUSALS_BEFORE_OFF
+}
+
+static ASYNC_REFUSED: AtomicU64 = AtomicU64::new(0);
+static ASYNC_REFUSED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+static ASYNC_EVER_ACCEPTED: AtomicBool = AtomicBool::new(false);
+static ASYNC_OFF: AtomicBool = AtomicBool::new(false);
+
+fn note_async_status(status: i32) {
+    if status == 0 {
+        ASYNC_EVER_ACCEPTED.store(true, Relaxed);
+        ASYNC_REFUSED_IN_A_ROW.store(0, Relaxed);
+        return;
+    }
+    ASYNC_REFUSED.fetch_add(1, Relaxed);
+    note_refused("NvAPI_D3D12_SetAsyncFrameMarker", status, &ASYNC_STATUS_SAID);
+    let in_a_row = ASYNC_REFUSED_IN_A_ROW.fetch_add(1, Relaxed) + 1;
+    if async_markers_give_up(in_a_row, ASYNC_EVER_ACCEPTED.load(Relaxed)) && !ASYNC_OFF.swap(true, Relaxed) {
+        tracing::warn!(
+            status,
+            in_a_row,
+            "Reflex: the driver refused every NvAPI_D3D12_SetAsyncFrameMarker on the present queue; async markers stop, PCL ETW markers and the out-of-band queue stay"
+        );
+    }
+}
+
+static LOW_LATENCY_REASSERTS: AtomicU32 = AtomicU32::new(0);
+const LOW_LATENCY_REASSERTS_MAX: u32 = 3;
+
+fn reassert_low_latency(status: Option<(bool, bool, bool, u32)>) {
+    if status.is_none_or(|s| s.0) || !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let Some(Ok(api)) = API.get() else { return };
+    if api.streamline {
+        return;
+    }
+    let attempt = LOW_LATENCY_REASSERTS.fetch_add(1, Relaxed);
+    if attempt >= LOW_LATENCY_REASSERTS_MAX {
+        return;
+    }
+    let Some(code) = resend_accepted_nvapi(&DRIVER, |setting| nvapi_set(api.set_sleep_mode, api.device, setting)) else { return };
+    if code == 0 {
+        ASYNC_REFUSED_IN_A_ROW.store(0, Relaxed);
+        ASYNC_OFF.store(false, Relaxed);
+    }
+    tracing::warn!(
+        code,
+        attempt = attempt + 1,
+        "Reflex: GetSleepStatus reports low latency mode off although the driver took it; NvAPI_D3D_SetSleepMode given again"
+    );
+}
+
+fn resend_accepted_nvapi(driver: &Mutex<Driver>, send: impl FnOnce(Setting) -> i32) -> Option<i32> {
+    let driver = driver.lock().unwrap_or_else(PoisonError::into_inner);
+    let setting = driver.accepted.filter(|a| a.backend == BACKEND_NVAPI && a.on())?;
+    Some(send(setting))
 }
 
 fn send_to(api: Option<&Result<Api, String>>, s: Setting) -> i32 {
@@ -581,19 +762,17 @@ fn send_to(api: Option<&Result<Api, String>>, s: Setting) -> i32 {
 }
 
 fn send(api: &Api, s: Setting) -> i32 {
-    route(s, api.streamline, crate::skodar::reflex_mode, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s))
+    route(s, api.streamline, crate::slfg::reflex_set, |s| nvapi_set(api.set_sleep_mode, api.device, s))
 }
 
 fn route(
     s: Setting,
     streamline: bool,
-    skodar: fn(u32, u32) -> i32,
     sl: fn(u32, u32) -> i32,
     nvapi: impl FnOnce(Setting) -> i32,
 ) -> i32 {
     let mode = streamline_mode(s.on(), s.mode == Mode::Boost as u8);
     match s.backend {
-        BACKEND_SKODAR if streamline => skodar(mode, s.interval_us),
         BACKEND_STREAMLINE if streamline => sl(mode, s.interval_us),
         BACKEND_NVAPI if !streamline => nvapi(s),
         _ if s.on() => -1,
@@ -635,8 +814,6 @@ fn reflex_can_limit(mode: u8) -> bool {
 fn generator_name() -> &'static str {
     if crate::xefg::on() {
         "xefg"
-    } else if crate::dlssfg::skodar_asked() {
-        "skodar"
     } else if crate::slfg::live() {
         "dlss_sl"
     } else if crate::dlssfg::running().is_some() {
@@ -647,7 +824,7 @@ fn generator_name() -> &'static str {
 }
 
 fn generated_counts() -> crate::pacing::FgCounts {
-    if (crate::dlssfg::skodar_asked() && crate::skodar::ready()) || crate::slfg::live() {
+    if crate::slfg::live() {
         let fg = crate::pacing::fg();
         let requested = if crate::dlssfg::asked_count() == 0 { 0 } else { fg.requested };
         crate::pacing::FgCounts { requested, ..fg }
@@ -788,9 +965,8 @@ fn paced_tick() -> Option<&'static Api> {
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() || crate::skodar::reflex_ready() {
+    if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -801,47 +977,52 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api {
+            streamline: true,
+            device: 0,
+            set_sleep_mode: unused_mode,
+            sleep: unused_sleep,
+            marker: unused_marker,
+            async_marker: None,
+            get_latency: None,
+            get_sleep_status: None,
+        });
     }
-    let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
-    // SAFETY: a terminated name.
-    let module = unsafe { LoadLibraryW(name.as_ptr()) };
-    if module.is_null() {
-        return Err("no nvapi64.dll: the card's driver is not NVIDIA's".into());
-    }
-    // SAFETY: a loaded module and a terminated name.
-    let query = unsafe { GetProcAddress(module, c"nvapi_QueryInterface".as_ptr().cast()) }
-        .ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
-    // SAFETY: NVAPI's one export, which takes a function's number and
-    // returns the function or null.
-    let query: unsafe extern "C" fn(u32) -> *mut c_void = unsafe { std::mem::transmute(query) };
+    crate::nvapi::ensure_initialized()?;
     let find = |id: u32, name: &str| {
-        // SAFETY: as above.
-        let f = unsafe { query(id) };
-        if f.is_null() { Err(format!("NVAPI has no {name}")) } else { Ok(f) }
+        crate::nvapi::query_interface(id).ok_or_else(|| format!("NVAPI has no {name}"))
     };
-    // SAFETY: each is NVAPI's function of that number, with its signature
-    // from NVAPI's header.
-    let (initialize, set_sleep_mode, sleep, marker) = unsafe {
+    // SAFETY: each pointer is resolved from `nvapi_QueryInterface` and transmuted to NVIDIA's C ABI signature.
+    let (set_sleep_mode, sleep, marker, async_marker, get_latency, get_sleep_status) = unsafe {
         (
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> i32>(find(INITIALIZE, "NvAPI_Initialize")?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(find(
                 SET_SLEEP_MODE,
                 "NvAPI_D3D_SetSleepMode",
             )?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> i32>(find(SLEEP, "NvAPI_D3D_Sleep")?),
-            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32>(find(
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void) -> i32>(find(SLEEP, "NvAPI_D3D_Sleep")?),
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32>(find(
                 SET_LATENCY_MARKER,
                 "NvAPI_D3D_SetLatencyMarker",
             )?),
+            crate::nvapi::query_interface(SET_ASYNC_FRAME_MARKER)
+                .map(|p| std::mem::transmute::<*const c_void, AsyncMarkerFn>(p)),
+            crate::nvapi::query_interface(GET_LATENCY)
+                .map(|p| std::mem::transmute::<*const c_void, GetLatencyFn>(p)),
+            crate::nvapi::query_interface(GET_SLEEP_STATUS)
+                .map(|p| std::mem::transmute::<*const c_void, GetSleepStatusFn>(p)),
         )
     };
-    // SAFETY: NVAPI's initialisation, which takes nothing.
-    let status = unsafe { initialize() };
-    if status != 0 {
-        return Err(format!("NvAPI_Initialize: status {status}"));
-    }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    pclstats::ensure_registered();
+    Ok(Api {
+        streamline: false,
+        device: host.device.as_raw() as usize,
+        set_sleep_mode,
+        sleep,
+        marker,
+        async_marker,
+        get_latency,
+        get_sleep_status,
+    })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -851,9 +1032,20 @@ fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
 }
 
-/// The frame of the tick being run (only the update thread ticks), and the
-/// last one whose heaps flipped.
+/// The frame of the tick being run (only the update thread ticks), whether its
+/// simulation marker window is still open (`SIM_OPEN`), and the last one whose heaps flipped.
 static TICK: AtomicU64 = AtomicU64::new(0);
+static TICK_TID: AtomicU32 = AtomicU32::new(0);
+static SIM_OPEN: AtomicU64 = AtomicU64::new(0);
+static INPUT_SAMPLED_FRAME: AtomicU64 = AtomicU64::new(0);
+static INPUT_SAMPLE_QPC: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn current_tid() -> u32 {
+    // SAFETY: Win32 thread-local TEB read, infallible.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+static PING_PENDING: AtomicBool = AtomicBool::new(false);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The frame the update thread has built and the render thread has not
@@ -911,21 +1103,365 @@ fn say_mismatch(epoch: u64) {
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     let Some(backend) = call_backend() else { return };
+    let _ = backend;
     if api.streamline {
-        let status = if backend == BACKEND_SKODAR {
-            crate::skodar::reflex_marker(kind as u32, frame)
-        } else {
-            crate::slfg::pcl_marker(frame, kind as u32)
-        };
+        let status = crate::slfg::pcl_marker(frame, kind as u32);
         if status != 0 {
             REFUSED.fetch_add(1, Relaxed);
+            note_refused("Streamline Reflex marker", status, &MARKER_STATUS_SAID);
         }
         return;
     }
+    pclstats::marker(kind as u32, frame);
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
-    if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
+    let status = unsafe { (api.marker)(api.device as *mut c_void, &mut marker) };
+    if status != 0 {
         REFUSED.fetch_add(1, Relaxed);
+        note_refused("NvAPI_D3D_SetLatencyMarker", status, &MARKER_STATUS_SAID);
+    }
+}
+
+static PRESENT_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static LATCHED_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn present_frame_id(kind: AsyncKind, seq: &AtomicU64, latched: &AtomicU64) -> u64 {
+    match kind {
+        AsyncKind::OutOfBandPresentStart => {
+            let id = seq.fetch_add(1, Relaxed) + 1;
+            latched.store(id, Relaxed);
+            id
+        }
+        AsyncKind::OutOfBandPresentEnd => match latched.load(Relaxed) {
+            0 => seq.load(Relaxed).max(1),
+            id => id,
+        },
+        AsyncKind::OutOfBandRenderSubmitStart | AsyncKind::OutOfBandRenderSubmitEnd => seq.load(Relaxed) + 1,
+    }
+}
+
+/// Emits an asynchronous out-of-band queue marker (`9..=12`) via `NvAPI_D3D12_SetAsyncFrameMarker`
+/// (`0x13c98f73`) and `PCLStats` ETW on `BACKEND_NVAPI`, with a monotonic per-present `presentFrameID`.
+pub fn async_frame_marker(queue: &ID3D12CommandQueue, frame_id: u64, kind: AsyncKind) {
+    if frame_id == 0 || !ACTIVE.load(Relaxed) || !crate::present_queue::out_of_band_accepted() {
+        return;
+    }
+    let Some(Ok(api)) = API.get() else { return };
+    if api.streamline || call_backend() != Some(BACKEND_NVAPI) {
+        return;
+    }
+    pclstats::marker(kind as u32, frame_id);
+    let present_frame = present_frame_id(kind, &PRESENT_FRAME_SEQ, &LATCHED_PRESENT_FRAME);
+    if let Some(set_async) = api.async_marker.filter(|_| !ASYNC_OFF.load(Relaxed)) {
+        let mut params =
+            AsyncMarker { version: version::<AsyncMarker>(), frame: frame_id, kind: kind as u32, present_frame, reserved: [0; 56] };
+        // SAFETY: `queue.as_raw()` is a live `ID3D12CommandQueue` and `params` has `NV_ASYNC_FRAME_MARKER_PARAMS_V1` layout.
+        note_async_status(unsafe { set_async(queue.as_raw(), &mut params) });
+    }
+}
+
+/// Current active presentation frame ID (or latest tick frame ID while Reflex is active), 0 when off.
+pub(crate) fn active_present_frame() -> u64 {
+    if !ACTIVE.load(Relaxed) {
+        return 0;
+    }
+    let p = PRESENTING.load(Relaxed);
+    if p != 0 { p } else { LAST.load(Relaxed) }
+}
+
+/// Latest latched QPC timestamp (ticks) when input was sampled for the active tick,
+/// falling back to [`crate::slfg::abi::live_qpc_ticks`] before the first tick sample.
+#[inline]
+pub(crate) fn input_sample_qpc() -> u64 {
+    let latched = INPUT_SAMPLE_QPC.load(Relaxed);
+    if latched != 0 {
+        latched
+    } else {
+        crate::slfg::abi::live_qpc_ticks()
+    }
+}
+
+/// Latches the tick's input-sample QPC timestamp once for the active tick frame
+/// (`SIM_OPEN == frame`) on the simulation thread; the deprecated `INPUT_SAMPLE` marker is not sent.
+pub fn input_sampled() {
+    let frame = TICK.load(Relaxed);
+    if frame == 0 || SIM_OPEN.load(Relaxed) != frame {
+        return;
+    }
+    let tid = TICK_TID.load(Relaxed);
+    if tid != 0 && current_tid() != tid {
+        return;
+    }
+    latch_input_sample(frame);
+}
+
+fn latch_input_sample(frame: u64) {
+    if frame != 0 && INPUT_SAMPLED_FRAME.swap(frame, Relaxed) != frame {
+        INPUT_SAMPLE_QPC.store(crate::slfg::abi::live_qpc_ticks(), Relaxed);
+    }
+}
+
+/// Queries `NvAPI_D3D12_GetSleepStatus` (`0xaef96ca1`) when running on raw-NVAPI Reflex.
+#[cfg(test)]
+pub(crate) fn probe_silicon_interfaces(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    queue: &ID3D12CommandQueue,
+) -> (Option<i32>, Option<i32>, Option<i32>) {
+    if let Some(p) = crate::nvapi::query_interface(SET_SLEEP_MODE) {
+        unsafe {
+            let set_mode =
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32>(p);
+            let mut mode = SleepMode {
+                version: version::<SleepMode>(),
+                low_latency: 1,
+                boost: 0,
+                minimum_interval_us: 0,
+                use_markers: 1,
+                use_min_queue_time: 0,
+                reserved: [0; 30],
+            };
+            let _ = set_mode(device.as_raw(), &mut mode);
+        }
+    }
+    if let Some(p) = crate::nvapi::query_interface(SET_LATENCY_MARKER) {
+        unsafe {
+            let set_mark =
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32>(p);
+            for kind in [Kind::SimulationStart, Kind::SimulationEnd, Kind::SubmitStart, Kind::SubmitEnd, Kind::PresentStart] {
+                let mut m = Marker {
+                    version: version::<Marker>(),
+                    frame: 1,
+                    kind: kind as u32,
+                    reserved0: 0,
+                    reserved: [0; 56],
+                };
+                let _ = set_mark(device.as_raw(), &mut m);
+            }
+        }
+    }
+    let rc_async = crate::nvapi::query_interface(SET_ASYNC_FRAME_MARKER).map(|p| unsafe {
+        let f = std::mem::transmute::<*const c_void, AsyncMarkerFn>(p);
+        let mut params = AsyncMarker {
+            version: version::<AsyncMarker>(),
+            frame: 1,
+            kind: AsyncKind::OutOfBandPresentStart as u32,
+            present_frame: 1,
+            reserved: [0; 56],
+        };
+        f(queue.as_raw(), &mut params)
+    });
+    let rc_sleep_status = crate::nvapi::query_interface(GET_SLEEP_STATUS).map(|p| unsafe {
+        let f = std::mem::transmute::<*const c_void, GetSleepStatusFn>(p);
+        let mut status = SleepStatus {
+            version: version::<SleepStatus>(),
+            low_latency_mode: 0,
+            fs_vrr: 0,
+            cpl_vsync_on: 0,
+            sleep_interval_us: 0,
+            use_game_sleep: 0,
+            fullscreen_iflip: 0,
+            fg_multiplier: 0,
+            dfg_control: 0,
+            dfg_frame_time_target_us: 0,
+            reserved: [0; 114],
+        };
+        f(device.as_raw(), &mut status)
+    });
+    let rc_latency = crate::nvapi::query_interface(GET_LATENCY).map(|p| unsafe {
+        let f = std::mem::transmute::<*const c_void, GetLatencyFn>(p);
+        let layout = std::alloc::Layout::new::<LatencyResult>();
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<LatencyResult>();
+        assert!(!ptr.is_null());
+        let mut box_lat = Box::from_raw(ptr);
+        box_lat.version = version::<LatencyResult>();
+        f(device.as_raw(), &raw mut *box_lat)
+    });
+    (rc_async, rc_sleep_status, rc_latency)
+}
+
+pub fn sleep_status() -> Option<(bool, bool, bool, u32)> {
+    let Some(Ok(api)) = API.get() else { return None };
+    if api.streamline {
+        return None;
+    }
+    let get_status = api.get_sleep_status?;
+    let mut params = SleepStatus {
+        version: version::<SleepStatus>(),
+        low_latency_mode: 0,
+        fs_vrr: 0,
+        cpl_vsync_on: 0,
+        sleep_interval_us: 0,
+        use_game_sleep: 0,
+        fullscreen_iflip: 0,
+        fg_multiplier: 0,
+        dfg_control: 0,
+        dfg_frame_time_target_us: 0,
+        reserved: [0; 114],
+    };
+    // SAFETY: live D3D12 device pointer and versioned `NV_GET_SLEEP_STATUS_PARAMS_V1` out-struct.
+    let code = unsafe { get_status(api.device as *mut c_void, &mut params) };
+    (code == 0).then_some((
+        params.low_latency_mode != 0,
+        params.fs_vrr != 0,
+        params.cpl_vsync_on != 0,
+        params.sleep_interval_us,
+    ))
+}
+
+/// Registered `PC_Latency_Stats_Ping` window message ID.
+pub fn ping_message_id() -> u32 {
+    pclstats::ping_message_id()
+}
+
+/// Called from `host.rs` `window_proc` / `alt_enter` / `WH_GETMESSAGE` when a Win32 message arrives.
+/// Returns `true` if `message` is `PC_Latency_Stats_Ping`, queuing `Kind::PcLatencyPing = 8` for the next `tick_begin`.
+pub fn note_pcl_ping_message(message: u32) -> bool {
+    let id = pclstats::ping_message_id();
+    if id != 0 && message == id {
+        PING_PENDING.store(true, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Rolling 16-frame EMA hysteresis state for dynamic CPU-bound pre-tick sleep bypass
+/// (`LARP_REFLEX_CPU_BYPASS`, default OFF; `1` opts in).
+#[derive(Clone, Copy, Debug, Default)]
+struct CpuSleepBypass {
+    seeded: bool,
+    cpu_ema_us: f64,
+    gpu_ema_us: f64,
+    consecutive_cpu_bound: u8,
+    bypassed: bool,
+}
+
+impl CpuSleepBypass {
+    const EMA_ALPHA: f64 = 2.0 / 17.0; // N = 16 rolling EMA
+    const ENGAGE_RATIO: f64 = 0.92;
+    const REARM_RATIO: f64 = 0.85;
+    const ENGAGE_CONSECUTIVE: u8 = 8;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, cpu_frame_us: u64, gpu_busy_us: u64, active_cap_pacing: bool) -> bool {
+        if active_cap_pacing {
+            self.consecutive_cpu_bound = 0;
+            self.bypassed = false;
+            return false;
+        }
+        if cpu_frame_us == 0 || gpu_busy_us == 0 {
+            return self.bypassed;
+        }
+        let cpu = cpu_frame_us as f64;
+        let gpu = gpu_busy_us as f64;
+        if !self.seeded {
+            self.cpu_ema_us = cpu;
+            self.gpu_ema_us = gpu;
+            self.seeded = true;
+        } else {
+            self.cpu_ema_us += Self::EMA_ALPHA * (cpu - self.cpu_ema_us);
+            self.gpu_ema_us += Self::EMA_ALPHA * (gpu - self.gpu_ema_us);
+        }
+        if !self.bypassed {
+            if self.cpu_ema_us >= Self::ENGAGE_RATIO * self.gpu_ema_us {
+                self.consecutive_cpu_bound = self.consecutive_cpu_bound.saturating_add(1);
+                if self.consecutive_cpu_bound >= Self::ENGAGE_CONSECUTIVE {
+                    self.bypassed = true;
+                }
+            } else {
+                self.consecutive_cpu_bound = 0;
+            }
+        } else if self.cpu_ema_us < Self::REARM_RATIO * self.gpu_ema_us {
+            self.bypassed = false;
+            self.consecutive_cpu_bound = 0;
+        }
+        self.bypassed
+    }
+}
+
+static CPU_BYPASS_STATE: Mutex<CpuSleepBypass> = Mutex::new(CpuSleepBypass {
+    seeded: false,
+    cpu_ema_us: 0.0,
+    gpu_ema_us: 0.0,
+    consecutive_cpu_bound: 0,
+    bypassed: false,
+});
+static CPU_BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_TICK_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+static LAST_DRIVER_GPU_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_LATENCY_P50_US: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+static LAST_LATENCY_TOTAL_P50_US: AtomicU32 = AtomicU32::new(0);
+
+/// Latest 1 Hz p50 total driver latency reported by Reflex GetLatency, in milliseconds (0 when unavailable).
+pub(crate) fn last_latency_p50_ms() -> f32 {
+    LAST_LATENCY_TOTAL_P50_US.load(Relaxed) as f32 / 1000.0
+}
+static PRESENT_FRAME_SEQ_LINED: AtomicU64 = AtomicU64::new(0);
+static SLEEP_BYPASSED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn cpu_bypass_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = testing::CPU_BYPASS.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_cpu_bypass(std::env::var("LARP_REFLEX_CPU_BYPASS").ok().as_deref());
+        if on {
+            tracing::info!("Reflex: dynamic CPU-bound sleep bypass enabled (LARP_REFLEX_CPU_BYPASS=1)");
+        }
+        on
+    })
+}
+
+fn active_reflex_cap_pacing() -> bool {
+    if crate::pacing::active() {
+        SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner).limit_us != 0
+    } else {
+        applied().setting.interval_us != 0
+    }
+}
+
+/// Feeds per-frame CPU and GPU busy durations from `host.rs` (`Meter::frame`) into the
+/// 16-frame EMA hysteresis controller for `LARP_REFLEX_CPU_BYPASS`.
+pub(crate) fn note_frame_timings(
+    interval_us: u64,
+    raw_cpu_before_present_us: u64,
+    submission_gpu_wait_us: u64,
+    card_gpu_busy_us: Option<u64>,
+) {
+    if !ACTIVE.load(Relaxed) || !cpu_bypass_enabled() || interval_us == 0 {
+        return;
+    }
+    let gpu_busy_us = card_gpu_busy_us
+        .filter(|&g| g > 0)
+        .unwrap_or_else(|| LAST_DRIVER_GPU_ACTIVE_US.load(Relaxed));
+    if gpu_busy_us == 0 {
+        return;
+    }
+    let last_sleep = LAST_TICK_SLEEP_US.load(Relaxed);
+    let base_cpu = if raw_cpu_before_present_us > 0 { raw_cpu_before_present_us } else { interval_us };
+    let cpu_frame_us = base_cpu
+        .saturating_sub(submission_gpu_wait_us)
+        .saturating_sub(last_sleep);
+    let cap_active = active_reflex_cap_pacing();
+    let mut state = CPU_BYPASS_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let was = state.bypassed;
+    let now = state.observe(cpu_frame_us, gpu_busy_us, cap_active);
+    let (cpu_ema, gpu_ema) = (state.cpu_ema_us, state.gpu_ema_us);
+    drop(state);
+    CPU_BYPASS_ACTIVE.store(now, Relaxed);
+    if now != was {
+        tracing::debug!(
+            bypass = now,
+            cpu_ema_us = cpu_ema as u64,
+            gpu_ema_us = gpu_ema as u64,
+            cap_active,
+            "Reflex: dynamic CPU-bound sleep bypass transition"
+        );
     }
 }
 
@@ -943,6 +1479,10 @@ fn note_sleep(refused: bool) {
             "fg_cap degraded: the driver refused the Reflex sleep; the frame clock paces the cap"
         );
     }
+}
+
+fn parse_cpu_bypass(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
@@ -997,19 +1537,39 @@ pub fn tick_begin() {
 
 fn begin_tick(api: Option<&Api>) {
     let Some(api) = api else {
+        TICK_TID.store(0, Relaxed);
+        SIM_OPEN.store(0, Relaxed);
+        LAST_TICK_SLEEP_US.store(0, Relaxed);
         arm_after_sleep(crate::pacing::active(), None);
         larp_core::phase::tick_begin(0);
         return;
     };
     let frame = number();
     let slept_us = sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0);
+    LAST_TICK_SLEEP_US.store(slept_us, Relaxed);
+    record_sleep_sample(slept_us);
     larp_core::phase::tick_begin(slept_us);
+    TICK_TID.store(current_tid(), Relaxed);
     TICK.store(frame, Relaxed);
+    SIM_OPEN.store(frame, Relaxed);
+    if PING_PENDING.swap(false, Relaxed) {
+        mark(api, frame, Kind::PcLatencyPing);
+    }
     mark(api, frame, Kind::SimulationStart);
 }
 
 fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     let paced = crate::pacing::active();
+    let cap_pacing = if paced {
+        SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner).limit_us != 0
+    } else {
+        false
+    };
+    if !api.streamline && !cap_pacing && CPU_BYPASS_ACTIVE.load(Relaxed) && cpu_bypass_enabled() {
+        SLEEP_BYPASSED_COUNT.fetch_add(1, Relaxed);
+        arm_after_sleep(paced, None);
+        return None;
+    }
     let sleeps = if paced { DRIVER_SLEEPS.load(Relaxed) && !floor_took_over() } else { sleep_enabled() };
     let Some(backend) = sleeps.then(call_backend).flatten() else {
         arm_after_sleep(paced, None);
@@ -1018,12 +1578,9 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
     let epoch = SLEEP_EPOCH.load(Acquire);
     let before = Instant::now();
+    let _ = backend;
     let status = if api.streamline {
-        if backend == BACKEND_SKODAR {
-            crate::skodar::reflex_sleep(frame)
-        } else {
-            crate::slfg::reflex_sleep(frame)
-        }
+        crate::slfg::reflex_sleep(frame)
     } else {
         // SAFETY: the host device.
         Some(unsafe { (api.sleep)(api.device as *mut c_void) })
@@ -1035,6 +1592,7 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
     let refused = status != 0;
     if refused {
         REFUSED.fetch_add(1, Relaxed);
+        note_refused("NvAPI_D3D_Sleep", status, &SLEEP_STATUS_SAID);
     }
     note_sleep(refused);
     arm_after_sleep(paced, (!refused).then_some((backend, epoch)));
@@ -1048,25 +1606,36 @@ fn slept(us: u64) {
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
-/// The game tick [`tick_begin`] opened has returned.
+/// The game tick [`tick_begin`] opened has returned. Only emits `SimulationEnd` on
+/// non-flip ticks that have not already closed `SIM_OPEN` at [`frame_built`].
 pub fn tick_end() {
     larp_core::phase::tick_end();
+    TICK_TID.store(0, Relaxed);
     let frame = TICK.swap(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::SimulationEnd);
+    if frame != 0 && SIM_OPEN.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok() {
+        latch_input_sample(frame);
+        if let Some(api) = api() {
+            mark(api, frame, Kind::SimulationEnd);
+        }
     }
 }
 
-/// The update thread flips the frame heaps: the tick it is in has a frame
-/// for the render thread. Outside a tick (the title's start and end) and at
-/// a tick's second flip, nothing.
+/// The update thread flips the frame heaps at the simulation-to-render handoff
+/// (right before RAGE's `3.74-4.54 ms` `T_render` wait): closes `SimulationEnd (1)`
+/// idempotently via `SIM_OPEN` and hands the tick's frame number to the render thread.
 pub fn frame_built() {
     larp_core::phase::flip();
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 {
+        if SIM_OPEN.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok() {
+            latch_input_sample(frame);
+            if let Some(api) = api() {
+                mark(api, frame, Kind::SimulationEnd);
+            }
+        }
+        if FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -1134,6 +1703,460 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+        maybe_log_latency_1hz(api);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LatencyBreakdown {
+    count: usize,
+    max_frame: u64,
+    latest_gpu_render_us: u64,
+    sim_us: [u64; 2],
+    submit_us: [u64; 2],
+    os_queue_us: [u64; 2],
+    gpu_render_us: [u64; 2],
+    total_driver_lat_us: [u64; 2],
+    sleep_us: [u64; 2],
+}
+
+fn percentile_pair(values: &mut [u64]) -> [u64; 2] {
+    if values.is_empty() {
+        return [0, 0];
+    }
+    values.sort_unstable();
+    let last = values.len() - 1;
+    let at = |q: f64| values[((last as f64) * q).round() as usize];
+    [at(0.50), at(0.95)]
+}
+
+fn summarize_latency_reports(
+    reports: &[FrameReport],
+    prev_max_frame: u64,
+    sleep_samples: &[u64],
+) -> Option<LatencyBreakdown> {
+    let mut sim = Vec::with_capacity(64);
+    let mut submit = Vec::with_capacity(64);
+    let mut os_q = Vec::with_capacity(64);
+    let mut gpu = Vec::with_capacity(64);
+    let mut total = Vec::with_capacity(64);
+    let mut max_frame = prev_max_frame;
+    let mut latest_gpu_render_us = 0u64;
+
+    for r in reports {
+        if r.frame <= prev_max_frame || r.simulation_start == 0 || r.gpu_end < r.simulation_start {
+            continue;
+        }
+        let gpu_us = if r.gpu_active_us != 0 {
+            u64::from(r.gpu_active_us)
+        } else {
+            r.gpu_end.saturating_sub(r.gpu_start)
+        };
+        if r.frame >= max_frame {
+            max_frame = r.frame;
+            latest_gpu_render_us = gpu_us;
+        }
+        sim.push(r.simulation_end.saturating_sub(r.simulation_start));
+        submit.push(r.submit_end.saturating_sub(r.submit_start));
+        os_q.push(r.os_queue_end.saturating_sub(r.os_queue_start));
+        gpu.push(gpu_us);
+        total.push(r.gpu_end.saturating_sub(r.simulation_start));
+    }
+    if sim.is_empty() {
+        return None;
+    }
+    let mut sleeps = sleep_samples.to_vec();
+    Some(LatencyBreakdown {
+        count: sim.len(),
+        max_frame,
+        latest_gpu_render_us,
+        sim_us: percentile_pair(&mut sim),
+        submit_us: percentile_pair(&mut submit),
+        os_queue_us: percentile_pair(&mut os_q),
+        gpu_render_us: percentile_pair(&mut gpu),
+        total_driver_lat_us: percentile_pair(&mut total),
+        sleep_us: percentile_pair(&mut sleeps),
+    })
+}
+
+struct LatencyTracker {
+    last_log: Instant,
+    last_frame_id: u64,
+    sleep_samples: Vec<u64>,
+}
+
+static LATENCY_TRACKER: OnceLock<Mutex<LatencyTracker>> = OnceLock::new();
+
+fn latency_tracker() -> &'static Mutex<LatencyTracker> {
+    LATENCY_TRACKER.get_or_init(|| {
+        Mutex::new(LatencyTracker {
+            last_log: Instant::now(),
+            last_frame_id: 0,
+            sleep_samples: Vec::with_capacity(256),
+        })
+    })
+}
+
+fn record_sleep_sample(us: u64) {
+    if let Ok(mut tracker) = latency_tracker().try_lock()
+        && tracker.sleep_samples.len() < 1024
+    {
+        tracker.sleep_samples.push(us);
+    }
+}
+
+fn maybe_log_latency_1hz(api: &Api) {
+    if api.streamline {
+        return;
+    }
+    let Some(get_latency) = api.get_latency else { return };
+    let (prev_max_frame, sleep_samples) = {
+        let Ok(mut tracker) = latency_tracker().try_lock() else { return };
+        if tracker.last_log.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        tracker.last_log = Instant::now();
+        (tracker.last_frame_id, std::mem::take(&mut tracker.sleep_samples))
+    };
+
+    // Allocate 15.4 KiB `NV_LATENCY_RESULT_PARAMS` on the heap rather than the render/submit stack.
+    // SAFETY: `LatencyResult` is plain integer/array data (`#[repr(C)]`), valid when zero-initialized.
+    let mut box_res: Box<LatencyResult> = unsafe {
+        let layout = std::alloc::Layout::new::<LatencyResult>();
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<LatencyResult>();
+        if ptr.is_null() {
+            return;
+        }
+        Box::from_raw(ptr)
+    };
+    box_res.version = version::<LatencyResult>();
+    // SAFETY: `api.device` is the live `ID3D12Device` and `box_res` has `NV_LATENCY_RESULT_PARAMS_VER1` layout.
+    let status = unsafe { get_latency(api.device as *mut c_void, &raw mut *box_res) };
+    if status != 0 {
+        return;
+    }
+    let Some(summary) = summarize_latency_reports(&box_res.frames, prev_max_frame, &sleep_samples) else {
+        return;
+    };
+    if summary.latest_gpu_render_us > 0 {
+        LAST_DRIVER_GPU_ACTIVE_US.store(summary.latest_gpu_render_us, Relaxed);
+    }
+    if let Ok(mut tracker) = latency_tracker().lock() {
+        tracker.last_frame_id = tracker.last_frame_id.max(summary.max_frame);
+    }
+    *LAST_LATENCY_P50_US.lock().unwrap_or_else(PoisonError::into_inner) =
+        [summary.sim_us[0], summary.submit_us[0], summary.os_queue_us[0], summary.gpu_render_us[0]];
+    LAST_LATENCY_TOTAL_P50_US.store(summary.total_driver_lat_us[0].min(u64::from(u32::MAX)) as u32, Relaxed);
+    tracing::info!(
+        target: "larp_gpu::reflex_latency",
+        frames = summary.count,
+        sim_us = ?summary.sim_us,
+        submit_us = ?summary.submit_us,
+        os_queue_us = ?summary.os_queue_us,
+        gpu_render_us = ?summary.gpu_render_us,
+        total_driver_lat_us = ?summary.total_driver_lat_us,
+        sleep_us = ?summary.sleep_us,
+        cpu_bypass = CPU_BYPASS_ACTIVE.load(Relaxed),
+        "Reflex GetLatency 1Hz p50/p95 stage breakdown (us)"
+    );
+}
+
+/// Native Windows `PCLStats` TraceLogging ETW provider (`0D216F06-82A6-4D49-BC4F-8F38AE56EFAB`)
+/// and `PC_Latency_Stats_Ping` responder so PresentMon `v2.6.1 --track_pc_latency` reports real
+/// `MsPCLatency` on `BACKEND_NVAPI`.
+mod pclstats {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+    use windows::core::{GUID, w};
+
+    /// `PCLStatsTraceLoggingProvider` GUID `{0D216F06-82A6-4D49-BC4F-8F38AE56EFAB}`.
+    pub(super) static PROVIDER_GUID: GUID =
+        GUID::from_u128(0x0d21_6f06_82a6_4d49_bc4f_8f38_ae56_efab);
+
+    const EVENT_PROVIDER_SET_TRAITS: u32 = 2;
+    const EVENT_DATA_DESCRIPTOR_TYPE_NONE: u32 = 0;
+    const EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA: u32 = 1;
+    const EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA: u32 = 2;
+
+    const EVENT_CONTROL_CODE_DISABLE_PROVIDER: u32 = 0;
+    const EVENT_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
+    const EVENT_CONTROL_CODE_CAPTURE_STATE: u32 = 2;
+
+    const TLG_CHANNEL_TRACELOGGING: u8 = 11;
+    const TLG_LEVEL_INFO: u8 = 4;
+
+    /// TraceLogging scalar `TlgIn_t` type tags from `TraceLoggingProvider.h`.
+    pub(super) const TLG_IN_UINT32: u8 = 8;
+    pub(super) const TLG_IN_UINT64: u8 = 10;
+
+    /// ProviderTraits: `[u16 Size = 31, "PCLStatsTraceLoggingProvider\0"]`.
+    pub(super) const PROVIDER_METADATA: [u8; 31] = [
+        31, 0, b'P', b'C', b'L', b'S', b't', b'a', b't', b's', b'T', b'r', b'a', b'c', b'e', b'L',
+        b'o', b'g', b'g', b'i', b'n', b'g', b'P', b'r', b'o', b'v', b'i', b'd', b'e', b'r', 0,
+    ];
+
+    /// EventMetadata for `"PCLStatsInit"` (0 fields): `[u16 Size = 16, u8 Tags = 0, "PCLStatsInit\0"]`.
+    pub(super) const INIT_EVENT_METADATA: [u8; 16] = [
+        16, 0, 0, b'P', b'C', b'L', b'S', b't', b'a', b't', b's', b'I', b'n', b'i', b't', 0,
+    ];
+
+    /// EventMetadata for `"PCLStatsFlags"` (`Flags: u32`): `[u16 Size = 24, u8 Tags = 0, "PCLStatsFlags\0", "Flags\0", TlgInUINT32]`.
+    pub(super) const FLAGS_EVENT_METADATA: [u8; 24] = [
+        24, 0, 0, b'P', b'C', b'L', b'S', b't', b'a', b't', b's', b'F', b'l', b'a', b'g', b's', 0,
+        b'F', b'l', b'a', b'g', b's', 0, TLG_IN_UINT32,
+    ];
+
+    /// EventMetadata for `"PCLStatsInput"` (`MsgId: u32`): `[u16 Size = 24, u8 Tags = 0, "PCLStatsInput\0", "MsgId\0", TlgInUINT32]`.
+    pub(super) const INPUT_EVENT_METADATA: [u8; 24] = [
+        24, 0, 0, b'P', b'C', b'L', b'S', b't', b'a', b't', b's', b'I', b'n', b'p', b'u', b't', 0,
+        b'M', b's', b'g', b'I', b'd', 0, TLG_IN_UINT32,
+    ];
+
+    /// EventMetadata for `"PCLStatsEvent"` (`Marker: u32`, `FrameID: u64`):
+    /// `[u16 Size = 34, u8 Tags = 0, "PCLStatsEvent\0", "Marker\0", TlgInUINT32, "FrameID\0", TlgInUINT64]`.
+    pub(super) const MARKER_EVENT_METADATA: [u8; 34] = [
+        34, 0, 0, b'P', b'C', b'L', b'S', b't', b'a', b't', b's', b'E', b'v', b'e', b'n', b't', 0,
+        b'M', b'a', b'r', b'k', b'e', b'r', 0, TLG_IN_UINT32, b'F', b'r', b'a', b'm', b'e', b'I',
+        b'D', 0, TLG_IN_UINT64,
+    ];
+
+    #[repr(C)]
+    struct EventDescriptor {
+        id: u16,
+        version: u8,
+        channel: u8,
+        level: u8,
+        opcode: u8,
+        task: u16,
+        keyword: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EventDataDescriptor {
+        ptr: u64,
+        size: u32,
+        reserved: u32,
+    }
+
+    type EnableCallback = unsafe extern "system" fn(
+        source_id: *const GUID,
+        is_enabled: u32,
+        level: u8,
+        match_any_keyword: u64,
+        match_all_keyword: u64,
+        filter_data: *const c_void,
+        callback_context: *mut c_void,
+    );
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn EventRegister(
+            provider_id: *const GUID,
+            enable_callback: Option<EnableCallback>,
+            callback_context: *mut c_void,
+            reg_handle: *mut u64,
+        ) -> u32;
+        fn EventSetInformation(
+            reg_handle: u64,
+            information_class: u32,
+            event_information: *const c_void,
+            information_length: u32,
+        ) -> u32;
+        fn EventWriteTransfer(
+            reg_handle: u64,
+            event_descriptor: *const EventDescriptor,
+            activity_id: *const GUID,
+            related_activity_id: *const GUID,
+            user_data_count: u32,
+            user_data: *const EventDataDescriptor,
+        ) -> u32;
+    }
+
+    static REG_HANDLE: AtomicU64 = AtomicU64::new(0);
+    static ETW_ENABLED: AtomicBool = AtomicBool::new(false);
+    static PING_SIGNAL: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+    static TRACE_DESC: EventDescriptor = EventDescriptor {
+        id: 0,
+        version: 0,
+        channel: TLG_CHANNEL_TRACELOGGING,
+        level: TLG_LEVEL_INFO,
+        opcode: 0,
+        task: 0,
+        keyword: 0,
+    };
+
+    pub(super) fn ping_message_id() -> u32 {
+        static MSG: OnceLock<u32> = OnceLock::new();
+        *MSG.get_or_init(|| {
+            // SAFETY: static wide literal `"PC_Latency_Stats_Ping"`.
+            unsafe { RegisterWindowMessageW(w!("PC_Latency_Stats_Ping")) }
+        })
+    }
+
+    fn write_event(event_meta: &[u8], payloads: &[(usize, u32)]) {
+        let handle = REG_HANDLE.load(Relaxed);
+        if handle == 0 {
+            return;
+        }
+        let mut data = [EventDataDescriptor { ptr: 0, size: 0, reserved: 0 }; 4];
+        data[0] = EventDataDescriptor {
+            ptr: PROVIDER_METADATA.as_ptr() as usize as u64,
+            size: PROVIDER_METADATA.len() as u32,
+            reserved: EVENT_DATA_DESCRIPTOR_TYPE_PROVIDER_METADATA,
+        };
+        data[1] = EventDataDescriptor {
+            ptr: event_meta.as_ptr() as usize as u64,
+            size: event_meta.len() as u32,
+            reserved: EVENT_DATA_DESCRIPTOR_TYPE_EVENT_METADATA,
+        };
+        for (i, &(ptr, size)) in payloads.iter().take(2).enumerate() {
+            data[2 + i] = EventDataDescriptor {
+                ptr: ptr as u64,
+                size,
+                reserved: EVENT_DATA_DESCRIPTOR_TYPE_NONE,
+            };
+        }
+        // SAFETY: `handle` was registered via `EventRegister`, and all descriptors point to live stack/static memory.
+        let _ = unsafe {
+            EventWriteTransfer(
+                handle,
+                &raw const TRACE_DESC,
+                std::ptr::null(),
+                std::ptr::null(),
+                (2 + payloads.len().min(2)) as u32,
+                data.as_ptr(),
+            )
+        };
+    }
+
+    unsafe extern "system" fn enable_callback(
+        _source_id: *const GUID,
+        control_code: u32,
+        _level: u8,
+        _match_any_keyword: u64,
+        _match_all_keyword: u64,
+        _filter_data: *const c_void,
+        _callback_context: *mut c_void,
+    ) {
+        match control_code {
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER => {
+                ETW_ENABLED.store(true, Relaxed);
+                write_event(&INIT_EVENT_METADATA, &[]);
+                let (lock, cvar) = &PING_SIGNAL;
+                if let Ok(mut active) = lock.lock() {
+                    *active = true;
+                    cvar.notify_all();
+                }
+            }
+            EVENT_CONTROL_CODE_DISABLE_PROVIDER => {
+                ETW_ENABLED.store(false, Relaxed);
+                let (lock, _) = &PING_SIGNAL;
+                if let Ok(mut active) = lock.lock() {
+                    *active = false;
+                }
+            }
+            EVENT_CONTROL_CODE_CAPTURE_STATE => {
+                let flags: u32 = 0;
+                write_event(&FLAGS_EVENT_METADATA, &[(&raw const flags as usize, 4)]);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn ensure_registered() {
+        static INIT: OnceLock<()> = OnceLock::new();
+        INIT.get_or_init(|| {
+            if crate::host::on_wine() {
+                return;
+            }
+            let _ = ping_message_id();
+            let mut handle = 0u64;
+            // SAFETY: registers `PCLStatsTraceLoggingProvider` with ETW and attaches provider traits.
+            let status = unsafe {
+                EventRegister(
+                    &raw const PROVIDER_GUID,
+                    Some(enable_callback),
+                    std::ptr::null_mut(),
+                    &raw mut handle,
+                )
+            };
+            if status != 0 || handle == 0 {
+                tracing::debug!(status, "PCLStats ETW registration unavailable");
+                return;
+            }
+            // SAFETY: `PROVIDER_METADATA` starts with its 16-bit size (31) followed by NUL-terminated UTF-8 name.
+            let _ = unsafe {
+                EventSetInformation(
+                    handle,
+                    EVENT_PROVIDER_SET_TRAITS,
+                    PROVIDER_METADATA.as_ptr().cast(),
+                    PROVIDER_METADATA.len() as u32,
+                )
+            };
+            REG_HANDLE.store(handle, Relaxed);
+            if ETW_ENABLED.load(Relaxed) {
+                write_event(&INIT_EVENT_METADATA, &[]);
+            }
+            let _ = std::thread::Builder::new()
+                .name("larp-pcl-ping".into())
+                .spawn(ping_worker);
+        });
+    }
+
+    fn ping_worker() {
+        let msg_id = ping_message_id();
+        if msg_id == 0 {
+            return;
+        }
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        loop {
+            {
+                let (lock, cvar) = &PING_SIGNAL;
+                let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*active && !ETW_ENABLED.load(Relaxed) {
+                    // Parked completely idle (0% CPU) whenever no ETW session is listening.
+                    active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            // Pseudo-random 100..300 ms interval matching NVIDIA `pclstats.h`.
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            let delay_ms = 100 + (rng_state % 200);
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if !ETW_ENABLED.load(Relaxed) || !super::ACTIVE.load(Relaxed) {
+                continue;
+            }
+            let hwnd = crate::host::shown_hwnd();
+            if hwnd != 0 {
+                write_event(&INPUT_EVENT_METADATA, &[(&raw const msg_id as usize, 4)]);
+                // SAFETY: non-blocking post of registered `PC_Latency_Stats_Ping` to our swapchain window.
+                let _ = unsafe {
+                    PostMessageW(Some(HWND(hwnd as *mut c_void)), msg_id, WPARAM(0), LPARAM(0))
+                };
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn marker(marker_kind: u32, frame_id: u64) {
+        if !ETW_ENABLED.load(Relaxed) {
+            return;
+        }
+        write_event(
+            &MARKER_EVENT_METADATA,
+            &[
+                (&raw const marker_kind as usize, 4),
+                (&raw const frame_id as usize, 8),
+            ],
+        );
     }
 }
 
@@ -1150,6 +2173,7 @@ pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
     }
+    let refused = REFUSED.swap(0, Relaxed);
     if sleeps != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
@@ -1167,7 +2191,33 @@ pub(crate) fn line() {
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
-        REFUSED.swap(0, Relaxed),
+        refused,
+    );
+    let present_seq = PRESENT_FRAME_SEQ.load(Relaxed);
+    let present_frames = present_seq.saturating_sub(PRESENT_FRAME_SEQ_LINED.swap(present_seq, Relaxed));
+    let [sim_us, render_submit_us, os_queue_us, gpu_render_us] =
+        *LAST_LATENCY_P50_US.lock().unwrap_or_else(PoisonError::into_inner);
+    let status = sleep_status();
+    let async_refused = ASYNC_REFUSED.swap(0, Relaxed);
+    if present_frames == 0 && status.is_none() && gpu_render_us == 0 {
+        return;
+    }
+    reassert_low_latency(status);
+    tracing::info!(
+        present_frames,
+        low_latency_mode = status.map(|s| s.0),
+        sleep_interval_us = status.map(|s| s.3),
+        sim_us,
+        render_submit_us,
+        os_queue_us,
+        gpu_render_us,
+        sleeps,
+        slept_ms = slept as f64 / 1e3 / sleeps.max(1) as f64,
+        marker_refused = refused,
+        async_refused,
+        async_off = ASYNC_OFF.load(Relaxed),
+        oob_present_queue = ?crate::present_queue::out_of_band_status(),
+        "Reflex telemetry since the last line (GetSleepStatus, GetLatency p50)"
     );
 }
 
@@ -1211,6 +2261,7 @@ pub(crate) mod testing {
     thread_local! {
         pub(crate) static LIVE_BACKEND: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
         pub(crate) static SLEEP_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(crate) static CPU_BYPASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 }
 
@@ -1233,6 +2284,35 @@ mod tests {
 
     fn on(backend: u8, interval_us: u32) -> Setting {
         Setting { mode: Mode::On as u8, backend, interval_us }
+    }
+
+    #[test]
+    fn a_low_latency_resend_cannot_reinstall_a_limit_replaced_while_it_was_sending() {
+        let driver = Mutex::new(Driver::new());
+        let held = std::sync::Mutex::new(Vec::new());
+        driver.lock().unwrap().give(on(BACKEND_NVAPI, 4_000), false, 0, &mut |s| {
+            held.lock().unwrap().push(s);
+            0
+        });
+        let newer = on(BACKEND_NVAPI, 0);
+        std::thread::scope(|scope| {
+            let resent = resend_accepted_nvapi(&driver, |stale| {
+                let frame = scope.spawn(|| {
+                    driver.lock().unwrap().give(newer, false, 1, &mut |s| {
+                        held.lock().unwrap().push(s);
+                        0
+                    })
+                });
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!frame.is_finished(), "the frame thread changed the setting while the re-send held its snapshot");
+                held.lock().unwrap().push(stale);
+                0
+            });
+            assert_eq!(resent, Some(0));
+        });
+        assert_eq!(held.lock().unwrap().last(), Some(&newer));
+        assert_eq!(driver.lock().unwrap().accepted, Some(newer));
+        assert_eq!(resend_accepted_nvapi(&driver, |s| i32::from(s != newer)), Some(0));
     }
 
     struct Script {
@@ -1266,8 +2346,8 @@ mod tests {
             assert_eq!(s.key(), mode as u64);
             assert_eq!(key_mode(Setting { backend: BACKEND_STREAMLINE, interval_us: 17_242, ..s }.key()), mode as u8);
         }
-        assert_ne!(Setting { mode: Mode::Boost as u8, backend: BACKEND_SKODAR, interval_us: u32::MAX }.key(), NONE);
-        let applied = Applied { setting: on(BACKEND_SKODAR, 8929), epoch: 7 };
+        assert_ne!(Setting { mode: Mode::Boost as u8, backend: BACKEND_STREAMLINE, interval_us: u32::MAX }.key(), NONE);
+        let applied = Applied { setting: on(BACKEND_STREAMLINE, 8929), epoch: 7 };
         assert_eq!(Applied::unpack(applied.pack()), applied);
         let wrapped = Applied { setting: on(BACKEND_NVAPI, u32::MAX), epoch: EPOCH_MASK + 2 };
         assert_eq!(Applied::unpack(wrapped.pack()), Applied { epoch: 1, ..wrapped });
@@ -1281,11 +2361,18 @@ mod tests {
         assert_eq!((three.effective_m, three.reflex_interval_us()), (3, 13514));
         let mut d = Driver::new();
         let mut script = Script::new(&[]);
-        assert!(give(&mut d, on(BACKEND_SKODAR, two.reflex_interval_us()), true, 0, &mut script));
-        assert!(give(&mut d, on(BACKEND_SKODAR, three.reflex_interval_us()), true, 1, &mut script));
-        assert!(!give(&mut d, on(BACKEND_SKODAR, three.reflex_interval_us()), true, 2, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 13514)]);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, two.reflex_interval_us()), true, 0, &mut script));
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, three.reflex_interval_us()), true, 1, &mut script));
+        assert!(!give(&mut d, on(BACKEND_STREAMLINE, three.reflex_interval_us()), true, 2, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 13514)]);
         assert_eq!((d.held_interval_us(), d.active()), (13514, true));
+    }
+
+    #[test]
+    fn async_markers_stop_only_after_a_run_of_refusals_with_none_taken() {
+        assert!(!async_markers_give_up(ASYNC_REFUSALS_BEFORE_OFF - 1, false));
+        assert!(async_markers_give_up(ASYNC_REFUSALS_BEFORE_OFF, false));
+        assert!(!async_markers_give_up(ASYNC_REFUSALS_BEFORE_OFF * 4, true));
     }
 
     #[test]
@@ -1312,23 +2399,23 @@ mod tests {
     fn a_failed_clear_keeps_the_held_interval_and_retries_a_bounded_number_of_times() {
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
-        assert!(give(&mut d, on(BACKEND_SKODAR, 0), true, 1, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 8929)), Some(on(BACKEND_SKODAR, 8929)), 8929));
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, 0), true, 1, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 0)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_STREAMLINE, 8929)), Some(on(BACKEND_STREAMLINE, 8929)), 8929));
         script.answers.extend([-1; 8]);
         for tick in 2..1 + CLEAR_RETRY_TICKS {
-            assert!(!give(&mut d, on(BACKEND_SKODAR, 0), true, tick, &mut script));
+            assert!(!give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick, &mut script));
         }
         assert!(script.take().is_empty());
         let mut tick = 1;
         for _ in 0..CLEAR_RETRIES {
             tick += CLEAR_RETRY_TICKS;
-            give(&mut d, on(BACKEND_SKODAR, 0), true, tick, &mut script);
+            give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick, &mut script);
         }
-        assert_eq!(script.take(), vec![on(BACKEND_SKODAR, 0); usize::from(CLEAR_RETRIES)]);
+        assert_eq!(script.take(), vec![on(BACKEND_STREAMLINE, 0); usize::from(CLEAR_RETRIES)]);
         for later in 1..=4 {
-            give(&mut d, on(BACKEND_SKODAR, 0), true, tick + later * CLEAR_RETRY_TICKS, &mut script);
+            give(&mut d, on(BACKEND_STREAMLINE, 0), true, tick + later * CLEAR_RETRY_TICKS, &mut script);
         }
         assert!(script.take().is_empty());
         assert_eq!(d.held_interval_us(), 8929);
@@ -1363,11 +2450,11 @@ mod tests {
     fn a_provider_reset_clears_the_limit_and_gives_the_setting_again() {
         let mut d = Driver::new();
         let mut script = Script::new(&[]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
         d.reset(1, &mut |s| script.send(s));
         assert_eq!((d.attempted, d.held_interval_us()), (None, 0));
-        assert!(give(&mut d, on(BACKEND_SKODAR, 8929), true, 2, &mut script));
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 0), on(BACKEND_SKODAR, 8929)]);
+        assert!(give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 2, &mut script));
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 0), on(BACKEND_STREAMLINE, 8929)]);
     }
 
     #[test]
@@ -1375,25 +2462,25 @@ mod tests {
         let mut d = Driver::new();
         let mut script = Script::new(&[0, 0, 0]);
         give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
-        assert!(!give(&mut d, on(BACKEND_SKODAR, 8929), false, 1, &mut script));
+        assert!(!give(&mut d, on(BACKEND_NVAPI, 8929), false, 1, &mut script));
         assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929)]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 2, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 8929)]);
-        assert_eq!((d.accepted, d.stuck), (Some(on(BACKEND_SKODAR, 8929)), None));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 2, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 8929)]);
+        assert_eq!((d.accepted, d.stuck), (Some(on(BACKEND_NVAPI, 8929)), None));
 
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1, 0]);
         give(&mut d, on(BACKEND_STREAMLINE, 13514), true, 0, &mut script);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 1, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 0)), Some(on(BACKEND_STREAMLINE, 13514)), 13514));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 1, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 0)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_NVAPI, 0)), Some(on(BACKEND_STREAMLINE, 13514)), 13514));
         for tick in 2..1 + CLEAR_RETRY_TICKS {
-            give(&mut d, on(BACKEND_SKODAR, 8929), true, tick, &mut script);
+            give(&mut d, on(BACKEND_NVAPI, 8929), true, tick, &mut script);
         }
         assert!(script.take().is_empty());
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 1 + CLEAR_RETRY_TICKS, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_SKODAR, 8929)]);
-        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_SKODAR, 8929)), None, 8929));
+        give(&mut d, on(BACKEND_NVAPI, 8929), true, 1 + CLEAR_RETRY_TICKS, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 0), on(BACKEND_NVAPI, 8929)]);
+        assert_eq!((d.accepted, d.stuck, d.held_interval_us()), (Some(on(BACKEND_NVAPI, 8929)), None, 8929));
     }
 
     #[test]
@@ -1420,19 +2507,12 @@ mod tests {
 
     thread_local! {
         static SL_LIMIT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
-        static SKODAR_LIMIT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
         static NV_LIMIT: std::cell::Cell<Option<(u8, u32)>> = const { std::cell::Cell::new(None) };
     }
 
     unsafe extern "C" fn sl_capture(options: *const crate::slfg::abi::ReflexOptions) -> i32 {
         let options = unsafe { &*options };
         SL_LIMIT.set(Some((options.mode, options.frame_limit_us)));
-        0
-    }
-
-    unsafe extern "C" fn skodar_capture(options: *const crate::slfg::abi::ReflexOptions) -> i32 {
-        let options = unsafe { &*options };
-        SKODAR_LIMIT.set(Some((options.mode, options.frame_limit_us)));
         0
     }
 
@@ -1452,8 +2532,7 @@ mod tests {
 
     fn reach(s: Setting, streamline: bool) -> i32 {
         crate::slfg::testing::REFLEX_SET.set(Some(sl_capture));
-        crate::skodar::testing::REFLEX_SET.set(Some(skodar_capture));
-        send(&Api { streamline, device: 0, set_sleep_mode: nv_capture, sleep: no_sleep, marker: no_marker }, s)
+        send(&Api { streamline, device: 0, set_sleep_mode: nv_capture, sleep: no_sleep, marker: no_marker, async_marker: None, get_latency: None, get_sleep_status: None }, s)
     }
 
     #[test]
@@ -1462,14 +2541,12 @@ mod tests {
         let three = crate::pacing::plan(CapRequest::Auto, seen(2), 2, CapPolicy::default());
         assert_eq!((two.owner, two.reflex_interval_us(), three.reflex_interval_us()), (crate::pacing::Owner::Reflex, 8929, 13514));
         let reached = |backend: u8| match backend {
-            BACKEND_SKODAR => SKODAR_LIMIT.get(),
             BACKEND_STREAMLINE => SL_LIMIT.get(),
             _ => NV_LIMIT.get().map(|(mode, interval_us)| (u32::from(mode), interval_us)),
         };
-        let backends = [BACKEND_SKODAR, BACKEND_STREAMLINE, BACKEND_NVAPI];
+        let backends = [BACKEND_STREAMLINE, BACKEND_NVAPI];
         for backend in backends {
             let streamline = backend != BACKEND_NVAPI;
-            SKODAR_LIMIT.set(None);
             SL_LIMIT.set(None);
             NV_LIMIT.set(None);
             let mut d = Driver::new();
@@ -1480,10 +2557,10 @@ mod tests {
                 assert_eq!((reached(backend), d.held_interval_us()), (Some(limit), limit.1), "backend {backend} step {tick}");
             }
             let others: Vec<_> = backends.into_iter().filter(|&b| b != backend).map(reached).collect();
-            assert_eq!(others, [None, None], "backend {backend}");
+            assert_eq!(others, [None], "backend {backend}");
         }
         assert_eq!(reach(on(BACKEND_NVAPI, 8929), true), -1);
-        assert_eq!(reach(on(BACKEND_SKODAR, 8929), false), -1);
+        assert_eq!(reach(on(BACKEND_STREAMLINE, 8929), false), -1);
         assert_eq!(reach(on(BACKEND_UNLOADED, 8929), false), -1);
         assert_eq!(reach(Setting { mode: Mode::Off as u8, backend: BACKEND_UNLOADED, interval_us: 0 }, true), 0);
 
@@ -1545,12 +2622,12 @@ mod tests {
         let two = crate::pacing::plan(CapRequest::Auto, seen(1), 1, CapPolicy::default());
         let mut d = Driver::new();
         let mut script = Script::new(&[0, -1, -1]);
-        give(&mut d, on(BACKEND_SKODAR, 8929), true, 0, &mut script);
+        give(&mut d, on(BACKEND_STREAMLINE, 8929), true, 0, &mut script);
         assert_eq!(enforce(&two, &d), Pace { sleep: true, clock: None, armed: 0, slept: 1 });
 
-        give(&mut d, on(BACKEND_SKODAR, 13514), true, 1, &mut script);
-        assert_eq!(script.take(), [on(BACKEND_SKODAR, 8929), on(BACKEND_SKODAR, 13514), on(BACKEND_SKODAR, 0)]);
-        assert_eq!((d.held_interval_us(), d.stuck, d.limiter_refused), (8929, Some(on(BACKEND_SKODAR, 8929)), true));
+        give(&mut d, on(BACKEND_STREAMLINE, 13514), true, 1, &mut script);
+        assert_eq!(script.take(), [on(BACKEND_STREAMLINE, 8929), on(BACKEND_STREAMLINE, 13514), on(BACKEND_STREAMLINE, 0)]);
+        assert_eq!((d.held_interval_us(), d.stuck, d.limiter_refused), (8929, Some(on(BACKEND_STREAMLINE, 8929)), true));
         let presents: Vec<u32> = (0..5).map(|_| gate_upshift(1, 2)).collect();
         assert_eq!(presents, [1; 5]);
 
@@ -1649,7 +2726,16 @@ mod tests {
         0
     }
 
-    const NVAPI_COUNTED: Api = Api { streamline: false, device: 0, set_sleep_mode: nv_capture, sleep: counted_sleep, marker: counted_marker };
+    const NVAPI_COUNTED: Api = Api {
+        streamline: false,
+        device: 0,
+        set_sleep_mode: nv_capture,
+        sleep: counted_sleep,
+        marker: counted_marker,
+        async_marker: None,
+        get_latency: None,
+        get_sleep_status: None,
+    };
     const NVAPI_REFUSING: Api = Api { sleep: refused_sleep, ..NVAPI_COUNTED };
 
     fn fresh_sleep_arm() {
@@ -1658,6 +2744,8 @@ mod tests {
         RESET.store(false, Relaxed);
         SLEEP_REFUSED.store(false, Relaxed);
         SLEEP_REFUSALS.store(0, Relaxed);
+        CPU_BYPASS_ACTIVE.store(false, Relaxed);
+        CPU_BYPASS_STATE.lock().unwrap_or_else(PoisonError::into_inner).reset();
     }
 
     fn route_as(published: Setting, live: u8) {
@@ -1983,12 +3071,8 @@ mod tests {
         out
     }
 
-    fn hook_streamline_sleep(backend: u8, parts: Option<crate::slfg::testing::SleepParts>) {
-        if backend == BACKEND_SKODAR {
-            crate::skodar::testing::REFLEX_SLEEP.set(parts);
-        } else {
-            crate::slfg::testing::REFLEX_SLEEP.set(parts);
-        }
+    fn hook_streamline_sleep(_backend: u8, parts: Option<crate::slfg::testing::SleepParts>) {
+        crate::slfg::testing::REFLEX_SLEEP.set(parts);
     }
 
     fn sleeps_given_the_token(backend: u8, token: fn(u64) -> Option<*mut c_void>) -> (u32, u32, u32, bool) {
@@ -2008,8 +3092,8 @@ mod tests {
     #[test]
     fn focus_lost_while_the_streamline_token_is_taken_skips_the_sleep_without_a_refusal() {
         let tokens: [fn(u64) -> Option<*mut c_void>; 2] = [unfocusing_token, focused_token];
-        let seen = [BACKEND_SKODAR, BACKEND_STREAMLINE].map(|backend| tokens.map(|token| sleeps_given_the_token(backend, token)));
-        assert_eq!(seen, [[(0, 0, 0, false), (3, 1, 0, false)]; 2]);
+        let seen = tokens.map(|token| sleeps_given_the_token(BACKEND_STREAMLINE, token));
+        assert_eq!(seen, [(0, 0, 0, false), (3, 1, 0, false)]);
     }
 
     fn proof_after_a_token_tick(backend: u8, token: fn(u64) -> Option<*mut c_void>) -> (u32, u32) {
@@ -2031,8 +3115,8 @@ mod tests {
     #[test]
     fn a_sleep_skipped_at_the_token_drops_the_landed_proof() {
         let tokens: [fn(u64) -> Option<*mut c_void>; 2] = [unfocusing_token, focused_token];
-        let seen = [BACKEND_SKODAR, BACKEND_STREAMLINE].map(|backend| tokens.map(|token| proof_after_a_token_tick(backend, token)));
-        assert_eq!(seen, [[(1, 0), (1, 1)]; 2]);
+        let seen = tokens.map(|token| proof_after_a_token_tick(BACKEND_STREAMLINE, token));
+        assert_eq!(seen, [(1, 0), (1, 1)]);
     }
 
     #[test]
@@ -2061,7 +3145,7 @@ mod tests {
             (nvapi, BACKEND_NVAPI, true),
             (nvapi, BACKEND_NVAPI, false),
             (nvapi, BACKEND_UNLOADED, true),
-            (nvapi, BACKEND_SKODAR, true),
+            (nvapi, BACKEND_STREAMLINE, true),
             (on(BACKEND_UNLOADED, 0), BACKEND_UNLOADED, true),
         ] {
             route_as(published, live);
@@ -2111,16 +3195,15 @@ mod tests {
 
     #[test]
     fn markers_and_the_sleep_follow_the_published_backend_and_wait_out_a_provider_change() {
-        assert_eq!(backend_from(Some(true), true, true, true), BACKEND_SKODAR);
-        assert_eq!(backend_from(Some(true), true, false, true), BACKEND_STREAMLINE);
-        assert_eq!(backend_from(Some(false), false, false, true), BACKEND_NVAPI);
-        assert_eq!(backend_from(Some(false), true, false, true), BACKEND_UNLOADED);
-        assert_eq!(backend_from(Some(false), false, true, true), BACKEND_UNLOADED);
-        assert_eq!(backend_from(Some(false), true, true, false), BACKEND_NVAPI);
-        assert_eq!(backend_from(None, true, true, true), BACKEND_UNLOADED);
+        assert_eq!(backend_from(Some(true), true, true), BACKEND_STREAMLINE);
+        assert_eq!(backend_from(Some(true), false, true), BACKEND_STREAMLINE);
+        assert_eq!(backend_from(Some(false), false, true), BACKEND_NVAPI);
+        assert_eq!(backend_from(Some(false), true, true), BACKEND_UNLOADED);
+        assert_eq!(backend_from(Some(false), true, false), BACKEND_NVAPI);
+        assert_eq!(backend_from(None, true, true), BACKEND_UNLOADED);
         assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_STREAMLINE), Some(BACKEND_STREAMLINE));
-        assert_eq!(routed(BACKEND_SKODAR, BACKEND_SKODAR), Some(BACKEND_SKODAR));
-        assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_SKODAR), None);
+        assert_eq!(routed(BACKEND_NVAPI, BACKEND_NVAPI), Some(BACKEND_NVAPI));
+        assert_eq!(routed(BACKEND_STREAMLINE, BACKEND_NVAPI), None);
         assert_eq!(routed(BACKEND_NVAPI, BACKEND_UNLOADED), None);
         assert_eq!(routed(BACKEND_UNLOADED, BACKEND_UNLOADED), None);
 
@@ -2129,7 +3212,7 @@ mod tests {
         for (tick, want) in [(0, on(BACKEND_NVAPI, 8929)), (1, on(BACKEND_UNLOADED, 8929))] {
             d.give(want, true, tick, &mut |s| {
                 sent.push(s);
-                route(s, false, |_, _| -1, |_, _| -1, |_| 0)
+                route(s, false, |_, _| -1, |_| 0)
             });
         }
         assert_eq!(sent, [on(BACKEND_NVAPI, 8929), on(BACKEND_NVAPI, 0), on(BACKEND_UNLOADED, 8929), on(BACKEND_UNLOADED, 0)]);
@@ -2147,5 +3230,401 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+        assert_eq!(parse_use_markers(None), 1);
+        assert_eq!(parse_use_markers(Some("1")), 1);
+        assert_eq!(parse_use_markers(Some("0")), 0);
+        assert_eq!(parse_use_markers(Some("off")), 0);
+    }
+
+    #[test]
+    fn nvapi_struct_versions_and_pclstats_tracelogging_blobs_match_spec() {
+        assert_eq!(version::<SleepMode>(), 0x0001_002C);
+        assert_eq!(version::<Marker>(), 0x0001_0058);
+        assert_eq!(version::<AsyncMarker>(), 0x0001_0058);
+        assert_eq!(version::<SleepStatus>(), 0x0001_0088);
+        assert_eq!(version::<LatencyResult>(), 0x0001_3C28);
+        assert_eq!(Kind::PcLatencyPing as u32, 8);
+        assert_eq!(AsyncKind::OutOfBandRenderSubmitStart as u32, 9);
+        assert_eq!(AsyncKind::OutOfBandRenderSubmitEnd as u32, 10);
+        assert_eq!(AsyncKind::OutOfBandPresentStart as u32, 11);
+        assert_eq!(AsyncKind::OutOfBandPresentEnd as u32, 12);
+
+        // Validate TraceLogging metadata size headers match exact slice lengths.
+        for blob in [
+            &pclstats::PROVIDER_METADATA[..],
+            &pclstats::INIT_EVENT_METADATA[..],
+            &pclstats::FLAGS_EVENT_METADATA[..],
+            &pclstats::INPUT_EVENT_METADATA[..],
+            &pclstats::MARKER_EVENT_METADATA[..],
+        ] {
+            let declared = u16::from_le_bytes([blob[0], blob[1]]) as usize;
+            assert_eq!(declared, blob.len());
+        }
+    }
+
+    #[test]
+    fn cpu_bound_sleep_bypass_engages_after_8_frames_rearms_below_85_pct_and_keeps_markers_flowing() {
+        let mut bypass = CpuSleepBypass::default();
+        // 7 consecutive CPU-bound frames (cpu >= 0.92 * gpu): not yet bypassed.
+        for _ in 0..7 {
+            assert!(!bypass.observe(13_000, 12_000, false));
+        }
+        // 8th consecutive frame engages bypass!
+        assert!(bypass.observe(13_000, 12_000, false));
+        // Hysteresis deadband (e.g. 0.88 * gpu): stays bypassed without flapping.
+        for _ in 0..4 {
+            assert!(bypass.observe(10_560, 12_000, false));
+        }
+        // Active Reflex FPS cap immediately re-arms driver sleep so cap pacing is respected.
+        assert!(!bypass.observe(13_000, 12_000, true));
+
+        // Re-engage bypass, then transition into GPU-bound load (< 0.85 * gpu) -> re-arms sleep!
+        for _ in 0..8 {
+            bypass.observe(14_000, 12_000, false);
+        }
+        assert!(bypass.bypassed);
+        for _ in 0..30 {
+            bypass.observe(9_000, 16_000, false);
+        }
+        assert!(!bypass.bypassed, "GPU-bound frames (< 0.85 * gpu) must re-arm Reflex sleep");
+
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::pacing::testing::reset();
+        fresh_sleep_arm();
+        crate::pacing::testing::force(Some(CapRequest::Off));
+        route_as(on(BACKEND_NVAPI, 0), BACKEND_NVAPI);
+        testing::SLEEP_ENABLED.set(Some(true));
+
+        assert!(!parse_cpu_bypass(None));
+        assert!(!parse_cpu_bypass(Some("")));
+        assert!(!parse_cpu_bypass(Some("0")));
+        assert!(!parse_cpu_bypass(Some("off")));
+        assert!(parse_cpu_bypass(Some("1")));
+        assert!(parse_cpu_bypass(Some(" ON ")));
+        assert!(parse_cpu_bypass(Some("true")));
+
+        testing::CPU_BYPASS.set(Some(false));
+        CPU_BYPASS_ACTIVE.store(true, Relaxed);
+        SLEEP_CALLS.set(0);
+        begin_tick(Some(&NVAPI_COUNTED));
+        assert_eq!(SLEEP_CALLS.get(), 1, "Reflex SDK 3.4.1: Sleep() runs every frame unless LARP_REFLEX_CPU_BYPASS=1");
+        SIM_OPEN.store(0, Relaxed);
+        TICK.store(0, Relaxed);
+
+        testing::CPU_BYPASS.set(Some(true));
+        CPU_BYPASS_ACTIVE.store(true, Relaxed);
+        PING_PENDING.store(true, Relaxed);
+        SLEEP_CALLS.set(0);
+        MARKS.with_borrow_mut(Vec::clear);
+        let before_frame = LAST.load(Relaxed);
+
+        begin_tick(Some(&NVAPI_COUNTED));
+        let tick_frame = TICK.load(Relaxed);
+        assert_eq!(tick_frame, before_frame + 1);
+        assert_eq!(SLEEP_CALLS.get(), 0, "sleep must be skipped while CPU-bound bypass is active");
+        assert_eq!(SIM_OPEN.load(Relaxed), tick_frame);
+
+        // `SIM_OPEN` closes once at handoff (`SIM_OPEN.compare_exchange`) and `tick_end` does not duplicate!
+        assert!(SIM_OPEN.compare_exchange(tick_frame, 0, Relaxed, Relaxed).is_ok());
+        mark(&NVAPI_COUNTED, tick_frame, Kind::SimulationEnd);
+        let closed_at_tick_end = SIM_OPEN.compare_exchange(TICK.swap(0, Relaxed), 0, Relaxed, Relaxed).is_ok();
+        assert!(!closed_at_tick_end, "tick_end must not emit duplicate SimulationEnd after frame_built");
+
+        // Non-flip tick: `SIM_OPEN` stays open until `tick_end`, which closes it once.
+        begin_tick(Some(&NVAPI_COUNTED));
+        let non_flip_frame = TICK.swap(0, Relaxed);
+        assert_eq!(non_flip_frame, tick_frame + 1);
+        assert!(SIM_OPEN.compare_exchange(non_flip_frame, 0, Relaxed, Relaxed).is_ok());
+        mark(&NVAPI_COUNTED, non_flip_frame, Kind::SimulationEnd);
+
+        let emitted = MARKS.with_borrow(Clone::clone);
+        assert_eq!(
+            emitted,
+            vec![
+                (tick_frame, Kind::PcLatencyPing as u32),
+                (tick_frame, Kind::SimulationStart as u32),
+                (tick_frame, Kind::SimulationEnd as u32),
+                (non_flip_frame, Kind::SimulationStart as u32),
+                (non_flip_frame, Kind::SimulationEnd as u32),
+            ]
+        );
+
+        testing::CPU_BYPASS.set(None);
+        testing::SLEEP_ENABLED.set(None);
+        fresh_sleep_arm();
+        unroute();
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
+    }
+
+    #[test]
+    fn get_latency_stage_summary_computes_p50_and_p95_for_new_frames_only() {
+        let zero: FrameReport = unsafe { std::mem::zeroed() };
+        let mut ring = [zero; 64];
+        for i in 0..10u64 {
+            ring[i as usize] = FrameReport {
+                frame: 100 + i,
+                simulation_start: 1_000,
+                simulation_end: 1_000 + 4_000 + i * 100,
+                submit_start: 6_000,
+                submit_end: 6_000 + 2_000 + i * 50,
+                os_queue_start: 8_500,
+                os_queue_end: 8_500 + 500 + i * 20,
+                gpu_start: 9_000,
+                gpu_end: 9_000 + 11_000 + i * 200,
+                gpu_active_us: (10_500 + i * 200) as u32,
+                ..zero
+            };
+        }
+        let sleeps = [0u64, 500, 1_000, 1_500, 2_000];
+        let s = summarize_latency_reports(&ring, 104, &sleeps).expect("frames 105..=109 summarized");
+        assert_eq!(s.count, 5);
+        assert_eq!(s.max_frame, 109);
+        assert_eq!(s.sim_us, [4_700, 4_900]);
+        assert_eq!(s.submit_us, [2_350, 2_450]);
+        assert_eq!(s.os_queue_us, [640, 680]);
+        assert_eq!(s.gpu_render_us, [11_900, 12_300]);
+        assert_eq!(s.total_driver_lat_us, [20_400, 20_800]);
+        assert_eq!(s.sleep_us, [1_000, 2_000]);
+        assert!(summarize_latency_reports(&ring, 109, &[]).is_none());
+    }
+
+    #[test]
+    fn out_of_band_present_frame_ids_advance_per_present_and_pair_start_with_end() {
+        let seq = AtomicU64::new(0);
+        let latched = AtomicU64::new(0);
+        let mut seen = Vec::new();
+        for _generated in 0..4 {
+            let submit_start = present_frame_id(AsyncKind::OutOfBandRenderSubmitStart, &seq, &latched);
+            let submit_end = present_frame_id(AsyncKind::OutOfBandRenderSubmitEnd, &seq, &latched);
+            let start = present_frame_id(AsyncKind::OutOfBandPresentStart, &seq, &latched);
+            let end = present_frame_id(AsyncKind::OutOfBandPresentEnd, &seq, &latched);
+            assert_eq!((submit_start, submit_end, end), (start, start, start));
+            seen.push(start);
+        }
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert_eq!(present_frame_id(AsyncKind::OutOfBandPresentEnd, &AtomicU64::new(0), &AtomicU64::new(0)), 1);
+    }
+
+    #[test]
+    fn input_sampled_latches_qpc_once_per_open_tick_for_reflex_report() {
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_qpc = INPUT_SAMPLE_QPC.swap(0, Relaxed);
+        let prev_sampled = INPUT_SAMPLED_FRAME.swap(0, Relaxed);
+        let prev_tick = TICK.swap(0, Relaxed);
+        let prev_sim = SIM_OPEN.swap(0, Relaxed);
+        let prev_tid = TICK_TID.swap(0, Relaxed);
+
+        // Before any tick samples input, ReflexReport falls back to live QPC (> 0).
+        let fallback_report = crate::slfg::abi::ReflexReport::default();
+        assert!(fallback_report.input_sample_time > 0);
+
+        // Open tick 777 on this thread and sample input once.
+        TICK_TID.store(current_tid(), Relaxed);
+        TICK.store(777, Relaxed);
+        SIM_OPEN.store(777, Relaxed);
+        input_sampled();
+        let latched = INPUT_SAMPLE_QPC.load(Relaxed);
+        assert!(latched > 0);
+        assert_eq!(INPUT_SAMPLED_FRAME.load(Relaxed), 777);
+        assert_eq!(crate::slfg::abi::ReflexReport::default().input_sample_time, latched);
+
+        // Second call within the same tick frame is a no-op (preserves first sample timestamp).
+        INPUT_SAMPLE_QPC.store(123_456_789, Relaxed);
+        input_sampled();
+        assert_eq!(INPUT_SAMPLE_QPC.load(Relaxed), 123_456_789);
+        assert_eq!(crate::slfg::abi::ReflexReport::default().input_sample_time, 123_456_789);
+
+        // Once SIM_OPEN closes (`SimulationEnd` emitted), late input reads do not re-latch a closed frame.
+        TICK.store(778, Relaxed);
+        SIM_OPEN.store(0, Relaxed);
+        input_sampled();
+        assert_ne!(INPUT_SAMPLED_FRAME.load(Relaxed), 778);
+
+        TICK_TID.store(prev_tid, Relaxed);
+        SIM_OPEN.store(prev_sim, Relaxed);
+        TICK.store(prev_tick, Relaxed);
+        INPUT_SAMPLED_FRAME.store(prev_sampled, Relaxed);
+        INPUT_SAMPLE_QPC.store(prev_qpc, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod gb202_silicon {
+    use super::*;
+    use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice, ID3D12Device,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::{Interface, w};
+
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+
+    type SleepFn = unsafe extern "C" fn(*mut c_void) -> i32;
+    type SetSleepModeFn = unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32;
+    type MarkerFn = unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32;
+
+    fn nv<T>(id: u32) -> T {
+        let p = crate::nvapi::query_interface(id).expect("NVAPI interface");
+        unsafe { std::mem::transmute_copy::<*const c_void, T>(&p) }
+    }
+
+    fn low_latency(device: &ID3D12Device) -> (i32, bool) {
+        let f: GetSleepStatusFn = nv(GET_SLEEP_STATUS);
+        let mut status = SleepStatus {
+            version: version::<SleepStatus>(),
+            low_latency_mode: 0,
+            fs_vrr: 0,
+            cpl_vsync_on: 0,
+            sleep_interval_us: 0,
+            use_game_sleep: 0,
+            fullscreen_iflip: 0,
+            fg_multiplier: 0,
+            dfg_control: 0,
+            dfg_frame_time_target_us: 0,
+            reserved: [0; 114],
+        };
+        let rc = unsafe { f(device.as_raw(), &mut status) };
+        (rc, status.low_latency_mode != 0)
+    }
+
+    fn set_mode(device: &ID3D12Device) -> i32 {
+        let f: SetSleepModeFn = nv(SET_SLEEP_MODE);
+        let mut mode = sleep_mode(true, false, 0);
+        unsafe { f(device.as_raw(), &mut mode) }
+    }
+
+    fn async_marker(queue: &ID3D12CommandQueue, frame: u64, kind: AsyncKind) -> i32 {
+        let f: AsyncMarkerFn = nv(SET_ASYNC_FRAME_MARKER);
+        let mut params = AsyncMarker { version: version::<AsyncMarker>(), frame, kind: kind as u32, present_frame: frame, reserved: [0; 56] };
+        unsafe { f(queue.as_raw(), &mut params) }
+    }
+
+    #[test]
+    #[ignore = "requires real NVIDIA D3D12 + NVAPI silicon (NVIDIA hardware)"]
+    fn gb202_reflex_sleep_mode_markers_and_async_queues_on_a_swap_chain() {
+        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.expect("CreateDXGIFactory1");
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice");
+        let device = device.expect("device");
+        let direct = || -> ID3D12CommandQueue {
+            unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            }
+            .expect("direct queue")
+        };
+        let graphics = direct();
+        let present_q = direct();
+        println!(
+            "[reflex-silicon] NotifyOutOfBandCommandQueue(present)={:?}",
+            crate::nvapi::notify_out_of_band_queue(&present_q, crate::nvapi::OutOfBandQueue::Present)
+        );
+
+        let set_before = set_mode(&device);
+        let before = low_latency(&device);
+        println!("[reflex-silicon] SetSleepMode before swap chain={set_before} GetSleepStatus={before:?}");
+
+        let hinstance: HMODULE = unsafe { GetModuleHandleW(None) }.expect("module handle");
+        let class_name = w!("LarpReflexSiliconTestWindow");
+        let wc = WNDCLASSW { lpfnWndProc: Some(wnd_proc), hInstance: hinstance.into(), lpszClassName: class_name, ..Default::default() };
+        unsafe { RegisterClassW(&wc) };
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), class_name, w!("larp-reflex-test"), WS_OVERLAPPEDWINDOW, 0, 0, 256, 256, None, None, Some(hinstance.into()), None)
+        }
+        .expect("test window");
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 256,
+            Height: 256,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        let swap_chain = unsafe { factory.CreateSwapChainForHwnd(&graphics, hwnd, &desc, None, None) };
+        println!("[reflex-silicon] CreateSwapChainForHwnd(GRAPHICS)={:?}", swap_chain.as_ref().map(|_| ()));
+        let swap_chain = swap_chain.ok();
+        let after_swap_chain = low_latency(&device);
+        let set_after = set_mode(&device);
+        let after_reset = low_latency(&device);
+        println!(
+            "[reflex-silicon] after swap chain GetSleepStatus={after_swap_chain:?}; SetSleepMode again={set_after} GetSleepStatus={after_reset:?}"
+        );
+
+        let sleep: SleepFn = nv(SLEEP);
+        let marker: MarkerFn = nv(SET_LATENCY_MARKER);
+        let mut sleep_refused = 0;
+        let mut marker_refused = 0;
+        let mut async_status: Vec<(&str, AsyncKind, i32, u32)> = Vec::new();
+        let mut note_async = |queue: &'static str, kind: AsyncKind, rc: i32| {
+            match async_status.iter_mut().find(|(q, k, r, _)| *q == queue && *k == kind && *r == rc) {
+                Some(entry) => entry.3 += 1,
+                None => async_status.push((queue, kind, rc, 1)),
+            }
+        };
+        for frame in 1..=120u64 {
+            if unsafe { sleep(device.as_raw()) } != 0 {
+                sleep_refused += 1;
+            }
+            let mut mark = |kind: Kind| {
+                let mut m = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
+                if unsafe { marker(device.as_raw(), &mut m) } != 0 {
+                    marker_refused += 1;
+                }
+            };
+            mark(Kind::SimulationStart);
+            mark(Kind::SimulationEnd);
+            mark(Kind::SubmitStart);
+            note_async("graphics", AsyncKind::OutOfBandRenderSubmitStart, async_marker(&graphics, frame, AsyncKind::OutOfBandRenderSubmitStart));
+            note_async("graphics", AsyncKind::OutOfBandRenderSubmitEnd, async_marker(&graphics, frame, AsyncKind::OutOfBandRenderSubmitEnd));
+            mark(Kind::SubmitEnd);
+            mark(Kind::PresentStart);
+            note_async("present_q", AsyncKind::OutOfBandPresentStart, async_marker(&present_q, frame, AsyncKind::OutOfBandPresentStart));
+            note_async("graphics", AsyncKind::OutOfBandPresentStart, async_marker(&graphics, frame, AsyncKind::OutOfBandPresentStart));
+            if let Some(swap_chain) = &swap_chain {
+                let _ = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+            }
+            note_async("present_q", AsyncKind::OutOfBandPresentEnd, async_marker(&present_q, frame, AsyncKind::OutOfBandPresentEnd));
+            note_async("graphics", AsyncKind::OutOfBandPresentEnd, async_marker(&graphics, frame, AsyncKind::OutOfBandPresentEnd));
+            mark(Kind::PresentEnd);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        let after_frames = low_latency(&device);
+
+        let get_latency: GetLatencyFn = nv(GET_LATENCY);
+        let layout = std::alloc::Layout::new::<LatencyResult>();
+        let mut report = unsafe { Box::from_raw(std::alloc::alloc_zeroed(layout).cast::<LatencyResult>()) };
+        report.version = version::<LatencyResult>();
+        let latency_rc = unsafe { get_latency(device.as_raw(), &raw mut *report) };
+        let timed = report.frames.iter().filter(|f| f.frame != 0 && f.gpu_end > f.gpu_start && f.simulation_end > f.simulation_start).count();
+        let gpu_frame_us_max = report.frames.iter().map(|f| f.gpu_frame_us).max().unwrap_or(0);
+        println!(
+            "[reflex-silicon] after 120 frames GetSleepStatus={after_frames:?} sleep_refused={sleep_refused} marker_refused={marker_refused} GetLatency rc={latency_rc} frames_timed={timed} gpu_frame_us_max={gpu_frame_us_max}"
+        );
+        for (queue, kind, rc, count) in &async_status {
+            println!("[reflex-silicon] SetAsyncFrameMarker queue={queue} kind={kind:?} status={rc} count={count}");
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        assert_eq!((sleep_refused, marker_refused), (0, 0), "Sleep / SetLatencyMarker refused per frame");
+        assert_eq!(latency_rc, 0, "GetLatency must return NVAPI_OK");
+        if swap_chain.is_some() {
+            assert!(after_frames.1, "GetSleepStatus.bLowLatencyMode must be on after markers and presents");
+            assert!(timed > 0, "GetLatency must report timed frames");
+        }
     }
 }

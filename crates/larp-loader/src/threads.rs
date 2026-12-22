@@ -12,6 +12,13 @@ use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
 
+static BEFORE_DETACH: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers the one hook run at process exit before title threads end and images detach.
+pub fn set_before_detach(hook: fn()) {
+    let _ = BEFORE_DETACH.set(hook);
+}
+
 const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
 
@@ -98,6 +105,9 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    if let Some(hook) = BEFORE_DETACH.get() {
+        hook();
+    }
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before

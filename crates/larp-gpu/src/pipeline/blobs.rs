@@ -214,6 +214,9 @@ impl Store {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
+        if blobs_pack::sink_contains(name) {
+            return true;
+        }
         if self.pack.as_ref().is_some_and(|pack| pack.contains(name)) {
             return true;
         }
@@ -332,11 +335,50 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
-pub(crate) fn save_created() {
-    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+static CREATED_SAVE_GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+struct CreatedSaveGuard;
+
+impl Drop for CreatedSaveGuard {
+    fn drop(&mut self) {
+        let mut busy = CREATED_SAVE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        CREATED_SAVE_GATE.1.notify_one();
+    }
+}
+
+fn acquire_created_save(timeout: Option<Duration>) -> Option<CreatedSaveGuard> {
+    let mut busy = CREATED_SAVE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    match timeout {
+        None => {
+            while *busy {
+                busy = CREATED_SAVE_GATE.1.wait(busy).unwrap_or_else(|e| e.into_inner());
+            }
+            *busy = true;
+            Some(CreatedSaveGuard)
+        }
+        Some(limit) => {
+            let deadline = Instant::now() + limit;
+            while *busy {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return None;
+                };
+                let (next, res) = CREATED_SAVE_GATE
+                    .1
+                    .wait_timeout(busy, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                busy = next;
+                if res.timed_out() && *busy {
+                    return None;
+                }
+            }
+            *busy = true;
+            Some(CreatedSaveGuard)
+        }
+    }
+}
+
+fn save_created_inner() {
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -344,6 +386,28 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+}
+
+/// Appends the title's creations the list on disk lacks
+/// (`super::created::save`), and says so.
+pub(crate) fn save_created() {
+    let _guard = acquire_created_save(None);
+    save_created_inner();
+}
+
+/// Bounded variant used during exit so a stalled background `Job::Created`
+/// writer holding `CREATED_SAVE_GATE` never blocks shutdown or `xgamesave`.
+/// Returns `true` when the lock was acquired and save completed, `false` on timeout.
+pub(crate) fn save_created_timeout(timeout: Duration) -> bool {
+    let Some(_guard) = acquire_created_save(Some(timeout)) else {
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            "pipeline creations: exit save timed out waiting for in-flight catalog writer"
+        );
+        return false;
+    };
+    save_created_inner();
+    true
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -810,12 +874,32 @@ enum Found {
     Blob(CachedBlob),
     /// No entry.
     Absent,
+    /// Transient packfile read I/O failure; keep the indexed entry intact.
+    ReadError,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
+    if let Some(outcome) = blobs_pack::sink_read(name) {
+        let began = Instant::now();
+        match outcome {
+            larp_pipeline::ReadOutcome::Hit(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(CachedBlob::Pack(bytes));
+            }
+            larp_pipeline::ReadOutcome::Corrupt => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            larp_pipeline::ReadOutcome::IoError => {
+                COUNTS.read.add(began.elapsed());
+                return Found::ReadError;
+            }
+            larp_pipeline::ReadOutcome::Miss => {}
+        }
+    }
     if store.entries.is_none() {
         let retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         return retained.blobs.get(name).map_or(Found::Absent, |blob| Found::Blob(CachedBlob::Pending(blob.clone())));
@@ -836,6 +920,10 @@ fn read(store: &Store, name: &str) -> Found {
                 COUNTS.read.add(began.elapsed());
                 return Found::Damaged;
             }
+            larp_pipeline::ReadOutcome::IoError => {
+                COUNTS.read.add(began.elapsed());
+                return Found::ReadError;
+            }
             larp_pipeline::ReadOutcome::Miss => {}
         }
     }
@@ -847,7 +935,7 @@ fn read(store: &Store, name: &str) -> Found {
 fn validate_disk_read(bytes: std::io::Result<Vec<u8>>) -> Found {
     match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
+        Err(_) => Found::ReadError,
         Ok(bytes) if validated_payload(&bytes).is_some() => Found::Blob(CachedBlob::Disk(bytes)),
         Ok(_) => Found::Damaged,
     }
@@ -861,7 +949,7 @@ fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<C
     if let Some(pack) = &store.pack {
         match pack.read_persisted(name, max_payload)? {
             larp_pipeline::ReadOutcome::Hit(bytes) => return Some(CachedBlob::Pack(bytes)),
-            larp_pipeline::ReadOutcome::Corrupt => return None,
+            larp_pipeline::ReadOutcome::Corrupt | larp_pipeline::ReadOutcome::IoError => return None,
             larp_pipeline::ReadOutcome::Miss => {}
         }
     }
@@ -1304,6 +1392,12 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
+        Found::ReadError => {
+            // Keep the packfile entry untouched on transient disk I/O errors
+            // instead of tombstoning it via `invalidate_indexed`.
+            COUNTS.absent.fetch_add(1, Relaxed);
+            ("packfile read error (kept entry)".to_owned(), false)
+        }
         Found::Damaged => {
             if let Some(store) = store {
                 store.invalidate_indexed(name);
@@ -1722,12 +1816,18 @@ pub(super) fn flush_pack(timeout: Duration) -> bool {
 
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
+#[cfg(test)]
 pub(crate) fn end() {
-    flush_pack(Duration::from_secs(2));
+    end_with_timeout(Duration::from_secs(2));
+}
+
+/// Bounded blob flush using an explicit timeout budget.
+pub(crate) fn end_with_timeout(timeout: Duration) {
+    flush_pack(timeout);
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
+        done.wait_timeout_while(held, timeout, |_| {
             COUNTS.queue.load(Acquire) > 0
         })
         .unwrap_or_else(|e| e.into_inner()),
@@ -1823,6 +1923,28 @@ mod vkd3d_config_tests {
         assert!(parse_no_heap_robustness(Some("1")));
         assert!(!parse_no_heap_robustness(Some("0")));
         assert!(!parse_no_heap_robustness(Some("off")));
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::{Found, validate_disk_read};
+
+    #[test]
+    fn transient_disk_read_error_maps_to_read_error_not_damaged() {
+        assert!(matches!(
+            validate_disk_read(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))),
+            Found::Absent
+        ));
+        assert!(matches!(
+            validate_disk_read(Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "busy"))),
+            Found::ReadError
+        ));
+        assert!(matches!(
+            validate_disk_read(Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "retry"))),
+            Found::ReadError
+        ));
+        assert!(matches!(validate_disk_read(Ok(b"short".to_vec())), Found::Damaged));
     }
 }
 
@@ -1961,5 +2083,81 @@ mod driver_probe_tests {
         let after = DriverProbe::now();
         assert!(after.page_faults >= before.page_faults, "{before:?} {after:?}");
         assert!(after.user_cpu_100ns > before.user_cpu_100ns, "{before:?} {after:?}");
+    }
+}
+
+#[cfg(test)]
+mod exit_flush_budget_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn orderly_exit_flushes_complete_within_budget_while_created_save_lock_is_held() {
+        let locked = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let locked_bg = Arc::clone(&locked);
+        let release_bg = Arc::clone(&release);
+
+        // Simulate a stalled background `Job::Created` writer holding `CREATED_SAVE_GATE`.
+        let holder = std::thread::spawn(move || {
+            let _guard = acquire_created_save(None).expect("must acquire gate");
+            {
+                let mut ready = locked_bg.0.lock().unwrap();
+                *ready = true;
+                locked_bg.1.notify_all();
+            }
+            let mut done = release_bg.0.lock().unwrap();
+            while !*done {
+                done = release_bg.1.wait(done).unwrap();
+            }
+        });
+
+        {
+            let mut ready = locked.0.lock().unwrap();
+            while !*ready {
+                ready = locked.1.wait(ready).unwrap();
+            }
+        }
+
+        // 1. Direct orderly-exit shader flush (used by CRT `exit` and normal `run.rs` return)
+        //    never touches `CREATED_SAVE_GATE` and completes immediately.
+        let t_direct = Instant::now();
+        let _ = crate::shader_cache::flush_timeout(Duration::from_millis(150));
+        assert!(
+            t_direct.elapsed() < Duration::from_secs(1),
+            "direct orderly-exit shader flush blocked while catalog writer held lock: {:?}",
+            t_direct.elapsed()
+        );
+
+        // 2. Full `save_pipeline_cache_with_timeout` (used by `lifecycle::end_title`) bounds
+        //    its wait on `CREATED_SAVE_GATE` instead of hanging before reaching shader flush.
+        let t_save_created = Instant::now();
+        assert!(
+            !save_created_timeout(Duration::from_millis(120)),
+            "save_created_timeout must return false when catalog writer holds gate"
+        );
+        assert!(
+            t_save_created.elapsed() < Duration::from_secs(1),
+            "save_created_timeout exceeded budget: {:?}",
+            t_save_created.elapsed()
+        );
+
+        let t_full = Instant::now();
+        crate::pipeline::save_pipeline_cache_with_timeout(Duration::from_millis(120));
+        assert!(
+            t_full.elapsed() < Duration::from_secs(1),
+            "save_pipeline_cache_with_timeout blocked while catalog writer held lock: {:?}",
+            t_full.elapsed()
+        );
+
+        {
+            let mut done = release.0.lock().unwrap();
+            *done = true;
+            release.1.notify_all();
+        }
+        holder.join().unwrap();
+
+        // Once the background writer releases the gate, `save_created_timeout` succeeds promptly.
+        assert!(save_created_timeout(Duration::from_secs(2)));
     }
 }

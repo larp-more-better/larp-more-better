@@ -375,8 +375,10 @@ impl Module {
                                     Some((f(0)?, f(2)?, f(3)? as u8))
                                 });
                                 match bind {
-                                    // Root UAVs: 16B-aligned on host (bias in USER_VIEW_BIAS).
+                                    // Root UAVs & promoted space4 UAVs: 16B-aligned on host.
                                     Some((_, _, 1)) => 4,
+                                    // Promoted space4 raw SRVs: 16B-aligned on host (same raw_window).
+                                    Some((_, space, 0)) if space == crate::emit::shader::STATIC_VIEW_SPACE => 4,
                                     // System Root SRVs (252..=255 in space 1): whole host buffers.
                                     Some((slot, space, 0))
                                         if space == ROOT_CBV_SPACE

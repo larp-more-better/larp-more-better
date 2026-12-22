@@ -133,3 +133,120 @@ fn views_whose_keys_collide_never_share_a_slot() {
     assert_ne!(rig.bound(4), rig.bound(2));
     assert!(rig.bound(4).is_some() && rig.bound(2).is_some());
 }
+
+fn raw_srv_view(address: u64, elements: u32) -> Placed {
+    let width = u64::from(elements) * 4;
+    let resource = [1, 0, 0, 0, width as u32, (width >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+    let desc = [39, 1, 0x1688, 0, 0, 0, elements, 0, 1, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+    (resource, desc)
+}
+
+fn structured_srv_view(address: u64, elements: u32, stride: u32) -> Placed {
+    let width = u64::from(elements) * u64::from(stride);
+    let resource = [1, 0, 0, 0, width as u32, (width >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+    let desc = [0, 1, 0x1688, 0, 0, 0, elements, stride, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+    (resource, desc)
+}
+
+fn raw_uav_view(address: u64, elements: u32) -> Placed {
+    let width = u64::from(elements) * 4;
+    let resource = [1, 0, 0, 0, width as u32, (width >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+    let desc = [39, 1, 0, 0, elements, 0, 0, 0, 1, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+    (resource, desc)
+}
+
+fn typed_uav_view(address: u64, elements: u32, format: u32) -> Placed {
+    let width = u64::from(elements) * 4;
+    let resource = [1, 0, 0, 0, width as u32, (width >> 32) as u32, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+    let desc = [format, 1, 0, 0, elements, 0, 0, 0, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+    (resource, desc)
+}
+
+#[test]
+fn placed_buffer_fast_matches_baseline_records_for_srv_and_uav_views() {
+
+    let base = 0x24_0000_0000u64;
+    let views: Vec<(bool, Placed)> = vec![
+        (false, raw_srv_view(base, 64)),
+        (false, structured_srv_view(base + 0x1000, 32, 16)),
+        (false, typed_view(base + 0x2000, 16)),
+        (true, raw_uav_view(base + 0x3000, 64)),
+        (true, typed_uav_view(base + 0x4000, 16, 41)),
+        (true, typed_uav_view(base + 0x5000, 16, R32_UINT)),
+    ];
+
+    let mut slow_slots = Box::new(Slots([[0; 8]; 8]));
+    let mut fast_slots = Box::new(Slots([[0; 8]; 8]));
+
+    for (idx, (unordered, (resource, desc))) in views.iter().enumerate() {
+        let slow_h = (&raw mut slow_slots.0[idx]) as u64;
+        let fast_h = (&raw mut fast_slots.0[idx]) as u64;
+
+        for (fast, handle) in [(false, slow_h), (true, fast_h)] {
+            crate::perf_flags::with_forced(crate::perf_flags::PLACED_BUFFER_FAST, fast, || {
+                if *unordered {
+                    create_placed_uav(std::ptr::null_mut(), resource, desc, handle);
+                } else {
+                    create_placed_srv(std::ptr::null_mut(), resource, desc, handle);
+                }
+            });
+        }
+
+        let slow_rec = read_record::<8>(slow_h);
+        let fast_rec = read_record::<8>(fast_h);
+        assert_eq!(slow_rec[0], VIEW_TAG);
+        assert_eq!(fast_rec, slow_rec, "record mismatch at case {idx} (unordered={unordered})");
+    }
+}
+
+#[test]
+#[ignore = "requires D3D12"]
+fn placed_buffer_fast_matches_host_heap_state_on_overwrites_and_fed_bytes() {
+    larp_core::logging::init();
+    crate::host::host().expect("software D3D12 device");
+
+    let slow_host = host::HostHeap::new(false, 32).expect("slow host heap");
+    let fast_host = host::HostHeap::new(false, 32).expect("fast host heap");
+    let mut slow_slots = Box::new(Slots([[0; 8]; 8]));
+    let mut fast_slots = Box::new(Slots([[0; 8]; 8]));
+    let base = low_memory() as u64;
+    crate::regions::reserved(base as usize, LEN as usize, 0, 0x27, 4, true);
+    crate::shadow::register(1, base, LEN);
+
+    let cases: [(bool, Placed, bool, u64); 4] = [
+        (false, raw_srv_view(base, 64), false, 0x1_0000_0005),
+        (false, structured_srv_view(base + 0x1000, 32, 24), true, 0x1_0000_0009),
+        (false, typed_view(base + 0x2000, 16), false, 0x1_0000_000b),
+        (true, typed_uav_view(base + 0x3000, 16, 41), true, 0x1_0000_000d),
+    ];
+
+    for (idx, (unordered, (resource, desc), is_structure, prev_made)) in cases.iter().enumerate() {
+        let slot = idx as u32;
+        let slow_h = (&raw mut slow_slots.0[idx]) as u64;
+        let fast_h = (&raw mut fast_slots.0[idx]) as u64;
+
+        slow_host.test_seed_slot_state(slot, *prev_made, *is_structure, 0, 0, 0);
+        fast_host.test_seed_slot_state(slot, *prev_made, *is_structure, 0, 0, 0);
+
+        let norm_res = crate::resource::placed_desc_key(resource);
+        let norm_desc = normalize_placed_desc(*unordered, desc);
+        let view = View::placed(*unordered, norm_res, norm_desc);
+        let [i, generation] = words_for(&view);
+        let carried = stage::carry(&view, i, generation);
+        write_words(slow_h, i, generation, Some(carried));
+        slow_host.remake(slot, slow_h, host::By::Write);
+
+        let (fast_carried, fed_bytes) = stage::carry_placed_buffer(*unordered, &norm_res, &norm_desc, i, generation);
+        write_words(fast_h, i, generation, Some(fast_carried));
+        fast_host.note_placed_buffer_write(slot, fast_h, *unordered, &norm_res, &norm_desc, fed_bytes);
+
+        let slow_state = slow_host.test_slot_state(slot);
+        let fast_state = fast_host.test_slot_state(slot);
+        assert_eq!(fast_state.0, 0, "made[{slot}] must be cleared to 0");
+        assert_eq!(fast_state, slow_state, "host slot state mismatch on overwrite case {idx}");
+
+        slow_host.remake(slot, slow_h, host::By::Write);
+        fast_host.note_placed_buffer_write(slot, fast_h, *unordered, &norm_res, &norm_desc, fed_bytes);
+        assert_eq!(fast_host.test_slot_state(slot), slow_host.test_slot_state(slot));
+    }
+}

@@ -8,20 +8,33 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 
 const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const THREADS: usize = 64;
 const SLOTS: usize = 4096;
-const RING_LEN: usize = 8192;
+const RING_DEFAULT: usize = 8192;
+const RING_MIN: usize = 1024;
+const RING_MAX: usize = 524_288;
 const WAIT: u32 = 1 << 31;
 const PHASE: u32 = 1 << 30;
 const SIGNAL: u32 = 1 << 29;
 const DISPATCH: u32 = 1 << 28;
 const EVENT_KIND: u32 = WAIT | PHASE | SIGNAL | DISPATCH;
 const PERIOD: u64 = 300;
+const TRAMPOLINE: u32 = 0x0512_9810;
+const UNWRAPPED: u32 = 1 << 27;
+const KEY_FLAGS: u32 = EVENT_KIND | UNWRAPPED;
+const ANIM_TASK: u32 = 0x048b_4670;
+const ANIM_PRE_JOB: u32 = 0x048b_4600;
+const ANIM_POST_JOB: u32 = 0x048b_47c0;
+const ANIM_SPAWN_JOB: u32 = 0x048b_4840;
+const EVALUATES: u32 = 1 << 16;
+const RESUMED: u32 = 1 << 17;
+const PUSH_JOB: u32 = 0x04da_41a0;
+const WAKE_WORKERS: u32 = 0x04da_4240;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
@@ -31,6 +44,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static REPORT_AT: AtomicU64 = AtomicU64::new(0);
 static REPORT_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 static EXITED: AtomicBool = AtomicBool::new(false);
+static RING: AtomicUsize = AtomicUsize::new(0);
+static MIN_TICKS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Default)]
 struct Totals {
@@ -155,8 +171,10 @@ impl Event {
 struct Shard {
     tid: AtomicU32,
     entries: [Entry; SLOTS],
-    ring: [Event; RING_LEN],
+    ring: OnceLock<Box<[Event]>>,
     written: AtomicUsize,
+    filtered: AtomicU64,
+    min_ticks: AtomicU64,
 }
 
 impl Shard {
@@ -164,15 +182,36 @@ impl Shard {
         Self {
             tid: AtomicU32::new(0),
             entries: [const { Entry::new() }; SLOTS],
-            ring: [const { Event::new() }; RING_LEN],
+            ring: OnceLock::new(),
             written: AtomicUsize::new(0),
+            filtered: AtomicU64::new(0),
+            min_ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn claim(&self, ring_len: usize, min_ticks: u64) {
+        self.min_ticks.store(min_ticks, Relaxed);
+        if ring_len != 0 {
+            self.ring
+                .get_or_init(|| (0..ring_len).map(|_| Event::new()).collect());
         }
     }
 
     fn event(&self, start: u64, end: u64, subject: usize, key: u32, detail: u32) {
+        let Some(ring) = self.ring.get() else { return };
         let n = self.written.load(Relaxed);
-        self.ring[n & (RING_LEN - 1)].write(start, end, subject, key, detail);
+        ring[n & (ring.len() - 1)].write(start, end, subject, key, detail);
         self.written.store(n.wrapping_add(1), Relaxed);
+    }
+
+    fn trace(&self, start: u64, end: u64, subject: usize, key: u32, detail: u32, ticks: u64) {
+        if retains(key, end.saturating_sub(start), self.min_ticks.load(Relaxed)) {
+            self.event(start, end, subject, key, detail);
+        } else {
+            self.filtered
+                .store(self.filtered.load(Relaxed) + 1, Relaxed);
+        }
+        self.record(key & !UNWRAPPED, ticks);
     }
 
     fn record(&self, key: u32, ticks: u64) {
@@ -202,6 +241,7 @@ fn shard() -> Option<&'static Shard> {
         let index = slot.get().unwrap_or_else(|| {
             let index = NEXT.fetch_add(1, Relaxed);
             if let Some(shard) = TABLES.get(index) {
+                shard.claim(RING.load(Relaxed), MIN_TICKS.load(Relaxed));
                 shard.tid.store(unsafe { GetCurrentThreadId() }, Release);
             }
             slot.set(Some(index));
@@ -228,9 +268,10 @@ fn tsc() -> u64 {
 }
 
 fn timed<T>(key: u32, subject: usize, detail: u32, f: impl FnOnce() -> T) -> T {
+    let shard = shard();
     let parent = CHILD_TICKS.with(|ticks| ticks.replace(0));
-    let payload =
-        (key & EVENT_KIND == 0).then(|| ACTIVE_PAYLOAD.with(|active| active.replace(key)));
+    let payload = (key & EVENT_KIND == 0)
+        .then(|| ACTIVE_PAYLOAD.with(|active| active.replace(key & !KEY_FLAGS)));
     let begin = tsc();
     let result = f();
     let end = tsc();
@@ -239,34 +280,127 @@ fn timed<T>(key: u32, subject: usize, detail: u32, f: impl FnOnce() -> T) -> T {
     if let Some(previous) = payload {
         ACTIVE_PAYLOAD.with(|active| active.set(previous));
     }
-    if let Some(shard) = shard() {
+    if let Some(shard) = shard {
         let key = if key == 0 { DISPATCH } else { key };
-        shard.event(begin, end, subject, key, detail);
         let ticks = if key & PHASE != 0 {
             elapsed
         } else {
             elapsed.saturating_sub(children)
         };
-        shard.record(key, ticks);
+        shard.trace(begin, end, subject, key, detail, ticks);
     } else {
         DROPPED.fetch_add(1, Relaxed);
     }
     result
 }
 
+fn retains(key: u32, ticks: u64, min_ticks: u64) -> bool {
+    ticks >= min_ticks || key & (WAIT | PHASE | SIGNAL) != 0
+}
+
+fn ring_len(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(RING_DEFAULT, |len| {
+            len.clamp(RING_MIN, RING_MAX).next_power_of_two()
+        })
+}
+
+fn min_us(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn us_to_ticks(us: u64, ticks: u64, elapsed: Duration) -> u64 {
+    let scaled = u128::from(us)
+        .saturating_mul(u128::from(ticks))
+        .saturating_mul(1_000)
+        / elapsed.as_nanos().max(1);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+fn calibrated_ticks(us: u64) -> u64 {
+    if us == 0 {
+        return 0;
+    }
+    let start = Instant::now();
+    let begin = tsc();
+    std::thread::sleep(Duration::from_millis(20));
+    us_to_ticks(us, tsc().saturating_sub(begin), start.elapsed())
+}
+
+#[derive(Clone, Copy)]
+struct Image {
+    base: usize,
+    size: usize,
+}
+
+impl Image {
+    fn current() -> Self {
+        Self {
+            base: BASE.load(Relaxed),
+            size: SIZE.load(Relaxed),
+        }
+    }
+
+    fn rva(self, target: usize) -> u32 {
+        let rva = target.wrapping_sub(self.base);
+        if rva < self.size && rva < UNWRAPPED as usize {
+            rva as u32
+        } else {
+            0
+        }
+    }
+
+    fn follow_jmp(self, target: usize) -> usize {
+        let rva = self.rva(target) as usize;
+        let code = target as *const u8;
+        if rva == 0 || rva + 5 > self.size || unsafe { code.read() } != 0xe9 {
+            return target;
+        }
+        let rel = unsafe { code.add(1).cast::<i32>().read_unaligned() };
+        target.wrapping_add(5).wrapping_add(rel as isize as usize)
+    }
+}
+
 fn payload_rva(target: usize) -> u32 {
-    let rva = target.wrapping_sub(BASE.load(Relaxed));
-    if rva < SIZE.load(Relaxed) && rva < DISPATCH as usize {
-        rva as u32
-    } else {
-        0
+    Image::current().rva(target)
+}
+
+fn unwrap_trampoline(image: Image, context: usize, node: usize) -> (u32, usize, u32) {
+    if context == 0 || node == 0 {
+        return (TRAMPOLINE, node, 0);
+    }
+    let object = unsafe { (context as *const usize).read_unaligned() };
+    let inner = unsafe { ((context + 8) as *const usize).read_unaligned() };
+    let index = unsafe { ((node + 0x20) as *const u32).read_unaligned() };
+    let key = match image.rva(image.follow_jmp(inner)) {
+        0 => TRAMPOLINE,
+        inner_rva => UNWRAPPED | inner_rva,
+    };
+    let subject = if object == 0 { context } else { object };
+    (key, subject, index)
+}
+
+fn anim_subject(rva: u32, job: usize, detail: u32) -> (usize, u32) {
+    let object = || unsafe { ((job + 0x20) as *const usize).read_unaligned() };
+    match rva {
+        ANIM_TASK => {
+            let evaluates = unsafe { ((job + 0x30) as *const u8).read() } != 0;
+            let resumed = unsafe { ((job + 0x50) as *const usize).read_unaligned() } != 0;
+            let flags = (u32::from(evaluates) * EVALUATES) | (u32::from(resumed) * RESUMED);
+            (object(), detail | flags)
+        }
+        ANIM_PRE_JOB | ANIM_POST_JOB | ANIM_SPAWN_JOB => (object(), detail),
+        _ => (job, detail),
     }
 }
 
 extern "win64" fn dispatch(job: usize, b: usize, c: usize, d: usize) -> u64 {
     // SysDependency passes exactly one pointer. In particular the low byte
     // of the result controls whether the job yielded and should be queued again.
-    let target = unsafe { (job as *const usize).read() };
+    let target = unsafe { (job as *const usize).read_unaligned() };
     let run: extern "win64" fn(usize, usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(target) };
     let pool = unsafe { ((job + 0xb) as *const u8).read() };
@@ -277,16 +411,21 @@ extern "win64" fn dispatch(job: usize, b: usize, c: usize, d: usize) -> u64 {
         0 | 0x0257_0310 | 0x0256_fa70 | 0x04ea_a040 | 0x0257_05c0 => DISPATCH | rva,
         _ => rva,
     };
-    timed(key, job, detail, || run(job, b, c, d))
+    let (subject, detail) = anim_subject(rva, job, detail);
+    timed(key, subject, detail, || run(job, b, c, d))
 }
 
 // The verified payload sites set at most two integer arguments. Preserve
 // the first three argument registers and all of RAX on return.
 extern "win64" fn node(context: usize, node: usize, guest_r8: usize, target: usize) -> u64 {
     let run: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(target) };
-    timed(payload_rva(target), node, 0, || {
-        run(context, node, guest_r8)
-    })
+    let rva = payload_rva(target);
+    let (key, subject, detail) = if rva == TRAMPOLINE {
+        unwrap_trampoline(Image::current(), context, node)
+    } else {
+        (rva, node, 0)
+    };
+    timed(key, subject, detail, || run(context, node, guest_r8))
 }
 
 extern "win64" fn closure(context: usize, guest_rdx: usize, guest_r8: usize, target: usize) -> u64 {
@@ -294,6 +433,85 @@ extern "win64" fn closure(context: usize, guest_rdx: usize, guest_r8: usize, tar
     timed(payload_rva(target), context, 0, || {
         run(context, guest_rdx, guest_r8)
     })
+}
+
+extern "win64" fn anim_callback(context: usize, _rdx: usize, _r8: usize, target: usize) {
+    let run: extern "win64" fn(usize) = unsafe { std::mem::transmute(target) };
+    timed(payload_rva(target), context, 0, || run(context));
+}
+
+fn instant_on(shard: Option<&Shard>, key: u32, subject: usize, detail: u32) {
+    let now = tsc();
+    if let Some(shard) = shard {
+        shard.trace(now, now, subject, key, detail, 0);
+    } else {
+        DROPPED.fetch_add(1, Relaxed);
+    }
+}
+
+fn instant(key: u32, subject: usize, detail: u32) {
+    instant_on(shard(), key, subject, detail);
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
+fn wake_event(
+    pool_id: u32,
+    ask: i32,
+    awake: usize,
+    sleepers: usize,
+    weight: u32,
+    has_published: bool,
+    woken: u32,
+) -> (usize, u32) {
+    let subject = ((weight as usize) << 32)
+        | (((pool_id & 0xff) as usize) << 24)
+        | ((ask.clamp(0, 255) as usize) << 16)
+        | (awake.min(255) << 8)
+        | (woken.min(255) as usize);
+    let detail = (u32::from(has_published) << 31)
+        | ((sleepers.min(255) as u32) << 23)
+        | (weight & 0x007f_ffff);
+    (subject, detail)
+}
+
+pub(crate) fn note_wake(
+    pool_id: u32,
+    ask: i32,
+    awake: usize,
+    sleepers: usize,
+    weight: u32,
+    has_published: bool,
+    woken: u32,
+) {
+    let (subject, detail) = wake_event(pool_id, ask, awake, sleepers, weight, has_published, woken);
+    instant(SIGNAL | WAKE_WORKERS, subject, detail);
+}
+
+fn anim_push(image: Image, job: usize) -> Option<(usize, u32)> {
+    if job == 0 || image.rva(unsafe { (job as *const usize).read_unaligned() }) != ANIM_TASK {
+        return None;
+    }
+    let byte = |offset: usize| u32::from(unsafe { ((job + offset) as *const u8).read() });
+    let object = unsafe { ((job + 0x20) as *const usize).read_unaligned() };
+    let resumed = unsafe { ((job + 0x50) as *const usize).read_unaligned() } != 0;
+    let detail = (u32::from(resumed) << 24) | (byte(0xd) << 16) | (byte(0xb) << 8) | byte(0xc);
+    Some((object, detail))
+}
+
+fn note_push(image: Image, job: usize) {
+    if let Some((object, detail)) = anim_push(image, job) {
+        instant(SIGNAL | PUSH_JOB, object, detail);
+    }
+}
+
+extern "win64" fn push_job(queues: usize, job: usize) {
+    note_push(Image::current(), job);
+    let address = BASE.load(Relaxed) + PUSH_JOB as usize;
+    let original: extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(address) };
+    original(queues, job);
 }
 
 pub(crate) fn park<T>(slot: usize, f: impl FnOnce() -> T) -> T {
@@ -318,7 +536,12 @@ pub(crate) unsafe extern "system" fn descriptor_wait(event: usize) -> u32 {
     })
 }
 
-pub(crate) fn install_descriptor_wait(base: usize) {
+pub(crate) fn install_descriptor_wait(base: usize, size: usize) {
+    // Join wake may have declined the image before publishing its base.
+    if !unsafe { larp_hle::joinwake::validate_descriptor_site(base, size) } {
+        tracing::warn!("T_update trace: descriptor body or wait thunk differs");
+        return;
+    }
     const OLD: [u8; 5] = [0xe8, 0x8b, 0x8e, 0xb9, 0xff];
     let code = stub(&[], wait::<0x5df640> as *const () as usize);
     if let Err(error) = unsafe { larp_loader::call_stub(base + 0x5df640, &OLD, &code) } {
@@ -374,23 +597,13 @@ struct Place {
     target: usize,
 }
 
-pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf) -> bool {
-    if std::env::var_os("LARP_TUPDATE_JOB_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
-        return false;
-    }
-    if hash != HASH {
-        tracing::warn!("T_update trace: title build has no verified sites");
-        return false;
-    }
+const CORE_COUNT: usize = 22;
+const PUSH_COUNT: usize = 5;
+static CORE_INSTALLED: AtomicUsize = AtomicUsize::new(0);
+static PUSH_MASK: AtomicU32 = AtomicU32::new(0);
 
-    let sites = [
-        // 0x221c29a: call [rbx]. Include mov rcx,rbx for a five-byte replacement.
-        Place {
-            rva: 0x221c297,
-            old: &[0x48, 0x89, 0xd9, 0xff, 0x13],
-            prefix: &[0x48, 0x89, 0xd9],
-            target: dispatch as *const () as usize,
-        },
+fn core_sites() -> [Place; CORE_COUNT] {
+    [
         // 0x63cd0's loop can run several nodes and skip some entirely. Time
         // the payload call itself, after the gate and begin hook.
         Place {
@@ -430,6 +643,18 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf)
             old: &[0x48, 0x83, 0xe1, 0xf0, 0xff, 0x53, 0x50],
             prefix: &[0x48, 0x83, 0xe1, 0xf0, 0x4c, 0x8b, 0x4b, 0x50],
             target: closure as *const () as usize,
+        },
+        Place {
+            rva: 0x48b46b9,
+            old: &[0x48, 0x89, 0xd9, 0xff, 0xd0],
+            prefix: &[0x48, 0x89, 0xd9, 0x49, 0x89, 0xc1],
+            target: anim_callback as *const () as usize,
+        },
+        Place {
+            rva: 0x48b471d,
+            old: &[0x48, 0x89, 0xd9, 0xff, 0xd0],
+            prefix: &[0x48, 0x89, 0xd9, 0x49, 0x89, 0xc1],
+            target: anim_callback as *const () as usize,
         },
         Place {
             rva: 0x5098988,
@@ -509,15 +734,129 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf)
             prefix: &[],
             target: phase1::<0x511b10> as *const () as usize,
         },
-    ];
+        // Keep dispatch last. It suppresses wrappers with nested payload sites.
+        // 0x221c29a: call [rbx]. Include mov rcx,rbx for a five-byte replacement.
+        Place {
+            rva: 0x221c297,
+            old: &[0x48, 0x89, 0xd9, 0xff, 0x13],
+            prefix: &[0x48, 0x89, 0xd9],
+            target: dispatch as *const () as usize,
+        },
+    ]
+}
+
+fn push_sites() -> [Place; PUSH_COUNT] {
+    [
+        Place {
+            rva: 0x221c315,
+            old: &[0xe8, 0x86, 0x7e, 0xb8, 0x02],
+            prefix: &[],
+            target: push_job as *const () as usize,
+        },
+        Place {
+            rva: 0x221c34a,
+            old: &[0xe8, 0x51, 0x7e, 0xb8, 0x02],
+            prefix: &[],
+            target: push_job as *const () as usize,
+        },
+        Place {
+            rva: 0x4da415c,
+            old: &[0xe8, 0x3f, 0x00, 0x00, 0x00],
+            prefix: &[],
+            target: push_job as *const () as usize,
+        },
+        Place {
+            rva: 0x50f6be1,
+            old: &[0xe8, 0xba, 0xd5, 0xca, 0xff],
+            prefix: &[],
+            target: push_job as *const () as usize,
+        },
+        Place {
+            rva: 0x5271933,
+            old: &[0xe8, 0x68, 0x28, 0xb3, 0xff],
+            prefix: &[],
+            target: push_job as *const () as usize,
+        },
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn patch_ranges() -> impl Iterator<Item = (usize, usize)> {
+    core_sites()
+        .into_iter()
+        .chain(push_sites())
+        .map(|s| (s.rva, s.old.len()))
+}
+
+fn matches_site(site: &Place, base: usize, size: usize) -> bool {
+    site.rva + site.old.len() <= size
+        && unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len()) }
+            == site.old
+}
+
+fn place(base: usize, site: &Place) -> Result<(), larp_loader::DetourError> {
+    unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub(site.prefix, site.target)) }
+}
+
+fn install_optional(
+    check: impl Fn(&Place) -> bool,
+    mut patch: impl FnMut(&Place) -> Result<(), larp_loader::DetourError>,
+) -> u32 {
+    let mut mask = 0;
+    for (i, site) in push_sites().iter().enumerate() {
+        let result = if check(site) {
+            patch(site)
+        } else {
+            Err(larp_loader::DetourError::OtherCode(site.rva))
+        };
+        match result {
+            Ok(()) => mask |= 1 << i,
+            Err(error) => tracing::warn!(
+                rva = format_args!("{:#x}", site.rva), %error, mask,
+                "T_update trace: push observer unavailable"
+            ),
+        }
+    }
+    mask
+}
+
+pub(crate) fn push_sites_installed() -> u32 {
+    PUSH_MASK.load(Acquire)
+}
+
+/// Only called after the core has initialized the trace image and callbacks.
+pub(crate) fn install_push_observers(base: usize, size: usize) {
+    if !active() || BASE.load(Relaxed) != base || SIZE.load(Relaxed) != size {
+        return;
+    }
+    let mask = install_optional(
+        |site| matches_site(site, base, size),
+        |site| place(base, site),
+    );
+    PUSH_MASK.store(mask, Release);
+    tracing::info!(
+        installed = mask.count_ones(),
+        expected = PUSH_COUNT,
+        mask = push_sites_installed(),
+        "T_update trace push coverage"
+    );
+}
+
+pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf) -> bool {
+    if std::env::var_os("LARP_TUPDATE_JOB_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return false;
+    }
+    if hash != HASH {
+        tracing::warn!("T_update trace: title build has no verified sites");
+        return false;
+    }
+
+    let sites = core_sites();
     for site in &sites {
-        if site.rva + site.old.len() > size
-            || unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.old.len()) }
-                != site.old
-        {
+        if !matches_site(site, base, size) {
             tracing::warn!(
                 rva = format_args!("{:#x}", site.rva),
-                "T_update trace: site differs"
+                "T_update trace: core site differs"
             );
             return false;
         }
@@ -531,22 +870,22 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf)
     });
     BASE.store(base, Relaxed);
     SIZE.store(size, Relaxed);
-    // Place the worker dispatch last so its known wrappers are suppressed
-    // only when all their concrete payload sites were placed.
+    let ring = ring_len(std::env::var("LARP_TUPDATE_RING").ok().as_deref());
+    let min_ticks = calibrated_ticks(min_us(std::env::var("LARP_TUPDATE_MIN_US").ok().as_deref()));
+    RING.store(ring, Relaxed);
+    MIN_TICKS.store(min_ticks, Relaxed);
     let mut installed = 0;
-    for site in sites[1..].iter().chain(&sites[..1]) {
-        let Ok(()) = (unsafe {
-            larp_loader::call_stub(base + site.rva, site.old, &stub(site.prefix, site.target))
-        }) else {
+    for site in &sites {
+        if let Err(error) = place(base, site) {
             tracing::warn!(
-                rva = format_args!("{:#x}", site.rva),
-                installed,
-                "T_update trace: incomplete instrumentation"
+                rva = format_args!("{:#x}", site.rva), %error, installed, expected = CORE_COUNT,
+                "T_update trace: incomplete core instrumentation"
             );
             break;
-        };
+        }
         installed += 1;
     }
+    CORE_INSTALLED.store(installed, Release);
     if installed == 0 {
         return false;
     }
@@ -566,7 +905,14 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, trace_path: PathBuf)
     if unsafe { atexit(exit) } != 0 {
         tracing::warn!("T_update trace: could not register CRT exit callback");
     }
-    tracing::info!(installed, expected = sites.len(), "T_update trace enabled");
+    tracing::info!(
+        installed,
+        expected = sites.len(),
+        ring,
+        min_ticks,
+        "T_update trace core coverage"
+    );
+    ACTIVE.store(true, Release);
     true
 }
 
@@ -620,28 +966,48 @@ pub(crate) extern "C" fn exit() {
 }
 
 fn dump_ring(path: &Path) -> std::io::Result<()> {
+    let mut out = BufWriter::new(std::fs::File::create(path)?);
+    write_ring(
+        &TABLES,
+        MAIN_TID.load(Relaxed),
+        DROPPED.load(Relaxed),
+        &mut out,
+    )?;
+    out.flush()
+}
+
+fn write_ring<'a>(
+    shards: impl IntoIterator<Item = &'a Shard>,
+    main_tid: u32,
+    dropped: u64,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
     let mut events = Vec::new();
     let mut overwritten = 0usize;
-    for shard in &TABLES {
+    let mut filtered = 0u64;
+    let mut ring_len = 0usize;
+    for shard in shards {
         let tid = shard.tid.load(Acquire);
-        if tid != 0 {
-            overwritten += shard.written.load(Relaxed).saturating_sub(RING_LEN);
+        if tid == 0 {
+            continue;
+        }
+        filtered += shard.filtered.load(Relaxed);
+        if let Some(ring) = shard.ring.get() {
+            ring_len = ring_len.max(ring.len());
+            overwritten += shard.written.load(Relaxed).saturating_sub(ring.len());
             events.extend(
-                shard
-                    .ring
-                    .iter()
+                ring.iter()
                     .filter_map(Event::read)
                     .map(|(start, end, subject, tag)| (start, end, tid, subject, tag)),
             );
         }
     }
     events.sort_unstable();
-    let mut out = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
         out,
-        "# main_tid={} overwritten={overwritten} dropped={}",
-        MAIN_TID.load(Relaxed),
-        DROPPED.load(Relaxed)
+        "# main_tid={main_tid} overwritten={overwritten} dropped={dropped} ring_len={ring_len} filtered={filtered} core={}/{CORE_COUNT} push_mask={:#x}",
+        CORE_INSTALLED.load(Acquire),
+        push_sites_installed()
     )?;
     writeln!(out, "start_tsc\tend_tsc\ttid\tkind\trva\tsubject\tdetail")?;
     for (start, end, tid, subject, tag) in events {
@@ -651,16 +1017,17 @@ fn dump_ring(path: &Path) -> std::io::Result<()> {
             PHASE => "phase",
             SIGNAL => "signal",
             DISPATCH => "dispatch",
+            _ if key & UNWRAPPED != 0 => "unwrapped",
             _ => "payload",
         };
         writeln!(
             out,
             "{start}\t{end}\t{tid}\t{kind}\t{:#x}\t{subject:#x}\t{:#x}",
-            key & !EVENT_KIND,
+            key & !KEY_FLAGS,
             tag as u32
         )?;
     }
-    out.flush()
+    Ok(())
 }
 
 impl Report {
@@ -680,7 +1047,7 @@ impl Report {
             for entry in &shard.entries {
                 match entry.read() {
                     Ok(Some((key, totals))) => {
-                        let (all, main) = rows.entry(key).or_default();
+                        let (all, main) = rows.entry(key & !UNWRAPPED).or_default();
                         all.merge(totals);
                         if tid == main_tid {
                             main.merge(totals);
@@ -735,6 +1102,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_push_failures_preserve_dispatch_and_other_observers() {
+        let core = core_sites();
+        assert_eq!(core.last().unwrap().rva, 0x221c297);
+        let pushes = push_sites();
+        for (i, bad) in pushes.iter().enumerate() {
+            assert!(!core.iter().any(|s| s.rva == bad.rva));
+            let rel = i32::from_le_bytes(bad.old[1..].try_into().unwrap());
+            assert_eq!(bad.rva as i64 + 5 + i64::from(rel), i64::from(PUSH_JOB));
+            for failure in 0..3 {
+                let mut installed = vec![];
+                let mask = install_optional(
+                    |s| failure != 0 || s.rva != bad.rva,
+                    |s| {
+                        if s.rva == bad.rva {
+                            return Err(match failure {
+                                1 => larp_loader::DetourError::Reach(s.rva),
+                                2 => larp_loader::DetourError::NoRoom(s.rva),
+                                _ => panic!("failed preflight reached installer"),
+                            });
+                        }
+                        installed.push(s.rva);
+                        Ok(())
+                    },
+                );
+                assert_eq!(mask, 0b11111 ^ (1 << i));
+                assert_eq!(
+                    installed,
+                    pushes
+                        .iter()
+                        .filter(|s| s.rva != bad.rva)
+                        .map(|s| s.rva)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        assert_eq!(install_optional(|_| true, |_| Ok(())), 0b11111);
+    }
+
+    #[test]
     fn recording_handles_hash_collisions_and_keeps_maximum() {
         let shard = Box::new(Shard::new());
         // Consecutive low buckets collide when only these high bits differ.
@@ -767,17 +1173,654 @@ mod tests {
     #[test]
     fn ring_wrap_retains_complete_records() {
         let shard = Box::new(Shard::new());
-        for n in 1..=RING_LEN + 3 {
+        shard.claim(RING_DEFAULT, 0);
+        for n in 1..=RING_DEFAULT + 3 {
             shard.event(n as u64, n as u64 + 1, n, WAIT | 0x5098988, n as u32);
         }
-        let mut events: Vec<_> = shard.ring.iter().filter_map(Event::read).collect();
+        let ring = shard.ring.get().unwrap();
+        let mut events: Vec<_> = ring.iter().filter_map(Event::read).collect();
         events.sort_unstable();
-        assert_eq!(events.len(), RING_LEN);
+        assert_eq!(events.len(), RING_DEFAULT);
         for (index, (start, end, subject, tag)) in events.into_iter().enumerate() {
             assert_eq!(start, index as u64 + 4);
             assert_eq!(end, start + 1);
             assert_eq!(subject, start);
             assert_eq!(tag, (u64::from(WAIT | 0x5098988) << 32) | start);
         }
+    }
+
+    fn image(code: &[u8]) -> Image {
+        Image {
+            base: code.as_ptr() as usize,
+            size: code.len(),
+        }
+    }
+
+    fn jmp(code: &mut [u8], at: usize, to: usize) {
+        let rel = to as i64 - (at as i64 + 5);
+        code[at] = 0xe9;
+        code[at + 1..at + 5].copy_from_slice(&i32::try_from(rel).unwrap().to_le_bytes());
+    }
+
+    #[test]
+    fn follow_jmp_resolves_one_rel32_hop_inside_the_image() {
+        let mut code = vec![0xccu8; 64];
+        jmp(&mut code, 16, 40);
+        jmp(&mut code, 48, 4);
+        code[8] = 0x89;
+        let image = image(&code);
+        let base = image.base;
+        assert_eq!(image.follow_jmp(base + 16), base + 40);
+        assert_eq!(image.follow_jmp(base + 48), base + 4);
+        assert_eq!(image.follow_jmp(base + 8), base + 8);
+        assert_eq!(image.follow_jmp(base + 40), base + 40);
+    }
+
+    #[test]
+    fn follow_jmp_never_reads_past_the_image() {
+        let mut code = vec![0xccu8; 40];
+        jmp(&mut code, 30, 3);
+        let exact = image(&code[..35]);
+        let base = exact.base;
+        assert_eq!(exact.follow_jmp(base + 30), base + 3);
+        let short = image(&code[..34]);
+        assert_eq!(short.follow_jmp(base + 30), base + 30);
+        assert_eq!(short.follow_jmp(base + 34), base + 34);
+        assert_eq!(short.follow_jmp(base), base);
+        assert_eq!(short.follow_jmp(0), 0);
+        assert_eq!(short.follow_jmp(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn image_rvas_stay_below_the_key_flag_bits() {
+        let image = Image {
+            base: 0x1000,
+            size: usize::MAX,
+        };
+        assert_eq!(image.rva(0x1000 + TRAMPOLINE as usize), TRAMPOLINE);
+        assert_eq!(image.rva(0x1000 + UNWRAPPED as usize - 1), UNWRAPPED - 1);
+        assert_eq!(image.rva(0x1000 + UNWRAPPED as usize), 0);
+        assert_eq!(image.rva(0x1000 + DISPATCH as usize), 0);
+        assert_eq!(image.rva(0xfff), 0);
+    }
+
+    #[test]
+    fn trampoline_reads_unaligned_closures_and_jobs() {
+        let mut code = vec![0xccu8; 64];
+        jmp(&mut code, 16, 40);
+        let image = image(&code);
+        let mut context = [0u8; 24];
+        context[1..9].copy_from_slice(&0x7000_1230usize.to_le_bytes());
+        context[9..17].copy_from_slice(&(image.base + 16).to_le_bytes());
+        let mut job = [0u8; 0x30];
+        job[0x21..0x25].copy_from_slice(&0xab12_3456u32.to_le_bytes());
+        let closure = context.as_ptr() as usize + 1;
+        let node = job.as_ptr() as usize + 1;
+        assert_eq!(
+            unwrap_trampoline(image, closure, node),
+            (UNWRAPPED | 40, 0x7000_1230, 0xab12_3456)
+        );
+    }
+
+    #[test]
+    fn anim_task_reads_unaligned_jobs() {
+        let mut job = [0u8; 0x60];
+        job[0x21..0x29].copy_from_slice(&0x9abcusize.to_le_bytes());
+        job[0x31] = 1;
+        job[0x51..0x59].copy_from_slice(&0x4000usize.to_le_bytes());
+        let address = job.as_ptr() as usize + 1;
+        assert_eq!(
+            anim_subject(ANIM_TASK, address, 0x0306),
+            (0x9abc, 0x0306 | EVALUATES | RESUMED)
+        );
+        assert_eq!(
+            anim_subject(ANIM_POST_JOB, address, 0x0306),
+            (0x9abc, 0x0306)
+        );
+    }
+
+    #[test]
+    fn trampoline_unwraps_member_closures_to_the_resolved_inner_target() {
+        let mut code = vec![0xccu8; 64];
+        jmp(&mut code, 16, 40);
+        let image = image(&code);
+        let context = [0x7000_1230usize, image.base + 16, 0, 0];
+        let mut job = [0u32; 16];
+        job[8] = 0xab12_3456;
+        let (key, subject, detail) =
+            unwrap_trampoline(image, context.as_ptr() as usize, job.as_ptr() as usize);
+        assert_eq!(
+            (key, subject, detail),
+            (UNWRAPPED | 40, 0x7000_1230, 0xab12_3456)
+        );
+    }
+
+    #[test]
+    fn trampoline_unwraps_free_functions_to_the_closure_and_keeps_preamble_thunks() {
+        let mut code = vec![0xccu8; 64];
+        code[24] = 0x89;
+        let image = image(&code);
+        let context = [0usize, image.base + 24, 0, 0];
+        let mut job = [0u32; 16];
+        job[8] = 7;
+        let closure = context.as_ptr() as usize;
+        let (key, subject, detail) = unwrap_trampoline(image, closure, job.as_ptr() as usize);
+        assert_eq!((key, subject, detail), (UNWRAPPED | 24, closure, 7));
+    }
+
+    #[test]
+    fn trampoline_keeps_its_own_key_when_the_inner_target_leaves_the_image() {
+        let mut code = vec![0xccu8; 64];
+        jmp(&mut code, 16, 0);
+        let image = image(&code);
+        let mut job = [0u32; 16];
+        job[8] = u32::MAX;
+        for inner in [image.base + 16, image.base + 64, 0] {
+            let context = [0x55usize, inner, 0, 0];
+            let (key, subject, detail) =
+                unwrap_trampoline(image, context.as_ptr() as usize, job.as_ptr() as usize);
+            assert_eq!((key, subject, detail), (TRAMPOLINE, 0x55, u32::MAX));
+        }
+        let node = job.as_ptr() as usize;
+        assert_eq!(unwrap_trampoline(image, 0, node), (TRAMPOLINE, node, 0));
+        assert_eq!(unwrap_trampoline(image, 8, 0), (TRAMPOLINE, 0, 0));
+    }
+
+    fn anim_job(object: usize, evaluate: u8, flag_31: u8, cursor: usize) -> [usize; 12] {
+        let mut job = [0usize; 12];
+        job[4] = object;
+        job[6] = usize::from(evaluate) | (usize::from(flag_31) << 8) | (0xdead << 16);
+        job[10] = cursor;
+        job
+    }
+
+    #[test]
+    fn anim_task_is_keyed_by_entity_with_path_flags() {
+        let detail = 0x0306;
+        for (evaluate, flag_31, cursor, flags) in [
+            (0, 0, 0, 0),
+            (1, 0, 0, EVALUATES),
+            (0, 1, 0, 0),
+            (0, 0, 0x4000, RESUMED),
+            (2, 1, 1, EVALUATES | RESUMED),
+        ] {
+            let job = anim_job(0x1234_5678, evaluate, flag_31, cursor);
+            assert_eq!(
+                anim_subject(ANIM_TASK, job.as_ptr() as usize, detail),
+                (0x1234_5678, detail | flags)
+            );
+        }
+    }
+
+    #[test]
+    fn anim_sibling_jobs_take_the_entity_without_reading_flags() {
+        let job = anim_job(0x9abc, 1, 1, 1);
+        let address = job.as_ptr() as usize;
+        for rva in [ANIM_PRE_JOB, ANIM_POST_JOB, ANIM_SPAWN_JOB] {
+            assert_eq!(anim_subject(rva, address, 0x0102), (0x9abc, 0x0102));
+        }
+        for rva in [0, 0x048b_4671, 0x0257_0310] {
+            assert_eq!(anim_subject(rva, address, 0x0102), (address, 0x0102));
+        }
+    }
+
+    fn push_image() -> Image {
+        Image {
+            base: 0x1_4000_0000,
+            size: 0x0800_0000,
+        }
+    }
+
+    fn push_job_bytes(target: usize, cursor: usize) -> Vec<u8> {
+        let mut job = vec![0u8; 0x60];
+        job[1..9].copy_from_slice(&target.to_le_bytes());
+        job[1 + 0xb] = 2;
+        job[1 + 0xc] = 5;
+        job[1 + 0xd] = 16;
+        job[0x21..0x29].copy_from_slice(&0x9abc_def0usize.to_le_bytes());
+        job[0x51..0x59].copy_from_slice(&cursor.to_le_bytes());
+        job
+    }
+
+    #[test]
+    fn wake_event_packs_every_field_and_saturates() {
+        assert_eq!(
+            wake_event(0, 3, 2, 5, 0x30, true, 1),
+            (
+                (0x30 << 32) | (3 << 16) | (2 << 8) | 1,
+                (1 << 31) | (5 << 23) | 0x30
+            )
+        );
+        assert_eq!(
+            wake_event(0x1ff, 999, 300, 400, u32::MAX, false, 300),
+            (
+                (0xffff_ffff << 32) | (0xff << 24) | (0xff << 16) | (0xff << 8) | 0xff,
+                (0xff << 23) | 0x007f_ffff
+            )
+        );
+        assert_eq!(wake_event(1, -4, 0, 0, 0, false, 0), (1 << 24, 0));
+    }
+
+    #[test]
+    fn push_events_pack_only_anim_task_jobs_from_unaligned_reads() {
+        let image = push_image();
+        let anim = image.base + ANIM_TASK as usize;
+        let job = push_job_bytes(anim, 0x4000);
+        let address = job.as_ptr() as usize + 1;
+        assert_eq!(
+            anim_push(image, address),
+            Some((0x9abc_def0, (1 << 24) | (16 << 16) | (2 << 8) | 5))
+        );
+        let job = push_job_bytes(anim, 0);
+        assert_eq!(
+            anim_push(image, job.as_ptr() as usize + 1),
+            Some((0x9abc_def0, (16 << 16) | (2 << 8) | 5))
+        );
+        for target in [
+            image.base + ANIM_PRE_JOB as usize,
+            image.base + ANIM_TASK as usize + 1,
+            anim + image.size,
+            0,
+        ] {
+            let job = push_job_bytes(target, 0x4000);
+            assert_eq!(anim_push(image, job.as_ptr() as usize + 1), None);
+        }
+        assert_eq!(anim_push(image, 0), None);
+    }
+
+    #[test]
+    fn instant_events_survive_the_minimum_duration_filter() {
+        let shard = Box::new(Shard::new());
+        shard.claim(RING_MIN, u64::MAX);
+        instant_on(Some(&*shard), SIGNAL | PUSH_JOB, 0x9abc, 0x0102_0304);
+        let events: Vec<_> = shard
+            .ring
+            .get()
+            .unwrap()
+            .iter()
+            .filter_map(Event::read)
+            .collect();
+        assert_eq!(events.len(), 1);
+        let (start, end, subject, tag) = events[0];
+        assert_eq!(start, end);
+        assert_eq!(subject, 0x9abc);
+        assert_eq!(tag, (u64::from(SIGNAL | PUSH_JOB) << 32) | 0x0102_0304);
+        assert_eq!(shard.filtered.load(Relaxed), 0);
+        assert_eq!(totals(&shard, SIGNAL | PUSH_JOB), (0, 1));
+        let dropped = DROPPED.load(Relaxed);
+        instant_on(None, SIGNAL | PUSH_JOB, 0x9abc, 0);
+        assert!(DROPPED.load(Relaxed) > dropped);
+    }
+
+    #[test]
+    fn wake_and_push_notes_record_instant_events_on_the_calling_thread() {
+        RING.store(RING_MIN, Relaxed);
+        let image = push_image();
+        let events = std::thread::spawn(move || {
+            let anim = push_job_bytes(image.base + ANIM_TASK as usize, 0);
+            let other = push_job_bytes(image.base + ANIM_POST_JOB as usize, 0);
+            note_wake(0, 3, 2, 5, 0x30, true, 1);
+            note_push(image, other.as_ptr() as usize + 1);
+            note_push(image, anim.as_ptr() as usize + 1);
+            let index = SHARD.with(Cell::get).unwrap();
+            let mut events: Vec<_> = TABLES[index]
+                .ring
+                .get()
+                .unwrap()
+                .iter()
+                .filter_map(Event::read)
+                .collect();
+            events.sort_unstable();
+            events
+        })
+        .join()
+        .unwrap();
+        let seen: Vec<_> = events
+            .iter()
+            .map(|&(start, end, subject, tag)| (end - start, subject, tag))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    0,
+                    (0x30 << 32) | (3 << 16) | (2 << 8) | 1,
+                    (u64::from(SIGNAL | WAKE_WORKERS) << 32) | (1 << 31) | (5 << 23) | 0x30
+                ),
+                (
+                    0,
+                    0x9abc_def0,
+                    (u64::from(SIGNAL | PUSH_JOB) << 32) | (16 << 16) | (2 << 8) | 5
+                ),
+            ]
+        );
+        assert!(!active());
+    }
+
+    #[test]
+    fn ring_length_is_a_clamped_power_of_two() {
+        let max = usize::MAX.to_string();
+        for (value, expected) in [
+            (None, 8192),
+            (Some(""), 8192),
+            (Some("eight"), 8192),
+            (Some("-4096"), 8192),
+            (Some("0"), 1024),
+            (Some("1000"), 1024),
+            (Some("1024"), 1024),
+            (Some("1025"), 2048),
+            (Some(" 3000 "), 4096),
+            (Some("262144"), 262_144),
+            (Some("524288"), 524_288),
+            (Some("524289"), 524_288),
+            (Some(max.as_str()), 524_288),
+        ] {
+            assert_eq!(ring_len(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn minimum_duration_parses_and_converts_to_ticks() {
+        assert_eq!(min_us(None), 0);
+        assert_eq!(min_us(Some("")), 0);
+        assert_eq!(min_us(Some("x")), 0);
+        assert_eq!(min_us(Some(" 2 ")), 2);
+        assert_eq!(us_to_ticks(2, 4_700_000, Duration::from_millis(1)), 9_400);
+        assert_eq!(us_to_ticks(0, 4_700_000, Duration::from_millis(1)), 0);
+        assert_eq!(
+            us_to_ticks(u64::MAX, u64::MAX, Duration::from_nanos(1)),
+            u64::MAX
+        );
+        assert_eq!(us_to_ticks(1, 1_000, Duration::ZERO), 1_000_000);
+        assert_eq!(calibrated_ticks(0), 0);
+    }
+
+    fn keys(shard: &Shard) -> Vec<u32> {
+        let mut events: Vec<_> = shard
+            .ring
+            .get()
+            .unwrap()
+            .iter()
+            .filter_map(Event::read)
+            .collect();
+        events.sort_unstable();
+        events
+            .into_iter()
+            .map(|(_, _, _, tag)| (tag >> 32) as u32)
+            .collect()
+    }
+
+    fn totals(shard: &Shard, key: u32) -> (u64, u64) {
+        shard
+            .entries
+            .iter()
+            .filter_map(|entry| entry.read().unwrap())
+            .find(|(found, _)| *found == key)
+            .map(|(_, totals)| (totals.ticks, totals.calls))
+            .unwrap()
+    }
+
+    #[test]
+    fn minimum_duration_filters_short_payload_and_dispatch_ring_writes_only() {
+        let shard = Box::new(Shard::new());
+        shard.claim(RING_MIN, 100);
+        let short = [
+            0x1234,
+            DISPATCH | 0x0257_0310,
+            WAIT | 0x0221_c3bd,
+            PHASE | 0x0081_2620,
+            SIGNAL | 0x04e5_3aac,
+        ];
+        for (n, key) in short.into_iter().enumerate() {
+            let start = 1_000 * (n as u64 + 1);
+            shard.trace(start, start + 99, 0, key, 0, 99);
+        }
+        shard.trace(9_000, 9_100, 0, 0x1234, 0, 100);
+        assert_eq!(
+            keys(&shard),
+            [
+                WAIT | 0x0221_c3bd,
+                PHASE | 0x0081_2620,
+                SIGNAL | 0x04e5_3aac,
+                0x1234
+            ]
+        );
+        assert_eq!(shard.filtered.load(Relaxed), 2);
+        assert_eq!(totals(&shard, 0x1234), (199, 2));
+        assert_eq!(totals(&shard, DISPATCH | 0x0257_0310), (99, 1));
+    }
+
+    #[test]
+    fn zero_minimum_duration_keeps_every_event() {
+        let shard = Box::new(Shard::new());
+        shard.claim(RING_MIN, 0);
+        shard.trace(5, 5, 0, 0x1234, 0, 0);
+        shard.trace(6, 7, 0, DISPATCH, 0, 1);
+        assert_eq!(keys(&shard), [0x1234, DISPATCH]);
+        assert_eq!(shard.filtered.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn unwrapped_and_direct_calls_share_one_totals_slot() {
+        let shard = Box::new(Shard::new());
+        shard.claim(RING_MIN, 0);
+        shard.trace(1, 6, 0, 0x40, 0, 5);
+        shard.trace(7, 14, 0, UNWRAPPED | 0x40, 0, 7);
+        assert_eq!(keys(&shard), [0x40, UNWRAPPED | 0x40]);
+        let occupied: Vec<_> = shard
+            .entries
+            .iter()
+            .filter_map(|entry| entry.read().unwrap())
+            .collect();
+        assert_eq!(occupied.len(), 1);
+        assert_eq!(totals(&shard, 0x40), (12, 2));
+    }
+
+    #[test]
+    fn unclaimed_shards_allocate_no_ring_and_ignore_events() {
+        let shard = Box::new(Shard::new());
+        shard.claim(0, 0);
+        shard.trace(1, 2, 3, 0x1234, 0, 1);
+        assert!(shard.ring.get().is_none());
+        assert_eq!(shard.written.load(Relaxed), 0);
+        assert_eq!(totals(&shard, 0x1234), (1, 1));
+    }
+
+    fn rows(text: &str) -> Vec<Vec<&str>> {
+        text.lines()
+            .skip(2)
+            .map(|line| line.split('\t').collect())
+            .collect()
+    }
+
+    #[test]
+    fn ring_dump_reads_only_published_shards_and_reports_wraps() {
+        let wrapped = Box::new(Shard::new());
+        wrapped.claim(RING_MIN, 10);
+        wrapped.tid.store(7, Release);
+        for n in 1..=RING_MIN as u64 + 5 {
+            wrapped.trace(n * 100, n * 100 + 50, n as usize, 0x1234, 0, 50);
+        }
+        for n in 1..=3u64 {
+            wrapped.trace(n, n + 1, 0, 0x1234, 0, 1);
+        }
+        let ringless = Box::new(Shard::new());
+        ringless.claim(0, 0);
+        ringless.tid.store(8, Release);
+        ringless.trace(1, 2, 0, 0x1234, 0, 1);
+        let unpublished = Box::new(Shard::new());
+        unpublished.claim(RING_MIN, 0);
+        unpublished.trace(1, 2, 0, 0x1234, 0, 1);
+        let larger = Box::new(Shard::new());
+        larger.claim(2 * RING_MIN, 0);
+        larger.tid.store(9, Release);
+        larger.trace(1, 2, 0xff, WAIT | 0x5098988, 3, 1);
+        larger.trace(3, 4, 0x77, UNWRAPPED | 0x3d96500, 0xab12_3456, 1);
+        larger.trace(5, 6, 0x78, TRAMPOLINE, 0x10, 1);
+
+        let mut out = Vec::new();
+        write_ring(
+            [&*wrapped, &*ringless, &*unpublished, &*larger],
+            1,
+            4,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "# main_tid=1 overwritten=5 dropped=4 ring_len=2048 filtered=3 core=0/22 push_mask=0x0"
+        );
+        assert_eq!(
+            text.lines().nth(1).unwrap(),
+            "start_tsc\tend_tsc\ttid\tkind\trva\tsubject\tdetail"
+        );
+        let rows = rows(&text);
+        assert_eq!(rows.len(), RING_MIN + 3);
+        assert_eq!(rows[0], ["1", "2", "9", "wait", "0x5098988", "0xff", "0x3"]);
+        assert_eq!(
+            rows[1],
+            [
+                "3",
+                "4",
+                "9",
+                "unwrapped",
+                "0x3d96500",
+                "0x77",
+                "0xab123456"
+            ]
+        );
+        assert_eq!(
+            rows[2],
+            ["5", "6", "9", "payload", "0x5129810", "0x78", "0x10"]
+        );
+        for (index, row) in rows[3..].iter().enumerate() {
+            let n = index as u64 + 6;
+            let expected = [
+                (n * 100).to_string(),
+                (n * 100 + 50).to_string(),
+                "7".into(),
+                "payload".into(),
+                "0x1234".into(),
+                format!("{n:#x}"),
+                "0x0".into(),
+            ];
+            assert_eq!(row.as_slice(), expected.as_slice());
+        }
+    }
+
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Release);
+        }
+    }
+
+    #[test]
+    fn ring_dump_never_sees_torn_events_while_the_writer_wraps() {
+        let shard = Box::new(Shard::new());
+        let ready = std::sync::Barrier::new(2);
+        let stop = AtomicBool::new(false);
+        let mut scans = 0usize;
+        let mut overlapped = 0usize;
+        let mut seen = 0usize;
+        let (first, last) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                shard.claim(RING_MIN, 0);
+                shard.tid.store(3, Release);
+                ready.wait();
+                let mut n = 0u64;
+                while !stop.load(Acquire) {
+                    n += 1;
+                    shard.trace(n, 2 * n, n as usize, 0x1234, n as u32, n);
+                }
+            });
+            let stopping = Stop(&stop);
+            ready.wait();
+            let first = shard.written.load(Relaxed);
+            while scans < 16 || overlapped < 4 || shard.written.load(Relaxed) < first + 4 * RING_MIN
+            {
+                let mut out = Vec::new();
+                let before = shard.written.load(Relaxed);
+                write_ring([&*shard], 0, 0, &mut out).unwrap();
+                if shard.written.load(Relaxed) > before {
+                    overlapped += 1;
+                }
+                let text = String::from_utf8(out).unwrap();
+                let rows = rows(&text);
+                assert!(rows.len() <= RING_MIN);
+                for row in rows {
+                    let start: u64 = row[0].parse().unwrap();
+                    assert_eq!(row[1], (2 * start).to_string());
+                    assert_eq!(row[5], format!("{start:#x}"));
+                    assert_eq!(row[6], format!("{start:#x}"));
+                    seen += 1;
+                }
+                scans += 1;
+            }
+            let last = shard.written.load(Relaxed);
+            drop(stopping);
+            (first, last)
+        });
+        assert!(scans >= 16);
+        assert!(overlapped >= 4);
+        assert!(last - first >= 4 * RING_MIN);
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn timed_claims_its_shard_before_starting_the_outer_timer() {
+        RING.store(RING_MIN, Relaxed);
+        let (index, outer, inner) = std::thread::spawn(|| {
+            let mut probe = None;
+            timed(0x0100, 0x11, 0, || {
+                let index = SHARD
+                    .with(Cell::get)
+                    .expect("shard claimed before the timer");
+                let shard = &TABLES[index];
+                let ring = shard
+                    .ring
+                    .get()
+                    .expect("ring allocated before the timer")
+                    .as_ptr();
+                let written = shard.written.load(Relaxed);
+                timed(UNWRAPPED | 0x0200, 0x22, 7, || {
+                    assert_eq!(ACTIVE_PAYLOAD.with(Cell::get), 0x0200);
+                });
+                assert_eq!(ACTIVE_PAYLOAD.with(Cell::get), 0x0100);
+                assert_eq!(shard.ring.get().unwrap().as_ptr(), ring);
+                assert_eq!(shard.written.load(Relaxed), written + 1);
+                probe = Some(index);
+            });
+            let index = probe.unwrap();
+            let mut events: Vec<_> = TABLES[index]
+                .ring
+                .get()
+                .unwrap()
+                .iter()
+                .filter_map(Event::read)
+                .collect();
+            events.sort_unstable();
+            assert_eq!(events.len(), 2);
+            (index, events[0], events[1])
+        })
+        .join()
+        .unwrap();
+        let shard = &TABLES[index];
+        let (outer_start, outer_end, outer_subject, outer_tag) = outer;
+        let (inner_start, inner_end, inner_subject, inner_tag) = inner;
+        assert!(outer_start <= inner_start && inner_end <= outer_end);
+        assert_eq!((outer_subject, outer_tag), (0x11, 0x0100u64 << 32));
+        assert_eq!(
+            (inner_subject, inner_tag),
+            (0x22, (u64::from(UNWRAPPED | 0x0200) << 32) | 7)
+        );
+        let inner_ticks = inner_end - inner_start;
+        assert_eq!(totals(shard, 0x0200), (inner_ticks, 1));
+        assert_eq!(
+            totals(shard, 0x0100),
+            (outer_end - outer_start - inner_ticks, 1)
+        );
     }
 }

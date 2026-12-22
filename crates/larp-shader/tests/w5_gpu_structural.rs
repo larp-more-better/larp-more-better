@@ -2,9 +2,12 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_shader::emit;
 use larp_shader::{Container, DxilProgram, FourCC};
+
+static TEMP_FILES: AtomicUsize = AtomicUsize::new(0);
 
 fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -43,9 +46,10 @@ fn validate_with_dxv(dxil_container: &[u8], label: &str) {
         return;
     };
     let tmp = std::env::temp_dir().join(format!(
-        "larp-w5-dxv-{}-{}.dxil",
+        "larp-w5-dxv-{}-{}-{}.dxil",
         std::process::id(),
-        blake3_hex(dxil_container)[..12].to_owned()
+        blake3_hex(dxil_container)[..12].to_owned(),
+        TEMP_FILES.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&tmp, dxil_container).unwrap();
     let out = Command::new(dxv).arg(&tmp).output().unwrap();
@@ -61,9 +65,10 @@ fn validate_with_dxv(dxil_container: &[u8], label: &str) {
 fn disassemble_bitcode_ll(dxil_container: &[u8]) -> Option<String> {
     let dxc = find_tool("dxc")?;
     let tmp_dxil = std::env::temp_dir().join(format!(
-        "larp-w5-dump-{}-{}.dxil",
+        "larp-w5-dump-{}-{}-{}.dxil",
         std::process::id(),
-        blake3_hex(dxil_container)[..12].to_owned()
+        blake3_hex(dxil_container)[..12].to_owned(),
+        TEMP_FILES.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&tmp_dxil, dxil_container).ok()?;
     let mut cmd = Command::new(&dxc);
@@ -82,7 +87,9 @@ fn disassemble_bitcode_ll(dxil_container: &[u8]) -> Option<String> {
 #[test]
 fn w5_rayquery_dead_lds_sound_or_bounds_and_translated_containers() {
     let dead_cs = &include_bytes!("rayquery-dead-lds/dead_lds_cs.bin")[..];
-    let dead_off = emit::with_rayquery_dead_lds(false, || emit::translate(dead_cs).unwrap());
+    let dead_off = emit::with_write_only_lds_strip(false, || {
+        emit::with_rayquery_dead_lds(false, || emit::translate(dead_cs).unwrap())
+    });
     let dead_on = emit::with_rayquery_dead_lds(true, || emit::translate(dead_cs).unwrap());
     validate_with_dxv(&dead_off.dxil, "dead_lds_cs_off");
     validate_with_dxv(&dead_on.dxil, "dead_lds_cs_on");
@@ -166,6 +173,27 @@ fn w5_rayquery_dead_lds_fixtures_cancel_the_lds_readback_with_the_stored_literal
     }
 }
 
+
+#[test]
+fn lds_nothing_reads_is_stripped_by_default_and_read_lds_is_left_whole() {
+    assert!(emit::write_only_lds_strip_enabled());
+    let kept = |bytes: &[u8]| emit::with_write_only_lds_strip(false, || emit::translate(bytes).unwrap()).dxil;
+    let dead_cs = &include_bytes!("rayquery-dead-lds/dead_lds_cs.bin")[..];
+    let stripped = emit::translate(dead_cs).unwrap().dxil;
+    validate_with_dxv(&stripped, "dead_lds_cs_default");
+    assert_ne!(stripped, kept(dead_cs));
+    assert_eq!(stripped, emit::with_rayquery_dead_lds(true, || emit::translate(dead_cs).unwrap()).dxil);
+    let ll = disassemble_bitcode_ll(&stripped).expect("dxc -dumpbin");
+    assert!(!ll.contains("addrspace(3)"), "LDS nothing reads is still there:\n{ll}");
+    let whole = disassemble_bitcode_ll(&kept(dead_cs)).expect("dxc -dumpbin");
+    assert!(whole.contains("[512 x i32]"), "the strip's switch does not bring the LDS back:\n{whole}");
+    for read in [
+        &include_bytes!("rayquery-dead-lds/sparse_lds_cs.bin")[..],
+        &include_bytes!("rayquery-dead-lds/bounded_or_lds_cs.bin")[..],
+    ] {
+        assert_eq!(emit::translate(read).unwrap().dxil, kept(read));
+    }
+}
 
 #[test]
 fn w5_stage_b2_defaults_opt_in_and_lds_preload_validates() {

@@ -5,7 +5,14 @@ static PLACEMENT: AtomicU8 = AtomicU8::new(0);
 static NATIVE_5K: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LIVE: AtomicBool = AtomicBool::new(false);
+static AUTO_VIRTUAL: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Enable the virtual HUD stage automatically when the output layout needs it
+/// and the user did not explicitly set `LARP_EXPERIMENTAL_VIRTUAL_HUD`.
+pub fn enable_auto_virtual_hud() {
+    AUTO_VIRTUAL.store(true, Ordering::Release);
+}
 
 pub fn enable_live(stage: (u32, u32)) {
     set_active_virtual_size(stage);
@@ -34,10 +41,11 @@ pub fn ask_placement(value: Option<f64>) {
     PLACEMENT.store(choice, Ordering::Relaxed);
 }
 
-/// Called only for the supported retail Series X 5120x2160 output, before
-/// allocating its UI. Other resolutions retain their existing opt-in behavior.
+/// Select the full-width virtual UI for the supported native 5K output.
+/// The existing environment override and explicit placement remain authoritative.
 pub fn enable_native_5k_ui() {
     NATIVE_5K.store(true, Ordering::Release);
+    enable_auto_virtual_hud();
 }
 
 pub fn ask_scale(value: f64) {
@@ -45,22 +53,24 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// The supported native 5K path uses the virtual UI by default. The existing
-/// `LARP_EXPERIMENTAL_VIRTUAL_HUD` override can explicitly enable or disable it.
-/// Cache only the override: native output is selected after settings load.
+/// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
+/// once for the run (`Some(true)` for `"1"`, `Some(false)` for `"0"`, else
+/// `None` so an automatic native layout can opt in).
 pub fn virtual_hud() -> bool {
-    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let value = OVERRIDE.get_or_init(|| std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok());
-    virtual_hud_for(value.as_deref(), NATIVE_5K.load(Ordering::Acquire))
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        virtual_hud_explicit(value.as_deref())
+    });
+    explicit.unwrap_or_else(|| AUTO_VIRTUAL.load(Ordering::Acquire))
 }
 
-#[cfg(test)]
-fn virtual_hud_said(value: Option<&str>) -> bool {
-    virtual_hud_for(value, false)
-}
-
-fn virtual_hud_for(value: Option<&str>, native_5k: bool) -> bool {
-    value.map_or(native_5k, |v| v.trim() == "1")
+fn virtual_hud_explicit(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
 }
 
 pub(crate) fn active() -> bool {
@@ -78,11 +88,19 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
     if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=1.5).contains(&scale) {
         return None;
     }
-    let base_height = 2160.0_f64 / f64::from(scale);
-    let base_width = if edges {
-        base_height * f64::from(width) / f64::from(height)
+    let (base_width, base_height) = if u64::from(width) * 9 < u64::from(height) * 16 {
+        // Taller than 16:9 (e.g. 2560x1600 / 1920x1200): allocate the full 16:10 UI/map stage.
+        let base_width = 3840.0_f64 / f64::from(scale);
+        let base_height = base_width * f64::from(height) / f64::from(width);
+        (base_width, base_height)
     } else {
-        base_height * 16.0 / 9.0
+        let base_height = 2160.0_f64 / f64::from(scale);
+        let base_width = if edges {
+            base_height * f64::from(width) / f64::from(height)
+        } else {
+            base_height * 16.0 / 9.0
+        };
+        (base_width, base_height)
     };
     if base_width > 16384.0 || base_height > 16384.0 {
         return None;
@@ -119,34 +137,62 @@ pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() { return None; }
+    if !active() {
+        return None;
+    }
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-    let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
-    let edges = minimap && selected_edges();
-    virtual_size((width, height), edges, scale)?;
-    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    let edges = selected_edges();
+    let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
+    let (left, top, viewport_width, viewport_height) =
+        viewport_rect((width, height), minimap, edges, scale)?;
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
         TopLeftX: left,
-        TopLeftY: 2160.0 * (1.0 - scale),
-        Width: 3840.0 * ratio * scale,
-        Height: 2160.0 * scale,
+        TopLeftY: top,
+        Width: viewport_width,
+        Height: viewport_height,
         ..original
     })
 }
 
+fn viewport_rect(
+    output: (u32, u32),
+    minimap: bool,
+    selected_edges: bool,
+    selected_scale: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (width, height) = output;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = if minimap { selected_scale } else { 1.0 };
+    let edges = minimap && selected_edges;
+    virtual_size(output, edges, scale)?;
+    let ratio = (height as f32 * 16.0) / (width as f32 * 9.0);
+    if u64::from(width) * 9 < u64::from(height) * 16 {
+        let h = 2160.0 * ratio * scale;
+        let top = if edges {
+            2160.0 * (1.0 - scale)
+        } else {
+            1080.0 * (1.0 - ratio) + 2160.0 * ratio * (1.0 - scale)
+        };
+        return Some((0.0, top, 3840.0 * scale, h));
+    }
+    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    Some((
+        left,
+        2160.0 * (1.0 - scale),
+        3840.0 * ratio * scale,
+        2160.0 * scale,
+    ))
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{viewport_rect, virtual_hud_explicit, virtual_size};
 
     #[test]
     fn native_5k_defaults_respect_explicit_opt_out_and_centered_layout() {
-        assert!(super::virtual_hud_for(None, true));
-        assert!(!super::virtual_hud_for(Some("0"), true));
-        assert!(super::virtual_hud_for(Some("1"), false));
-        assert!(!super::virtual_hud_for(None, false));
+        assert_eq!(virtual_hud_explicit(Some("0")), Some(false));
         assert!(super::placement_edges(0, true));
         assert!(!super::placement_edges(1, true));
         assert!(!super::placement_edges(0, false));
@@ -157,14 +203,15 @@ mod tests {
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
-    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
+    fn explicit_virtual_hud_env_allows_opt_in_and_opt_out() {
         for on in ["1", "1 ", " 1", "1\r\n"] {
-            assert!(virtual_hud_said(Some(on)), "{on:?} turns it on");
+            assert_eq!(virtual_hud_explicit(Some(on)), Some(true), "{on:?} turns it on");
         }
-        for off in ["0", "", " ", "10", "on"] {
-            assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
+        assert_eq!(virtual_hud_explicit(Some("0")), Some(false));
+        for unset in ["", " ", "10", "on"] {
+            assert_eq!(virtual_hud_explicit(Some(unset)), None, "{unset:?} leaves auto");
         }
-        assert!(!virtual_hud_said(None));
+        assert_eq!(virtual_hud_explicit(None), None);
     }
 
     #[test]
@@ -173,9 +220,106 @@ mod tests {
         assert_eq!(virtual_size((3440, 1440), true, 1.0), Some((5160, 2160)));
         assert_eq!(virtual_size((3440, 1440), true, 0.75), Some((6880, 2880)));
         assert_eq!(virtual_size((5120, 1440), true, 1.0), Some((7680, 2160)));
+        assert_eq!(virtual_size((2560, 1600), false, 1.0), Some((3840, 2400)));
+        assert_eq!(virtual_size((2560, 1600), true, 1.0), Some((3840, 2400)));
+        assert_eq!(virtual_size((1920, 1200), false, 1.0), Some((3840, 2400)));
+        assert_eq!(virtual_size((1920, 1200), true, 1.0), Some((3840, 2400)));
         assert_eq!(virtual_size((2560, 1440), true, 1.0), Some((3840, 2160)));
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+    }
+
+    #[test]
+    fn screen_edge_radar_uses_the_selected_ultrawide_viewport() {
+        let (left, top, width, height) = viewport_rect((3440, 1440), true, true, 1.0).unwrap();
+        assert_eq!(left, 0.0);
+        assert_eq!(top, 0.0);
+        assert!((width - 2857.67).abs() < 0.02);
+        assert_eq!(height, 2160.0);
+
+        let (left_75, top_75, width_75, height_75) =
+            viewport_rect((3440, 1440), true, true, 0.75).unwrap();
+        assert_eq!(left_75, 0.0);
+        assert_eq!(top_75, 540.0);
+        assert!((width_75 - 2143.26).abs() < 0.02);
+        assert_eq!(height_75, 1620.0);
+
+        let (left_2560, _, width_2560, _) = viewport_rect((2560, 1080), true, true, 1.0).unwrap();
+        assert_eq!(left_2560, 0.0);
+        assert!((width_2560 - 2880.0).abs() < 0.02);
+
+        let (left_32x9, _, width_32x9, _) = viewport_rect((5120, 1440), true, true, 1.0).unwrap();
+        assert_eq!(left_32x9, 0.0);
+        assert!((width_32x9 - 1920.0).abs() < 0.02);
+
+        assert_eq!(
+            viewport_rect((2560, 1440), true, true, 1.0),
+            Some((0.0, 0.0, 3840.0, 2160.0)),
+        );
+        assert_eq!(
+            viewport_rect((3840, 2160), true, true, 1.0),
+            viewport_rect((3840, 2160), true, false, 1.0),
+        );
+        let (left, top, width, height) = viewport_rect((3440, 1440), true, false, 1.0).unwrap();
+        assert!((left - 491.16).abs() < 0.02);
+        assert_eq!(top, 0.0);
+        assert!((width - 2857.67).abs() < 0.02);
+        assert_eq!(height, 2160.0);
+        assert_eq!(
+            viewport_rect((3440, 1440), false, true, 1.0),
+            viewport_rect((3440, 1440), false, false, 1.0),
+        );
+    }
+
+    #[test]
+    fn a_3840x1600_radar_keeps_its_16_9_width_at_the_screen_edge_and_in_the_middle() {
+        let (edge_left, edge_top, edge_width, edge_height) = viewport_rect((3840, 1600), true, true, 1.0).unwrap();
+        assert_eq!((edge_left, edge_top, edge_height), (0.0, 0.0, 2160.0));
+        assert!((edge_width - 2844.44).abs() < 0.02);
+        let (small_left, small_top, small_width, small_height) =
+            viewport_rect((3840, 1600), true, true, 0.75).unwrap();
+        assert_eq!((small_left, small_top, small_height), (0.0, 540.0, 1620.0));
+        assert!((small_width - 2133.33).abs() < 0.02);
+        let (left, top, width, height) = viewport_rect((3840, 1600), true, false, 1.0).unwrap();
+        assert!((left - 497.78).abs() < 0.02);
+        assert_eq!(top, 0.0);
+        assert!((width - 2844.44).abs() < 0.02);
+        assert_eq!(height, 2160.0);
+        assert_eq!(
+            viewport_rect((3840, 1600), false, true, 1.0),
+            viewport_rect((3840, 1600), false, false, 1.0),
+        );
+    }
+
+    #[test]
+    fn viewport_geometry_covers_portrait_16_10_and_changed_output_sizes() {
+        let (portrait_left, portrait_top, portrait_width, portrait_height) =
+            viewport_rect((1440, 2560), true, true, 1.0).unwrap();
+        assert_eq!((portrait_left, portrait_top, portrait_width), (0.0, 0.0, 3840.0));
+        assert!((portrait_height - 6826.67).abs() < 0.5);
+
+        let (pillarbox_left, _, pillarbox_width, _) =
+            viewport_rect((2560, 1080), true, false, 1.0).unwrap();
+        assert!((pillarbox_left - 480.0).abs() < 0.02);
+        assert!((pillarbox_width - 2880.0).abs() < 0.02);
+
+        for res in [(2560, 1600), (1920, 1200)] {
+            let (left, top, width, height) = viewport_rect(res, true, false, 1.0).unwrap();
+            assert_eq!(left, 0.0, "{res:?}");
+            assert!((top - (-120.0)).abs() < 0.5, "{res:?}");
+            assert_eq!(width, 3840.0, "{res:?}");
+            assert!((height - 2400.0).abs() < 0.5, "{res:?}");
+
+            let (e_left, e_top, e_width, e_height) = viewport_rect(res, true, true, 1.0).unwrap();
+            assert_eq!((e_left, e_top, e_width), (0.0, 0.0, 3840.0), "{res:?}");
+            assert!((e_height - 2400.0).abs() < 0.5, "{res:?}");
+        }
+
+        let original = viewport_rect((3440, 1440), true, false, 1.0).unwrap();
+        let resized = viewport_rect((5120, 1440), true, false, 1.0).unwrap();
+        assert_ne!(original, resized);
+        assert!((resized.0 - 960.0).abs() < 0.02);
+        assert!((resized.2 - 1920.0).abs() < 0.02);
     }
 }

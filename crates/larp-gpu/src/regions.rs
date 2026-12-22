@@ -268,6 +268,9 @@ static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// which every read of title memory calls): never set without the heap's
 /// hooks.
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Monotonic generation bumped on every [`take`] / [`untake`] under the
+/// [`OWNED`] write guard after publishing [`OWNED_FAST`] and [`ANY_TAKEN`].
+static TAKEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Taken buffers now, and their bytes.
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
@@ -608,6 +611,70 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// Sample before looking up a [`taken_gap`], then compare on each reuse.
+/// Sampling only after lookup could tag an old gap with a newer generation.
+/// Bumped under [`OWNED`] after publishing both [`OWNED_FAST`] and [`ANY_TAKEN`].
+#[inline]
+pub(crate) fn taken_epoch() -> u64 {
+    TAKEN_EPOCH.load(Acquire)
+}
+
+fn taken_gap_in_slots(slots: &[[AtomicUsize; 3]], address: usize, end: usize) -> Option<(usize, usize)> {
+    if owned_meeting(slots, address, end).any(|r| r.2 == Owner::Taken as usize) {
+        return None;
+    }
+    let split = slots.partition_point(|s| s[0].load(Relaxed) < address);
+    let lo = slots[..split]
+        .iter()
+        .rev()
+        .map(snapshot_range)
+        .find(|r| r.2 == Owner::Taken as usize)
+        .map(|r| r.1)
+        .unwrap_or(0);
+    let hi = slots[split..]
+        .iter()
+        .map(snapshot_range)
+        .find(|r| r.2 == Owner::Taken as usize)
+        .map(|r| r.0)
+        .unwrap_or(usize::MAX);
+    Some((lo, hi))
+}
+
+fn taken_gap_in_map(map: &BTreeMap<usize, (usize, Owner)>, address: usize, end: usize) -> Option<(usize, usize)> {
+    if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
+        return None;
+    }
+    let lo = map
+        .range(..address)
+        .rev()
+        .find(|(_, v)| v.1 == Owner::Taken)
+        .map(|(_, v)| v.0)
+        .unwrap_or(0);
+    let hi = map
+        .range(address..)
+        .find(|(_, v)| v.1 == Owner::Taken)
+        .map(|(&s, _)| s)
+        .unwrap_or(usize::MAX);
+    Some((lo, hi))
+}
+
+/// The taken-free gap holding `[address, address + len)`: `(lo, hi)` with
+/// `lo <= address` and `address.saturating_add(len.max(1)) <= hi`, bounded by
+/// the taken buffers around it (`0` below the first, `usize::MAX` above the
+/// last). `None` if `[address, address + len)` touches a taken buffer.
+pub(crate) fn taken_gap(address: usize, len: usize) -> Option<(usize, usize)> {
+    if !ANY_TAKEN.load(Acquire) {
+        return Some((0, usize::MAX));
+    }
+    let end = address.saturating_add(len.max(1));
+    if seqlock_on()
+        && let Some(gap) = OWNED_FAST.read(|slots| taken_gap_in_slots(slots, address, end))
+    {
+        return gap;
+    }
+    taken_gap_in_map(&owned_map(), address, end)
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Acquire) {
@@ -620,6 +687,27 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
         return found;
     }
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
+}
+
+#[inline]
+pub(crate) fn any_taken() -> bool {
+    ANY_TAKEN.load(Acquire)
+}
+
+pub(crate) fn taken_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to || !any_taken() {
+        return Vec::new();
+    }
+    let clip = |(start, end): (usize, usize)| (start.max(from), end.min(to));
+    if seqlock_on() && let Some(found) = OWNED_FAST.read(|slots| {
+        owned_meeting(slots, from, to)
+            .filter(|r| r.2 == Owner::Taken as usize)
+            .map(|r| clip((r.0, r.1)))
+            .collect::<Vec<_>>()
+    }) {
+        return found;
+    }
+    meeting(&owned_map(), from, to).filter(|r| r.2 == Owner::Taken).map(|r| clip((r.0, r.1))).collect()
 }
 
 /// The buffer at `[start, start + len)` of the write-combined heap is the
@@ -640,6 +728,11 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     }
     ANY_OWNED.store(true, Release);
     ANY_TAKEN.store(true, Release);
+    TAKEN_EPOCH.fetch_add(1, Release);
+    drop(owned);
+    if crate::uma_harvest::on() {
+        crate::uma_harvest::taken(start, len, crate::wcheap::creation_tag());
+    }
     true
 }
 
@@ -658,6 +751,11 @@ pub(crate) fn untake(start: usize) -> bool {
     ANY_OWNED.store(!owned.is_empty(), Release);
     if left == 0 {
         ANY_TAKEN.store(false, Release);
+    }
+    TAKEN_EPOCH.fetch_add(1, Release);
+    drop(owned);
+    if crate::uma_harvest::on() {
+        crate::uma_harvest::untaken(start);
     }
     true
 }
@@ -1830,6 +1928,53 @@ mod tests {
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
         // untake buffers of their own meanwhile.)
+    }
+
+    #[test]
+    fn taken_epoch_advances_on_take_and_release() {
+        let base = usize::MAX - 0x40_0000;
+        let mut epoch = taken_epoch();
+        for start in [base, base + 0x2000, base + 0x1000] {
+            assert!(take(start, 0x100));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
+        for start in [base + 0x1000, base, base + 0x2000] {
+            assert!(untake(start));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
+    }
+
+    #[test]
+    fn taken_gap_matches_between_seqlock_and_map_and_skips_pool_ranges() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000, (0x1800, Owner::Pool));
+        map.insert(0x2000, (0x3000, Owner::Taken));
+        map.insert(0x3200, (0x3800, Owner::Pool));
+        map.insert(0x4000, (0x5000, Owner::Taken));
+        let snap = RangeSnapshot::<SNAPSHOT_CAP>::new();
+        publish_owned(&snap, &map);
+
+        let check = |addr: usize, len: usize, expected: Option<(usize, usize)>| {
+            let end = addr.saturating_add(len.max(1));
+            assert_eq!(taken_gap_in_map(&map, addr, end), expected, "map ({addr:#x}, {len:#x})");
+            let fast = snap.read(|slots| taken_gap_in_slots(slots, addr, end)).expect("snapshot");
+            assert_eq!(fast, expected, "fast ({addr:#x}, {len:#x})");
+        };
+
+        // Pool ranges do not bound taken gaps.
+        check(0x1000, 0x800, Some((0, 0x2000)));
+        check(0x3000, 0x1000, Some((0x3000, 0x4000)));
+        check(0x5000, 0x1000, Some((0x5000, usize::MAX)));
+        // Exact boundary and overlap checks.
+        check(0x2000, 0, None);
+        check(0x2000, 1, None);
+        check(0x2FFF, 1, None);
+        check(0x1FFF, 2, None);
+        check(0x2FFF, 0x1001, None);
+        check(0x3FFF, 1, Some((0x3000, 0x4000)));
+        check(0x3FFF, 2, None);
     }
 
     #[test]

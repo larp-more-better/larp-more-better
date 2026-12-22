@@ -96,6 +96,8 @@ pub(crate) fn looked(view: Option<&View>) -> Option<View> {
 /// Said once: a program moves halves through a view the integers do not
 /// serve as the console's conversion would (`format` 0: not a typed buffer
 /// view).
+#[cold]
+#[inline(never)]
 fn once(format: u32) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {

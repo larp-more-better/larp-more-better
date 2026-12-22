@@ -3,7 +3,7 @@ use std::hash::Hasher as _;
 use std::io::Write as _;
 
 use super::Module;
-use crate::emit::by_hash::tune_table::{DemandSinkMode, SinkLcaMode, current_tune};
+use crate::emit::by_hash::tune_table::{DemandSinkMode, current_tune};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Instrument {
@@ -71,13 +71,17 @@ pub(crate) struct PassConfig {
     pub fmad_contract: bool,
     pub flm3: bool,
     pub bounded_loops: bool,
+    pub wavec_barriers: bool,
     pub half_joins: bool,
     pub uniform_viewid: bool,
     pub load_vectorize: bool,
     pub demand_sink: bool,
     pub demand_sink_off: bool,
+    pub certain_sink: bool,
     pub sink_lca: bool,
     pub cbv_remat: bool,
+    pub blackwell_reg: super::opt::BlackwellRegConfig,
+    pub recompute: Option<super::opt::RecomputeConfig>,
     pub byte_loop: bool,
     pub early_counts: bool,
     pub cliff: bool,
@@ -99,17 +103,22 @@ impl PassConfig {
             fmad_contract: crate::emit::e3_fmad_contract_enabled(),
             flm3: crate::emit::flm3_enabled(),
             bounded_loops: crate::emit::bounded_loops_enabled(),
+            wavec_barriers: crate::emit::wavec_barriers_enabled(),
             half_joins: crate::emit::native_f16_ext_on(),
             uniform_viewid: crate::emit::e3_uniform_viewid_enabled(),
             load_vectorize: crate::emit::load_vectorize_align_enabled(),
             demand_sink: crate::emit::demand_sink_exit_loads_on(),
             demand_sink_off: matches!(tune.and_then(|t| t.demand_sink), Some(DemandSinkMode::Off)),
-            sink_lca: match tune.and_then(|t| t.sink_lca) {
-                Some(SinkLcaMode::Off) => false,
-                Some(SinkLcaMode::CbvOnly | SinkLcaMode::Full) => true,
-                None => crate::emit::sink_lca(),
+            certain_sink: match tune.and_then(|t| t.demand_sink) {
+                Some(DemandSinkMode::CertainLoads) => true,
+                Some(DemandSinkMode::Off | DemandSinkMode::ExitLoadsOnly) => false,
+                None => crate::emit::sink_certain_loads_enabled(),
             },
+            sink_lca: super::opt::sm120_picks::Pick::of(crate::emit::by_hash::current_hash())
+                .sinks_to_lca(tune.and_then(|t| t.sink_lca), crate::emit::sink_lca()),
             cbv_remat: crate::emit::w32_cbv_remat_enabled(),
+            blackwell_reg: crate::emit::blackwell_reg_config().resolve_for_hash(crate::emit::by_hash::current_hash()),
+            recompute: super::opt::recompute_config(crate::emit::by_hash::current_hash()),
             byte_loop: w4 && tune.and_then(|t| t.byte_loop).unwrap_or_else(crate::emit::w4_byte_loop),
             early_counts: w4 && tune.and_then(|t| t.early_counts).unwrap_or_else(crate::emit::w4_early_counts),
             cliff: crate::emit::w4_cliff(),

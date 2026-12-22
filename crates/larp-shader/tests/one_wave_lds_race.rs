@@ -10,9 +10,9 @@ const MEETING: &str = "call void @dx.op.barrier(i32 80, i32 9)";
 
 const FIXED: [(&str, usize); 7] = [
     ("002e93a6cc2aa355", 1),
-    ("0e64f14fae060d04", 1),
-    ("559d9f0184e15fe3", 2),
-    ("96ccb14ef981fd85", 1),
+    ("0e64f14fae060d04", 5),
+    ("559d9f0184e15fe3", 4),
+    ("96ccb14ef981fd85", 5),
     ("d3c330847c597f3c", 1),
     ("dbdbf36298727135", 1),
     ("ecbdc68c0c21db6f", 1),
@@ -68,7 +68,7 @@ fn lds_write(line: &str) -> bool {
 }
 
 fn lds_read(line: &str) -> bool {
-    lds_access(line) && line.contains(" = load ")
+    lds_access(line) && (line.contains(" = load ") || line.contains(" = atomicrmw ") || line.contains(" = cmpxchg "))
 }
 
 fn meetings(lines: &[&str]) -> Vec<usize> {

@@ -1174,7 +1174,7 @@ function Add-Step([string]$name, [string]$title, [string]$button) {
     $b
 }
 $bStream = Add-Step 'streamline' 'NVIDIA Streamline (DLSS frame generation)' 'Download Streamline'
-$bHeap = Add-Step 'heap' 'NVIDIA shader heap (stops Device Removed)' 'Set shader heap (admin)'
+$bHeap = Add-Step 'heap' 'NVIDIA shader heap (REQUIRED: 2048 MiB)' 'Apply 2048 MiB Shader Heap (Admin)'
 $bPref = Add-Step 'pref' 'Windows graphics preference for larp.exe' 'Use high-performance GPU'
 $bHags = Add-Step 'hags' 'Hardware-accelerated GPU scheduling' 'Open graphics settings'
 $bNr = Add-Step 'nr' 'DLSS 5 model (not included)' 'Add DLSS 5 model...'
@@ -1234,9 +1234,10 @@ function Update-Status {
         $activeExe = Get-ActiveLarpExe -BinDir $Bin -RootDir $Root
         $mb = Get-ShaderHeapMb -ExePath $activeExe
         $want = Get-WantedShaderHeapMb
-        $status['heap'].Text = if ($mb -ge $want) { "$mb MiB (set)" } elseif ($mb) { "$mb MiB; $want MiB recommended" } else { "Driver default (512 MiB); $want MiB recommended" }
+        $status['heap'].Text = if ($mb -ge $want) { "$mb MiB (set)" } elseif ($mb) { "REQUIRED MISSING: $mb MiB -- $want MiB required (build will be unstable without it)" } else { "REQUIRED MISSING: 512 MiB default -- $want MiB required (build will be unstable without it)" }
+        $status['heap'].ForeColor = if ($mb -ge $want) { $Theme.Text } else { $Theme.Warn }
         $bHeap.Enabled = $mb -lt $want
-    } else { $status['heap'].Text = 'Not needed (no NVIDIA card)'; $bHeap.Enabled = $false }
+    } else { $status['heap'].Text = 'Not needed (no NVIDIA card)'; $status['heap'].ForeColor = $Theme.Text; $bHeap.Enabled = $false }
     $two = @(Get-Gpus).Count -ge 2
     $status['pref'].Text = if (Test-GpuPreference) { "High performance (set$(if ($script:prefAuto) { ' automatically' }))" } elseif ($script:prefError) { "Not set automatically ($($script:prefError)): use the button" } else { 'Not set: Windows may pick the built-in GPU' }
     $bPref.Enabled = -not (Test-GpuPreference)
@@ -2092,7 +2093,6 @@ Add-Heading 'Picture'
 Add-Choice 'lumasharpen' 'Luma sharpening' @(@('Off', 'off'), @('Light (0.4)', '0.4'), @('Medium (0.65)', '0.65'), @('Strong (1.0)', '1.0')) 'off' '' | Out-Null
 Add-Choice 'vibrance' 'Vibrance' @(@('Off', 'off'), @('Mild (0.15)', '0.15'), @('Medium (0.3)', '0.3'), @('Strong (0.5)', '0.5'), @('Muted (-0.2)', '-0.2')) 'off' '' | Out-Null
 Add-Heading 'Effects'
-Add-Choice 'aim_vignette' 'Aim and speed vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
 Add-Choice 'lens_flare' 'Lens flare' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
 Add-Choice 'letterbox' 'Cutscene black bars' @(@('Off on ultrawide (21:9, 32:9)', 'auto'), @('On (the game''s)', 'on'), @('Off', 'off')) 'auto' '' | Out-Null
 Add-Choice 'dark_edges' 'Screen gradient' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' '' | Out-Null
@@ -2102,13 +2102,17 @@ $script:y = $script:deadY
 Add-Heading 'Effects'
 Add-Choice 'depth_of_field' 'Depth of field' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off disables depth of field passes (LARP_DOF=0) at launch without changing LARP_SKIP_PIPELINES.' | Out-Null
 Add-Choice 'vignette' 'Screen vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off removes the screen vignette in SDR and HDR.' | Out-Null
+Add-Choice 'aim_vignette' 'Aim & speed vignette' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off disables the darker edge vignette when aiming or moving fast (LARP_AIM_VIGNETTE=0).' | Out-Null
+Add-Choice 'launcher_heatwave' 'Heat haze' @(@('On (the game''s)', 'on'), @('Off', 'off')) 'on' 'Off skips the heat haze passes. Its shaders are added to LARP_SKIP_PIPELINES after env.ini, hashes already there are kept, and an empty LARP_SKIP_PIPELINES line in env.ini leaves the list empty.' | Out-Null
 Add-Heading 'Ray tracing'
 Add-Choice 'rt_experimental' 'Experimental ray tracing' @(@('Off (recommended default)', 'off'), @('On (Q2+ / full-res Q3)', 'on'), @('Auto (>8 GB NVIDIA = On, <=8 GB = Off)', 'default')) 'off' 'Opt-in Experimental RT (Q2+ 32 SSR/32 probes + full-res Q3 GI). Off by default; enable only if you want experimental Q2+/Q3 RT upgrades.' | Out-Null
 Add-Choice 'rt_ultra' 'RT tuning' @(@('Off (default: the game''s)', 'off'), @('Auto (Crisp)', 'auto'), @('Crisp (2-pass denoiser)', 'crisp'), @('Max (high-end cards)', 'max'), @('Raw (1-frame, for DLSS-RR)', 'raw'), @('RR (DLSS Ray Reconstruction)', 'rr')) 'off' 'RT Ultra reflection/GI denoiser tuning (always-on Q3 NaN and double-free crash guards stay active in every mode).' | Out-Null
-Add-Choice 'rr_rt_blend' 'RR opaque denoiser bypass' @(@('Auto (off, keep game denoiser)', 'auto'), @('Bypass (0, raw 1-frame)', '0'), @('Half temporal cap (0.5)', '0.5'), @('Off (keep game denoiser)', 'off')) 'auto' 'When DLSS Ray Reconstruction is active, Auto and Off keep the game''s filtered opaque RT denoiser to prevent raw 1-spp specular boil; choose 0 or 0.5 only to experiment with bypassing it.' | Out-Null
+Add-Choice 'rt_gi_ultra' 'Ultra global illumination' @(@('Off (held at High)', 'off'), @('On', 'on')) 'off' 'On lets global illumination run at Ultra (LARP_RT_GI_ULTRA=1). Off holds it at High, which avoids outdoor white fog.' | Out-Null
+Add-Choice 'rr_raw' 'RR raw reflections (Beer)' $onOff 'off' 'Feeds Ray Reconstruction the raw reflection signal. Needs DLSS Ray Reconstruction.' | Out-Null
 Add-Choice 'stream_pool_12g' '12 GB streaming pool' @(@('Auto (>=12 GB = On, <=8 GB / Series S = Off)', 'default'), @('On', 'on'), @('Off (8 GB VRAM safe)', 'off')) 'default' 'Raises streaming pool headroom on detected >=12 GB GPUs; fails closed (Off) on <=8 GB, undetected VRAM, or Series S.' | Out-Null
-Add-Choice 'ui_half' 'Half-resolution HUD / UI' @(@('Default (full resolution)', 'default'), @('On (experimental)', 'on'), @('Off', 'off')) 'default' 'Renders UI planes at half resolution to save ~50 MB VRAM on 6 GB GPUs (opt-in).' | Out-Null
-Add-Choice 'weather_fix' 'Seasonal weather fix' $onOff 'on' 'Fixes broken rain/weather transitions while preserving story chapter weather.' | Out-Null
+Add-Choice 'ui_half' 'Half-resolution HUD / UI' @(@('Default', 'default'), @('Off (full resolution)', 'off')) 'default' 'Off explicitly uses full-resolution UI.' | Out-Null
+Add-Choice 'weather_fix' 'Seasonal weather fix' $onOff 'on' 'Fixes broken seasonal weather transitions while preserving story weather (early chapters 1-3 are naturally dry).' | Out-Null
+Add-Choice 'rain_fix' 'Free-roam rain fix' $onOff 'on' 'Restores falling free-roam rain while preserving missions and cutscenes (early chapters 1-3 are naturally dry).' | Out-Null
 Add-Choice 'hair_tile_shadows' 'Hair tile shadows' $onOff 'on' 'Fixes missing hair shadows via tile-shadow patch.' | Out-Null
 Add-Choice 'aniso_16' '16x anisotropic filtering' $onOff 'on' 'Forces crisp 16x anisotropic texture filtering.' | Out-Null
 $rtSafe = Add-Label '' ($script:y) 10 540 $true 70
@@ -2199,7 +2203,7 @@ if ($gameRows.Count -eq 0) {
     $vp.Size = New-Object System.Drawing.Size(340, 24)
     $script:page.Controls.Add($vp)
     $script:visualPresetLauncherKeys = @(
-        'vignette', 'aim_vignette', 'depth_of_field', 'weather_fix', 'hair_tile_shadows', 'aniso_16',
+        'vignette', 'aim_vignette', 'depth_of_field', 'weather_fix', 'rain_fix', 'hair_tile_shadows', 'aniso_16',
         'rt_ultra', 'rt_experimental', 'rt_q3_probes', 'rr_rt_blend', 'dlss_preset',
         'stream_pool_12g', 'ui_half', 'lumasharpen', 'vibrance', 'lens_flare', 'letterbox',
         'dark_edges', 'screen_overlay'
@@ -2682,10 +2686,11 @@ Add-Heading 'DLSS upscaling'
 Add-MakerPick 'upscaler' 'Upscaler' @(@('DLSS', 'dlss'), @('DLSS Ray Reconstruction', 'dlss-rr')) 'Not DLSS (another maker''s, or the game''s own)' 'DLSS upscales the picture; Ray Reconstruction also replaces the game''s ray-tracing denoisers (sharper reflections and lighting, costs more). Render size: Upscaler mode on the Game tab; Ray Reconstruction''s below.'
 Add-RowChoice 'rr_preset'
 Add-Choice 'dlss_preset' 'DLSS model preset' @(@('Default (M)', 'default'), @('K (transformer, best quality)', 'k'), @('J (less ghosting, more flicker)', 'j'), @('L (sharper, costlier)', 'l'), @('M (fast transformer)', 'm')) 'default' 'Which DLSS Super Resolution model runs (NVIDIA''s presets). K is NVIDIA''s quality default, M its Performance default, L its Ultra Performance one.' | Out-Null
-Add-RowChoice 'rr_mode' 'Default uses Balanced with DLSS Ray Reconstruction.'
+Add-RowChoice 'rr_mode' 'Default follows Upscaler mode.'
 Add-Heading 'DLSS frame generation and Reflex'
 Add-MakerPick 'frame_generator' 'Frame generator' @(@('Default (DLSS / Streamline on NVIDIA, else FSR)', 'default'), @('DLSS / Streamline (NVIDIA)', 'dlss'), @('Skodar (NVIDIA, restart required)', 'skodar')) 'Not DLSS (another maker''s)' 'DLSS uses the backend selected below. Skodar uses its own Streamline swap chain, camera, and HUD-less frame when available. Install Streamline in Setup and restart after selecting Skodar.'
-Add-Choice 'streamline' 'NVIDIA Streamline FG' @(@('On: through Streamline (default)', 'on'), @('Off: through NGX', 'off')) 'on' 'Runs NVIDIA DLSS Frame Generation via bin\streamline (recommended for Epoch-3).' | Out-Null
+Add-Choice 'fg_camera' 'FG Camera Mode' @(@('Projection (Default)', 'projection'), @('Synced (GPU)', 'synced'), @('Real (CPU)', 'real')) 'projection' 'Camera data sent to DLSS Frame Generation. Projection avoids pan ghosting; Synced (GPU) uses render-frame matrices to reduce character warble; Real uses legacy CPU camera.' | Out-Null
+Add-Choice 'streamline' 'NVIDIA Streamline FG' @(@('On: through Streamline (default)', 'on'), @('Off: through NGX', 'off')) 'on' 'Runs NVIDIA DLSS Frame Generation via bin\streamline (recommended for Epoch-3). Skodar does not use it.' | Out-Null
 # Skodar replaces this row (it loads Streamline itself): greyed out while Skodar is the frame generator.
 function Update-StreamlineRow {
     if (-not $choices.Contains('streamline') -or -not $gameChoices.Contains('frame_generator')) { return }
@@ -2697,7 +2702,7 @@ Add-RowChoice 'reflex'
 Add-Heading 'Experimental'
 Start-Group
 Add-Choice 'frame_warp' 'Reflex 2 Frame Warp' $onOff 'off' 'Updates the camera before each native present. For 3x or 4x DLSS Multi Frame Generation, choose DLSS as the frame generator and enable Frame Warp. Restart to apply.' | Out-Null
-Add-Choice 'mfg_unlocker' 'MFG Unlocker (RTX 20, 30, 40)' @(@('Auto: built-in on RTX 40, else an installed DLL', 'auto'), @('On', 'on'), @('Off', 'off')) 'auto' 'Auto turns the built-in unlock on for RTX 40 and looks for an installed MFG proxy, including bin\winmm.dll, on RTX 20 and 30. For an external unlocker, install Streamline, select DLSS as the generator, choose 3x or 4x on the Game tab and restart. RTX 40 can also use the built-in unlock with a compatible DLSS-G model.' | Out-Null
+Add-Choice 'mfg_unlocker' 'MFG Unlocker (RTX 20, 30, 40)' @(@('Auto: built-in on RTX 40, else an installed DLL', 'auto'), @('On', 'on'), @('Off', 'off')) 'auto' 'Auto turns the built-in unlock on for RTX 40 and looks for an installed MFG proxy, including bin\winmm.dll, on RTX 20 and 30. For an external unlocker, install Streamline, select DLSS as the generator, choose 3x or 4x on the Game tab and restart. RTX 40 can also use the built-in unlock with a compatible DLSS-G model. Auto leaves it off when Skodar is the frame generator; On still turns it on.' | Out-Null
 # Not on an RTX 50 card (11 Dec): its multi frame generation is its own; launch.ps1 and larp.exe refuse it there too.
 if ($gpu -match 'RTX\s*50[0-9]{2}') {
     # (Set-ChoiceValue comes later in the script.)
@@ -3901,6 +3906,27 @@ function Start-Game([string]$which) {
         return
     }
     if ($NoStart) { $form.Close(); return }
+    $allowLowHeapForRun = $false
+    if ($isNvidia) {
+        $activeExe = Get-ActiveLarpExe -BinDir $Bin -RootDir $Root
+        $wantHeap = Get-WantedShaderHeapMb
+        $haveHeap = Get-ShaderHeapMb -ExePath $activeExe
+        if ($haveHeap -lt $wantHeap) {
+            $heapDecision = Invoke-ShaderHeapMissingGuard -ExePath $activeExe -HaveMb $haveHeap -WantMb $wantHeap -RetryAction {
+                [bool](Set-ShaderHeap -Yes -ExePath $activeExe 6>$null)
+            }
+            Update-Status
+            if ($heapDecision -eq 'Cancel') {
+                $manualCmd = Format-ShaderHeapManualCommand -ExePath $activeExe -Mb $wantHeap
+                $out.AppendText("Launch cancelled: REQUIRED $wantHeap MiB NVIDIA Shader Heap missing.`r`nRun in an Administrator PowerShell:`r`n  $manualCmd`r`n")
+                Set-SaveState 'Launch cancelled: 2048 MiB NVIDIA shader heap required (see Setup tab for manual command).' $true
+                return
+            }
+            if ($heapDecision -eq 'ContinueAnyway') {
+                $allowLowHeapForRun = $true
+            }
+        }
+    }
     # In this window, never one of its own: launch.ps1 runs with no console (on this one, which is hidden),
     # its output to logs\launch.log, and the shader build shows here as a full-window view (buildview.ps1)
     # until the game starts; then the launcher closes. A start that ends before the game says why here.
@@ -3909,12 +3935,17 @@ function Start-Game([string]$which) {
     $logs = Join-Path $Root 'logs'
     New-Item -ItemType Directory -Force $logs | Out-Null
     $argv = Build-LaunchArguments $Bin $prog $which ([bool]$script:userSupersededPreset)
+    $prevAllowLowHeap = $env:LARP_ALLOW_LOW_NV_HEAP
     try {
+        if ($allowLowHeapForRun) { $env:LARP_ALLOW_LOW_NV_HEAP = '1' }
         $script:startProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -WorkingDirectory $Root -NoNewWindow -PassThru `
             -RedirectStandardOutput (Join-Path $logs 'launch.log') -RedirectStandardError (Join-Path $logs 'launch.err.log')
     } catch {
         Set-SaveState "Not started: $($_.Exception.Message)" $true
         return
+    } finally {
+        if ($null -eq $prevAllowLowHeap) { Remove-Item env:LARP_ALLOW_LOW_NV_HEAP -ErrorAction SilentlyContinue }
+        else { $env:LARP_ALLOW_LOW_NV_HEAP = $prevAllowLowHeap }
     }
     $script:hiddenForBuild = @($sidebar, $content, $footer, $wizard) | Where-Object { $_.Visible }
     foreach ($c in $script:hiddenForBuild) { $c.Visible = $false }
@@ -4885,7 +4916,9 @@ $debugOptions = @(
     @{ Var = 'LARP_HAIR_SHADOWS'; Gpu = 'nvidia'; Name = 'Hair and hat shadows: fix variant'; Values = @(@('Lane pairs (as the console runs it)', 'pairs'), @('Stripped, cautious guard kept', 'guarded'))
        About = 'Default: the stripped form. Square blocks in the shadows on hair and hats (8 x 8-pixel tiles of CS_GenerateShadowMasks_HairOnly): try Lane pairs. Shaders are translated again once at the next start.' },
     @{ Var = 'LARP_WEATHER'; Gpu = 'all'; Name = 'Seasonal weather fix'; Values = @(@('On', 'on'), @('Off', 'off'))
-       About = 'Default: On (fixes rain/weather transitions while preserving story chapter seasons). Off: leaves the game''s own weather untouched.' },
+       About = 'Default: On (fixes seasonal weather transitions while preserving story chapter weather; early chapters 1-3 are naturally dry). Off: leaves the game''s own weather untouched.' },
+    @{ Var = 'LARP_RAIN_FIX'; Gpu = 'all'; Name = 'Free-roam rain fix'; Values = @(@('On', '1'), @('Off', '0'))
+       About = 'Default: On (restores falling free-roam rain while preserving missions and cutscenes; early chapters 1-3 are naturally dry). Off: leaves free-roam rain untouched.' },
     @{ Var = 'LARP_RAWINPUT_THREAD'; Gpu = 'all'; Name = 'Mouse: read input on its own thread'; Values = @(@('Off (the window''s thread)', '0'))
        About = 'Default: the mouse is read on a thread of its own. Off: on the game window''s thread, as before EXP3.' },
     @{ Var = 'LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL'; Gpu = 'all'; Name = 'Ray-traced lamp shadows above the game''s own'; Values = @(@('Allowed', '1'))
@@ -5703,7 +5736,7 @@ function Invoke-WizardHeap {
     Update-WizardStep
 }
 $script:wzHeapAsked = $false
-$wzHeap = New-WizardButton $p 'Set the NVIDIA shader heap again (asks for admin; stops "Device removed")' 0 308 720 { Invoke-WizardHeap } $false
+$wzHeap = New-WizardButton $p 'REQUIRED: Apply 2048 MiB NVIDIA Shader Heap (Admin) -- build will crash without it' 0 308 720 { Invoke-WizardHeap } $false
 $wzMfgCard = Test-MfgUnlockerAvailable $gpu $Bin
 $wzMfg = New-Object System.Windows.Forms.CheckBox
 $wzMfg.Text = 'DLSS multi frame generation (3x, 4x and more from the next start)'
@@ -6838,6 +6871,9 @@ function Update-WizardStep {
             $d = Get-GameDir
             $ok = $d -and (Test-GameDir $d)
             $body = if ($ok) { "Ready: $(if ((Get-Choice '_console') -eq 's') { 'Xbox Series S' } else { 'Xbox Series X' }), $(if ((Get-Choice 'kbm_controls') -eq 'on') { 'mouse and keyboard' } else { 'controller' })." } else { 'The game''s folder is not set: press Setup wizard.' }
+            if ($isNvidia -and ((Get-ShaderHeapMb -ExePath (Get-ActiveLarpExe -BinDir $Bin -RootDir $Root)) -lt (Get-WantedShaderHeapMb))) {
+                $body += ' WARNING: REQUIRED 2048 MiB NVIDIA Shader Heap is NOT set -- this build will be unstable (crashes / broken rendering) until applied on Setup.'
+            }
             if ($script:systemAlert) { $body += " $script:systemAlert" }
             $wzHomePlay.Enabled = [bool]$ok
             $wzHomeUpdate.Visible = [bool]$script:pendingUpdate

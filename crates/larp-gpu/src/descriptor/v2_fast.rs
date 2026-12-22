@@ -3,24 +3,40 @@
 use std::sync::{
     Mutex, OnceLock,
     atomic::{
-        AtomicU32, AtomicU64,
+        AtomicU8, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
         fence,
     },
 };
 
+static ENV_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
 pub(crate) fn env_enabled() -> bool {
+    match ENV_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_env_enabled(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_env_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
+    let enabled = *ENABLED.get_or_init(|| {
         let enabled = !std::env::var("LARP_V2_DESC_FAST").is_ok_and(|value| {
             let value = value.trim();
             ["0", "false", "off", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
         });
         tracing::info!(enabled, "descriptors: v2 fast descriptor copy path (LARP_V2_DESC_FAST)");
         enabled
-    })
+    });
+    ENV_STATE.store(if enabled { 2 } else { 1 }, Relaxed);
+    enabled
 }
 
+#[inline(always)]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     match TEST_DESC_FAST_OVERRIDE.load(Relaxed) {

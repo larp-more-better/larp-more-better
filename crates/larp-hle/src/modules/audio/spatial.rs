@@ -1,8 +1,11 @@
-//! Windows spatial-audio diagnostics. Observe the real COM calls without
-//! changing the requested buffer, stream arguments, event, or HRESULTs.
+//! Windows spatial-audio diagnostics and 5.1 Side->Back channel remap (#275).
+//! On 6-channel Windows 5.1 endpoints configured as Back L/R (`dwChannelMask == 0x3F`,
+//! no Side speakers), Windows Sonic/Spatial Audio discards `AudioObjectType_SideLeft` (0x20)
+//! and `AudioObjectType_SideRight` (0x40) unless relabeled to `BackLeft` (0x80) / `BackRight` (0x100).
+//! Stereo, 5.1-side (0x60F), 7.1 (0x63F), and Atmos/Spatial endpoints are left untouched.
 
 use std::cell::{Cell, RefCell};
-use std::mem::offset_of;
+use std::mem::{ManuallyDrop, offset_of};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -10,7 +13,7 @@ use windows::Win32::Media::Audio::{
     IAudioClient, IAudioClient_Vtbl, IMMDevice_Vtbl, ISpatialAudioClient, ISpatialAudioClient_Vtbl,
     ISpatialAudioObjectBase_Vtbl, ISpatialAudioObjectRenderStream,
     ISpatialAudioObjectRenderStream_Vtbl, ISpatialAudioObjectRenderStreamBase_Vtbl,
-    SpatialAudioObjectRenderStreamActivationParams, WAVEFORMATEX,
+    SpatialAudioObjectRenderStreamActivationParams, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::{Com::StructuredStorage::PROPVARIANT, Variant::VT_BLOB};
 use windows::core::{GUID, Interface};
@@ -54,6 +57,54 @@ static STREAM_END: Hook = Hook::new();
 static STREAM_OBJECT: Hook = Hook::new();
 static OBJECT_BUFFER: Hook = Hook::new();
 
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SPEAKER_51_BACK_MASK: u32 = 0x3F;
+const AUDIO_OBJECT_SIDE_LEFT: i32 = 0x20;
+const AUDIO_OBJECT_SIDE_RIGHT: i32 = 0x40;
+const AUDIO_OBJECT_BACK_LEFT: i32 = 0x80;
+const AUDIO_OBJECT_BACK_RIGHT: i32 = 0x100;
+const AUDIO_OBJECT_SIDES: i32 = AUDIO_OBJECT_SIDE_LEFT | AUDIO_OBJECT_SIDE_RIGHT;
+const AUDIO_OBJECT_BACKS: i32 = AUDIO_OBJECT_BACK_LEFT | AUDIO_OBJECT_BACK_RIGHT;
+const MAX_ACTIVATION_BLOB_BYTES: usize = 64 * 1024;
+
+fn is_51_back_endpoint(channels: u16, format_tag: u16, cb_size: u16, channel_mask: u32) -> bool {
+    channels == 6
+        && format_tag == WAVE_FORMAT_EXTENSIBLE
+        && cb_size >= 22
+        && channel_mask == SPEAKER_51_BACK_MASK
+}
+
+fn remap_static_mask_for_51_back(mask: i32, endpoint_is_51_back: bool) -> Option<i32> {
+    if endpoint_is_51_back
+        && (mask & AUDIO_OBJECT_SIDES) == AUDIO_OBJECT_SIDES
+        && (mask & AUDIO_OBJECT_BACKS) == 0
+    {
+        Some((mask & !AUDIO_OBJECT_SIDES) | AUDIO_OBJECT_BACKS)
+    } else {
+        None
+    }
+}
+
+fn remap_object_kind_for_51_back(kind: i32, relabeled: bool) -> i32 {
+    if !relabeled {
+        return kind;
+    }
+    match kind {
+        AUDIO_OBJECT_SIDE_LEFT => AUDIO_OBJECT_BACK_LEFT,
+        AUDIO_OBJECT_SIDE_RIGHT => AUDIO_OBJECT_BACK_RIGHT,
+        other => other,
+    }
+}
+
+fn remap_51_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_AUDIO_51_REMAP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 fn pcm_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -94,8 +145,41 @@ impl RecentRates {
     }
 }
 
+struct RecentFlags {
+    values: [(usize, bool); 8],
+    next: usize,
+}
+
+impl RecentFlags {
+    const fn new() -> Mutex<Self> {
+        Mutex::new(Self {
+            values: [(0, false); 8],
+            next: 0,
+        })
+    }
+
+    fn set(&mut self, obj: Obj, value: bool) {
+        let key = obj as usize;
+        if let Some(entry) = self.values.iter_mut().find(|(id, _)| *id == key) {
+            entry.1 = value;
+        } else {
+            self.values[self.next] = (key, value);
+            self.next = (self.next + 1) % self.values.len();
+        }
+    }
+
+    fn get(&self, obj: Obj) -> bool {
+        self.values
+            .iter()
+            .find(|(id, _)| *id == obj as usize)
+            .is_some_and(|(_, value)| *value)
+    }
+}
+
 static ENDPOINT_RATE: Mutex<RecentRates> = RecentRates::new();
+static ENDPOINT_IS_51_BACK: Mutex<RecentFlags> = RecentFlags::new();
 static STREAM_RATE: Mutex<RecentRates> = RecentRates::new();
+static RELABELED_STREAMS: Mutex<RecentFlags> = RecentFlags::new();
 
 pub(super) fn install(device: Obj) -> bool {
     // SAFETY: the probe passes its live IMMDevice.
@@ -125,11 +209,15 @@ unsafe extern "system" fn activate(
             && !out.is_null()
             && !(*out).is_null()
         {
-            let rate = endpoint_rate(original, this, context);
+            let info = endpoint_info(original, this, context);
             ENDPOINT_RATE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(*out, rate);
+                .insert(*out, info.rate);
+            ENDPOINT_IS_51_BACK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(*out, info.is_51_back);
             if !CLIENT.install(
                 table(*out),
                 ACTIVATE_STREAM,
@@ -142,7 +230,13 @@ unsafe extern "system" fn activate(
     }
 }
 
-unsafe fn endpoint_rate(activate: Activate, device: Obj, context: u32) -> u32 {
+#[derive(Clone, Copy, Default)]
+struct EndpointInfo {
+    rate: u32,
+    is_51_back: bool,
+}
+
+unsafe fn endpoint_info(activate: Activate, device: Obj, context: u32) -> EndpointInfo {
     let mut audio_client = std::ptr::null_mut();
     // SAFETY: GetMixFormat on an IAudioClient from this same endpoint.
     unsafe {
@@ -155,21 +249,34 @@ unsafe fn endpoint_rate(activate: Activate, device: Obj, context: u32) -> u32 {
         ) < 0
             || audio_client.is_null()
         {
-            return 0;
+            return EndpointInfo::default();
         }
         let mix_format =
             std::mem::transmute::<usize, MixFormat>(*table(audio_client).add(MIX_FORMAT));
         let mut format = std::ptr::null_mut();
-        let rate = if mix_format(audio_client, &mut format) >= 0 && !format.is_null() {
-            (*format).nSamplesPerSec
+        let info = if mix_format(audio_client, &mut format) >= 0 && !format.is_null() {
+            let rate = (*format).nSamplesPerSec;
+            let channels = (*format).nChannels;
+            let tag = (*format).wFormatTag;
+            let cb_size = (*format).cbSize;
+            let mask = if tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
+                let ext = format.cast::<WAVEFORMATEXTENSIBLE>();
+                std::ptr::addr_of!((*ext).dwChannelMask).read_unaligned()
+            } else {
+                0
+            };
+            EndpointInfo {
+                rate,
+                is_51_back: is_51_back_endpoint(channels, tag, cb_size, mask),
+            }
         } else {
-            0
+            EndpointInfo::default()
         };
         if !format.is_null() {
             windows::Win32::System::Com::CoTaskMemFree(Some(format.cast()));
         }
         release(audio_client);
-        rate
+        info
     }
 }
 
@@ -216,6 +323,53 @@ unsafe fn stream_format(params: *const PROPVARIANT) -> Option<Format> {
     }
 }
 
+/// Attempts to copy a `VT_BLOB` activation `PROPVARIANT` and remap `SideLeft|SideRight`
+/// (`0x60`) to `BackLeft|BackRight` (`0x180`) for 6-channel `0x3F` 5.1 endpoints (#275).
+/// Returns `(copied_blob_storage, non_dropping_propvariant_copy, orig_mask, new_mask)`.
+unsafe fn try_build_51_back_params(
+    params: *const PROPVARIANT,
+    endpoint_is_51_back: bool,
+) -> Option<(Vec<u8>, ManuallyDrop<PROPVARIANT>, i32, i32)> {
+    if !endpoint_is_51_back || !remap_51_enabled() {
+        return None;
+    }
+    // SAFETY: inspect caller's PROPVARIANT blob without taking ownership.
+    unsafe {
+        let raw = params.as_ref()?;
+        let inner = &*raw.Anonymous.Anonymous;
+        if inner.vt != VT_BLOB {
+            return None;
+        }
+        let blob = inner.Anonymous.blob;
+        let len = blob.cbSize as usize;
+        if len < size_of::<SpatialAudioObjectRenderStreamActivationParams>()
+            || len > MAX_ACTIVATION_BLOB_BYTES
+            || blob.pBlobData.is_null()
+        {
+            return None;
+        }
+        let mask_offset = offset_of!(
+            SpatialAudioObjectRenderStreamActivationParams,
+            StaticObjectTypeMask
+        );
+        let orig_mask = blob.pBlobData.add(mask_offset).cast::<i32>().read_unaligned();
+        let new_mask = remap_static_mask_for_51_back(orig_mask, true)?;
+
+        let mut copy = std::slice::from_raw_parts(blob.pBlobData, len).to_vec();
+        copy.as_mut_ptr()
+            .add(mask_offset)
+            .cast::<i32>()
+            .write_unaligned(new_mask);
+
+        // Shallow bit-copy wrapped in `ManuallyDrop` so `PropVariantClear` NEVER runs
+        // on our stack copy (the original caller owns the real PROPVARIANT; `copy` owns
+        // the temporary blob buffer for the duration of `original(...)`).
+        let mut modified = ManuallyDrop::new(std::ptr::read(raw));
+        (*modified.Anonymous.Anonymous).Anonymous.blob.pBlobData = copy.as_mut_ptr();
+        Some((copy, modified, orig_mask, new_mask))
+    }
+}
+
 unsafe extern "system" fn activate_stream(
     this: Obj,
     params: *const PROPVARIANT,
@@ -228,12 +382,37 @@ unsafe extern "system" fn activate_stream(
             return E_FAIL.0;
         };
         let original = std::mem::transmute::<usize, ActivateStream>(address);
-        let hr = original(this, params, iid, out);
-        if hr >= 0
-            && iid.as_ref() == Some(&ISpatialAudioObjectRenderStream::IID)
-            && !out.is_null()
-            && !(*out).is_null()
+        let is_render_stream = iid.as_ref() == Some(&ISpatialAudioObjectRenderStream::IID);
+        let endpoint_is_51_back = is_render_stream
+            && ENDPOINT_IS_51_BACK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(this);
+
+        let mut relabeled = false;
+        let mut mask_remap: Option<(i32, i32)> = None;
+        let hr = if let Some((_blob_storage, modified, orig_mask, new_mask)) =
+            try_build_51_back_params(params, endpoint_is_51_back)
         {
+            let relabeled_hr = original(this, &*modified, iid, out);
+            if relabeled_hr >= 0 {
+                relabeled = true;
+                mask_remap = Some((orig_mask, new_mask));
+                relabeled_hr
+            } else {
+                tracing::warn!(
+                    hresult = format_args!("{:#010x}", relabeled_hr as u32),
+                    orig_mask = format_args!("{orig_mask:#x}"),
+                    new_mask = format_args!("{new_mask:#x}"),
+                    "audio spatial stream: 5.1 Side->Back relabeled activation failed; falling back to original mask"
+                );
+                original(this, params, iid, out)
+            }
+        } else {
+            original(this, params, iid, out)
+        };
+
+        if hr >= 0 && is_render_stream && !out.is_null() && !(*out).is_null() {
             let format = stream_format(params).unwrap_or_default();
             let endpoint_rate = ENDPOINT_RATE
                 .lock()
@@ -243,16 +422,24 @@ unsafe extern "system" fn activate_stream(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(*out, format.rate);
+            RELABELED_STREAMS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set(*out, relabeled);
             let end_hooked = STREAM_END.install(table(*out), END, end as End as usize);
             let observed =
                 end_hooked && STREAM_BEGIN.install(table(*out), BEGIN, begin as Begin as usize);
-            let pcm_observed = observed
-                && pcm_enabled()
+            let need_object_hook = relabeled || (observed && pcm_enabled());
+            let object_hooked = need_object_hook
                 && STREAM_OBJECT.install(
                     table(*out),
                     ACTIVATE_OBJECT,
                     activate_object as ActivateObject as usize,
                 );
+            if relabeled && !object_hooked {
+                tracing::warn!("audio spatial stream: 5.1 Side->Back ActivateSpatialAudioObject hook unavailable");
+            }
+            let pcm_observed = observed && pcm_enabled() && object_hooked;
             tracing::info!(
                 stream_rate = format.rate,
                 endpoint_rate,
@@ -262,6 +449,9 @@ unsafe extern "system" fn activate_stream(
                 static_objects = format.static_objects,
                 min_dynamic = format.min_dynamic,
                 max_dynamic = format.max_dynamic,
+                endpoint_is_51_back,
+                relabeled_51_back = relabeled,
+                remapped_mask = ?mask_remap.map(|(from, to)| format!("{from:#x}->{to:#x}")),
                 observed,
                 pcm_observed,
                 "audio spatial stream activated"
@@ -278,8 +468,14 @@ unsafe extern "system" fn activate_object(this: Obj, kind: i32, out: *mut Obj) -
             return E_FAIL.0;
         };
         let original = std::mem::transmute::<usize, ActivateObject>(address);
-        let hr = original(this, kind, out);
+        let relabeled = RELABELED_STREAMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(this);
+        let effective_kind = remap_object_kind_for_51_back(kind, relabeled);
+        let hr = original(this, effective_kind, out);
         if hr >= 0
+            && pcm_enabled()
             && !out.is_null()
             && !(*out).is_null()
             && !OBJECT_BUFFER.install(table(*out), GET_BUFFER, get_buffer as GetBuffer as usize)
@@ -502,10 +698,54 @@ unsafe extern "system" fn end(this: Obj) -> i32 {
 }
 
 #[cfg(test)]
-#[test]
-fn spatial_period_comes_from_the_stream_format_and_frames() {
-    assert_eq!(period_us(48_000, 480), 10_000);
-    assert_eq!(period_us(44_100, 441), 10_000);
-    assert_eq!(period_us(48_000, 0), 0);
-    assert_eq!(period_us(0, 480), 0);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_period_comes_from_the_stream_format_and_frames() {
+        assert_eq!(period_us(48_000, 480), 10_000);
+        assert_eq!(period_us(44_100, 441), 10_000);
+        assert_eq!(period_us(48_000, 0), 0);
+        assert_eq!(period_us(0, 480), 0);
+    }
+
+    #[test]
+    fn endpoint_51_back_detection_matches_only_6ch_0x3f_extensible() {
+        // Stereo (2ch, 0x3) -> untouched.
+        assert!(!is_51_back_endpoint(2, WAVE_FORMAT_EXTENSIBLE, 22, 0x3));
+        // Standard Windows 5.1 back-channel layout (6ch, 0x3F) -> matches.
+        assert!(is_51_back_endpoint(6, WAVE_FORMAT_EXTENSIBLE, 22, 0x3F));
+        assert!(is_51_back_endpoint(6, WAVE_FORMAT_EXTENSIBLE, 40, 0x3F));
+        // 5.1 side-channel layout (6ch, 0x60F) -> untouched.
+        assert!(!is_51_back_endpoint(6, WAVE_FORMAT_EXTENSIBLE, 22, 0x60F));
+        // 7.1 surround (8ch, 0x63F) -> untouched.
+        assert!(!is_51_back_endpoint(8, WAVE_FORMAT_EXTENSIBLE, 22, 0x63F));
+        // Non-extensible PCM or truncated cbSize -> untouched.
+        assert!(!is_51_back_endpoint(6, 1, 22, 0x3F));
+        assert!(!is_51_back_endpoint(6, WAVE_FORMAT_EXTENSIBLE, 18, 0x3F));
+    }
+
+    #[test]
+    fn static_mask_and_object_remap_preserve_stereo_51_side_and_71() {
+        // 5.1 static mask with FL|FR|FC|LFE|SideL|SideR (0x7F) on 0x3F endpoint -> remaps 0x60 -> 0x180 (0x19F).
+        let mask_51_side = 0x02 | 0x04 | 0x08 | 0x10 | AUDIO_OBJECT_SIDES;
+        let expected_51_back = 0x02 | 0x04 | 0x08 | 0x10 | AUDIO_OBJECT_BACKS;
+        assert_eq!(remap_static_mask_for_51_back(mask_51_side, true), Some(expected_51_back));
+        // Same mask on non-0x3F endpoint (stereo, 5.1-side 0x60F, 7.1 0x63F, Atmos) -> untouched.
+        assert_eq!(remap_static_mask_for_51_back(mask_51_side, false), None);
+        // 7.1 mask already containing BackL|BackR (0x180) -> untouched even if endpoint is 0x3F.
+        let mask_71 = mask_51_side | AUDIO_OBJECT_BACKS;
+        assert_eq!(remap_static_mask_for_51_back(mask_71, true), None);
+        // Stereo / quad without both side bits -> untouched.
+        assert_eq!(remap_static_mask_for_51_back(0x02 | 0x04, true), None);
+        assert_eq!(remap_static_mask_for_51_back(0x02 | 0x04 | AUDIO_OBJECT_SIDE_LEFT, true), None);
+
+        // Object activation remaps only SideL/SideR on relabeled streams.
+        assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_LEFT, true), AUDIO_OBJECT_BACK_LEFT);
+        assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_RIGHT, true), AUDIO_OBJECT_BACK_RIGHT);
+        assert_eq!(remap_object_kind_for_51_back(0x02, true), 0x02); // FrontLeft
+        assert_eq!(remap_object_kind_for_51_back(0x01, true), 0x01); // Dynamic
+        assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_LEFT, false), AUDIO_OBJECT_SIDE_LEFT);
+        assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_RIGHT, false), AUDIO_OBJECT_SIDE_RIGHT);
+    }
 }

@@ -60,8 +60,20 @@ pub(super) fn held(
     (vblanks > 1).then_some((vblanks, refresh))
 }
 
+pub(super) fn explicit_held(
+    vblanks: u32,
+    refresh: impl FnOnce() -> Option<Refresh>,
+    interval: impl FnOnce() -> Duration,
+) -> Option<(u32, Refresh)> {
+    if vblanks < 2 {
+        return None;
+    }
+    let refresh = refresh()?;
+    (per_frame(refresh, interval()) == vblanks).then_some((vblanks, refresh))
+}
+
 pub(super) fn effective_sync(base: u32, vblanks: u32) -> u32 {
-    base.saturating_mul(vblanks)
+    base.saturating_mul(vblanks).min(MOST_VBLANKS as u32)
 }
 
 pub(super) fn drain_flips(
@@ -444,15 +456,51 @@ mod tests {
         let _guard = crate::frame::tests::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::frame::hold_to_vblanks(Some(Duration::from_nanos(1)));
+        let hold = crate::frame::paced_interval() * 999 / 1000;
+        crate::frame::hold_to_vblanks(Some(hold));
         let held = crate::frame::clock_interval();
         let vblanks =
-            super::super::present_vblanks(windows::Win32::Foundation::HWND::default(), true);
+            super::super::present_vblanks(windows::Win32::Foundation::HWND::default(), true, None);
         let released = crate::frame::clock_interval();
         crate::frame::hold_to_vblanks(None);
         assert_eq!(
             (held, vblanks, released),
-            (Duration::from_nanos(1), 1, crate::frame::paced_interval())
+            (hold, 1, crate::frame::paced_interval())
+        );
+    }
+
+    fn explicit_two(refresh: Refresh, interval: Duration) -> (Option<Duration>, u32) {
+        let held = explicit_held(2, || Some(refresh), || interval);
+        let (sync, flags) =
+            super::super::generated_present_policy_with_sync(true, true, false, false, Some(2));
+        let (sync, _, _) =
+            super::super::resolve_present_sync(sync, flags, held.map_or(1, |(k, _)| k), Some(2));
+        (held.map(|(k, refresh)| hold_period(refresh, k)), sync)
+    }
+
+    #[test]
+    fn an_explicit_sync_interval_holds_only_a_frame_that_spans_exactly_that_many_vblanks() {
+        let thirty = Duration::from_nanos(33_333_333);
+        assert_eq!(explicit_two(Refresh::hz(240), thirty), (None, 2));
+        assert_eq!(
+            explicit_two(Refresh::hz(240), Duration::from_nanos(8_333_333)),
+            (Some(Duration::from_nanos(8_325_000)), 2)
+        );
+        assert_eq!(
+            explicit_two(Refresh::hz(60), thirty),
+            (Some(Duration::from_nanos(33_300_000)), 2)
+        );
+        assert_eq!(
+            explicit_two(Refresh::hz(240), Duration::from_millis(1)),
+            (None, 2)
+        );
+        assert_eq!(
+            explicit_held(
+                1,
+                || panic!("display read for one vblank"),
+                || panic!("clock read")
+            ),
+            None
         );
     }
 }

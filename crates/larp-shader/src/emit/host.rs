@@ -163,6 +163,7 @@ impl Host {
         &self,
         stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
     ) -> Result<ID3D12RootSignature, String> {
+        let mut static_view_ranges: Vec<[D3D12_DESCRIPTOR_RANGE1; 2]> = Vec::new();
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
             .iter()
             .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
@@ -231,6 +232,53 @@ impl Host {
                     },
                     ShaderVisibility: vis,
                 });
+            }
+            if !s.static_views.is_empty() {
+                let srv_cap = if vis == D3D12_SHADER_VISIBILITY_PIXEL {
+                    super::MAX_STATIC_SRVS_PS as u32
+                } else {
+                    super::MAX_STATIC_SRVS_CS as u32
+                };
+                static_view_ranges.push([
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        NumDescriptors: srv_cap,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: super::STATIC_VIEW_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    },
+                    D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        NumDescriptors: super::MAX_STATIC_UAVS as u32,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: super::STATIC_VIEW_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: srv_cap,
+                    },
+                ]);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 2,
+                            pDescriptorRanges: std::ptr::null(),
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+        }
+        let mut sv_idx = 0usize;
+        for param in &mut params {
+            if param.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+                && unsafe { param.Anonymous.DescriptorTable.pDescriptorRanges.is_null() }
+            {
+                param.Anonymous.DescriptorTable.pDescriptorRanges =
+                    static_view_ranges[sv_idx].as_ptr();
+                sv_idx += 1;
             }
         }
         let samplers = static_samplers(stages);
@@ -651,5 +699,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         slot_views: Vec::new(),
         flat_tables: Vec::new(),
         promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
     }
 }

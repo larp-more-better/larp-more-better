@@ -5,7 +5,7 @@ use windows::{
     core::Interface,
 };
 
-use super::{READ, UAV, texture, transition};
+use super::{READ, UAV, pose, texture, transition};
 use crate::dlss::{Map, Params, result_text, succeeded};
 
 const NGX_FEATURE_LATEWARP: i32 = 15;
@@ -13,8 +13,14 @@ const NGX_FEATURE_LATEWARP: i32 = 15;
 pub(super) struct NgxLatewarpBackend {
     handle: usize,
     params: usize,
+    retired: Vec<(usize, usize)>,
     output: ID3D12Resource,
+    retired_outputs: Vec<ID3D12Resource>,
     size: [u32; 2],
+    made_size: [u32; 2],
+    format: DXGI_FORMAT,
+    cameras: Box<pose::NgxCameras>,
+    retried: bool,
     failed: bool,
     frame: u32,
 }
@@ -30,8 +36,14 @@ impl NgxLatewarpBackend {
         Some(Self {
             handle: 0,
             params: 0,
+            retired: Vec::new(),
             output: texture(size, format, true, UAV)?,
+            retired_outputs: Vec::new(),
             size,
+            made_size: [0, 0],
+            format,
+            cameras: Box::new([pose::IDENTITY; 4]),
+            retried: false,
             failed: false,
             frame: 0,
         })
@@ -41,7 +53,35 @@ impl NgxLatewarpBackend {
         &self.output
     }
 
+    /// Parks any live `(handle, params)` pair so `ngx.release` / `ngx.destroy`
+    /// never execute while an open command list or in-flight `PresentQueue`
+    /// sub-frame still references the feature's internal D3D12 resources.
+    fn park_handle(&mut self) {
+        let handle = std::mem::replace(&mut self.handle, 0);
+        let params = std::mem::replace(&mut self.params, 0);
+        if handle != 0 || params != 0 {
+            self.retired.push((handle, params));
+        }
+        self.made_size = [0, 0];
+    }
+
+    fn destroy_pair(ngx: &crate::dlss::Ngx, handle: usize, params: usize) {
+        if handle != 0 {
+            // SAFETY: called under the NGX lock during Drop after the owning presenter drained all GPU queues.
+            unsafe {
+                (ngx.release)(handle as *mut c_void);
+            }
+        }
+        if params != 0 {
+            // SAFETY: paired parameter map allocated by `ngx.allocate`.
+            unsafe {
+                (ngx.destroy)(params as *mut Params);
+            }
+        }
+    }
+
     fn make(&mut self, list: &ID3D12GraphicsCommandList, ngx: &crate::dlss::Ngx) -> bool {
+        self.park_handle();
         let mut params: *mut Params = std::ptr::null_mut();
         // SAFETY: allocations and feature creation take place under the NGX lock.
         let allocated = unsafe { (ngx.allocate)(&mut params) };
@@ -64,15 +104,84 @@ impl NgxLatewarpBackend {
         }
         self.handle = handle as usize;
         self.params = params as usize;
+        self.made_size = self.size;
         true
     }
 
+    fn populate_params(
+        &mut self,
+        ngx: &crate::dlss::Ngx,
+        source: &ID3D12Resource,
+        depth: &ID3D12Resource,
+        cameras: &pose::NgxCameras,
+        render: [u32; 2],
+        inverted: bool,
+    ) -> Map {
+        *self.cameras = *cameras;
+        let map = Map {
+            params: self.params as *mut Params,
+            layout: ngx.layout,
+        };
+        map.set_resource(c"Latewarp.HudlessColor", source.as_raw());
+        map.set_resource(c"Latewarp.Backbuffer", source.as_raw());
+        map.set_resource(c"Depth", depth.as_raw());
+        map.set_resource(c"Output", self.output.as_raw());
+        // Null out `Latewarp.MatrixBuffer` and pass the 4 CPU row-major camera matrices
+        // (`WorldToViewMatrix`, `ViewToClipMatrix`, `PrevRenderedWorldToViewMatrix`,
+        // `PrevRenderedViewToClipMatrix`) to unlock NVIDIA's <2 deg 1-pass Gather kernel.
+        map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
+        map.set_resource(c"Latewarp.UIColorAlpha", std::ptr::null_mut());
+        map.set_resource(c"MotionVectors", std::ptr::null_mut());
+        map.set_resource(c"Latewarp.NoWarpMask", std::ptr::null_mut());
+
+        map.set_pointer(c"Latewarp.WorldToViewMatrix", self.cameras[0].as_ptr().cast());
+        map.set_pointer(c"Latewarp.ViewToClipMatrix", self.cameras[1].as_ptr().cast());
+        map.set_pointer(
+            c"Latewarp.PrevRenderedWorldToViewMatrix",
+            self.cameras[2].as_ptr().cast(),
+        );
+        map.set_pointer(
+            c"Latewarp.PrevRenderedViewToClipMatrix",
+            self.cameras[3].as_ptr().cast(),
+        );
+
+        // Color, Depth, and Output subrects.
+        map.set_u32(c"Latewarp.HudlessColor.Subrect.Base.X", 0);
+        map.set_u32(c"Latewarp.HudlessColor.Subrect.Base.Y", 0);
+        map.set_u32(c"Latewarp.HudlessColor.Subrect.Width", self.size[0]);
+        map.set_u32(c"Latewarp.HudlessColor.Subrect.Height", self.size[1]);
+        map.set_u32(c"Latewarp.Backbuffer.Subrect.Base.X", 0);
+        map.set_u32(c"Latewarp.Backbuffer.Subrect.Base.Y", 0);
+        map.set_u32(c"Latewarp.Backbuffer.Subrect.Width", self.size[0]);
+        map.set_u32(c"Latewarp.Backbuffer.Subrect.Height", self.size[1]);
+
+        map.set_u32(c"Latewarp.Depth.Subrect.Base.X", 0);
+        map.set_u32(c"Latewarp.Depth.Subrect.Base.Y", 0);
+        map.set_u32(c"Latewarp.Depth.Subrect.Width", render[0]);
+        map.set_u32(c"Latewarp.Depth.Subrect.Height", render[1]);
+
+        map.set_u32(c"Latewarp.Output.Subrect.Base.X", 0);
+        map.set_u32(c"Latewarp.Output.Subrect.Base.Y", 0);
+        map.set_u32(c"Latewarp.Output.Subrect.Width", self.size[0]);
+        map.set_u32(c"Latewarp.Output.Subrect.Height", self.size[1]);
+
+        map.set_i32(c"Latewarp.DepthInverted", i32::from(inverted));
+        map.set_i32(c"Latewarp.IsRenderedFrame", 0);
+        map.set_u32(c"Latewarp.EvalFlags", 0);
+        map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
+        self.frame = self.frame.wrapping_add(1);
+        map.set_u32(c"Latewarp.FrameID", self.frame);
+        map
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &mut self,
         list: &ID3D12GraphicsCommandList,
         source: &ID3D12Resource,
         depth: &ID3D12Resource,
-        matrices: &ID3D12Resource,
+        cameras: &pose::NgxCameras,
+        output_size: [u32; 2],
         render: [u32; 2],
         inverted: bool,
     ) -> bool {
@@ -83,30 +192,24 @@ impl NgxLatewarpBackend {
             return false;
         };
         let _guard = crate::dlss::lock();
-        if self.handle == 0 && !self.make(list, ngx) {
+        if output_size != self.size {
+            self.park_handle();
+            let Some(resized) = texture(output_size, self.format, true, UAV) else {
+                self.failed = true;
+                return false;
+            };
+            let old_out = std::mem::replace(&mut self.output, resized);
+            self.retired_outputs.push(old_out);
+            self.size = output_size;
+            self.retried = false;
+        }
+        if (self.handle == 0 || self.made_size != self.size) && !self.make(list, ngx) {
             self.failed = true;
             return false;
         }
-        let map = Map {
-            params: self.params as *mut Params,
-            layout: ngx.layout,
-        };
-        map.set_resource(c"Latewarp.HudlessColor", source.as_raw());
-        map.set_resource(c"Depth", depth.as_raw());
-        map.set_resource(c"Output", self.output.as_raw());
-        map.set_resource(c"Latewarp.MatrixBuffer", matrices.as_raw());
-        map.set_u32(c"Latewarp.Depth.Subrect.Base.X", 0);
-        map.set_u32(c"Latewarp.Depth.Subrect.Base.Y", 0);
-        map.set_u32(c"Latewarp.Depth.Subrect.Width", render[0]);
-        map.set_u32(c"Latewarp.Depth.Subrect.Height", render[1]);
-        map.set_i32(c"Latewarp.DepthInverted", i32::from(inverted));
-        map.set_i32(c"Latewarp.IsRenderedFrame", 0);
-        map.set_u32(c"Latewarp.EvalFlags", 0);
-        map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
-        self.frame = self.frame.wrapping_add(1);
-        map.set_u32(c"Latewarp.FrameID", self.frame);
-        // SAFETY: live resources in the provider's expected states and a fence-owned matrix slot.
-        let result = unsafe {
+        let map = self.populate_params(ngx, source, depth, cameras, render, inverted);
+        // SAFETY: live resources in the provider's expected states and heap-pinned CPU camera matrices.
+        let mut result = unsafe {
             (ngx.evaluate)(
                 list.as_raw(),
                 self.handle as *const c_void,
@@ -114,11 +217,30 @@ impl NgxLatewarpBackend {
                 std::ptr::null(),
             )
         };
+        if !succeeded(result) && !self.retried {
+            self.retried = true;
+            tracing::warn!(
+                result = %result_text(result),
+                "NGX frame warp transient evaluation error; recreating feature handle once"
+            );
+            if self.make(list, ngx) {
+                let retry_map = self.populate_params(ngx, source, depth, cameras, render, inverted);
+                result = unsafe {
+                    (ngx.evaluate)(
+                        list.as_raw(),
+                        self.handle as *const c_void,
+                        retry_map.params,
+                        std::ptr::null(),
+                    )
+                };
+            }
+        }
         if !succeeded(result) {
             tracing::warn!(result = %result_text(result), "NGX frame warp evaluation failed; using native frame warp");
             self.failed = true;
             return false;
         }
+        self.retried = false;
         // SAFETY: the native compositor reads this output next on the same list.
         unsafe { list.ResourceBarrier(&[transition(&self.output, UAV, READ)]) };
         true
@@ -127,16 +249,21 @@ impl NgxLatewarpBackend {
 
 impl Drop for NgxLatewarpBackend {
     fn drop(&mut self) {
-        if self.handle == 0 {
+        self.park_handle();
+        if self.retired.is_empty() {
             return;
         }
-        if let Some(ngx) = crate::dlss::ngx() {
+        let device_healthy = crate::host::host()
+            .is_none_or(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        if device_healthy
+            && let Some(ngx) = crate::dlss::ngx()
+        {
             let _guard = crate::dlss::lock();
-            // SAFETY: the presenter waited for all lists referring to this feature before dropping it.
-            unsafe {
-                (ngx.release)(self.handle as *mut c_void);
-                (ngx.destroy)(self.params as *mut Params);
+            for (handle, params) in self.retired.drain(..) {
+                Self::destroy_pair(ngx, handle, params);
             }
+        } else {
+            self.retired.clear();
         }
     }
 }

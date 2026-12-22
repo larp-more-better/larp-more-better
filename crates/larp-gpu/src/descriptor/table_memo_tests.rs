@@ -613,6 +613,13 @@ fn shift_only_stage_copy_reused_with_promotions() {
         promo_cbvs: vec![promo],
         memory: false,
         structures: false,
+        stores: false,
+        stores_by_address: false,
+        replaced: false,
+        packed_shifts: false,
+        has_half_views: false,
+        store_provenance: Default::default(),
+        user_data_steps: vec![],
         biased: [0; 4],
         structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
         table_used: vec![],
@@ -628,6 +635,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
             every_slot: false,
             #[cfg(feature = "diagnostics")]
             constant_reads: vec![],
+            ..TablePlan::default()
         }],
     };
     let translated = crate::pipeline::Translated {
@@ -651,6 +659,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
             slot_views: vec![],
             flat_tables: vec![],
             promo_cbvs: vec![promo],
+            static_views: vec![],
         },
         used: vec![],
         stores: false,
@@ -677,6 +686,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
                 ..Counts::default()
             },
             count: 1,
+            has_packed_shifts: has_packed_shift(&words),
             words,
             chunk,
             offset,
@@ -693,7 +703,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
         state
             .stage_lists(
                 &list,
-                &translated,
+                StageListInputs::for_test(&translated, &plan),
                 &plan,
                 false,
                 &mut made,
@@ -903,9 +913,9 @@ fn a_list_that_needs_its_chunk_viewed_lies_in_a_viewed_chunk() {
     let viewed = Stand { need_view: true, ..unviewed };
     let mut state = State::default();
     let first = unviewed.new_list(&mut state);
-    assert!(!state.list_views.contains_key(&(unviewed.heap_key, first.chunk)));
+    assert!(!state.list_views.contains_key(&(unviewed.heap_key, unviewed.host.paging_id(), first.chunk)));
     let second = viewed.new_list(&mut state);
-    assert!(state.list_views.contains_key(&(viewed.heap_key, second.chunk)));
+    assert!(state.list_views.contains_key(&(viewed.heap_key, viewed.host.paging_id(), second.chunk)));
     assert_uploaded_words(&list, &second);
     let third = unviewed.new_list(&mut state);
     assert_eq!(third.words, second.words);
@@ -921,6 +931,8 @@ fn a_list_that_needs_its_chunk_viewed_lies_in_a_viewed_chunk() {
 fn assert_same_list(found: &Built, expected: &Built, what: &str) {
     assert_eq!(found.made, expected.made, "{what}");
     assert_eq!(found.words, expected.words, "{what}");
+    assert_eq!(found.has_packed_shifts, has_packed_shift(&found.words), "{what}");
+    assert_eq!(expected.has_packed_shifts, has_packed_shift(&expected.words), "{what}");
     assert_eq!(found.records, expected.records, "{what}");
     assert_eq!(found.entries, expected.entries, "{what}");
     assert_eq!(found.at, expected.at, "{what}");
@@ -1000,6 +1012,7 @@ fn list_snapshot(built: &Built) -> Built {
         owing: built.owing.clone(),
         at: built.at.clone(),
         words: built.words.clone(),
+        has_packed_shifts: built.has_packed_shifts,
         bytes: built.bytes.clone(),
         rows: built.rows,
         records: built.records.clone(),
@@ -1114,6 +1127,13 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
         promo_cbvs: vec![],
         memory: false,
         structures: false,
+        stores: false,
+        stores_by_address: false,
+        replaced: false,
+        packed_shifts: false,
+        has_half_views: false,
+        store_provenance: Default::default(),
+        user_data_steps: vec![],
         biased: [0; 4],
         structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
         table_used: vec![],
@@ -1129,6 +1149,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
             every_slot: false,
             #[cfg(feature = "diagnostics")]
             constant_reads: vec![],
+            ..TablePlan::default()
         }],
     };
     let translated = crate::pipeline::Translated {
@@ -1152,6 +1173,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
             slot_views: vec![],
             flat_tables: vec![],
             promo_cbvs: vec![],
+            static_views: vec![],
         },
         used: vec![],
         stores: false,
@@ -1196,7 +1218,7 @@ impl<'a> Recorder<'a> {
             .state
             .stage_lists(
                 &self.list,
-                translated,
+                StageListInputs::for_test(translated, plan),
                 plan,
                 false,
                 &mut made,
@@ -1319,7 +1341,10 @@ fn a_draw_state_keeps_its_memo_tables_out_of_line() {
     assert!(state.transient_tables_v2.is_none());
     let inline = std::mem::size_of::<State>();
     assert!(inline <= 3584, "{inline}");
-    assert!(inline + std::mem::size_of::<TransientTables>() > 8 * 3584);
+    let v1 = std::mem::size_of::<TransientTables>();
+    assert!(inline + v1 > 8 * 3584);
+    assert!(v1 <= 32 * 1024, "16-slot memo grew to {v1} bytes");
+    assert!(std::mem::size_of::<TransientInput<TRANSIENT_MEMO_SLOTS_LEGACY>>() <= 1024);
     state.transient_tables = Some(Default::default());
     state.transient_tables_v2 = Some(Default::default());
     let made = |state: &State| {
@@ -2062,6 +2087,206 @@ fn list_constant_snapshot_matches_list_entry() {
 
 
 #[test]
+fn store_provenance_precomputed_picks_match_wave2_selection() {
+    use larp_shader::emit::{StoreKind::{Buffer, Image}, StoreProvenance as Stores};
+    use larp_shader::resource::RootIndexedView;
+
+    let stores = Stores {
+        store_flags: Stores::STORES_FIXED_TABLE_BUF | Stores::STORES_FIXED_TABLE_IMG,
+        accesses_resources: true,
+        written_table_uavs: vec![
+            (1, 8, Buffer), (3, 0, Buffer), (3, 16, Buffer), (3, 16, Image),
+            (3, 33, Image), (3, LIST_MOST * 8, Buffer), (5, 8, Image),
+        ],
+    };
+    for stores in [&Stores::no_stores(), &Stores::unknown(), &stores] {
+        for slot in [0, 1, 3, 5, 6] {
+            for indexed in [vec![], vec![
+                RootIndexedView { table_slot: slot, constant_slot: 1, constant_dword: 0, byte_offset: 0, shift: 1 },
+                RootIndexedView { table_slot: slot, constant_slot: 1, constant_dword: 1, byte_offset: LIST_MOST * 32, shift: 0 },
+            ]] {
+                let plan = TablePlan {
+                    slot,
+                    named: vec![Some(ResourceType::Uav), None, None],
+                    halves: vec![1, 4],
+                    indexed,
+                    ..TablePlan::default()
+                }.with_store_provenance(stores);
+                let mut expected = plan.halves.clone();
+                expected.extend(State::additional_table_stores(Some(stores), slot, &plan.named));
+                expected.sort_unstable();
+                expected.dedup();
+                assert_eq!(plan.halves_with_provenance, expected);
+                for enabled in [false, true] {
+                    let mut picks = if enabled { expected.clone() } else { plan.halves.clone() };
+                    if !plan.indexed.is_empty() {
+                        picks.extend([2, LIST_MOST + 1]);
+                    }
+                    picks.sort_unstable();
+                    picks.dedup();
+                    picks.retain(|&k| k < LIST_MOST);
+                    let mut scratch = vec![u32::MAX];
+                    let actual = select_table_picks(&plan, enabled, &mut scratch, |_| 32);
+                    assert_eq!(actual, picks);
+                }
+            }
+        }
+    }
+    let plan = TablePlan { slot: 3, named: vec![Some(ResourceType::Uav)], ..TablePlan::default() }
+        .with_store_provenance(&Stores {
+            store_flags: Stores::STORES_FIXED_TABLE_BUF,
+            accesses_resources: true,
+            written_table_uavs: vec![(3, 0, Buffer)],
+        });
+    assert!(plan.halves_with_provenance.is_empty());
+}
+
+#[test]
+fn store_provenance_precomputed_buffer_writes_match_shader_proof() {
+    use larp_shader::emit::{StoreKind::{Buffer, Image}, StoreProvenance as Stores};
+
+    let fixed = Stores {
+        store_flags: Stores::STORES_FIXED_TABLE_BUF | Stores::STORES_FIXED_TABLE_IMG,
+        accesses_resources: true,
+        written_table_uavs: vec![
+            (2, 8, Buffer), (3, 0, Buffer), (3, 16, Image), (3, 25, Buffer), (3, 63 * 8, Buffer),
+            (3, 64 * 8, Buffer), (3, 4095 * 8, Buffer), (3, 4096 * 8, Buffer), (3, 4096 * 8, Image),
+            (3, 4098 * 8 + 1, Buffer), (3, u32::MAX - 7, Buffer),
+        ],
+    };
+    let unknown = Stores { store_flags: fixed.store_flags | Stores::STORES_ROOT_INDEXED_BUF, ..fixed.clone() };
+    for stores in [&Stores::no_stores(), &fixed, &unknown] {
+        for slot in [2, 3, 4] {
+            let plan = TablePlan { slot, ..TablePlan::default() }.with_store_provenance(stores);
+            assert!(plan.written_uav_buf_bits.len() <= 63);
+            if stores.writes_any_unknown_buffer() {
+                assert!(plan.written_uav_buf_bits.is_empty());
+                assert!(plan.written_uav_buf_overflow.is_empty());
+            }
+            let writes = TableWrites::from_plan(&plan, true);
+            let disabled = TableWrites::from_plan(&plan, false);
+            for entry in (0..=4100).chain([u32::MAX / 8 - 1, u32::MAX / 8]) {
+                assert_eq!(writes.at(entry, ResourceType::Uav), Some(stores.writes_table_buffer(slot, entry * 8)));
+                assert_eq!(writes.at(entry, ResourceType::Srv), None);
+                assert_eq!(disabled.at(entry, ResourceType::Uav), None);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing-only 7,500-draw synthetic descriptor-selection and lookup benchmark"]
+fn store_provenance_7500_draw_selection_microbench() {
+    use larp_shader::emit::{StoreKind::{Buffer, Image}, StoreProvenance as Stores};
+    use std::{hint::black_box, time::Instant};
+
+    const DRAWS: usize = 7_500;
+    let read = Stores::no_stores();
+    let named_writes = Stores {
+        store_flags: Stores::STORES_FIXED_TABLE_BUF,
+        accesses_resources: true,
+        written_table_uavs: vec![(2, 0, Buffer), (2, 8, Buffer), (2, 16, Buffer)],
+    };
+    let range_writes = Stores {
+        store_flags: Stores::STORES_FIXED_TABLE_BUF | Stores::STORES_FIXED_TABLE_IMG,
+        accesses_resources: true,
+        written_table_uavs: vec![(0, 8, Image), (2, 0, Buffer), (2, 32, Buffer), (2, 32, Image), (2, 40, Buffer), (4, 32, Image)],
+    };
+    let draws = [&read, &named_writes, &named_writes, &range_writes];
+    let plans = draws.map(|stores| TablePlan {
+        slot: 2,
+        named: vec![Some(ResourceType::Uav); 3],
+        ..TablePlan::default()
+    }.with_store_provenance(stores));
+    let legacy = |stores: &Stores, plan: &TablePlan, selected: &mut Vec<u32>| {
+        let entries = &stores.written_table_uavs;
+        let exact = &entries[entries.partition_point(|entry| entry.0 < plan.slot)
+            ..entries.partition_point(|entry| entry.0 <= plan.slot)];
+        let additional = |dword: u32| !plan.named.get((dword / 8) as usize).is_some_and(Option::is_some);
+        if exact.iter().any(|&(_, dword, _)| additional(dword)) {
+            selected.extend(exact.iter().filter_map(|&(_, dword, _)| additional(dword).then_some(dword / 8)));
+            selected.sort_unstable();
+            selected.dedup();
+        }
+    };
+    let wave2 = |stores: &Stores, plan: &TablePlan, selected: &mut Vec<u32>| {
+        let mut additional = State::additional_table_stores(Some(stores), plan.slot, &plan.named);
+        if let Some(first) = additional.next() {
+            selected.push(first);
+            selected.extend(additional);
+            selected.dedup();
+        }
+    };
+    let mut selected = Vec::with_capacity(8);
+    for (stores, plan) in draws.into_iter().zip(&plans) {
+        legacy(stores, plan, &mut selected);
+        assert_eq!(selected, plan.halves_with_provenance);
+        selected.clear();
+        wave2(stores, plan, &mut selected);
+        assert_eq!(selected, plan.halves_with_provenance);
+        selected.clear();
+    }
+    let probes = [(0, ResourceType::Uav), (1, ResourceType::Uav), (4, ResourceType::Uav), (2, ResourceType::Srv)];
+    macro_rules! measure {
+        ($select:literal, $lookup:literal, $name:literal) => {{
+            let mut samples = [[0.0; 21]; 4];
+            for repeat in 0..=samples[0].len() {
+                for shift in 0..samples.len() {
+                    let arm = (repeat + shift) % samples.len();
+                    let start = Instant::now();
+                    for draw in 0..DRAWS {
+                        let plan = black_box(&plans[draw % plans.len()]);
+                        if $select {
+                            let picks = match arm {
+                                0 | 3 => select_table_picks(plan, arm == 3, &mut selected, |_| unreachable!()),
+                                _ => {
+                                    let stores = black_box(draws[draw % draws.len()]);
+                                    selected.clear();
+                                    if arm == 1 {
+                                        legacy(stores, plan, &mut selected);
+                                    } else {
+                                        wave2(stores, plan, &mut selected);
+                                    }
+                                    &selected
+                                }
+                            };
+                            black_box(picks);
+                        }
+                        if $lookup {
+                            let writes = TableWrites::from_plan(plan, arm == 3);
+                            for (entry, kind) in black_box(probes) {
+                                let writes = if arm == 1 || arm == 2 {
+                                    (kind == ResourceType::Uav).then(|| {
+                                        draws[draw % draws.len()].writes_table_buffer(plan.slot, entry * 8)
+                                    })
+                                } else {
+                                    writes.at(entry, kind)
+                                };
+                                black_box(writes);
+                            }
+                        }
+                    }
+                    let ns = start.elapsed().as_secs_f64() * 1e9 / DRAWS as f64;
+                    if repeat != 0 {
+                        samples[arm][repeat - 1] = ns;
+                    }
+                }
+            }
+            for (arm, mut ns) in ["off", "wave1-on", "wave2-on", "precomputed-on"].into_iter().zip(samples) {
+                ns.sort_unstable_by(f64::total_cmp);
+                eprintln!(
+                    "[store-provenance-selection] draws={DRAWS} component={} arm={arm} median={:.2} p10={:.2} p90={:.2} ns/draw",
+                    $name, ns[10], ns[2], ns[18],
+                );
+            }
+        }};
+    }
+    measure!(true, true, "combined");
+    measure!(true, false, "selection");
+    measure!(false, true, "lookup");
+}
+
+#[test]
 #[ignore = "requires a D3D12 device for staged UAV copyback declarations"]
 fn store_provenance_reader_then_writer_reuses_table_and_declares_exact_range() {
     use larp_shader::emit::{StoreKind, StoreProvenance as Stores};
@@ -2103,6 +2328,7 @@ fn store_provenance_reader_then_writer_reuses_table_and_declares_exact_range() {
     let layout = [0u32, 0, 4, 2 << 8, 0, 0, 1 << 16, 3 << 16];
     let mut built = Built::default();
     let mut bind = |stores| {
+        let plan = TablePlan::default().with_store_provenance(stores);
         state.stand(
             &list, rig.host(), &rig.heap, rig.heap_key(), false,
             (rig.table(), 0, Described::Transient(layout.as_ptr() as u64)),
@@ -2111,7 +2337,7 @@ fn store_provenance_reader_then_writer_reuses_table_and_declares_exact_range() {
                 named: &[None, None, None, Some(ResourceType::Uav)],
                 bits: &[0b1000],
                 picks: &[1],
-                writes: TableWrites { provenance: Some(stores), slot: 0 },
+                writes: TableWrites::from_plan(&plan, true),
             },
             0, &[], 0, false, &mut built, true,
         ).unwrap();
@@ -2127,4 +2353,424 @@ fn store_provenance_reader_then_writer_reuses_table_and_declares_exact_range() {
     list.release();
     crate::shadow::unregister(base, base as u64);
     drop(guest);
+}
+
+#[test]
+fn table_reuse_v3_widens_transient_memo_to_64_slots() {
+    let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::w4::set_table_reuse_v3(self.0);
+        }
+    }
+    let _reset = Reset(crate::w4::set_table_reuse_v3(false));
+
+    // 24-slot layout (and a 64-slot layout touching bit 63) must be rejected when v3 is OFF,
+    // and memoized cleanly when v3 is ON.
+    let entries_24: Vec<u32> = (0..24u32).collect();
+    let rec_for = |slot: u32| -> TableRecord {
+        if slot % 3 == 0 {
+            TableRecord::Missing
+        } else {
+            TableRecord::Snapshot(crate::descriptor::stage::test_bytes_record(
+                100 + slot,
+                1 << 29,
+                0x20_0000_0000 + u64::from(slot) * 0x100,
+                256,
+            ))
+        }
+    };
+
+    let off = SortedInput::sort_with_bytes(
+        24,
+        &entries_24,
+        &rec_for,
+        false,
+        false,
+        |_, _| Some((77, Lasts::List)),
+        |_| Some(larp_shader::emit::BYTES_IN_HEAP | 0x10),
+    );
+    assert!(!off.whole, "24-slot table must be rejected when LARP_TABLE_REUSE_V3=0");
+
+    crate::w4::set_table_reuse_v3(true);
+    assert!(table_memo_v2_enabled());
+    let on = SortedInput::sort_with_bytes(
+        24,
+        &entries_24,
+        &rec_for,
+        false,
+        true,
+        |_, _| Some((77, Lasts::List)),
+        |r| {
+            let (at, _) = crate::descriptor::stage::carried_bytes(r)?;
+            Some(larp_shader::emit::BYTES_IN_HEAP | (((at & 0xFFFF) as u32) >> 4))
+        },
+    );
+    assert!(on.whole, "24-slot table must succeed when LARP_TABLE_REUSE_V3=1");
+    assert_eq!(on.sorted, 24);
+
+    let mut memo = TransientTablesV2::default();
+    let life = TransientLife {
+        frame: 1,
+        part: 0,
+        list: 1,
+        live: 1,
+        heap: 1,
+        host_heap: 1,
+        title_null: 9,
+        counts: Counts::default(),
+    };
+    memo.begin(life);
+    let stamp = memo.stamp(false);
+    let key = on.input.hash;
+
+    let mut built = Built { entries: entries_24.clone(), ..Built::default() };
+    on.input.write(&mut built.words, life.title_null, None);
+    let has_shifts = has_packed_shift(&built.words);
+    built.has_packed_shifts = has_shifts;
+    memo.place(key, stamp).keep(&on.input, 24, 0, None, &built.words, (7, 512, 0x7000), has_shifts);
+    on.input.finish(24, 0, &mut built);
+    assert_eq!(built.words.len(), 24);
+    assert_eq!(built.bytes.len(), 16, "16 of 24 slots are carried_bytes");
+
+    let mut reused = Built { entries: entries_24.clone(), ..Built::default() };
+    let hit = memo.find(key, stamp, |e| e.holds(&on.input, 24, 0, None)).expect("24-slot hit");
+    hit.lend(&on.input, &mut reused);
+    on.input.finish(24, 0, &mut reused);
+    assert_eq!(reused.words, built.words);
+    assert_eq!(reused.bytes, built.bytes);
+    assert_eq!((reused.chunk, reused.offset, reused.gpu), (7, 512, 0x7000));
+
+    // Also verify bit 63 has no shift overflow in 64-slot tables.
+    let entries_64: Vec<u32> = (0..64u32).collect();
+    let on_64 = SortedInput::sort_with_bytes(
+        64,
+        &entries_64,
+        &|slot| if slot == 63 { rec_for(1) } else { TableRecord::Missing },
+        false,
+        true,
+        |_, _| None,
+        |_| Some(larp_shader::emit::BYTES_IN_HEAP | 0x42),
+    );
+    assert!(on_64.whole);
+    assert_eq!(on_64.input.bytes, 1u64 << 63);
+    assert_eq!(on_64.simple, (1u64 << 63) - 1);
+}
+
+#[test]
+fn table_reuse_v3_memoizes_carried_bytes_and_preserves_built_bytes_for_takes_slots() {
+    use crate::tablefill::CLASS_SHIFT;
+
+    let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::w4::set_table_reuse_v3(self.0);
+        }
+    }
+    let _reset = Reset(crate::w4::set_table_reuse_v3(true));
+
+    // Layout: slot 1 = SRV (carried_bytes), slot 4 = UAV (Missing), slot 7 = SRV (carried_bytes).
+    let entries = [1u32 | (0 << CLASS_SHIFT), 4u32 | (1 << CLASS_SHIFT), 7u32 | (0 << CLASS_SHIFT)];
+    let rec1 = crate::descriptor::stage::test_bytes_record(10, 1 << 29, 0x20_0001_0000, 128);
+    let rec7 = crate::descriptor::stage::test_bytes_record(11, 1 << 29, 0x20_0002_0000, 256);
+    let read = |slot: u32| match slot {
+        1 => TableRecord::Snapshot(rec1),
+        7 => TableRecord::Snapshot(rec7),
+        _ => TableRecord::Missing,
+    };
+
+    // With allow_bytes=false, carried_bytes forces bailout.
+    let bailed = SortedInput::sort_with_bytes(8, &entries, &read, false, false, |_, _| None, |_| None);
+    assert!(!bailed.whole);
+
+    // With allow_bytes=true, carried_bytes is resolved and memoized.
+    let sorted = SortedInput::sort_with_bytes(
+        8,
+        &entries,
+        &read,
+        false,
+        true,
+        |_, _| None,
+        |r| {
+            let (at, _) = crate::descriptor::stage::carried_bytes(r)?;
+            let units = if at == 0x20_0001_0000 { 0x100 } else { 0x200 };
+            Some(larp_shader::emit::BYTES_IN_HEAP | units)
+        },
+    );
+    assert!(sorted.whole);
+    assert_eq!(sorted.input.bytes, (1u64 << 0) | (1u64 << 2));
+
+    let mut memo = TransientTablesV2::default();
+    let life = TransientLife {
+        frame: 2,
+        part: 0,
+        list: 2,
+        live: 2,
+        heap: 2,
+        host_heap: 2,
+        title_null: 5,
+        counts: Counts::default(),
+    };
+    memo.begin(life);
+    let stamp = memo.stamp(false);
+    let key = sorted.input.hash;
+
+    // Cache miss build populates built.words and built.bytes in layout order.
+    let mut built_miss = Built { entries: entries.to_vec(), ..Built::default() };
+    sorted.input.write(&mut built_miss.words, life.title_null, None);
+    let has_shifts = has_packed_shift(&built_miss.words);
+    built_miss.has_packed_shifts = has_shifts;
+    memo.place(key, stamp).keep(&sorted.input, entries.len(), 0, None, &built_miss.words, (3, 128, 0x3000), has_shifts);
+    sorted.input.finish(entries.len(), 0, &mut built_miss);
+    assert_eq!(built_miss.bytes, vec![1, 7]);
+    assert_eq!(built_miss.words[1], larp_shader::emit::BYTES_IN_HEAP | 0x100);
+    assert_eq!(built_miss.words[4], life.title_null);
+    assert_eq!(built_miss.words[7], larp_shader::emit::BYTES_IN_HEAP | 0x200);
+
+    // Cache hit lends words and rebuilds exact built.bytes and built.at for stage_lists takes_slots.
+    let mut built_hit = Built { entries: entries.to_vec(), bytes: vec![99], ..Built::default() };
+    let hit = memo.find(key, stamp, |e| e.holds(&sorted.input, entries.len(), 0, None)).expect("hit");
+    hit.lend(&sorted.input, &mut built_hit);
+    sorted.input.finish(entries.len(), 0, &mut built_hit);
+    assert_eq!(built_hit.bytes, vec![1, 7]);
+    for &k in &built_hit.bytes {
+        let idx = usize::from(built_hit.at[k as usize]).checked_sub(1).expect("at mapped");
+        assert_eq!(entry_kind(built_hit.entries[idx]), ResourceType::Srv);
+    }
+
+    // Subsequent table without carried_bytes must clear stale built.bytes.
+    let plain = SortedInput::sort_with_bytes(8, &entries, &|_| TableRecord::Missing, false, true, |_, _| None, |_| None);
+    assert!(plain.whole);
+    assert_eq!(plain.input.bytes, 0);
+    plain.input.finish(entries.len(), 0, &mut built_hit);
+    assert!(built_hit.bytes.is_empty(), "stale built.bytes must be cleared when input.bytes == 0");
+}
+
+#[test]
+fn table_reuse_v3_from_before_fast_return_and_a_b_a_material_swap_single_read() {
+    use std::cell::Cell;
+
+    let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::w4::set_table_reuse_v3(self.0);
+        }
+    }
+    let _reset = Reset(crate::w4::set_table_reuse_v3(true));
+
+    let entries = [0u32, 1u32, 2u32];
+    let rec_a = [
+        crate::descriptor::stage::test_bytes_record(1, 1 << 29, 0x20_0001_0000, 64),
+        crate::descriptor::stage::test_bytes_record(2, 1 << 29, 0x20_0002_0000, 64),
+        crate::descriptor::stage::test_bytes_record(3, 1 << 29, 0x20_0003_0000, 64),
+    ];
+    let rec_b = [
+        rec_a[0],
+        crate::descriptor::stage::test_bytes_record(99, 1 << 29, 0x20_0099_0000, 64),
+        rec_a[2],
+    ];
+
+    let mut memo = TransientTablesV2::default();
+    let life = TransientLife {
+        frame: 3,
+        part: 0,
+        list: 3,
+        live: 3,
+        heap: 3,
+        host_heap: 3,
+        title_null: 7,
+        counts: Counts::default(),
+    };
+    memo.begin(life);
+    let stamp = memo.stamp(false);
+
+    let resolve_bytes = |r: &crate::descriptor::Record| -> Option<u32> {
+        let (at, _) = crate::descriptor::stage::carried_bytes(r)?;
+        Some(larp_shader::emit::BYTES_IN_HEAP | (((at >> 12) & 0xFFFF) as u32))
+    };
+
+    // Build A into memo & built.
+    let mut built = Built { entries: entries.to_vec(), ..Built::default() };
+    let sorted_a = SortedInput::sort_with_bytes(
+        3,
+        &entries,
+        &|k| TableRecord::Snapshot(rec_a[k as usize]),
+        false,
+        true,
+        |_, _| None,
+        resolve_bytes,
+    );
+    assert!(sorted_a.whole);
+    sorted_a.input.write(&mut built.words, life.title_null, None);
+    let shifts_a = has_packed_shift(&built.words);
+    built.has_packed_shifts = shifts_a;
+    let placement_a = (11usize, 256u64, 0xA000u64);
+    memo.place(sorted_a.input.hash, stamp).keep(&sorted_a.input, 3, 0, None, &built.words, placement_a, shifts_a);
+    (built.chunk, built.offset, built.gpu) = placement_a;
+    sorted_a.input.finish(3, 0, &mut built);
+
+    // Case 1: from_before unchanged fast-return reads each slot once and keeps exact placement.
+    std::mem::swap(&mut built.entries, &mut built.before);
+    std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+    built.entries.clear();
+    built.entries.extend_from_slice(&entries);
+    built.bytes.clear();
+    let reads = [Cell::new(0usize), Cell::new(0usize), Cell::new(0usize)];
+    let read_a = |k: u32| {
+        reads[k as usize].set(reads[k as usize].get() + 1);
+        TableRecord::Snapshot(rec_a[k as usize])
+    };
+    assert!(try_fast_carry_from_before(&mut built, &read_a).is_ok());
+    assert_eq!(reads.iter().map(Cell::get).collect::<Vec<_>>(), vec![1, 1, 1]);
+    assert_eq!(built.bytes, vec![0, 1, 2]);
+    assert_eq!((built.chunk, built.offset, built.gpu), placement_a);
+
+    // Case 2 (A -> B): Case 1 mismatches at slot 1, hands Prefetched to SortedInput so every slot is read ONCE.
+    std::mem::swap(&mut built.entries, &mut built.before);
+    std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+    built.entries.clear();
+    built.entries.extend_from_slice(&entries);
+    built.bytes.clear();
+    for r in &reads {
+        r.set(0);
+    }
+    let read_b = |k: u32| {
+        reads[k as usize].set(reads[k as usize].get() + 1);
+        TableRecord::Snapshot(rec_b[k as usize])
+    };
+    let mut prefetched = try_fast_carry_from_before(&mut built, &read_b).err().expect("B must mismatch A");
+    assert_eq!(prefetched.mismatch_at, 1);
+    let mut sorted_b = SortedInput::default();
+    {
+        let prev_records = &built.records;
+        let mut read_once = |i: usize, k: u32| prefetched.read(i, k, prev_records, &read_b);
+        sorted_b.sort_into(3, &built.entries, &mut read_once, false, true, |_, _| None, resolve_bytes);
+    }
+    assert!(sorted_b.whole);
+    assert_eq!(
+        reads.iter().map(Cell::get).collect::<Vec<_>>(),
+        vec![1, 1, 1],
+        "Case 1 -> Case 2 must never read any slot twice"
+    );
+    sorted_b.input.write(&mut built.words, life.title_null, None);
+    let placement_b = (11usize, 512u64, 0xB000u64);
+    let shifts_b = has_packed_shift(&built.words);
+    built.has_packed_shifts = shifts_b;
+    memo.place(sorted_b.input.hash, stamp).keep(&sorted_b.input, 3, 0, None, &built.words, placement_b, shifts_b);
+    (built.chunk, built.offset, built.gpu) = placement_b;
+    sorted_b.input.finish(3, 0, &mut built);
+
+    // Case 2 (B -> A): Same-layout material swap back to A hits TransientTablesV2 and reuses placement_a!
+    std::mem::swap(&mut built.entries, &mut built.before);
+    std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+    built.entries.clear();
+    built.entries.extend_from_slice(&entries);
+    built.bytes.clear();
+    for r in &reads {
+        r.set(0);
+    }
+    let mut prefetched = try_fast_carry_from_before(&mut built, &read_a).err().expect("A must mismatch B");
+    assert_eq!(prefetched.mismatch_at, 1);
+    let mut sorted_back_a = SortedInput::default();
+    {
+        let prev_records = &built.records;
+        let mut read_once = |i: usize, k: u32| prefetched.read(i, k, prev_records, &read_a);
+        sorted_back_a.sort_into(3, &built.entries, &mut read_once, false, true, |_, _| None, resolve_bytes);
+    }
+    assert!(sorted_back_a.whole);
+    assert_eq!(reads.iter().map(Cell::get).collect::<Vec<_>>(), vec![1, 1, 1]);
+    let hit_a = memo
+        .find(sorted_back_a.input.hash, stamp, |e| e.holds(&sorted_back_a.input, 3, 0, None))
+        .expect("B -> A must hit memoized placement_a");
+    hit_a.lend(&sorted_back_a.input, &mut built);
+    sorted_back_a.input.finish(3, 0, &mut built);
+    assert_eq!((built.chunk, built.offset, built.gpu), placement_a);
+    assert_eq!(built.bytes, vec![0, 1, 2]);
+}
+
+#[test]
+fn table_reuse_v3_has_packed_shifts_parity_and_inline_list_views_cache() {
+    let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::w4::set_table_reuse_v3(self.0);
+        }
+    }
+    let _reset = Reset(crate::w4::set_table_reuse_v3(true));
+
+    let entries = [0u32, 1u32];
+    let rec_staged = crate::descriptor::stage::test_bytes_record(5, 1 << 29, 0x20_0005_0000, 64);
+    let mut rec_plain = rec_staged;
+    // Clear carried words so it decodes as a normal staged record (not carried_bytes).
+    rec_plain[1] &= 0xFFFF_FFFF;
+    rec_plain[2] = 0;
+    rec_plain[3] = 0;
+
+    let packed_word = pack_shift_into_word(42, 8);
+    let sorted = SortedInput::sort_with_bytes(
+        2,
+        &entries,
+        &|slot| if slot == 0 { TableRecord::Snapshot(rec_plain) } else { TableRecord::Missing },
+        false,
+        true,
+        |_, _| Some((packed_word, Lasts::List)),
+        |_| None,
+    );
+    assert!(sorted.whole);
+
+    let mut memo = TransientTablesV2::default();
+    let life = TransientLife {
+        frame: 4,
+        part: 0,
+        list: 4,
+        live: 4,
+        heap: 4,
+        host_heap: 4,
+        title_null: 0,
+        counts: Counts::default(),
+    };
+    memo.begin(life);
+    let stamp = memo.stamp(false);
+
+    let mut built = Built { entries: entries.to_vec(), ..Built::default() };
+    sorted.input.write(&mut built.words, life.title_null, None);
+    built.has_packed_shifts = has_packed_shift(&built.words);
+    assert!(built.has_packed_shifts);
+    assert_eq!(!false && built.has_packed_shifts, should_strip_packed_shifts(false, &built.words));
+    assert_eq!(!true && built.has_packed_shifts, should_strip_packed_shifts(true, &built.words));
+
+    memo.place(sorted.input.hash, stamp).keep(
+        &sorted.input, 2, 0, None, &built.words, (5, 0, 0x5000), built.has_packed_shifts,
+    );
+
+    // Hit via lend() preserves has_packed_shifts == true.
+    let mut lent = Built { entries: entries.to_vec(), ..Built::default() };
+    let hit = memo.find(sorted.input.hash, stamp, |e| e.holds(&sorted.input, 2, 0, None)).expect("hit");
+    hit.lend(&sorted.input, &mut lent);
+    assert!(lent.has_packed_shifts);
+    assert_eq!(lent.has_packed_shifts, has_packed_shift(&lent.words));
+
+    // Updating a word to strip its shift (like counts.moved / owed update) flips has_packed_shifts to false.
+    lent.words[0] = strip_table_word_shift(lent.words[0]);
+    lent.has_packed_shifts = has_packed_shift(&lent.words);
+    assert!(!lent.has_packed_shifts);
+    assert_eq!(!false && lent.has_packed_shifts, should_strip_packed_shifts(false, &lent.words));
+
+    // Inline 4-entry list_views fast cache handles hits, overwrites, >4 overflow to FastMap, and clear.
+    let mut state = State::default();
+    for i in 1..=6u32 {
+        state.list_view_insert(0x100, i as usize, 100 + i);
+    }
+    for i in 1..=6u32 {
+        assert_eq!(state.list_view_get(0x100, i as usize), Some(100 + i));
+    }
+    state.list_view_insert(0x100, 6, 999);
+    assert_eq!(state.list_view_get(0x100, 6), Some(999));
+    state.list_views_clear();
+    assert_eq!(state.list_view_get(0x100, 1), None);
+    assert_eq!(state.list_view_get(0x100, 6), None);
 }

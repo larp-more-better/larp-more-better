@@ -21,7 +21,7 @@ use super::*;
 
 const CLIFF_THRESHOLD: usize = 120 * HALF_REG;
 
-fn is_immutable_host_cbv_handle(m: &Module, mut v: V) -> bool {
+pub(super) fn is_immutable_host_cbv_handle(m: &Module, mut v: V) -> bool {
     let mut hops = 0usize;
     while let V::Inst(id) = v {
         if hops >= 4 {
@@ -122,7 +122,7 @@ fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
 
 /// Returns `true` if `use_b` can reach itself again along CFG edges without
 /// revisiting `def_b` (blocks both deeper natural loops and irreducible cycles).
-fn can_revisit_without(m: &Module, use_b: usize, def_b: usize) -> bool {
+pub(super) fn can_revisit_without(m: &Module, use_b: usize, def_b: usize) -> bool {
     let n = m.blocks.len();
     let mut seen = vec![false; n];
     let mut stack = Vec::new();
@@ -151,13 +151,17 @@ fn can_revisit_without(m: &Module, use_b: usize, def_b: usize) -> bool {
 
 impl Module {
     pub(crate) fn pass_w32_cbv_remat(&mut self) -> bool {
+        self.pass_w32_cbv_remat_threshold(CLIFF_THRESHOLD)
+    }
+
+    pub(crate) fn pass_w32_cbv_remat_threshold(&mut self, cliff_threshold: usize) -> bool {
         if self.blocks.len() < 2 || self.insts.is_empty() {
             return false;
         }
         let Some(p) = Pressure::new(self) else {
             return false;
         };
-        if p.peak < CLIFF_THRESHOLD {
+        if p.peak < cliff_threshold {
             return false;
         }
 
@@ -183,7 +187,7 @@ impl Module {
         // Track which values cross at least one hot block (peak >= CLIFF_THRESHOLD).
         let mut crosses_hot = vec![false; n_insts];
         for &b in &p.tree.order {
-            if p.peaks[b] >= CLIFF_THRESHOLD {
+            if p.peaks[b] >= cliff_threshold {
                 for &v in &p.live_in[b] {
                     if (v as usize) < n_insts {
                         crosses_hot[v as usize] = true;

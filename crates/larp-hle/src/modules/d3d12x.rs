@@ -27,6 +27,8 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
+    super::xgamesave::drain_on_exit();
+    crate::settings::boot::release_lock();
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
@@ -101,5 +103,6 @@ pub(crate) fn module() -> HleModule {
 
 /// Computes the experimental title-side HUD dimensions selected in settings.
 pub use larp_gpu::hud_layout::{
-    enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
+    enable_auto_virtual_hud, enable_live, selected_edges, selected_virtual_size,
+    set_active_virtual_size, virtual_hud,
 };

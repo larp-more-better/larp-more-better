@@ -212,6 +212,8 @@ pub enum ReadOutcome {
     Hit(Vec<u8>),
     Miss,
     Corrupt,
+    /// Transient I/O read failure; the indexed entry was intentionally kept.
+    IoError,
 }
 
 struct Active {
@@ -336,6 +338,28 @@ impl PackfileStore {
     /// Opens (or creates) a packfile store `<dir>/<name>.{data,index}` scoped by `scope_digest`.
     pub fn open(dir: impl AsRef<Path>, name: impl Into<String>, scope_digest: [u8; 32]) -> Result<Self> {
         Self::open_with_options(dir, name, scope_digest, PackfileOptions::default())
+    }
+
+    /// Opens an existing packfile store read-only without taking the writer lock,
+    /// merging shards, creating files, or spawning a writer thread.
+    pub fn open_read_only(dir: impl AsRef<Path>, name: impl Into<String>, scope_digest: [u8; 32]) -> Self {
+        let root = dir.as_ref().to_path_buf();
+        let name = name.into();
+        let (active, stats) = load_read_only(&root, &name, scope_digest);
+        let shared = Shared::new(
+            root,
+            name,
+            scope_digest,
+            PackfileOptions::default().max_queue_bytes,
+            active,
+            true,
+        );
+        Self {
+            shared: Arc::new(shared),
+            open_stats: stats,
+            writer: Mutex::new(None),
+            _lock: None,
+        }
     }
 
     /// Opens (or creates) a packfile store with custom options.
@@ -497,7 +521,7 @@ impl PackfileStore {
     pub fn get(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         match self.get_checked(key) {
             ReadOutcome::Hit(bytes) => Some(bytes),
-            ReadOutcome::Miss | ReadOutcome::Corrupt => None,
+            ReadOutcome::Miss | ReadOutcome::Corrupt | ReadOutcome::IoError => None,
         }
     }
 
@@ -561,7 +585,7 @@ impl PackfileStore {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return corrupt(),
             Err(e) => {
                 tracing::warn!(error = %e, name = %self.shared.name, "packfile: read failed, keeping the entry");
-                return Some(ReadOutcome::Miss);
+                return Some(ReadOutcome::IoError);
             }
         }
 
@@ -751,10 +775,10 @@ impl PackfileStore {
         if pending.closed {
             return;
         }
-        let failed = self.shared.write_failed.load(Ordering::Relaxed);
-        if failed && !self.has_entry(&pending, &key) {
+        if !self.has_entry(&pending, &key) {
             return;
         }
+        let failed = self.shared.write_failed.load(Ordering::Relaxed);
         let seq = pending.next_seq;
         pending.next_seq += 1;
         pending.entries.insert(key, (seq, PendingValue::Tombstone));
@@ -4051,7 +4075,7 @@ mod tests {
         store.flush().unwrap();
 
         faults::fail_reads_covering(None, record_offset(2, 300) + 80);
-        assert_eq!(store.get_checked(&key(2)), ReadOutcome::Miss);
+        assert_eq!(store.get_checked(&key(2)), ReadOutcome::IoError);
         faults::clear();
         assert_eq!(store.corrupt_reads(), 0);
         assert_eq!(store.len(), 4);
@@ -4158,5 +4182,38 @@ mod tests {
         let reopened = PackfileStore::open(&bad.0, "blobs", sc).unwrap();
         assert!(reopened.get(&key(1)).is_none());
         assert_eq!(reopened.open_stats().truncated_data_bytes, 0);
+    }
+
+    #[test]
+    fn delete_of_missing_key_writes_no_tombstone() {
+        let dir = TempDir::new("delete-missing-noop");
+        let sc = scope("delete-missing-noop");
+        let store = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        store.put(key(1), b"present".to_vec()).unwrap();
+        store.flush().unwrap();
+        let data_before = std::fs::metadata(dir.0.join("blobs.data")).unwrap().len();
+        let index_before = std::fs::metadata(dir.0.join("blobs.index")).unwrap().len();
+
+        // Deleting absent keys (e.g. cold-boot cache misses) must not enqueue
+        // pending entries or append pointless tombstones to .data/.index.
+        for i in 10..60u64 {
+            store.delete(key(i));
+        }
+        {
+            let pending = store.shared.pending.lock().unwrap();
+            assert!(pending.entries.is_empty(), "absent deletes must not populate pending.entries");
+            assert!(pending.queue.is_empty(), "absent deletes must not enqueue WriteOp::Delete");
+        }
+        store.flush().unwrap();
+        assert_eq!(std::fs::metadata(dir.0.join("blobs.data")).unwrap().len(), data_before);
+        assert_eq!(std::fs::metadata(dir.0.join("blobs.index")).unwrap().len(), index_before);
+
+        // Deleting a key that IS present still writes a persistent tombstone.
+        store.delete(key(1));
+        store.flush().unwrap();
+        assert!(store.get(&key(1)).is_none());
+        drop(store);
+        let reopened = PackfileStore::open(&dir.0, "blobs", sc).unwrap();
+        assert!(reopened.get(&key(1)).is_none());
     }
 }

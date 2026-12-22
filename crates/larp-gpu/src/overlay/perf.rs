@@ -15,7 +15,7 @@
 //! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// The panel's size: off, small or medium.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,7 +29,8 @@ impl Size {
     pub fn from_setting(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" => Self::Off,
-            "mini" | "small" => Self::Small,
+            "mini" | "small" | "compact" => Self::Small,
+            "medium" | "expanded" | "detail" | "detailed" | "full" | "1" => Self::Medium,
             _ => Self::Medium,
         }
     }
@@ -48,13 +49,81 @@ impl Size {
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
+/// Visual style of the corner FPS monitor: the modern `v0.7.0` pill or the
+/// classic `v0.6.3` panel (with frametime graph and raw + FG FPS).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    Modern = 0,
+    Classic = 1,
+}
+
+impl Style {
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "classic" | "v063" | "v0.6.3" | "legacy" | "1" => Self::Classic,
+            _ => Self::Modern,
+        }
+    }
+
+    pub fn from_choice(choice: u8) -> Self {
+        if choice == Self::Classic as u8 { Self::Classic } else { Self::Modern }
+    }
+}
+
+static STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+static SHADER_TOAST: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub fn style() -> Style {
+    let raw = STYLE.load(Ordering::Acquire);
+    if raw != u8::MAX {
+        return Style::from_choice(raw);
+    }
+    let start = Style::from_setting(&std::env::var("LARP_PERF_OVERLAY_STYLE").unwrap_or_default());
+    let _ = STYLE.compare_exchange(u8::MAX, start as u8, Ordering::AcqRel, Ordering::Acquire);
+    Style::from_choice(STYLE.load(Ordering::Acquire))
+}
+
+pub fn set_style(next: Style) {
+    STYLE.store(next as u8, Ordering::Release);
+    if CLASSIC_PINNED.swap(false, Ordering::AcqRel) {
+        let _sampler = sampler::lock();
+        super::painted::sized(Size::Off);
+        super::hide_corner();
+    }
+    super::ingame::hide_hud(false);
+    super::ingame::set_hud_style(next as u8);
+}
+
+pub fn parse_shader_toast(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+pub fn shader_toast() -> bool {
+    let raw = SHADER_TOAST.load(Ordering::Acquire);
+    if raw != u8::MAX {
+        return raw != 0;
+    }
+    let start = u8::from(parse_shader_toast(std::env::var("LARP_SHADER_TOAST").ok().as_deref()));
+    let _ = SHADER_TOAST.compare_exchange(u8::MAX, start, Ordering::AcqRel, Ordering::Acquire);
+    SHADER_TOAST.load(Ordering::Acquire) != 0
+}
+
+pub fn set_shader_toast(show: bool) {
+    SHADER_TOAST.store(u8::from(show), Ordering::Release);
+}
+
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
     let t = TOGGLES.load(Ordering::Acquire);
     if t != UNREAD {
         return t;
     }
-    let start = Size::from_setting(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
+    let start = match std::env::var("LARP_PERF_OVERLAY") {
+        Ok(val) => Size::from_setting(&val),
+        Err(_) => Size::Off,
+    };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -74,7 +143,7 @@ pub fn toggle_classic_pinned() {
         return;
     }
     let pinned = !CLASSIC_PINNED.fetch_xor(true, Ordering::AcqRel);
-    super::ingame::hide_hud(pinned);
+    super::ingame::hide_hud(classic_owns_corner());
     set_size(if pinned { Size::Medium } else { Size::Off });
 }
 
@@ -126,6 +195,9 @@ fn poll_key() {
         let down = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
         let held = down(0x78);
         key(held, held && [0x10, 0xA0, 0xA1].into_iter().any(down));
+        if !bench() {
+            crate::hdrshot::key_state(down(0x7A));
+        }
     }
 }
 
@@ -140,12 +212,16 @@ fn foreground_for_legacy_poll() -> windows::Win32::Foundation::HWND {
 
 static YIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(super) fn classic_pinned() -> bool {
+pub fn classic_pinned() -> bool {
     CLASSIC_PINNED.load(Ordering::Acquire)
 }
 
+pub(super) fn classic_owns_corner() -> bool {
+    classic_pinned()
+}
+
 pub(super) fn ingame_owns_corner() -> bool {
-    super::ingame::usable() && !classic_pinned()
+    super::ingame::usable() && !classic_owns_corner()
 }
 
 fn yields_to_ingame() -> bool {
@@ -203,10 +279,6 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::xefg::presents() {
         let shown = crate::xefg::shown_each();
         return if shown > 1 { (shown, "XeSS", false, true) } else { (0, "", false, true) };
-    }
-    if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar) {
-        let shown = crate::skodar::shown_each();
-        return if shown > 1 { (shown, "Skodar", false, true) } else { (0, "", false, true) };
     }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
@@ -292,6 +364,28 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
         let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
         assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn perf_style_and_shader_toast_parsers_honor_aliases_and_defaults() {
+    for classic in ["classic", "CLASSIC", "v063", "v0.6.3", "legacy", "1"] {
+        assert_eq!(Style::from_setting(classic), Style::Classic, "{classic:?}");
+    }
+    for modern in ["", "modern", "default", "0", "unknown"] {
+        assert_eq!(Style::from_setting(modern), Style::Modern, "{modern:?}");
+    }
+    assert!(parse_shader_toast(None));
+    for on in ["", "1", "true", "on", "yes"] {
+        assert!(parse_shader_toast(Some(on)), "{on:?}");
+    }
+    for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+        assert!(!parse_shader_toast(Some(off)), "{off:?}");
+    }
+    set_shader_toast(false);
+    assert!(!shader_toast());
+    set_shader_toast(true);
+    assert!(shader_toast());
 }
 
 mod sampler {
@@ -645,7 +739,7 @@ mod sampler {
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
+            if waiting > 0 && super::shader_toast() {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
                     larp_core::i18n::text("perf.compiling"),

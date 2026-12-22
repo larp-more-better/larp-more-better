@@ -381,10 +381,9 @@ mod tests {
         );
         assert!(!root.join(OLD).exists());
         assert_eq!(fs::read(root.join(CURRENT).join("keep"))?, b"untouched");
-        assert!(
-            root.join(discover::settings_rel(&discover::title_id(root, None)))
-                .is_file()
-        );
+        assert!(root.join("options.ini").is_file());
+        assert!(root.join("data/1234ABCD/settings.ini").is_file());
+        assert!(!root.join("lmb.toml").exists());
         Ok(())
     }
     #[test]
@@ -510,7 +509,7 @@ mod tests {
         let mut a = install(d.path())?;
         a.cleanup.bytes = Some(110);
         assert!(confirm_dwell() >= Duration::from_millis(600));
-        for page in [Page::Home, Page::Tools] {
+        for page in [Page::Home, Page::Shader] {
             a.goto(page);
             a.paint(OutputSpec::new(1280, 800, 1))?;
             a.soft_publish();
@@ -539,7 +538,7 @@ mod tests {
             a.poll()?;
             std::thread::yield_now();
         }
-        for page in [Page::Home, Page::Tools] {
+        for page in [Page::Home, Page::Shader] {
             a.goto(page);
             assert!(!a.cleanup.armed());
             a.paint(OutputSpec::new(1280, 800, 1))?;

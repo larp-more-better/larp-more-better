@@ -18,6 +18,8 @@ mod reuse;
 mod uniform_analysis;
 mod uniformity;
 mod verify;
+#[cfg(test)]
+pub(crate) mod cbuffer_rows;
 
 use std::cell::Cell;
 
@@ -166,9 +168,23 @@ pub(crate) mod pred {
 
 /// LLVM 3.7 `FastMathMap` flags for floating-point `Op::Bin` (`FUNC_CODE_INST_BINOP`).
 pub(crate) mod fmf {
+    /// `UnsafeAlgebra`: permits algebraic reassociation and FMA contraction.
+    pub const UNSAFE_ALGEBRA: u8 = 1 << 0;
+    /// `NoNaNs` (`nnan`).
+    pub const NO_NANS: u8 = 1 << 1;
+    /// `NoInfs` (`ninf`).
+    pub const NO_INFS: u8 = 1 << 2;
+    /// `NoSignedZeros` (`nsz`).
+    pub const NO_SIGNED_ZEROS: u8 = 1 << 3;
     /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
     /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
     pub const ARCP: u8 = 1 << 4;
+    /// NaN/Inf-preserving subset (`NoSignedZeros | AllowReciprocal`, `0x18`).
+    /// Note: in LLVM 3.7 bitcode, `UnsafeAlgebra` (`1 << 0`) implicitly sets all 5 `fast` bits
+    /// (including `NoNaNs` and `NoInfs`), so `0x18` is the maximal NaN/Inf-preserving mask.
+    pub const SAFE: u8 = NO_SIGNED_ZEROS | ARCP;
+    /// Full LLVM 3.7 `fast` (`0x1f`).
+    pub const FAST: u8 = UNSAFE_ALGEBRA | NO_NANS | NO_INFS | NO_SIGNED_ZEROS | ARCP;
 }
 
 /// LLVM 3.7 `OverflowingBinaryOperatorOptionalFlags` for integer `Op::Bin` (`FUNC_CODE_INST_BINOP`).
@@ -177,7 +193,7 @@ pub(crate) mod bin_flags {
     pub const OBO_NSW: u8 = 1 << 1;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Op {
     Bin(Bin, V, V, u8),
     Cast(Cast, V),
@@ -280,20 +296,140 @@ pub(crate) struct Module {
     /// Set only for an all-lane, exact count plan with real count operands.
     pub(crate) exact_mesh_counts: bool,
     allow_byte_loop: bool,
+    /// A guarded read can collapse to dword zero and reuse a dominating read of that slot.
+    guarded_lds_zero: bool,
     /// Before CSE, direct t252 projections keyed by original base and byte displacement.
     table_words: Vec<(usize, V, u32, V)>,
     /// Optional live-in dword budget for a profiled Blackwell cliff.
     cliff_cap: Option<usize>,
     /// Whether this module is a pixel shader (helper lanes restrict `WaveReadLaneFirst` waterfalls).
     pixel: bool,
+    folded_quad_zero: bool,
     /// Whether `Rule::LanePairs` pairing was applied to this module.
     pub(crate) lane_pairs: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
     uniform_solutions: uniform_analysis::UniformityCache,
+    /// LLVM 3.7 fast-math bitmask (`0` = off, `fmf::SAFE`, or `fmf::FAST`) emitted on
+    /// non-strict f32 arithmetic in [`Self::write`].
+    fast_fp_flags: u8,
+    /// Output signature element ids (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`,
+    /// `SV_CullDistance`) whose full backward dataflow cone stays strictly IEEE-exact.
+    strict_outputs: Vec<u32>,
 }
 
 impl Module {
+    pub(crate) fn set_fast_fp_flags(&mut self, flags: u8) {
+        self.fast_fp_flags = flags;
+    }
+
+    pub(crate) fn set_strict_outputs(&mut self, outputs: Vec<u32>) {
+        self.strict_outputs = outputs;
+    }
+
+    #[inline]
+    pub(super) fn func_name(&self, f: u32) -> &str {
+        self.funcs.get(f as usize).map_or("", |fd| fd.name.as_str())
+    }
+
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // Cone split adapted from Arkenoz's vodka PR #1141 (1dad346e).
+        // The walk uses the strict bit as its visited marker. Setting it for
+        // local guards first would stop the walk before their operands.
+        let mut strict = self.strict_fp_cone();
+        // Even outside the cone, keep expected infinities such as 1.0 / 0.0
+        // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                    continue;
+                }
+                strict[i as usize] = match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _, _) => true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b, _) => {
+                        self.may_be_non_finite_fast(*a, 2, None)
+                            || self.may_be_non_finite_fast(*b, 2, None)
+                    }
+                    _ => false,
+                };
+            }
+        }
+        strict
+    }
+
+    /// Instructions contributing to outputs and checks that require strict math:
+    /// - The full backward dataflow cone of every `storeOutput` /
+    ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
+    ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
+    ///   LDS loads/stores.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
+    ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    fn strict_fp_cone(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                match &self.insts[i as usize].op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.func_name(*f);
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
+    }
+
     pub(super) fn note_store_handle(&mut self, handle: V, stores: super::StoreProvenance) {
         let entry = self.store_handles.entry(handle).or_insert_with(super::StoreProvenance::no_stores);
         if *entry != stores {
@@ -585,6 +721,15 @@ impl Module {
                 _ => return,
             }
         }
+    }
+
+    pub(crate) fn forget_hints(&mut self, rewritten: impl Fn(u32) -> bool) {
+        self.legacy_mul_sites.retain(|&id| !rewritten(id));
+        self.legacy_mad_sites
+            .retain(|&(add, prod)| !rewritten(add) && !rewritten(prod));
+        self.legacy_mul_guards.retain(|&id| !rewritten(id));
+        self.fmad_candidates.retain(|&id| !rewritten(id));
+        self.loop_limit_guards.retain(|&id| !rewritten(id));
     }
 
     pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
@@ -909,6 +1054,7 @@ impl Module {
         let at = |x: V| self.offset_given(x, given);
         match &self.insts[i as usize].op {
             Op::Bin(Bin::Add, a, b, _) => Some(at(*a)?.wrapping_add(at(*b)?)),
+            Op::Bin(Bin::Sub, a, b, _) => Some(at(*a)?.wrapping_sub(at(*b)?)),
             Op::Call(_, args) if self.int_sum(args[0]) == Some(40) => Some(at(args[1])?.min(at(args[2])?)),
             _ => None,
         }
@@ -931,6 +1077,72 @@ impl Module {
         let t = self.int(1);
         self.push(block, t, Op::Cmp(pred, a, b))
     }
+    fn same_test(&self, a: V, b: V) -> bool {
+        match (a, b) {
+            _ if a == b => true,
+            (V::Inst(x), V::Inst(y)) => match (&self.insts[x as usize].op, &self.insts[y as usize].op) {
+                (Op::Bin(Bin::And, p, q, _), Op::Bin(Bin::And, r, s, _)) => p == r && q == s,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn fixed_when(&self, guard: V, v: V) -> Option<u32> {
+        self.fixed_when_within(guard, v, 8)
+    }
+
+    fn fixed_when_within(&self, guard: V, v: V, depth: u32) -> Option<u32> {
+        if let Some((_, k)) = self.int_k(v) {
+            return u32::try_from(k).ok();
+        }
+        let (V::Inst(i), true) = (v, depth > 0) else { return None };
+        match self.insts[i as usize].op {
+            Op::Select(when, held, _) if self.same_test(guard, when) => self.fixed_when_within(guard, held, depth - 1),
+            Op::Bin(Bin::Add, a, b, _) => self
+                .fixed_when_within(guard, a, depth - 1)?
+                .checked_add(self.fixed_when_within(guard, b, depth - 1)?),
+            _ => None,
+        }
+    }
+
+    pub(super) fn lds_dword(
+        &mut self, block: usize, addr: V, bytes: u32, guard: Option<V>, title_words: u32, dwords: u32
+    ) -> V {
+        let base = match (guard, addr) {
+            (Some(g), V::Inst(i)) => match self.insts[i as usize].op {
+                Op::Select(cond, active, _) if self.same_test(g, cond) => active,
+                _ => addr,
+            },
+            _ => addr,
+        };
+        let reads_zero = base != addr && self.int_k(base) == Some((32, 0)) && bytes < 4;
+        // When EXEC selects slot zero, keep an already safe inactive address instead of
+        // introducing an unconditional read of slot zero before the group initialized it.
+        let bounded = reads_zero
+            && self.proven_most(addr)
+                .and_then(|k| k.checked_add(bytes))
+                .is_some_and(|k| k / 4 < title_words);
+        self.guarded_lds_zero |= reads_zero && !bounded;
+        let base = if bounded { addr } else { base };
+        let index = if guard.is_some() && let Some((32, k)) = self.int_k(base) {
+            self.i32((k as u32).wrapping_add(bytes) >> 2)
+        } else {
+            let offset = self.i32(bytes);
+            let at = self.bin(block, Bin::Add, base, offset);
+            let two = self.i32(2);
+            self.bin(block, Bin::LShr, at, two)
+        };
+        if let Some(g) = guard
+            && !bounded
+            && !(addr == base && self.int_k(index).is_some_and(|(_, k)| k < u64::from(dwords)))
+        {
+            let zero = self.i32(0);
+            return self.select(block, g, index, zero);
+        }
+        index
+    }
+
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
@@ -1031,6 +1243,178 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    /// Moves the original entry block (`blocks[0]`) into a fresh block and
+    /// clears `blocks[0]` so a pass can prepend a new entry prologue.
+    pub(crate) fn split_entry(&mut self) -> usize {
+        let body = self.split_tail(0, 0);
+        for (b, _, _, _) in &mut self.table_words {
+            if *b == 0 {
+                *b = body;
+            }
+        }
+        self.whole_quad.clear();
+        self.uniform_solutions = Default::default();
+        body
+    }
+
+    /// Blocks reachable from `start`, in DFS discovery order.
+    pub(crate) fn reachable_blocks(&self, start: usize) -> Vec<usize> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut order = Vec::new();
+        let mut stack = vec![start];
+        while let Some(b) = stack.pop() {
+            if b >= self.blocks.len() || seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            order.push(b);
+            let succs = successors(self.blocks[b].term);
+            for &s in succs.iter().rev() {
+                if s < self.blocks.len() && !seen[s] {
+                    stack.push(s);
+                }
+            }
+        }
+        order
+    }
+
+    /// Body instruction ids of `block`.
+    pub(crate) fn block_body(&self, block: usize) -> &[u32] {
+        &self.blocks[block].body
+    }
+
+    /// Successor block ids of `block` (0, 1, or 2).
+    pub(crate) fn block_succs(&self, block: usize) -> Vec<usize> {
+        successors(self.blocks[block].term).to_vec()
+    }
+
+    /// If instruction `id` is a call, returns `(callee_name, args, result_ty)`.
+    pub(crate) fn inst_call(&self, id: u32) -> Option<(&str, &[V], Ty)> {
+        let inst = self.insts.get(id as usize)?;
+        if let Op::Call(f, args) = &inst.op {
+            Some((self.func_name(*f), args.as_slice(), inst.ty))
+        } else {
+            None
+        }
+    }
+
+    /// Removes instructions matching `pred` from `blocks[block].body`.
+    pub(crate) fn remove_body_insts(&mut self, block: usize, pred: impl Fn(u32) -> bool) {
+        self.blocks[block].body.retain(|&id| !pred(id));
+    }
+
+    /// Replaces every use of `old` across all instructions, phis, and terminators.
+    pub(crate) fn replace_uses(&mut self, old: V, new: V) {
+        if old == new {
+            return;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(cond, _, _)) = &mut blk.term
+                && *cond == old
+            {
+                *cond = new;
+            }
+        }
+        self.uniform_solutions = Default::default();
+    }
+
+    /// Clones a closed subgraph (`blocks`, entered at `entry`, whose exit block
+    /// `exit_block` has its terminator set to `Br(exit_target)` in the clone).
+    /// Values in `subst` are substituted before cloning. Returns
+    /// `(cloned_entry, value_map)` where `value_map` maps every instruction
+    /// `V::Inst` in `blocks` to its cloned `V::Inst`.
+    pub(crate) fn clone_subgraph(
+        &mut self,
+        blocks: &[usize],
+        entry: usize,
+        exit_block: usize,
+        exit_target: usize,
+        subst: &FxHashMap<V, V>,
+    ) -> (usize, FxHashMap<V, V>) {
+        // Stale per-instruction/per-block hint tables would point only at the
+        // first copy after cloning; clear them so finish-time passes stay sound.
+        self.table_words.clear();
+        self.legacy_mul_sites.clear();
+        self.legacy_mad_sites.clear();
+        self.legacy_mul_guards.clear();
+        self.fmad_candidates.clear();
+        self.loop_limit_guards.clear();
+        self.whole_quad.clear();
+        self.uniform_solutions = Default::default();
+
+        let mut block_map: FxHashMap<usize, usize> = FxHashMap::default();
+        for &b in blocks {
+            block_map.insert(b, self.new_block());
+        }
+        let mut val_map: FxHashMap<V, V> = subst.clone();
+
+        // Pass 1: clone phis and body instructions to populate `val_map`.
+        let mut cloned_insts: Vec<u32> = Vec::new();
+        for &b in blocks {
+            let nb = block_map[&b];
+            let old_phis = self.blocks[b].phis.clone();
+            for old_id in old_phis {
+                let inst = self.insts[old_id as usize].clone();
+                let new_id = self.insts.len() as u32;
+                self.insts.push(inst);
+                self.blocks[nb].phis.push(new_id);
+                val_map.insert(V::Inst(old_id), V::Inst(new_id));
+                cloned_insts.push(new_id);
+            }
+            let old_body = self.blocks[b].body.clone();
+            for old_id in old_body {
+                let inst = self.insts[old_id as usize].clone();
+                let new_id = self.insts.len() as u32;
+                self.insts.push(inst);
+                self.blocks[nb].body.push(new_id);
+                val_map.insert(V::Inst(old_id), V::Inst(new_id));
+                cloned_insts.push(new_id);
+            }
+        }
+
+        // Pass 2: remap operands, phi incoming blocks, and terminators.
+        for new_id in cloned_insts {
+            let op = &mut self.insts[new_id as usize].op;
+            map_operands(op, |v| {
+                if let Some(&mapped) = val_map.get(v) {
+                    *v = mapped;
+                }
+            });
+            if let Op::Phi(inc) = op {
+                for (_, pred_blk) in inc {
+                    if let Some(&nb) = block_map.get(pred_blk) {
+                        *pred_blk = nb;
+                    }
+                }
+            }
+        }
+        for &b in blocks {
+            let nb = block_map[&b];
+            let new_term = if b == exit_block {
+                Some(Term::Br(exit_target))
+            } else {
+                self.blocks[b].term.map(|t| match t {
+                    Term::Br(dst) => Term::Br(block_map.get(&dst).copied().unwrap_or(dst)),
+                    Term::CondBr(c, t_blk, f_blk) => Term::CondBr(
+                        val_map.get(&c).copied().unwrap_or(c),
+                        block_map.get(&t_blk).copied().unwrap_or(t_blk),
+                        block_map.get(&f_blk).copied().unwrap_or(f_blk),
+                    ),
+                    Term::Ret => Term::Br(exit_target),
+                })
+            };
+            self.blocks[nb].term = new_term;
+        }
+        (block_map[&entry], val_map)
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -1603,6 +1987,11 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp_flags != 0 {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1616,8 +2005,24 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b, fmf) => {
-                        if *fmf != 0 {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*fmf)]);
+                        // Emit fast-math flags on non-strict f32 ops so the host driver can
+                        // fuse `FFMA`, while keeping the entire `SV_Position`/`SV_Depth*`/
+                        // clip/cull backward cone, `isSpecialFloat`/`ord`/`uno` inputs,
+                        // local non-finite producers, and `fsub ±0.0, x` sign-bit negations
+                        // strictly IEEE-exact.
+                        let is_fneg = *op == Bin::Sub && self.float_k(*a) == Some(0.0);
+                        let out_fmf = if self.fast_fp_flags != 0
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            *fmf | self.fast_fp_flags
+                        } else {
+                            *fmf
+                        };
+                        if out_fmf != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(out_fmf)]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -2006,5 +2411,87 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    fn is_strict(strict: &[bool], value: V) -> bool {
+        let V::Inst(i) = value else { unreachable!() };
+        strict[i as usize]
+    }
+
+    #[test]
+    fn strict_fp_traces_denominator_through_division() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let [a, x, y] = std::array::from_fn(|_| m.load(b, ptr));
+        let one = m.f32(1.0f32.to_bits());
+        let product = m.bin(b, Bin::Mul, a, x);
+        let denominator = m.bin(b, Bin::Add, product, y);
+        let reciprocal = m.bin(b, Bin::SDiv, one, denominator);
+        m.cmp(b, pred::UNO, reciprocal, one);
+
+        let strict = m.strict_fp_insts();
+        assert!(is_strict(&strict, reciprocal));
+        assert!(is_strict(&strict, denominator));
+        assert!(is_strict(&strict, product));
+    }
+
+    #[test]
+    fn strict_fp_traces_both_inputs_of_guarded_output_consumers() {
+        for op in [Bin::Add, Bin::Sub, Bin::Mul] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("in", s.t.f32, 3);
+            let [x, y] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let one = s.m.f32(1.0f32.to_bits());
+            let denominator = s.m.bin(b, Bin::Add, x, one);
+            let reciprocal = s.m.bin(b, Bin::SDiv, one, denominator);
+            let scale = s.m.bin(b, Bin::Mul, x, y);
+            let output = s.m.bin(b, op, reciprocal, scale);
+            let zero = s.m.i32(0);
+            let col = s.m.i8(0);
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[zero, zero, col, output],
+            );
+            s.m.set_strict_outputs(vec![0]);
+
+            let strict = s.m.strict_fp_insts();
+            assert!(is_strict(&strict, output));
+            assert!(is_strict(&strict, denominator));
+            assert!(is_strict(&strict, scale));
+
+            // Ordinary shading keeps the local guards without making their inputs strict.
+            s.m.set_strict_outputs(vec![]);
+            let local = s.m.strict_fp_insts();
+            assert!(is_strict(&local, reciprocal));
+            assert!(is_strict(&local, output));
+            assert!(!is_strict(&local, denominator));
+            assert!(!is_strict(&local, scale));
+        }
+    }
+
+    #[test]
+    fn strict_fp_protects_is_special_float_and_lds_roundtrip() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr = s.m.global("lds", s.t.f32, 3);
+        let in_ptr = s.m.global("in", s.t.f32, 3);
+        let [x, y, z] = std::array::from_fn(|_| s.m.load(b, in_ptr));
+        let stored_val = s.m.bin(b, Bin::Mul, x, y);
+        s.m.store(b, ptr, stored_val);
+        let loaded = s.m.load(b, ptr);
+        s.op(b, "isSpecialFloat.f32", Attr::ReadNone, s.t.i1, 10, &[loaded]);
+        let unrelated = s.m.bin(b, Bin::Mul, y, z);
+
+        let strict = s.m.strict_fp_insts();
+        assert!(is_strict(&strict, loaded));
+        assert!(is_strict(&strict, stored_val));
+        assert!(!is_strict(&strict, unrelated));
     }
 }

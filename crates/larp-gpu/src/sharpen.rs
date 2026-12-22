@@ -48,7 +48,7 @@
 //! picture stays as DLSS made it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -72,13 +72,112 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+/// Which post-DLSS compute sharpener runs when `strength() > 0.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    /// NVIDIA Image Scaling sharpen-only pass, selectable via `LARP_SHARPEN_MODE=nis`.
+    Nis = 0,
+    /// AMD FidelityFX Contrast Adaptive Sharpening (CAS; default).
+    Cas = 1,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Nis => "NVIDIA Image Scaling",
+            Mode::Cas => "FidelityFX CAS",
+        }
+    }
+}
+
+/// Sentinel for `MODE_STATE` before startup environment variables are resolved.
+const MODE_UNSET: u8 = u8::MAX;
+static MODE_STATE: AtomicU8 = AtomicU8::new(MODE_UNSET);
+static DEFAULT_MODE: OnceLock<Mode> = OnceLock::new();
+
+fn parse_mode_name(value: &str) -> Option<Mode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cas" | "fidelityfx" | "ffx" | "default" | "auto" => Some(Mode::Cas),
+        "nis" | "nvidia" => Some(Mode::Nis),
+        _ => None,
+    }
+}
+
+fn parse_cas_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[doc(hidden)]
+pub fn resolve_mode(sharpen_mode: Option<&str>, cas_sharpen: Option<&str>) -> Mode {
+    if let Some(mode) = sharpen_mode.and_then(parse_mode_name) {
+        return mode;
+    }
+    if let Some(cas) = cas_sharpen.and_then(parse_cas_flag) {
+        return if cas { Mode::Cas } else { Mode::Nis };
+    }
+    Mode::Cas
+}
+
+fn default_mode() -> Mode {
+    *DEFAULT_MODE.get_or_init(|| {
+        let mode = resolve_mode(
+            std::env::var("LARP_SHARPEN_MODE").ok().as_deref(),
+            std::env::var("LARP_CAS_SHARPEN").ok().as_deref(),
+        );
+        if mode == Mode::Cas {
+            tracing::info!("sharpening: FidelityFX CAS enabled for DLSS post-upscale pass");
+        }
+        mode
+    })
+}
+
+/// Current post-DLSS sharpening mode (`Mode::Cas` by default unless `LARP_SHARPEN_MODE=nis`
+/// or `LARP_CAS_SHARPEN=0` is set, or switched via [`set_mode`]).
+pub fn mode() -> Mode {
+    let raw = MODE_STATE.load(Relaxed);
+    match raw {
+        0 => Mode::Nis,
+        1 => Mode::Cas,
+        _ => {
+            let def = default_mode();
+            let _ = MODE_STATE.compare_exchange(MODE_UNSET, def as u8, Relaxed, Relaxed);
+            def
+        }
+    }
+}
+
+/// Switches the post-DLSS sharpening backend at runtime; taken at the next dispatch.
+pub fn set_mode(mode: Mode) {
+    let _ = default_mode();
+    MODE_STATE.store(mode as u8, Relaxed);
+}
+
+/// Sets the post-DLSS sharpening backend by name (`"cas"`, `"nis"`), or resets to startup default on `None`.
+pub fn ask_mode(name: Option<&str>) {
+    let def = default_mode();
+    let next = match name {
+        Some(n) => parse_mode_name(n).unwrap_or(def),
+        None => def,
+    };
+    MODE_STATE.store(next as u8, Relaxed);
+}
+
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
+const CAS_MAIN: &str = include_str!("cas/CAS_Main.hlsl");
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
 const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
+
+/// FidelityFX CAS compute thread-group size (`[numthreads(8, 8, 1)]`).
+const CAS_BLOCK: u32 = 8;
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -88,20 +187,57 @@ const VIEWS: u32 = 64;
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
 
-/// Why the pass was given up for the run.
-static GIVEN_UP: OnceLock<String> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Shared,
+    Backend(Mode),
+}
+
+struct Failures {
+    shared: OnceLock<String>,
+    backends: [OnceLock<String>; 2],
+}
+
+impl Failures {
+    const fn new() -> Self {
+        Self { shared: OnceLock::new(), backends: [OnceLock::new(), OnceLock::new()] }
+    }
+
+    fn give_up(&self, scope: Scope, why: String) -> bool {
+        match scope {
+            Scope::Shared => self.shared.set(why).is_ok(),
+            Scope::Backend(mode) => self.backends[mode as usize].set(why).is_ok(),
+        }
+    }
+
+    fn blocking(&self, mode: Mode) -> Option<&str> {
+        self.shared.get().or_else(|| self.backends[mode as usize].get()).map(String::as_str)
+    }
+}
+
+static FAILURES: Failures = Failures::new();
 /// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
 /// whether it was HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
+static COPY_ONLY: AtomicBool = AtomicBool::new(false);
+static DIRECT_PASSES: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
 /// Passes recorded since the last report; copies of the output made since
 /// the start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-fn give_up(why: String) {
-    if GIVEN_UP.set(why.clone()).is_ok() {
-        tracing::warn!("sharpening: NVIDIA Image Scaling given up for the run; DLSS's picture is not sharpened: {why}");
+fn give_up(scope: Scope, why: String) {
+    if FAILURES.give_up(scope, why.clone()) {
+        match scope {
+            Scope::Shared => {
+                tracing::warn!("sharpening: given up for the run; DLSS's picture is not sharpened: {why}");
+            }
+            Scope::Backend(mode) => tracing::warn!(
+                "sharpening: {} given up for the run; DLSS's picture is not sharpened by it: {why}",
+                mode.label()
+            ),
+        }
     }
 }
 
@@ -194,6 +330,32 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
+/// `CasConfig` root constants for `cas/CAS_Main.hlsl` (`register(b0)`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CasConfig {
+    width: u32,
+    height: u32,
+    sharpness: f32,
+    hdr_mode: u32,
+}
+
+const CAS_CONSTANTS: u32 = (size_of::<CasConfig>() / 4) as u32;
+const _: () = assert!(CAS_CONSTANTS == 4);
+
+fn cas_config(sharpness: f32, width: u32, height: u32, hdr: bool) -> CasConfig {
+    CasConfig {
+        width,
+        height,
+        sharpness: if sharpness.is_finite() { sharpness.clamp(0.0, 1.0) } else { 0.0 },
+        hdr_mode: u32::from(hdr),
+    }
+}
+
+fn cas_source(hdr: bool) -> String {
+    format!("#define CAS_HDR_MODE {}\n{CAS_MAIN}", u8::from(hdr))
+}
+
 /// What the pass records with: the heap of its views, the root signature,
 /// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
 /// if it could not be), and our texture.
@@ -203,9 +365,39 @@ struct Pass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
-    copy: Mutex<Option<ID3D12Resource>>,
+    backends: [Backend; 2],
+    copy: Mutex<Option<Scratch>>,
+}
+
+#[derive(Clone)]
+struct Scratch {
+    texture: ID3D12Resource,
+    requested: bool,
+    direct: bool,
+}
+
+pub(crate) fn prewarm(hdr: bool) -> bool {
+    let mode = mode();
+    if strength() <= 0.0 || FAILURES.blocking(mode).is_some() {
+        return false;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return false };
+    pass(&host.device).and_then(|p| p.backends[mode as usize].ready(&host.device, mode, hdr)).is_some()
+}
+
+pub(crate) fn prewarm_in_background(hdr: bool) {
+    static STARTED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    if strength() <= 0.0 || STARTED[usize::from(hdr)].swap(true, Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-sharpen-prewarm".into()).spawn(move || {
+        let began = std::time::Instant::now();
+        let ready = prewarm(hdr);
+        tracing::info!(ready, hdr, ms = began.elapsed().as_millis() as u64, "sharpening: pipeline prepared ahead of the first pass");
+    });
+    if spawned.is_err() {
+        STARTED[usize::from(hdr)].store(false, Relaxed);
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -215,64 +407,137 @@ unsafe impl Sync for Pass {}
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
+    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(Scope::Shared, format!("its heap ({e})"))).ok())
         .as_ref()
+}
+
+struct Backend {
+    root: OnceLock<Option<ID3D12RootSignature>>,
+    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+}
+
+impl Backend {
+    const fn new() -> Self {
+        Self { root: OnceLock::new(), pipelines: [OnceLock::new(), OnceLock::new()] }
+    }
+
+    fn ready(
+        &self,
+        device: &ID3D12Device,
+        mode: Mode,
+        hdr: bool,
+    ) -> Option<(&ID3D12RootSignature, &ID3D12PipelineState)> {
+        let root = self
+            .root
+            .get_or_init(|| {
+                let made = root_signature(device, mode);
+                made.map_err(|e| give_up(Scope::Backend(mode), format!("its root signature ({e})"))).ok()
+            })
+            .as_ref()?;
+        let pipeline = self.pipelines[usize::from(hdr)]
+            .get_or_init(|| {
+                let made = make(device, root, mode, hdr);
+                made.map_err(|e| give_up(Scope::Backend(mode), format!("its pipeline, HDR {hdr} ({e})"))).ok()
+            })
+            .as_ref()?;
+        Some((root, pipeline))
+    }
+}
+
+fn root_signature_blob(mode: Mode) -> windows::core::Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+    let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    // t0, then u0.
+    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+    let constants = match mode {
+        Mode::Nis => CONSTANTS,
+        Mode::Cas => CAS_CONSTANTS,
+    };
+    let params = [
+        crate::host::root_param_constants(0, constants),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    // s0: NIS's `samplerLinearClamp`.
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let samplers: &[D3D12_STATIC_SAMPLER_DESC] = match mode {
+        Mode::Nis => std::slice::from_ref(&sampler),
+        Mode::Cas => &[],
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: samplers.len() as u32,
+        pStaticSamplers: if samplers.is_empty() { std::ptr::null() } else { samplers.as_ptr() },
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+    // SAFETY: the description points at the live parameters, ranges and
+    // sampler; the blob's bytes are used before it is dropped; plain
+    // heap creation and queries.
+    unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)? };
+    blob.ok_or_else(windows::core::Error::empty)
+}
+
+fn root_signature(device: &ID3D12Device, mode: Mode) -> windows::core::Result<ID3D12RootSignature> {
+    let blob = root_signature_blob(mode)?;
+    unsafe {
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+fn make(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    mode: Mode,
+    hdr: bool,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::s;
+    let text = match mode {
+        Mode::Nis => source(hdr),
+        Mode::Cas => cas_source(hdr),
+    };
+    let code = crate::host::compile(&text, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the description points at the live code and root
+    // signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
 }
 
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
-            RangeType: kind,
-            NumDescriptors: 1,
-            BaseShaderRegister: 0,
-            RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: at,
-        };
-        // t0, then u0.
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
-        let params = [
-            crate::host::root_param_constants(0, CONSTANTS),
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: ranges.len() as u32,
-                        pDescriptorRanges: ranges.as_ptr(),
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
-        ];
-        // s0: NIS's `samplerLinearClamp`.
-        let sampler = D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-            MaxLOD: f32::MAX,
-            ShaderRegister: 0,
-            RegisterSpace: 0,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            ..Default::default()
-        };
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        // SAFETY: the description points at the live parameters, ranges and
-        // sampler; the blob's bytes are used before it is dropped; plain
-        // heap creation and queries.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -285,54 +550,30 @@ impl Pass {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
-                root,
-                pipelines: [OnceLock::new(), OnceLock::new()],
+                backends: [Backend::new(), Backend::new()],
                 copy: Mutex::new(None),
             })
         }
     }
 
-    /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
-        self.pipelines[usize::from(hdr)]
-            .get_or_init(|| {
-                let made = self.make(device, hdr);
-                made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
-            })
-            .as_ref()
-    }
-
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
-        // SAFETY: the description points at the live code and root
-        // signature through the call.
-        unsafe {
-            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            })
-        }
-    }
-
-    /// Our texture for an output of `desc`: the one there is if it has the
-    /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn input(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool, mode: Mode, direct: bool) -> Option<Scratch> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
+            give_up(Scope::Shared, format!("the output is no plain 2D texture ({desc:?})"));
+            return None;
+        }
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+            let d = unsafe { c.texture.GetDesc() };
+            if c.requested == direct && (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
                 return Some(c.clone());
             }
         }
-        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
-            give_up(format!("the output is no plain 2D texture ({desc:?})"));
-            return None;
-        }
         if !usable(device, desc.Format) {
-            give_up(format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0));
+            give_up(
+                Scope::Shared,
+                format!("the output's format {} cannot be sampled and stored by shaders on this host", desc.Format.0),
+            );
             return None;
         }
         let made_desc = D3D12_RESOURCE_DESC {
@@ -343,25 +584,30 @@ impl Pass {
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
-        let result = unsafe {
-            device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
+        let create = |writable: bool| -> windows::core::Result<ID3D12Resource> {
+            let mut d = made_desc;
+            let initial = if writable {
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            } else {
+                D3D12_RESOURCE_STATE_COMMON
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, initial, None, &mut made) }?;
+            made.ok_or_else(windows::core::Error::empty)
         };
-        let made = match (result, made) {
-            (Ok(()), Some(t)) => t,
-            (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
-                return None;
-            }
+        let (made, writable) = match direct.then(|| create(true)) {
+            Some(Ok(t)) => (t, true),
+            _ => match create(false) {
+                Ok(t) => (t, false),
+                Err(result) => {
+                    give_up(
+                        Scope::Shared,
+                        format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0),
+                    );
+                    return None;
+                }
+            },
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
@@ -371,10 +617,13 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            direct_ngx_output = writable,
+            "sharpening: {} on DLSS's picture; its input made for the output's size and format",
+            mode.label()
         );
-        *copy = Some(made.clone());
-        Some(made)
+        let input = Scratch { texture: made, requested: direct, direct: writable };
+        *copy = Some(input.clone());
+        Some(input)
     }
 }
 
@@ -392,29 +641,108 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
-    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
-    HDR.store(hdr, Relaxed);
+fn full_output(desc: &D3D12_RESOURCE_DESC, upscale: [u32; 2]) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && desc.SampleDesc.Quality == 0
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && desc.Width == u64::from(upscale[0])
+        && desc.Height == upscale[1]
+}
+
+#[derive(Clone, Copy)]
+struct Route {
+    allowed: bool,
+    hdr: bool,
+    renodx: bool,
+    copy_only: bool,
+    nvidia: bool,
+}
+
+fn direct_output(desc: &D3D12_RESOURCE_DESC, upscale: [u32; 2], route: Route) -> bool {
+    route.allowed && !route.hdr && !route.renodx && !route.copy_only && route.nvidia && full_output(desc, upscale)
+}
+
+struct Prepared {
+    device: &'static ID3D12Device,
+    pass: &'static Pass,
+    mode: Mode,
+    root: &'static ID3D12RootSignature,
+    pipeline: &'static ID3D12PipelineState,
+    input: Scratch,
+    desc: D3D12_RESOURCE_DESC,
+    strength: f32,
+}
+
+pub(crate) struct Output {
+    title: *mut c_void,
+    hdr: bool,
+    prepared: Option<Prepared>,
+}
+
+pub(crate) fn prepare(list: &HostList, title: *mut c_void, upscale: [u32; 2], hdr: bool, allow_direct: bool) -> Output {
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+    let mode = mode();
+    let prepared = (|| {
+        if strength <= 0.0 || FAILURES.blocking(mode).is_some() {
+            return None;
+        }
+        let output = unsafe { ID3D12Resource::from_raw_borrowed(&title) }?;
+        let host = crate::host::host()?;
+        let device = &host.device;
+        let pass = pass(device)?;
+        let (root, pipeline) = pass.backends[mode as usize].ready(device, mode, hdr)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { output.GetDesc() };
+        let route = Route {
+            allowed: allow_direct,
+            hdr,
+            renodx: crate::tonemap::wanted(),
+            copy_only: COPY_ONLY.load(Relaxed),
+            nvidia: host.nvidia_driver_version().is_some(),
+        };
+        let input = pass.input(device, &desc, hdr, mode, direct_output(&desc, upscale, route))?;
+        list.keep(&input.texture);
+        Some(Prepared { device, pass, mode, root, pipeline, input, desc, strength })
+    })();
+    Output { title, hdr, prepared }
+}
+
+impl Output {
+    fn direct(&self) -> Option<&ID3D12Resource> {
+        self.prepared.as_ref().map(|p| &p.input).filter(|i| i.direct).map(|i| &i.texture)
     }
-    // SAFETY: the host texture of the title's output, alive while the
-    // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
-    // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+
+    pub(crate) fn evaluate<R>(&self, list: &HostList, eval: impl FnOnce(*mut c_void) -> Option<R>) -> Option<R> {
+        let Some(input) = self.direct() else {
+            return eval(self.title);
+        };
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, read, write)]) };
+        let result = eval(input.as_raw());
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, write, read)]) };
+        if result.is_none() && !COPY_ONLY.swap(true, Relaxed) {
+            tracing::warn!("sharpening: NGX evaluation into the pass input failed; the copy path is used from now on");
+        }
+        result
+    }
+}
+
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, target: Output) {
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(target.hdr, Relaxed);
+    let Output { title, hdr, prepared } = target;
+    let Some(Prepared { device, pass, mode, root, pipeline, input, desc, strength }) = prepared else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&title) }) else { return };
+    let direct = input.direct;
+    let copy = input.texture;
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
+    let nis_constants = config(strength, width, height, hdr);
+    let cas_constants = cas_config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -436,33 +764,52 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    match mode {
+        Mode::Nis => crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture"),
+        Mode::Cas => crate::cardzones::own(list, "layer: FidelityFX CAS sharpening of DLSS's picture"),
+    }
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| match mode {
+        Mode::Nis => format!("NIS sharpening (ours): direct NGX output {direct}"),
+        Mode::Cas => format!("FidelityFX CAS sharpening (ours): direct NGX output {direct}"),
+    });
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     list.foreign(|| unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(&copy), "as sharpener's view of its input");
+        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
+        if !direct {
+            let [output_there, output_back] =
+                crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+            let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
+            crate::barriers::record_textures(l, &[output_back, copy_back]);
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+        l.SetComputeRootSignature(root);
         l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        match mode {
+            Mode::Nis => {
+                l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const nis_constants).cast(), 0);
+                l.SetComputeRootDescriptorTable(1, table);
+                l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+            }
+            Mode::Cas => {
+                l.SetComputeRoot32BitConstants(0, CAS_CONSTANTS, (&raw const cas_constants).cast(), 0);
+                l.SetComputeRootDescriptorTable(1, table);
+                l.Dispatch(width.div_ceil(CAS_BLOCK), height.div_ceil(CAS_BLOCK), 1);
+            }
+        }
     });
-    list.keep(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
+    DIRECT_PASSES.fetch_add(u64::from(direct), Relaxed);
 }
 
 /// For the settings menu: which sharpener runs, or why none.
@@ -470,19 +817,29 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return larp_core::i18n::text("status.sharpen_off").to_owned();
     }
-    if let Some(why) = GIVEN_UP.get() {
-        return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
+    let active_mode = mode();
+    if let Some(why) = FAILURES.blocking(active_mode) {
+        return match active_mode {
+            Mode::Nis => larp_core::i18n::format("status.sharpen_nis_failed", &[&why]),
+            Mode::Cas => format!("FidelityFX CAS failed ({why})"),
+        };
     }
     match crate::dlss::upscaler() {
         crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) {
+            let range = if HDR.load(Relaxed) {
                 larp_core::i18n::text("status.sharpen_mode_hdr")
             } else {
                 "SDR"
             };
-            larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+            match active_mode {
+                Mode::Nis => larp_core::i18n::format("status.sharpen_nis_mode", &[&range]),
+                Mode::Cas => format!("FidelityFX CAS ({range})"),
+            }
         }
-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+        crate::dlss::DLSS => match active_mode {
+            Mode::Nis => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+            Mode::Cas => "FidelityFX CAS (DLSS)".to_owned(),
+        },
         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
@@ -495,12 +852,14 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
-         output made{}",
+        "  sharpening ({} on DLSS's picture) per frame: {:.2} passes, {:.2} on NGX's direct output; strength {:.2}; \
+         since the start {} inputs made{}",
+        mode().label(),
         PASSES.swap(0, Relaxed) as f64 / frames,
+        DIRECT_PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),
-        GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
+        FAILURES.blocking(mode()).map_or(String::new(), |why| format!("; given up: {why}")),
     );
 }
 
@@ -693,5 +1052,173 @@ mod tests {
         assert!(nonfinite_scaler.iter().all(|c| c.is_finite()));
         assert_eq!(nonfinite_scaler[0], 0.0);
         assert_eq!(nonfinite_scaler[2], 0.0);
+    }
+    #[test]
+    fn cas_shaders_compile_for_sdr_and_hdr() {
+        for hdr in [false, true] {
+            let src = super::cas_source(hdr);
+            let bytecode = crate::host::compile(&src, s!("main"), s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("CAS cs_5_1 compile failed (hdr={hdr}): {e}"));
+            assert!(!bytecode.is_empty(), "empty CAS bytecode (hdr={hdr})");
+        }
+    }
+
+    #[test]
+    fn a_backend_failure_leaves_the_other_backend_running() {
+        use super::{Failures, Mode, Scope};
+        let nis_failed = Failures::new();
+        assert!(nis_failed.give_up(Scope::Backend(Mode::Nis), "nis pipeline".to_owned()));
+        assert_eq!(nis_failed.blocking(Mode::Nis), Some("nis pipeline"));
+        assert_eq!(nis_failed.blocking(Mode::Cas), None);
+
+        let cas_failed = Failures::new();
+        assert!(cas_failed.give_up(Scope::Backend(Mode::Cas), "cas root signature".to_owned()));
+        assert_eq!(cas_failed.blocking(Mode::Cas), Some("cas root signature"));
+        assert_eq!(cas_failed.blocking(Mode::Nis), None);
+        assert!(!cas_failed.give_up(Scope::Backend(Mode::Cas), "again".to_owned()));
+        assert_eq!(cas_failed.blocking(Mode::Cas), Some("cas root signature"));
+    }
+
+    #[test]
+    fn a_shared_failure_stops_both_backends_and_is_named_first() {
+        use super::{Failures, Mode, Scope};
+        let failures = Failures::new();
+        assert_eq!((failures.blocking(Mode::Nis), failures.blocking(Mode::Cas)), (None, None));
+        assert!(failures.give_up(Scope::Backend(Mode::Cas), "cas pipeline".to_owned()));
+        assert!(failures.give_up(Scope::Shared, "heap".to_owned()));
+        assert_eq!(failures.blocking(Mode::Nis), Some("heap"));
+        assert_eq!(failures.blocking(Mode::Cas), Some("heap"));
+    }
+
+    #[test]
+    fn each_backend_serializes_its_own_root_signature() {
+        use super::{Mode, root_signature_blob};
+        let size = |mode| {
+            let blob = root_signature_blob(mode).unwrap_or_else(|e| panic!("{mode:?} root signature: {e}"));
+            unsafe { blob.GetBufferSize() }
+        };
+        let (nis, cas) = (size(Mode::Nis), size(Mode::Cas));
+        assert!(cas > 0);
+        assert!(nis > cas, "NIS carries a static sampler CAS does not ({nis} vs {cas})");
+    }
+
+    #[test]
+    fn ngx_writes_the_pass_input_only_for_a_whole_sdr_rgba16f_uav_on_nvidia_without_renodx() {
+        use super::{Route, direct_output, full_output};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let size = [3440, 1440];
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 3440,
+            Height: 1440,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(full_output(&d, size));
+        assert!(!full_output(&d, [3400, 1440]));
+        assert!(!full_output(&d, [3440, 1439]));
+        for other in [
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_TYPELESS, ..d },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R11G11B10_FLOAT, ..d },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R10G10B10A2_UNORM, ..d },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..d },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d },
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..d },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..d },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..d },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 1 }, ..d },
+        ] {
+            assert!(!full_output(&other, size), "{other:?}");
+            assert!(!direct_output(&other, size, Route { allowed: true, hdr: false, renodx: false, copy_only: false, nvidia: true }));
+        }
+        let open = Route { allowed: true, hdr: false, renodx: false, copy_only: false, nvidia: true };
+        assert!(direct_output(&d, size, open));
+        for closed in [
+            Route { allowed: false, ..open },
+            Route { hdr: true, ..open },
+            Route { renodx: true, ..open },
+            Route { copy_only: true, ..open },
+            Route { nvidia: false, ..open },
+        ] {
+            assert!(!direct_output(&d, size, closed));
+        }
+    }
+
+    #[test]
+    fn copy_and_diagnostic_labels_name_the_active_backend() {
+        use super::Mode;
+        assert_eq!(Mode::Nis.label(), "NVIDIA Image Scaling");
+        assert_eq!(Mode::Cas.label(), "FidelityFX CAS");
+    }
+
+    #[test]
+    fn cas_mode_env_parsing_defaults_to_cas_and_honors_nis_override() {
+        use super::{Mode, resolve_mode};
+        assert_eq!(resolve_mode(None, None), Mode::Cas);
+        assert_eq!(resolve_mode(Some(""), None), Mode::Cas);
+        assert_eq!(resolve_mode(Some("default"), None), Mode::Cas);
+        assert_eq!(resolve_mode(Some(""), Some("0")), Mode::Nis);
+        assert_eq!(resolve_mode(Some("nis"), None), Mode::Nis);
+        assert_eq!(resolve_mode(Some("nis"), Some("1")), Mode::Nis);
+        assert_eq!(resolve_mode(Some("CAS"), None), Mode::Cas);
+        assert_eq!(resolve_mode(Some("fidelityfx"), None), Mode::Cas);
+        assert_eq!(resolve_mode(Some("ffx"), Some("0")), Mode::Cas);
+        assert_eq!(resolve_mode(None, Some("1")), Mode::Cas);
+        assert_eq!(resolve_mode(None, Some("true")), Mode::Cas);
+        assert_eq!(resolve_mode(None, Some("ON")), Mode::Cas);
+        assert_eq!(resolve_mode(None, Some("off")), Mode::Nis);
+    }
+
+    #[test]
+    fn cas_runtime_mode_switch_and_config_packing() {
+        use super::{Mode, ask_mode, cas_config, mode, set_mode};
+        let prev = mode();
+        set_mode(Mode::Cas);
+        assert_eq!(mode(), Mode::Cas);
+        set_mode(Mode::Nis);
+        assert_eq!(mode(), Mode::Nis);
+        ask_mode(Some("cas"));
+        assert_eq!(mode(), Mode::Cas);
+        ask_mode(None);
+        assert_eq!(mode(), super::default_mode());
+        set_mode(prev);
+
+        let cfg = cas_config(0.65, 3840, 2160, true);
+        assert_eq!((cfg.width, cfg.height, cfg.hdr_mode), (3840, 2160, 1));
+        assert!((cfg.sharpness - 0.65).abs() < 1e-6);
+        assert_eq!(cas_config(f32::NAN, 1920, 1080, false).sharpness, 0.0);
+        assert_eq!(cas_config(2.5, 1920, 1080, false).sharpness, 1.0);
+    }
+
+    #[test]
+    fn cas_hdr_compress_expand_is_monotonic_finite_and_invertible() {
+        const CAS_HDR_U_MAX: f32 = 0.9961081;
+        let compress = |c: f32| -> f32 {
+            let s = c.max(0.0).sqrt();
+            s / (1.0 + s)
+        };
+        let expand = |u: f32| -> f32 {
+            let cl = u.clamp(0.0, CAS_HDR_U_MAX);
+            let s = cl / (1.0 - cl).max(1e-4);
+            (s * s).min(FP16_MAX)
+        };
+        let mut last_u = -1.0_f32;
+        for &c in &[0.0_f32, 0.01, 0.18, 1.0, 10.0, 100.0, 1000.0, 10000.0, FP16_MAX] {
+            let u = compress(c);
+            assert!(u.is_finite() && (0.0..=1.0).contains(&u), "c={c} u={u}");
+            assert!(u > last_u, "non-monotonic at c={c}: {u} <= {last_u}");
+            last_u = u;
+            let back = expand(u);
+            assert!(back.is_finite() && (0.0..=FP16_MAX).contains(&back));
+            let rel_err = if c > 1.0 { (back - c).abs() / c } else { (back - c).abs() };
+            assert!(rel_err < 1e-3, "round-trip mismatch c={c} -> u={u} -> back={back}");
+        }
+        assert_eq!(expand(1.5), FP16_MAX);
+        assert_eq!(expand(-0.5), 0.0);
     }
 }

@@ -92,6 +92,7 @@ fn test_flight(queue: usize, fence: u64) -> Late {
         number: 1,
         queue,
         fence,
+        t4_fence: 0,
         lists: Vec::new(),
         order: Vec::new(),
         card: None,

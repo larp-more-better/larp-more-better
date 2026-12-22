@@ -51,7 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -379,7 +380,16 @@ thread_local! {
 #[inline]
 fn shard_inflight_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    shard_inflight_on_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn shard_inflight_on_init(cell: &OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| {
         !matches!(
             std::env::var("LARP_HEAPFEED_SHARD_INFLIGHT").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
@@ -455,7 +465,7 @@ fn my_inflight_shard() -> usize {
     thread_local! {
         static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     }
-    IDX.with(|c| {
+    IDX.try_with(|c| {
         let i = c.get();
         if i != usize::MAX {
             i
@@ -465,6 +475,7 @@ fn my_inflight_shard() -> usize {
             assigned
         }
     })
+    .unwrap_or(0)
 }
 
 static WAIT_MTX: Mutex<()> = Mutex::new(());
@@ -479,10 +490,22 @@ struct InFlightGuard {
 impl InFlightGuard {
     #[inline]
     fn enter(slot: usize) -> Self {
+        if shard_inflight_on() {
+            Self::enter_with_shard(slot, my_inflight_shard())
+        } else {
+            IN_FLIGHT[slot].fetch_add(1, Ordering::SeqCst);
+            Self { slot, shard: usize::MAX }
+        }
+    }
+
+    /// Enters the epoch using an explicit shard index (zero TLS access, safe
+    /// during thread-exit `Drop`).
+    #[inline]
+    fn enter_with_shard(slot: usize, shard: usize) -> Self {
         // `SeqCst` pairs with `EPOCH.fetch_xor(1, SeqCst)` and `wait_in_flight`'s
         // `SeqCst` load for the lock-free ReBAR Dekker handoff.
         if shard_inflight_on() {
-            let shard = my_inflight_shard();
+            let shard = shard & (IN_FLIGHT_SHARDS - 1);
             SHARD_IN_FLIGHT[shard].0[slot].fetch_add(1, Ordering::SeqCst);
             Self { slot, shard }
         } else {
@@ -522,12 +545,584 @@ fn enter_epoch() -> InFlightGuard {
 }
 
 #[inline]
+fn enter_epoch_with_shard(shard: usize) -> InFlightGuard {
+    loop {
+        let slot = EPOCH.load(Ordering::Acquire) & 1;
+        let g = InFlightGuard::enter_with_shard(slot, shard);
+        if (EPOCH.load(Ordering::SeqCst) & 1) == slot {
+            return g;
+        }
+        drop(g);
+    }
+}
+
+#[inline]
 fn any_in_flight(slot: usize) -> bool {
     if shard_inflight_on() {
         SHARD_IN_FLIGHT.iter().any(|s| s.0[slot].load(Ordering::SeqCst) != 0)
     } else {
         IN_FLIGHT[slot].load(Ordering::SeqCst) != 0
     }
+}
+
+#[inline]
+fn any_in_flight_either() -> bool {
+    if shard_inflight_on() {
+        SHARD_IN_FLIGHT.iter().any(|s| s.0[0].load(Ordering::Acquire) != 0 || s.0[1].load(Ordering::Acquire) != 0)
+    } else {
+        IN_FLIGHT[0].load(Ordering::Acquire) != 0 || IN_FLIGHT[1].load(Ordering::Acquire) != 0
+    }
+}
+
+/// `LARP_HEAPFEED_COALESCE=0` disables the per-thread `<256 B` ReBAR write
+/// coalescing ring (default ON).
+#[inline]
+fn coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    coalesce_on_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn coalesce_on_init(cell: &OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_HEAPFEED_COALESCE").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Writes strictly smaller than this (`<256 B`) are buffered in the thread's
+/// 16 KiB WB coalesce ring instead of triggering two `SeqCst` WC-buffer flushes
+/// per call; writes `>=256 B` bypass directly to ReBAR VRAM.
+const COALESCE_MAX: usize = 256;
+/// Byte capacity of each thread's WB coalesce ring (16 KiB).
+const COALESCE_CAP: usize = 16 * 1024;
+/// Maximum disjoint runs buffered per slot before flushing under one epoch.
+const COALESCE_MAX_RUNS: usize = 64;
+/// Maximum 4 KiB page-ownership buckets tracked per slot (each `<256 B` write
+/// touches at most 2 pages -> 64 runs <= 128 pages).
+const COALESCE_MAX_PAGES: usize = 128;
+/// Maximum concurrently registered writer slots (fits in one `AtomicU64` mask).
+const MAX_COALESCE_SLOTS: usize = 64;
+const NO_COALESCE_SLOT: usize = usize::MAX;
+/// 4 KiB page-ownership hash directory (`1..=64` => `slot + 1`, `0` => unowned).
+const PAGE_BUCKETS: usize = 32768;
+const PAGE_SHIFT: usize = 12;
+
+#[inline]
+fn hash_page(page: usize) -> usize {
+    // 64-bit Fibonacci multiply spreads adjacent 4 KiB pages across distinct
+    // 64-byte cache lines of `PAGE_OWNER` to prevent false sharing.
+    ((page as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as usize
+}
+
+#[inline]
+fn page_bucket(vram_off: usize) -> usize {
+    hash_page(vram_off >> PAGE_SHIFT)
+}
+
+/// Per-slot lightweight mutex: 2 inline uncontended CAS instructions on an
+/// L1-exclusive cache line, falling back to `Mutex`/`Condvar` (zero spin
+/// starvation on Windows) when a remote flusher collides with the owner thread.
+struct SlotLock {
+    state: AtomicU32, // 0 = unlocked, 1 = locked, 2 = locked with waiters
+    mtx: Mutex<()>,
+    cv: Condvar,
+}
+
+impl SlotLock {
+    const fn new() -> Self {
+        Self { state: AtomicU32::new(0), mtx: Mutex::new(()), cv: Condvar::new() }
+    }
+
+    #[inline]
+    fn lock(&self) {
+        if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            self.lock_slow();
+        }
+    }
+
+    #[inline]
+    fn unlock(&self) {
+        if self.state.compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed).is_err() {
+            self.unlock_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+            if self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return;
+            }
+        }
+        let mut g = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match self.state.compare_exchange(0, 2, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(1) => {
+                    if self.state.compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+                        continue;
+                    }
+                }
+                Err(2) => {}
+                Err(_) => continue,
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unlock_slow(&self) {
+        let _g = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.store(0, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoalesceRun {
+    vram_off: usize,
+    buf_off: u16,
+    len: u16,
+}
+
+impl CoalesceRun {
+    const EMPTY: Self = Self { vram_off: 0, buf_off: 0, len: 0 };
+}
+
+struct CoalesceBuf {
+    mapped_base: usize,
+    heap_start: usize,
+    heap_stop: usize,
+    data_used: usize,
+    run_count: usize,
+    owned_pages_len: usize,
+    runs: [CoalesceRun; COALESCE_MAX_RUNS],
+    owned_pages: [u16; COALESCE_MAX_PAGES],
+    data: [u8; COALESCE_CAP],
+}
+
+impl CoalesceBuf {
+    const fn new() -> Self {
+        Self {
+            mapped_base: 0,
+            heap_start: 0,
+            heap_stop: 0,
+            data_used: 0,
+            run_count: 0,
+            owned_pages_len: 0,
+            runs: [CoalesceRun::EMPTY; COALESCE_MAX_RUNS],
+            owned_pages: [0; COALESCE_MAX_PAGES],
+            data: [0; COALESCE_CAP],
+        }
+    }
+
+    #[inline]
+    fn can_fit_data(&self, vram_off: usize, n: usize) -> bool {
+        if self.run_count == 0 {
+            return n <= COALESCE_CAP;
+        }
+        let last = self.runs[self.run_count - 1];
+        let l_start = last.vram_off;
+        let l_end = l_start + last.len as usize;
+        if vram_off == l_end {
+            return self.data_used + n <= COALESCE_CAP;
+        }
+        if vram_off >= l_start && vram_off < l_end {
+            let rel = vram_off - l_start;
+            let extra = (rel + n).saturating_sub(last.len as usize);
+            return self.data_used + extra <= COALESCE_CAP;
+        }
+        self.run_count < COALESCE_MAX_RUNS && self.data_used + n <= COALESCE_CAP
+    }
+
+    #[inline]
+    fn can_fit(&self, vram_off: usize, n: usize, p0: usize, p1: usize, my_tid: u8) -> bool {
+        let new_pages = usize::from(PAGE_OWNER[p0].load(Ordering::Relaxed) != my_tid)
+            + usize::from(p1 != p0 && PAGE_OWNER[p1].load(Ordering::Relaxed) != my_tid);
+        if self.owned_pages_len + new_pages > COALESCE_MAX_PAGES {
+            return false;
+        }
+        self.can_fit_data(vram_off, n)
+    }
+
+    #[inline]
+    fn record_owned_page(&mut self, bucket: u16) {
+        debug_assert!(self.owned_pages_len < COALESCE_MAX_PAGES);
+        self.owned_pages[self.owned_pages_len] = bucket;
+        self.owned_pages_len += 1;
+    }
+
+    #[inline]
+    fn release_owned_pages(&mut self, my_tid: u8) {
+        for i in 0..self.owned_pages_len {
+            let bucket = self.owned_pages[i] as usize;
+            debug_assert_eq!(PAGE_OWNER[bucket].load(Ordering::Relaxed), my_tid);
+            PAGE_OWNER[bucket].store(0, Ordering::Release);
+        }
+        self.owned_pages_len = 0;
+    }
+
+    /// Inserts `n` bytes for `vram_off` using `write_into(dst, n)` after
+    /// `can_fit_data(vram_off, n)` returned `true`. Contiguous forward writes
+    /// and contained/forward-extending overlaps merge directly into `last`;
+    /// backward overlaps and disjoint gaps append a new FIFO run (never
+    /// bridging unannounced gap bytes).
+    #[inline]
+    fn insert_with(&mut self, vram_off: usize, n: usize, write_into: impl FnOnce(*mut u8, usize)) {
+        debug_assert!(n > 0 && n <= COALESCE_CAP);
+        if self.run_count > 0 {
+            let last = &mut self.runs[self.run_count - 1];
+            let l_start = last.vram_off;
+            let l_end = l_start + last.len as usize;
+            if vram_off == l_end {
+                debug_assert!(self.data_used + n <= COALESCE_CAP);
+                // SAFETY: `self.data_used + n <= COALESCE_CAP`.
+                let dst = unsafe { self.data.as_mut_ptr().add(self.data_used) };
+                write_into(dst, n);
+                last.len += n as u16;
+                self.data_used += n;
+                return;
+            }
+            if vram_off >= l_start && vram_off < l_end {
+                let rel = vram_off - l_start;
+                let extra = (rel + n).saturating_sub(last.len as usize);
+                let dst_off = last.buf_off as usize + rel;
+                debug_assert!(dst_off + n <= COALESCE_CAP && self.data_used + extra <= COALESCE_CAP);
+                // SAFETY: `dst_off + n <= COALESCE_CAP`.
+                let dst = unsafe { self.data.as_mut_ptr().add(dst_off) };
+                write_into(dst, n);
+                last.len += extra as u16;
+                self.data_used += extra;
+                return;
+            }
+        }
+        debug_assert!(self.run_count < COALESCE_MAX_RUNS && self.data_used + n <= COALESCE_CAP);
+        let buf_off = self.data_used;
+        // SAFETY: `buf_off + n <= COALESCE_CAP`.
+        let dst = unsafe { self.data.as_mut_ptr().add(buf_off) };
+        write_into(dst, n);
+        self.runs[self.run_count] = CoalesceRun { vram_off, buf_off: buf_off as u16, len: n as u16 };
+        self.run_count += 1;
+        self.data_used += n;
+    }
+
+    #[inline]
+    fn drain_runs(&mut self, mut emit: impl FnMut(usize, &[u8])) {
+        for i in 0..self.run_count {
+            let run = self.runs[i];
+            let off = run.buf_off as usize;
+            let len = run.len as usize;
+            emit(run.vram_off, &self.data[off..off + len]);
+        }
+        self.run_count = 0;
+        self.data_used = 0;
+    }
+}
+
+#[repr(align(128))]
+struct CoalesceSlot {
+    lock: SlotLock,
+    inner: UnsafeCell<CoalesceBuf>,
+}
+
+// SAFETY: `inner` is exclusively accessed while `self.lock` is held.
+unsafe impl Sync for CoalesceSlot {}
+
+impl CoalesceSlot {
+    const fn new() -> Self {
+        Self { lock: SlotLock::new(), inner: UnsafeCell::new(CoalesceBuf::new()) }
+    }
+
+    #[inline]
+    fn lock(&self) -> CoalesceSlotGuard<'_> {
+        self.lock.lock();
+        CoalesceSlotGuard { slot: self }
+    }
+}
+
+struct CoalesceSlotGuard<'a> {
+    slot: &'a CoalesceSlot,
+}
+
+impl std::ops::Deref for CoalesceSlotGuard<'_> {
+    type Target = CoalesceBuf;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `self.slot.lock` is held exclusively by this guard.
+        unsafe { &*self.slot.inner.get() }
+    }
+}
+
+impl std::ops::DerefMut for CoalesceSlotGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: `self.slot.lock` is held exclusively by this guard.
+        unsafe { &mut *self.slot.inner.get() }
+    }
+}
+
+impl Drop for CoalesceSlotGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.slot.lock.unlock();
+    }
+}
+
+static COALESCE_SLOTS: [CoalesceSlot; MAX_COALESCE_SLOTS] = [const { CoalesceSlot::new() }; MAX_COALESCE_SLOTS];
+/// Bitmask of live threads that own a slot in `COALESCE_SLOTS`.
+static SLOT_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+/// Bitmask of slots in `COALESCE_SLOTS` that currently hold buffered writes.
+/// Bit `k` is set/cleared strictly while holding `COALESCE_SLOTS[k].lock`.
+static COALESCE_PENDING: AtomicU64 = AtomicU64::new(0);
+/// 4 KiB page-ownership directory: `0` => unowned, `1..=64` => `slot_idx + 1`.
+static PAGE_OWNER: [AtomicU8; PAGE_BUCKETS] = [const { AtomicU8::new(0) }; PAGE_BUCKETS];
+
+#[cfg(test)]
+static COALESCE_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn allocate_coalesce_slot() -> usize {
+    let mut cur = SLOT_ALLOCATED.load(Ordering::Relaxed);
+    loop {
+        let free = !cur;
+        if free == 0 {
+            return NO_COALESCE_SLOT;
+        }
+        let idx = free.trailing_zeros() as usize;
+        let bit = 1u64 << idx;
+        match SLOT_ALLOCATED.compare_exchange_weak(cur, cur | bit, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return idx,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct CoalesceTls {
+    slot: std::cell::Cell<usize>,
+}
+
+impl Drop for CoalesceTls {
+    fn drop(&mut self) {
+        let idx = self.slot.get();
+        if idx != NO_COALESCE_SLOT {
+            flush_slot(idx);
+            SLOT_ALLOCATED.fetch_and(!(1u64 << idx), Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static COALESCE_TLS: CoalesceTls = const {
+        CoalesceTls { slot: std::cell::Cell::new(NO_COALESCE_SLOT) }
+    };
+}
+
+#[inline]
+fn my_coalesce_slot() -> usize {
+    COALESCE_TLS
+        .try_with(|tls| {
+            let idx = tls.slot.get();
+            if idx != NO_COALESCE_SLOT {
+                idx
+            } else {
+                let assigned = allocate_coalesce_slot();
+                if assigned != NO_COALESCE_SLOT {
+                    tls.slot.set(assigned);
+                }
+                assigned
+            }
+        })
+        .unwrap_or(NO_COALESCE_SLOT)
+}
+
+#[inline]
+fn my_coalesce_slot_if_assigned() -> usize {
+    COALESCE_TLS.try_with(|tls| tls.slot.get()).unwrap_or(NO_COALESCE_SLOT)
+}
+
+/// Flushes a locked slot's coalesced runs to ReBAR VRAM in strict FIFO order
+/// under a single `enter_epoch()` + `_mm_sfence()`, then releases its
+/// `PAGE_OWNER` entries and clears its `COALESCE_PENDING` bit.
+/// Zero TLS access: safe to invoke from `CoalesceTls::drop` or remotely.
+#[inline(never)]
+fn flush_slot_locked(slot_idx: usize, buf: &mut CoalesceBuf) {
+    let my_tid = (slot_idx + 1) as u8;
+    if buf.run_count == 0 {
+        buf.release_owned_pages(my_tid);
+        return;
+    }
+    let mapped = buf.mapped_base as *mut u8;
+    let shard = slot_idx & (IN_FLIGHT_SHARDS - 1);
+    let _guard = enter_epoch_with_shard(shard);
+    if !heapfeed_fast_on() || !DIRECT_DIRTY.load(Ordering::Relaxed) {
+        DIRECT_DIRTY.store(true, Ordering::Release);
+    }
+    buf.drain_runs(|vram_off, bytes| {
+        // SAFETY: `mapped` covers `[heap_start, heap_stop)` of persistently
+        // mapped ReBAR `GPU_UPLOAD` VRAM and `vram_off + bytes.len() <= heap_stop - heap_start`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.add(vram_off), bytes.len());
+        }
+    });
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: baseline SSE `sfence` drains Write-Combining fill buffers for
+    // the coalesced batch before `InFlightGuard` drops.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    drop(_guard);
+    #[cfg(test)]
+    COALESCE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+    buf.release_owned_pages(my_tid);
+    COALESCE_PENDING.fetch_and(!(1u64 << slot_idx), Ordering::Release);
+}
+
+/// Flushes `COALESCE_SLOTS[slot_idx]` (callable by the owner thread, a
+/// colliding writer, `Host::submit`, or `CoalesceTls::drop`).
+#[inline(never)]
+fn flush_slot(slot_idx: usize) {
+    let mut buf = COALESCE_SLOTS[slot_idx].lock();
+    flush_slot_locked(slot_idx, &mut buf);
+}
+
+/// Flushes any buffered `<256 B` ReBAR writes on the calling thread (e.g. at
+/// `HostList::close()` so recording threads flush in parallel before submit).
+#[inline]
+pub(crate) fn flush_current_thread() {
+    let idx = my_coalesce_slot_if_assigned();
+    if idx != NO_COALESCE_SLOT && (COALESCE_PENDING.load(Ordering::Acquire) & (1u64 << idx)) != 0 {
+        flush_slot(idx);
+    }
+}
+
+/// Flushes every thread's pending `<256 B` ReBAR coalesce slot (called at
+/// `take_for_send`, `send`, `cards_own`, and `written_direct_all` so
+/// non-submitting `T_update` worker threads are always visible before GPU use).
+#[inline(never)]
+pub(crate) fn flush_all_coalesce() {
+    let mut mask = COALESCE_PENDING.load(Ordering::Acquire);
+    while mask != 0 {
+        let k = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        flush_slot(k);
+    }
+}
+
+/// Flushes any slot owning a 4 KiB page bucket overlapping `[off, off + len)`
+/// before a `>=256 B` direct ReBAR write lands, preserving exact happens-before
+/// overwrite order across all threads.
+#[inline(never)]
+fn flush_overlapping_slots(off: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first_page = off >> PAGE_SHIFT;
+    let last_page = off.saturating_add(len - 1) >> PAGE_SHIFT;
+    let num_pages = last_page - first_page + 1;
+    if num_pages > 64 {
+        flush_all_coalesce();
+        return;
+    }
+    let mut flushed_mask = 0u64;
+    for page in first_page..=last_page {
+        let owner = PAGE_OWNER[hash_page(page)].load(Ordering::Acquire);
+        if owner != 0 {
+            let slot = (owner - 1) as usize;
+            let bit = 1u64 << slot;
+            if flushed_mask & bit == 0 {
+                flush_slot(slot);
+                flushed_mask |= bit;
+            }
+        }
+    }
+}
+
+/// Buffers a `<256 B` ReBAR write `[a, a + n)` into this thread's 16 KiB
+/// coalesce ring, maintaining 4 KiB page-ownership coherence across threads.
+/// Returns `false` if all 64 slots are occupied or contention exceeded retries
+/// (caller falls back to direct ReBAR write).
+#[inline]
+fn try_coalesce_rebar(start: usize, stop: usize, mapped_base: usize, a: usize, n: usize) -> bool {
+    let slot_idx = my_coalesce_slot();
+    if slot_idx == NO_COALESCE_SLOT {
+        return false;
+    }
+    let my_tid = (slot_idx + 1) as u8;
+    let vram_off = a - start;
+    let p0 = page_bucket(vram_off);
+    let p1 = page_bucket(vram_off + n - 1);
+    for _ in 0..4 {
+        let mut buf = COALESCE_SLOTS[slot_idx].lock();
+        if buf.run_count > 0 && (buf.mapped_base != mapped_base || buf.heap_start != start || buf.heap_stop != stop) {
+            flush_slot_locked(slot_idx, &mut buf);
+        }
+        if buf.run_count > 0 && !buf.can_fit(vram_off, n, p0, p1, my_tid) {
+            flush_slot_locked(slot_idx, &mut buf);
+        }
+        // Check both page buckets before claiming either to avoid AB-BA livelock.
+        let o0 = PAGE_OWNER[p0].load(Ordering::Acquire);
+        if o0 != 0 && o0 != my_tid {
+            drop(buf);
+            flush_slot((o0 - 1) as usize);
+            continue;
+        }
+        let o1 = if p1 != p0 { PAGE_OWNER[p1].load(Ordering::Acquire) } else { o0 };
+        if p1 != p0 && o1 != 0 && o1 != my_tid {
+            drop(buf);
+            flush_slot((o1 - 1) as usize);
+            continue;
+        }
+        if o0 == 0 {
+            match PAGE_OWNER[p0].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => buf.record_owned_page(p0 as u16),
+                Err(other) => {
+                    drop(buf);
+                    if other != 0 && other != my_tid {
+                        flush_slot((other - 1) as usize);
+                    }
+                    continue;
+                }
+            }
+        }
+        if p1 != p0 && o1 == 0 {
+            match PAGE_OWNER[p1].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => buf.record_owned_page(p1 as u16),
+                Err(other) => {
+                    if buf.run_count == 0 {
+                        buf.release_owned_pages(my_tid);
+                    }
+                    drop(buf);
+                    if other != 0 && other != my_tid {
+                        flush_slot((other - 1) as usize);
+                    }
+                    continue;
+                }
+            }
+        }
+        let was_empty = buf.run_count == 0;
+        if was_empty {
+            buf.mapped_base = mapped_base;
+            buf.heap_start = start;
+            buf.heap_stop = stop;
+        }
+        buf.insert_with(vram_off, n, |dst, len| take(a, dst, len));
+        if was_empty {
+            COALESCE_PENDING.fetch_or(1u64 << slot_idx, Ordering::Release);
+        }
+        return true;
+    }
+    false
 }
 
 /// Waits for every `written()` copy in `slot` to finish before submitting the
@@ -610,7 +1205,16 @@ const HELD_US: usize = 2 * EVENTS + 5;
 #[inline]
 fn heapfeed_fast_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    heapfeed_fast_on_init(&ON)
+}
+
+#[cold]
+#[inline(never)]
+fn heapfeed_fast_on_init(cell: &OnceLock<bool>) -> bool {
+    *cell.get_or_init(|| {
         !matches!(
             std::env::var("LARP_HEAPFEED_FAST").ok().as_deref().map(str::trim),
             Some("0" | "false" | "off" | "no")
@@ -972,9 +1576,26 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Lock-free reference to the fed heap card buffer and `(start, bytes)` once initialized.
+/// `FED` is written before `RANGE[1]` (`Release`), so `RANGE[1]` (`Acquire`) guarantees both
+/// `RANGE[0]` and `FED.get()` are live for the rest of the run with zero mutex/COM ref churn.
+#[inline]
+pub(crate) fn card_buffer_ref() -> Option<(&'static ID3D12Resource, u64, u64)> {
+    let end = RANGE[1].load(Ordering::Acquire);
+    if end == 0 {
+        return None;
+    }
+    let start = RANGE[0].load(Ordering::Relaxed);
+    let shadow = FED.get()?;
+    Some((&shadow.buffer, start, end.saturating_sub(start)))
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
+    if let Some((buf, start, len)) = card_buffer_ref() {
+        return Some((buf.clone(), start, len));
+    }
     let feed = feed();
     let heap = feed.heap.as_ref()?;
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
@@ -1057,6 +1678,9 @@ fn written_direct_all(ranges: &[(usize, usize, Event)]) -> bool {
     if !shares(stop, mapped_base, checking, batch_bytes(ranges), fastcopy::min_bytes()) {
         return false;
     }
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        flush_all_coalesce();
+    }
     let _guard = enter_epoch();
     let heap = (start, stop, mapped_base);
     let mut plan = Plan::default();
@@ -1113,14 +1737,25 @@ fn shareable(pieces: &[fastcopy::Piece], min: usize) -> bool {
 }
 
 fn land(plan: &Plan, min: usize, pool: &'static fastcopy::Pool, copier: Copiers, mut tally: impl FnMut(usize, u64)) -> Option<bool> {
+    const PREFETCH_AHEAD: usize = 6;
     let landed = if shareable(&plan.pieces, min) { pool.run(&plan.pieces, copier.in_place) } else { None };
+    if landed.is_none() {
+        for p in plan.pieces.iter().take(PREFETCH_AHEAD) {
+            crate::safecopy::prefetch_range(p.src as *const u8, p.len);
+        }
+    }
     for &step in &plan.steps {
         match step {
             Step::Copy(i) => {
                 let p = plan.pieces[i];
                 let fell = match &landed {
                     Some(landed) => landed.faulted[i],
-                    None => !(copier.in_place)(p.src, p.dst as *mut u8, p.len),
+                    None => {
+                        if let Some(ahead) = plan.pieces.get(i + PREFETCH_AHEAD) {
+                            crate::safecopy::prefetch_range(ahead.src as *const u8, ahead.len);
+                        }
+                        !(copier.in_place)(p.src, p.dst as *mut u8, p.len)
+                    }
                 };
                 if fell {
                     tally(FAULTED, 1);
@@ -1175,6 +1810,7 @@ fn direct_plan(ranges: &[(usize, usize, Event)], heap: (usize, usize, usize), ow
 /// under `FEED`, then `take()` runs in parallel outside `FEED` guarded by
 /// `IN_FLIGHT[epoch]`, so `take_for_send`/`send` wait only for copies queued
 /// prior to draining.
+#[inline]
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -1191,55 +1827,89 @@ pub fn written(address: usize, len: usize, event: Event) {
     let checking = check_on();
     #[cfg(not(feature = "diagnostics"))]
     let checking = false;
-    // Lock-free ReBAR GPU_UPLOAD direct write fast path: skips `FEED.lock()`
-    // completely via a SeqCst Dekker epoch handoff against `take_for_send`/`send`
-    // and a thread-local `cards_own` snapshot.
+    // Lock-free ReBAR GPU_UPLOAD fast path: `<256 B` writes buffer into this
+    // thread's 16 KiB WB coalesce ring; `>=256 B` writes bypass straight to
+    // ReBAR BAR1 VRAM after flushing any colliding buffered pages.
     if stop != 0 && mapped_base != 0 && !checking {
         let from = address.max(start);
         let to = end.min(stop);
         if from < to {
-            let _guard = enter_epoch();
-            if !heapfeed_fast_on() || !DIRECT_DIRTY.load(Ordering::Relaxed) {
-                DIRECT_DIRTY.store(true, Ordering::Release);
-            }
-            let mut kept = 0usize;
-            let mut copy_outside = |own: &[(usize, usize)]| {
-                for_each_outside(from, to, own, |a, b| {
-                    let n = b - a;
-                    // SAFETY: `mapped_base` covers `[start, stop)` of persistently mapped
-                    // ReBAR `GPU_UPLOAD` VRAM and `start <= a < b <= stop`.
-                    let dst = unsafe { (mapped_base as *mut u8).add(a - start) };
-                    take(a, dst, n);
-                    kept += n;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, n as u64);
-                    true
-                });
-            };
-            if shard_inflight_on() {
-                with_cards_own_here(copy_outside);
-            } else {
-                let own = cards_own_here();
-                copy_outside(&own);
-            }
-            // When `heapfeed_fast_on()`, skip the redundant per-write `_mm_sfence()`:
-            // `_guard`'s Drop immediately executes `IN_FLIGHT[slot].fetch_sub(1, SeqCst)`
-            // (`lock xadd` on x86-64), which is strictly stronger than `sfence` and
-            // flushes all CPU Write-Combining buffers before `wait_in_flight` returns.
-            if kept > 0 && !heapfeed_fast_on() {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    std::arch::x86_64::_mm_sfence();
-                }
-            }
-            let passed = to - from;
-            if kept < passed {
-                count(REFUSED, 1);
-                count(REFUSED + 1, (passed - kept) as u64);
-            }
+            written_rebar_fast(start, stop, mapped_base, from, to, event);
         }
         return;
     }
+    written_fallback(address, len, end, start, stop, mapped_base, event);
+}
+
+#[inline]
+fn direct_write_rebar(start: usize, mapped_base: usize, a: usize, n: usize) {
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        flush_overlapping_slots(a - start, n);
+    }
+    let _guard = enter_epoch();
+    if !heapfeed_fast_on() || !DIRECT_DIRTY.load(Ordering::Relaxed) {
+        DIRECT_DIRTY.store(true, Ordering::Release);
+    }
+    // SAFETY: `mapped_base` covers `[start, stop)` of persistently mapped
+    // ReBAR `GPU_UPLOAD` VRAM and `start <= a < a + n <= stop`.
+    let dst = unsafe { (mapped_base as *mut u8).add(a - start) };
+    take(a, dst, n);
+    // When `heapfeed_fast_on()`, skip the redundant per-write `_mm_sfence()`:
+    // `_guard`'s Drop immediately executes `IN_FLIGHT[slot].fetch_sub(1, SeqCst)`
+    // (`lock xadd` on x86-64), which is strictly stronger than `sfence` and
+    // flushes all CPU Write-Combining buffers before `wait_in_flight` returns.
+    if !heapfeed_fast_on() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
+
+#[inline]
+fn written_rebar_fast(start: usize, stop: usize, mapped_base: usize, from: usize, to: usize, event: Event) {
+    let use_coalesce = coalesce_on();
+    let mut kept = 0usize;
+    let mut copy_outside = |own: &[(usize, usize)]| {
+        for_each_outside(from, to, own, |a, b| {
+            let n = b - a;
+            if n < COALESCE_MAX && use_coalesce && try_coalesce_rebar(start, stop, mapped_base, a, n) {
+                // Buffered in this thread's 16 KiB WB coalesce ring.
+            } else {
+                direct_write_rebar(start, mapped_base, a, n);
+            }
+            kept += n;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, n as u64);
+            true
+        });
+    };
+    if shard_inflight_on() {
+        with_cards_own_here(copy_outside);
+    } else {
+        let own = cards_own_here();
+        copy_outside(&own);
+    }
+    let passed = to - from;
+    if kept < passed {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (passed - kept) as u64);
+    }
+}
+
+/// Outlined non-ReBAR / diagnostics / pre-fill fallback so the hot ReBAR
+/// fast path stays tiny and immune to PGO cold-code bloat.
+#[cold]
+#[inline(never)]
+fn written_fallback(
+    address: usize,
+    len: usize,
+    end: usize,
+    start: usize,
+    stop: usize,
+    mapped_base: usize,
+    event: Event,
+) {
     // `LARP_INPLACE=1`: resolve placed section buffers for cache write-backs
     // and transient releases before taking `FEED` (skip when direct ReBAR
     // `GPU_UPLOAD` is active since direct VRAM writes beat copy-queue DMA).
@@ -1412,10 +2082,31 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         // Copy reserved pieces (or direct ReBAR BAR1 writes) in parallel outside `FEED`.
-        for &pt in &inline_copies[..inline_len] {
+        const PREFETCH_AHEAD: usize = 4;
+        let inline = &inline_copies[..inline_len];
+        for pt in inline
+            .iter()
+            .chain(spill_copies.iter())
+            .take(PREFETCH_AHEAD)
+        {
+            crate::safecopy::prefetch_range(pt.src as *const u8, pt.len);
+        }
+        for (i, &pt) in inline.iter().enumerate() {
+            let ahead_idx = i + PREFETCH_AHEAD;
+            let spill_ahead = || {
+                ahead_idx
+                    .checked_sub(inline.len())
+                    .and_then(|j| spill_copies.get(j))
+            };
+            if let Some(ahead) = inline.get(ahead_idx).or_else(spill_ahead) {
+                crate::safecopy::prefetch_range(ahead.src as *const u8, ahead.len);
+            }
             pt.run();
         }
-        for &pt in &spill_copies {
+        for (i, &pt) in spill_copies.iter().enumerate() {
+            if let Some(ahead) = spill_copies.get(i + PREFETCH_AHEAD) {
+                crate::safecopy::prefetch_range(ahead.src as *const u8, ahead.len);
+            }
             pt.run();
         }
         if direct_write {
@@ -1456,6 +2147,9 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        flush_all_coalesce();
+    }
     let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
     own.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
@@ -2490,14 +3184,17 @@ fn lie_line(frames: f64) {
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
         || DIRECT_DIRTY.load(Ordering::Acquire)
-        || (MAPPED_BASE.load(Ordering::Acquire) != 0
-            && (IN_FLIGHT[0].load(Ordering::Acquire) != 0 || IN_FLIGHT[1].load(Ordering::Acquire) != 0))
+        || COALESCE_PENDING.load(Ordering::Acquire) != 0
+        || (MAPPED_BASE.load(Ordering::Acquire) != 0 && any_in_flight_either())
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        flush_all_coalesce();
+    }
     if MAPPED_BASE.load(Ordering::Acquire) != 0 && !QUEUED.load(Ordering::Acquire) {
         DIRECT_DIRTY.store(false, Ordering::Release);
         let slot = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
@@ -2529,6 +3226,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if COALESCE_PENDING.load(Ordering::Acquire) != 0 {
+        flush_all_coalesce();
+    }
     if MAPPED_BASE.load(Ordering::Acquire) != 0 && !QUEUED.load(Ordering::Acquire) {
         DIRECT_DIRTY.store(false, Ordering::Release);
         let slot = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
@@ -2576,13 +3276,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             }
         } else if q.arena.is_none() {
             if let Some(buf) = keep::keep(q.buffer, number) {
-                crate::host::retire(buf);
+                crate::host::retire_release(0, buf);
             }
         }
     }
-    if !in_place.is_empty() {
-        crate::host::retire(in_place);
-    }
+    crate::host::retire_release_many(in_place.into_iter().map(|buf| (0, buf)));
 }
 
 #[cfg(test)]
@@ -2920,5 +3618,523 @@ mod fast_copy_tests {
             plan.steps,
             vec![c(0), n(e, 1), n(e + 1, 0x100), c(1), n(e, 1), n(e + 1, 0x600), c(2), n(e, 1), n(e + 1, 0x700), n(REFUSED, 1), n(REFUSED + 1, 0x200)]
         );
+    }
+}
+
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::sync::mpsc;
+
+    /// Serializes integration tests that assert exact buffering/flush timing
+    /// against the shared `COALESCE_SLOTS` / `COALESCE_FLUSHES` globals.
+    static COALESCE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 3)) as u8)).collect()
+    }
+
+    fn apply_buf(buf: &mut CoalesceBuf, card: &mut [u8], flushes: &mut usize, vram_off: usize, bytes: &[u8]) {
+        if !buf.can_fit_data(vram_off, bytes.len()) {
+            *flushes += 1;
+            buf.drain_runs(|off, data| card[off..off + data.len()].copy_from_slice(data));
+        }
+        buf.insert_with(vram_off, bytes.len(), |dst, len| unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len);
+        });
+    }
+
+    #[test]
+    fn coalesce_buf_contiguous_merges_into_single_run() {
+        let mut buf = Box::new(CoalesceBuf::new());
+        let mut card = vec![0xA5u8; 4096];
+        let mut flushes = 0usize;
+        let mut expected = card.clone();
+
+        for i in 0..16usize {
+            let chunk = pattern(64, (i as u8).wrapping_mul(7).wrapping_add(1));
+            let off = 128 + i * 64;
+            expected[off..off + 64].copy_from_slice(&chunk);
+            apply_buf(&mut buf, &mut card, &mut flushes, off, &chunk);
+        }
+
+        assert_eq!(flushes, 0, "contiguous writes under 16 KiB must not flush early");
+        assert_eq!(buf.run_count, 1, "16 contiguous writes must merge into 1 run");
+        assert_eq!(buf.data_used, 16 * 64);
+
+        let mut emitted = Vec::new();
+        buf.drain_runs(|off, data| {
+            emitted.push((off, data.len()));
+            card[off..off + data.len()].copy_from_slice(data);
+        });
+        assert_eq!(emitted, vec![(128, 16 * 64)]);
+        assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn coalesce_buf_overlapping_overwrites_preserve_exact_order() {
+        let mut buf = Box::new(CoalesceBuf::new());
+        let mut card = vec![0x5Au8; 4096];
+        let mut flushes = 0usize;
+        let mut expected = card.clone();
+
+        let writes: &[(usize, Vec<u8>)] = &[
+            // Initial run [100..228)
+            (100, vec![0x11; 128]),
+            // Contained overwrite [132..196) -> merges in-place
+            (132, vec![0x22; 64]),
+            // Forward-extending overlap [196..260) -> extends [100..260)
+            (196, vec![0x33; 64]),
+            // Partial forward overlap extending further [240..300) -> extends [100..300)
+            (240, vec![0x44; 60]),
+            // Backward straddling overlap [80..150) -> FIFO run after [100..300)
+            (80, vec![0x55; 70]),
+            // Disjoint write [1024..1088)
+            (1024, vec![0x66; 64]),
+            // Interleaved overwrite hitting earlier range [120..210)
+            (120, vec![0x77; 90]),
+            // Contiguous extend onto the interleaved overwrite [210..250)
+            (210, vec![0x88; 40]),
+        ];
+
+        for (off, bytes) in writes {
+            expected[*off..*off + bytes.len()].copy_from_slice(bytes);
+            apply_buf(&mut buf, &mut card, &mut flushes, *off, bytes);
+        }
+
+        assert_eq!(flushes, 0);
+        // Runs: [100..300), [80..150), [1024..1088), [120..250) -> 4 runs total
+        assert_eq!(buf.run_count, 4);
+
+        buf.drain_runs(|off, data| card[off..off + data.len()].copy_from_slice(data));
+        assert_eq!(card, expected, "FIFO replay must match exact sequential overwrite order");
+    }
+
+    #[test]
+    fn coalesce_buf_preserves_unannounced_gaps_and_flushes_on_run_overflow() {
+        let mut buf = Box::new(CoalesceBuf::new());
+        let mut card = vec![0xEEu8; 64 * 1024];
+        let mut flushes = 0usize;
+        let mut expected = card.clone();
+
+        // Fill all COALESCE_MAX_RUNS (64) disjoint runs separated by 128-byte gaps.
+        for i in 0..COALESCE_MAX_RUNS {
+            let off = i * 256;
+            let bytes = pattern(64, i as u8 + 1);
+            expected[off..off + 64].copy_from_slice(&bytes);
+            apply_buf(&mut buf, &mut card, &mut flushes, off, &bytes);
+        }
+        assert_eq!(flushes, 0);
+        assert_eq!(buf.run_count, COALESCE_MAX_RUNS);
+
+        // 65th disjoint write (gap-run overflow) triggers exactly 1 flush of all 64 prior runs.
+        let extra_off = COALESCE_MAX_RUNS * 256;
+        let extra_bytes = pattern(64, 0xCC);
+        expected[extra_off..extra_off + 64].copy_from_slice(&extra_bytes);
+        apply_buf(&mut buf, &mut card, &mut flushes, extra_off, &extra_bytes);
+
+        assert_eq!(flushes, 1, "65th disjoint run must trigger a single batch flush");
+        assert_eq!(buf.run_count, 1);
+        // Unannounced gaps between the first 64 runs must remain untouched 0xEE sentinels.
+        for i in 0..COALESCE_MAX_RUNS {
+            let gap_start = i * 256 + 64;
+            assert!(
+                card[gap_start..gap_start + 192].iter().all(|&b| b == 0xEE),
+                "gap after run {i} was clobbered"
+            );
+        }
+
+        buf.drain_runs(|off, data| card[off..off + data.len()].copy_from_slice(data));
+        assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn coalesce_buf_ring_byte_overflow_flushes_and_preserves_all_bytes() {
+        let mut buf = Box::new(CoalesceBuf::new());
+        let total_chunks = 70usize; // 70 * 255 = 17,850 > 16,384 (COALESCE_CAP)
+        let mut card = vec![0x00u8; total_chunks * 255 + 512];
+        let mut expected = card.clone();
+        let mut flushes = 0usize;
+
+        for i in 0..total_chunks {
+            let off = i * 255;
+            let bytes = pattern(255, (i as u8).wrapping_mul(13).wrapping_add(3));
+            expected[off..off + 255].copy_from_slice(&bytes);
+            apply_buf(&mut buf, &mut card, &mut flushes, off, &bytes);
+            if i == 63 {
+                // 64 * 255 = 16,320 <= 16,384: still fits in 1 merged run!
+                assert_eq!(flushes, 0);
+                assert_eq!(buf.run_count, 1);
+                assert_eq!(buf.data_used, 64 * 255);
+            } else if i == 64 {
+                // 65th 255-byte write overflows 16 KiB -> flushes 16,320 B under 1 flush!
+                assert_eq!(flushes, 1);
+                assert_eq!(buf.run_count, 1);
+                assert_eq!(buf.data_used, 255);
+                assert_eq!(&card[..64 * 255], &expected[..64 * 255]);
+            }
+        }
+        assert_eq!(flushes, 1);
+        buf.drain_runs(|off, data| card[off..off + data.len()].copy_from_slice(data));
+        assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn rebar_fast_coalesces_snapshots_handles_range_mismatch_and_explicit_flush() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        let mut title = pattern(64 * 1024, 0x21);
+        let mut card_a = vec![0xCCu8; 64 * 1024];
+        let mut card_b = vec![0xDDu8; 64 * 1024];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped_a = card_a.as_mut_ptr() as usize;
+        let mapped_b = card_b.as_mut_ptr() as usize;
+
+        let before_flushes = COALESCE_FLUSHES.load(Ordering::Relaxed);
+
+        // 16 contiguous 64-byte writes + snapshot isolation against later title mutation.
+        let snapshot_0_1024 = title[0..1024].to_vec();
+        for i in 0..16usize {
+            let addr = start + i * 64;
+            written_rebar_fast(start, stop, mapped_a, addr, addr + 64, Event::WriteBack);
+        }
+        // Mutate title memory AFTER written_rebar_fast but BEFORE flush: VRAM must receive snapshot!
+        title[0..1024].fill(0xFF);
+
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), before_flushes, "writes must remain buffered");
+        assert!(COALESCE_PENDING.load(Ordering::Acquire) != 0, "COALESCE_PENDING must reflect buffered data");
+        assert!(queued(), "queued() must return true while coalesce slot is pending");
+        assert!(card_a[0..1024].iter().all(|&b| b == 0xCC), "VRAM should not be written before flush");
+
+        // Explicit list-close flush flushes all 16 merged writes under ONE enter_epoch + sfence.
+        flush_current_thread();
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), before_flushes + 1);
+        assert_eq!(&card_a[0..1024], &snapshot_0_1024[..]);
+        assert!(card_a[1024..2048].iter().all(|&b| b == 0xCC), "untouched bytes must remain sentinel");
+
+        // Range/mapping mismatch: buffer write to card_a, then write to card_b -> card_a flushes immediately!
+        let f1 = COALESCE_FLUSHES.load(Ordering::Relaxed);
+        written_rebar_fast(start, stop, mapped_a, start + 4096, start + 4096 + 92, Event::WriteBack);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f1);
+        written_rebar_fast(start, stop, mapped_b, start + 8192, start + 8192 + 48, Event::RecordPool);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f1 + 1, "mapping mismatch must flush prior slot");
+        assert_eq!(&card_a[4096..4096 + 92], &title[4096..4096 + 92]);
+        assert!(card_b[8192..8192 + 48].iter().all(|&b| b == 0xDD), "new write to card_b stays buffered");
+
+        flush_current_thread();
+        assert_eq!(&card_b[8192..8192 + 48], &title[8192..8192 + 48]);
+    }
+
+    #[test]
+    fn rebar_fast_256_byte_bypass_and_overlap_coherence() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        let mut title = pattern(512 * 1024, 0x37);
+        let mut card = vec![0xBBu8; 512 * 1024];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+
+        let f0 = COALESCE_FLUSHES.load(Ordering::Relaxed);
+
+        // 255 B write stays buffered (strict `< 256` boundary).
+        written_rebar_fast(start, stop, mapped, start + 0, start + 255, Event::Material);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f0);
+        assert!(card[0..255].iter().all(|&b| b == 0xBB));
+
+        // 256 B write to a disjoint 4 KiB page bypasses immediately without flushing the 255 B write!
+        let disjoint_off = 16 * 1024;
+        written_rebar_fast(start, stop, mapped, start + disjoint_off, start + disjoint_off + 256, Event::WriteBack);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f0, "disjoint >=256 B bypass must not flush unrelated slot");
+        assert_eq!(&card[disjoint_off..disjoint_off + 256], &title[disjoint_off..disjoint_off + 256]);
+        assert!(card[0..255].iter().all(|&b| b == 0xBB), "unrelated 255 B write remains buffered");
+
+        // Now overwrite title[0..256] with NEW bytes and issue a 256 B bypass on the SAME page:
+        // must flush the older buffered 255 B FIRST so the newer 256 B write wins permanently!
+        title[0..256].fill(0x99);
+        written_rebar_fast(start, stop, mapped, start + 0, start + 256, Event::WriteBack);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f0 + 1, "overlapping >=256 B bypass must flush colliding slot first");
+        assert!(card[0..256].iter().all(|&b| b == 0x99));
+
+        // Later explicit flush must NOT clobber the 256 B write with stale bytes.
+        flush_current_thread();
+        assert!(card[0..256].iter().all(|&b| b == 0x99));
+
+        // Large >256 KiB (>64 pages) bypass flushes any pending slot and writes all bytes.
+        let f1 = COALESCE_FLUSHES.load(Ordering::Relaxed);
+        written_rebar_fast(start, stop, mapped, start + 64, start + 128, Event::Material);
+        title[0..300 * 1024].fill(0x42);
+        written_rebar_fast(start, stop, mapped, start, start + 300 * 1024, Event::Flip);
+        assert_eq!(COALESCE_FLUSHES.load(Ordering::Relaxed), f1 + 1);
+        assert!(card[0..300 * 1024].iter().all(|&b| b == 0x42));
+        flush_all_coalesce();
+        assert!(card[0..300 * 1024].iter().all(|&b| b == 0x42));
+    }
+
+    #[test]
+    fn rebar_fast_submit_flushes_parked_non_submitting_worker_thread() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        let title = Arc::new(pattern(16 * 1024, 0x51));
+        let mut card = vec![0xAAu8; 16 * 1024];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+
+        // Simulate a T_update worker that buffers <256 B writes and parks without ever
+        // calling HostList::close() or exiting before Host::submit runs.
+        let worker = std::thread::spawn(move || {
+            written_rebar_fast(start, stop, mapped, start + 128, start + 128 + 92, Event::WriteBack);
+            written_rebar_fast(start, stop, mapped, start + 4096, start + 4096 + 48, Event::RecordPool);
+            done_tx.send(()).unwrap();
+            exit_rx.recv().unwrap();
+        });
+
+        done_rx.recv().unwrap();
+        assert!(COALESCE_PENDING.load(Ordering::Acquire) != 0);
+        assert!(queued(), "queued() must see parked worker's pending writes");
+
+        // Submitter drains all coalesce slots while worker is still parked alive.
+        flush_all_coalesce();
+        assert_eq!(COALESCE_PENDING.load(Ordering::Acquire), 0);
+        assert_eq!(&card[128..128 + 92], &title[128..128 + 92]);
+        assert_eq!(&card[4096..4096 + 48], &title[4096..4096 + 48]);
+
+        exit_tx.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rebar_fast_thread_exit_drop_flushes_and_reuses_slots_beyond_64_threads() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        let threads = MAX_COALESCE_SLOTS + 16; // 80 sequential threads > 64 slot cap
+        let stride = 128usize;
+        let title = pattern(threads * stride, 0x73);
+        let mut card = vec![0x00u8; threads * stride];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+
+        for t in 0..threads {
+            let off = t * stride;
+            let addr = start + off;
+            std::thread::spawn(move || {
+                // Deliberately exit WITHOUT calling flush_current_thread() or flush_all_coalesce().
+                written_rebar_fast(start, stop, mapped, addr, addr + 92, Event::WriteBack);
+            })
+            .join()
+            .expect("worker thread must not panic during TLS Drop flush");
+        }
+
+        assert_eq!(COALESCE_PENDING.load(Ordering::Acquire), 0, "all exiting threads must flush on Drop");
+        for t in 0..threads {
+            let off = t * stride;
+            assert_eq!(&card[off..off + 92], &title[off..off + 92], "thread {t} bytes missing after TLS Drop");
+            assert!(card[off + 92..off + stride].iter().all(|&b| b == 0x00), "thread {t} gap clobbered");
+        }
+        // Verify all page buckets touched by those threads were released cleanly.
+        for page in 0..=((threads * stride - 1) >> PAGE_SHIFT) {
+            assert_eq!(PAGE_OWNER[hash_page(page)].load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn rebar_fast_cross_thread_happens_before_overwrite_never_reorders() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        // Simulate `material_binding` (Thread B writes V_old 128 B) -> `material_param_set`
+        // (Thread A writes V_new 128 B or 512 B) -> `setters_done` -> Thread B `HostList::close()`
+        // -> `Host::submit` across 120 rounds with alternating thread roles.
+        let mut title = vec![0u8; 8192];
+        let mut card = vec![0u8; 8192];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+
+        for round in 0..120u8 {
+            let (tx1, rx1) = mpsc::channel();
+            let (tx2, rx2) = mpsc::channel();
+            let off = ((round as usize) % 2) * 4096 + 64;
+            let setter_len = if round % 3 == 0 { 512 } else { 128 };
+            let old_val = round.wrapping_mul(3).wrapping_add(1);
+            let new_val = old_val ^ 0xFF;
+
+            let title_ptr = title.as_mut_ptr() as usize;
+            let binder = std::thread::spawn(move || {
+                // Step 1: binder sees V_old in title memory and announces 128 B.
+                unsafe { std::ptr::write_bytes((title_ptr + off) as *mut u8, old_val, setter_len) };
+                written_rebar_fast(start, stop, mapped, start + off, start + off + 128, Event::Material);
+                // Hand off to setter (happens-before edge).
+                tx1.send(()).unwrap();
+                // Wait for setter to finish (`setters_done`).
+                rx2.recv().unwrap();
+                // Step 3: binder closes its list (`HostList::close`).
+                flush_current_thread();
+            });
+
+            let setter = std::thread::spawn(move || {
+                rx1.recv().unwrap();
+                // Step 2: setter writes V_new and announces `setter_len` (128 B or 512 B bypass).
+                unsafe { std::ptr::write_bytes((title_ptr + off) as *mut u8, new_val, setter_len) };
+                written_rebar_fast(start, stop, mapped, start + off, start + off + setter_len, Event::Material);
+                // Wake binder (`Setting::drop`).
+                tx2.send(()).unwrap();
+            });
+
+            binder.join().unwrap();
+            setter.join().unwrap();
+            flush_all_coalesce();
+
+            assert!(
+                card[off..off + setter_len].iter().all(|&b| b == new_val),
+                "round {round} (setter_len={setter_len}): stale V_old overwrote newer V_new!"
+            );
+        }
+    }
+
+    #[test]
+    fn rebar_fast_8_thread_concurrent_stress_matches_ground_truth() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        const THREADS: usize = 8;
+        const REGION: usize = 64 * 1024;
+        let title = pattern(THREADS * REGION, 0x19);
+        let mut card = vec![0xA5u8; THREADS * REGION];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let base = tid * REGION;
+                    let mut x = (tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let mut next = |m: usize| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x as usize) % m
+                    };
+                    // Write every byte of this thread's 64 KiB region using mixed <256 B
+                    // contiguous, overlapping, page-straddling, and >=256 B bypass calls.
+                    let mut cursor = 0usize;
+                    while cursor < REGION {
+                        let remain = REGION - cursor;
+                        let step = match next(5) {
+                            0 => remain.min(1 + next(64)),
+                            1 => remain.min(92),
+                            2 => remain.min(255),
+                            3 => remain.min(256 + next(512)),
+                            _ => remain.min(48),
+                        };
+                        let addr = start + base + cursor;
+                        written_rebar_fast(start, stop, mapped, addr, addr + step, Event::WriteBack);
+                        // Occasionally re-write an overlapping slice or flush early.
+                        if cursor >= 32 && next(8) == 0 {
+                            let ov_len = (REGION - (cursor - 32)).min(96);
+                            let ov_addr = start + base + cursor - 32;
+                            written_rebar_fast(start, stop, mapped, ov_addr, ov_addr + ov_len, Event::Material);
+                        }
+                        if next(32) == 0 {
+                            flush_current_thread();
+                        }
+                        cursor += step;
+                    }
+                    if tid % 2 == 0 {
+                        flush_current_thread();
+                    }
+                    // Odd threads rely on thread-exit Drop or submit flush!
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("stress worker panicked");
+        }
+        flush_all_coalesce();
+        assert_eq!(COALESCE_PENDING.load(Ordering::Acquire), 0);
+        assert_eq!(card, title, "concurrent multi-thread ReBAR output must match title bytes exactly");
+    }
+
+    #[test]
+    fn rebar_fast_same_page_high_contention_no_deadlock_or_lost_bytes() {
+        let _w4_guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = COALESCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_coalesce();
+
+        // 4 threads concurrently hammer disjoint 64-byte slices inside the EXACT same
+        // 4 KiB page (plus boundary-straddling slices across pages 0 and 1), stressing
+        // `PAGE_OWNER` collisions, `SlotLock` contention, and retry fallback.
+        const THREADS: usize = 4;
+        const ITERS: usize = 500;
+        let mut title = vec![0u8; 8192];
+        let mut card = vec![0xFFu8; 8192];
+        let start = title.as_ptr() as usize;
+        let stop = start + title.len();
+        let mapped = card.as_mut_ptr() as usize;
+        let title_ptr = title.as_mut_ptr() as usize;
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    // Each thread owns two disjoint slices: one inside page 0 and one straddling page 0/1.
+                    let off_a = tid * 128;
+                    let off_b = 4096 - 128 + tid * 64; // straddles or borders 4 KiB boundary
+                    for iter in 0..ITERS {
+                        let val = ((tid * 53 + iter) & 0xFE) as u8;
+                        unsafe {
+                            std::ptr::write_bytes((title_ptr + off_a) as *mut u8, val, 92);
+                            std::ptr::write_bytes((title_ptr + off_b) as *mut u8, val ^ 1, 64);
+                        }
+                        written_rebar_fast(start, stop, mapped, start + off_a, start + off_a + 92, Event::WriteBack);
+                        written_rebar_fast(start, stop, mapped, start + off_b, start + off_b + 64, Event::Material);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("same-page contention worker panicked");
+        }
+        flush_all_coalesce();
+        assert_eq!(COALESCE_PENDING.load(Ordering::Acquire), 0);
+        for tid in 0..THREADS {
+            let final_val = ((tid * 53 + (ITERS - 1)) & 0xFE) as u8;
+            let off_a = tid * 128;
+            let off_b = 4096 - 128 + tid * 64;
+            assert!(
+                card[off_a..off_a + 92].iter().all(|&b| b == final_val),
+                "thread {tid} page-0 slice lost final write"
+            );
+            assert!(
+                card[off_b..off_b + 64].iter().all(|&b| b == (final_val ^ 1)),
+                "thread {tid} straddle slice lost final write"
+            );
+        }
     }
 }

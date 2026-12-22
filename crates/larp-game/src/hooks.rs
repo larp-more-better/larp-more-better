@@ -1222,6 +1222,18 @@ impl AudioMixUnlock {
     }
 }
 
+/// The per-partition TLAS create in the title's per-frame scene loop, for `LARP_TLAS_AUDIT=1`.
+/// At `site` (`call create`), `rcx` is the create description and `rdx` the scene's partition lists.
+#[derive(Debug, Clone, Copy)]
+pub struct TlasAudit {
+    pub site: usize,
+    pub create: usize,
+    pub scenes: usize,
+    pub scene_count: usize,
+    pub scene_stride: usize,
+    pub scene_partitions: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1324,13 +1336,20 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// The title's startup store that turns on dynamic BLAS compaction (`[0x840d8b1]`), with its
+    /// neighbours checked; `new` makes that one store a nop of its length under `LARP_GUT_DYN_COMPACTION=1`.
+    pub dyn_compaction: Option<Load>,
+    pub tlas_audit: Option<TlasAudit>,
     pub letterbox: Option<Letterbox>,
+    /// The aim and high-speed spotmeter vignette blocks (`apps/larp` `hooks::aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
     pub record_pools: Option<RecordPools>,
     pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
     pub spin_fixes: Option<SpinFixes>,
+    pub frame_ring: Option<FrameRing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1368,6 +1387,36 @@ pub struct SpinFixes {
     pub frameheap_buffers: usize,
     pub frameheap_buffer_stride: usize,
     pub frameheap_state: usize,
+}
+
+/// Opt-in boot-time override for the transient frame ring
+/// (`LARP_FRAME_RING_PAGES` and `LARP_FRAME_RING_PAGE_KB`, default OFF).
+///
+/// Before calling `FUN_142478440` (`rdev_graphics_init_q`), the title copies
+/// its `0x1e8`-byte graphics init block into `DAT_14a9437b8` with stock
+/// transient page size `0x20000` (128 KiB) at `0xA94_3910` and stock page
+/// count `0xD8` (216) at `0xA94_3914` (`27 MiB` total). Inside
+/// `FUN_142478440`, `0x247_846A` propagates `page_size` to `DAT_14a9439a0`,
+/// `FUN_145c5ff00` rounds `page_size` to 64 KiB and allocates the transient
+/// slab, `FUN_14247ac20` (`transient_pool_init`) initializes `0x75DF1B8..D0`
+/// using a 32-bit `page_size * page_count` multiply, and `FUN_14161cef0`
+/// creates `page_count` direct and `page_count` compute command allocators.
+///
+/// The per-context quota word (`*(u32**)(ctx + 0x12198)` in `0x49b0`,
+/// `0x31b90`, `0x4deb640`, `0x55cc030`, `0x57300`, `0x94460`, `0x2483f40`)
+/// packs `quota` (bits 0..7), `used` (bits 8..15), and `borrowed`
+/// (bits 16..23) into 8-bit fields, imposing a hard ceiling of `255` pages.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRing {
+    /// `FUN_142478440() -> u64` (`rdev_graphics_init_q`).
+    pub graphics_init: Function,
+    /// Anchor inside `FUN_142478440` (`0x247_8465`: `call 0x145caba60; mov eax, [page_size]`).
+    pub anchor_rva: usize,
+    pub anchor_bytes: &'static [u8],
+    /// `DAT_14a943910` (u32 transient page size in bytes; stock `0x20000`, fallback `0x40000`).
+    pub page_size: usize,
+    /// `DAT_14a943914` (u32 transient page count; stock `0xD8` = 216, fallback `0x20` = 32).
+    pub page_count: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2090,6 +2139,25 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    dyn_compaction: Some(Load {
+        rva: 0xCC_552C,
+        old: &[
+            0x66, 0x89, 0x05, 0xD5, 0x85, 0x74, 0x07, 0x88, 0x1D, 0x77, 0x83, 0x74, 0x07, 0x88, 0x1D, 0x72, 0x83, 0x74,
+            0x07, 0xE8, 0x2C, 0x8A, 0x91, 0x00,
+        ],
+        new: &[
+            0x66, 0x89, 0x05, 0xD5, 0x85, 0x74, 0x07, 0x88, 0x1D, 0x77, 0x83, 0x74, 0x07, 0x66, 0x0F, 0x1F, 0x44, 0x00,
+            0x00, 0xE8, 0x2C, 0x8A, 0x91, 0x00,
+        ],
+    }),
+    tlas_audit: Some(TlasAudit {
+        site: 0x16E_FB58,
+        create: 0x4EE_1860,
+        scenes: 0x840_A500,
+        scene_count: 0x840_A4F4,
+        scene_stride: 0x460,
+        scene_partitions: 0x68,
+    }),
     letterbox: Some(Letterbox {
         // `vmovsd xmm2, [rip + 0x7facd92]` (0x1914932).
         before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
@@ -2101,6 +2169,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         // `vmovlps [rip + 0x7facd8a], xmm0` (0x1914946).
         after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
+    }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
     }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
@@ -2329,6 +2405,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         frameheap_buffer_stride: 0x18,
         frameheap_state: 0x77A_E340,
     }),
+    frame_ring: Some(FrameRing {
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx (0x2478440).
+        graphics_init: Function {
+            rva: 0x247_8440,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // 0x2478465: call 0x145caba60; mov eax, dword ptr [rip + 0x84cb4a0] (0xA943910).
+        anchor_rva: 0x247_8465,
+        anchor_bytes: &[0xE8, 0xF6, 0x35, 0x83, 0x03, 0x8B, 0x05, 0xA0, 0xB4, 0x4C, 0x08],
+        page_size: 0xA94_3910,
+        page_count: 0xA94_3914,
+    }),
 }];
 
 /// Cutscene letterbox bar removal (`apps/larp` `letterbox.rs`, ported from
@@ -2340,6 +2429,30 @@ pub struct Letterbox {
     pub before: (usize, &'static [u8]),
     pub patch: Load,
     pub after: (usize, &'static [u8]),
+}
+
+/// Darker edge vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`,
+/// `LARP_AIM_VIGNETTE=0`, or automatically when `LARP_VIGNETTE=0` unless `LARP_AIM_VIGNETTE=1`).
+///
+/// `title+0x49_6970` applies exposure spotmeter modifiers based on camera state:
+/// `SPOTMETER_aiming` when aiming and `SPOTMETER_fast` when moving fast. When disabled,
+/// both blocks are skipped by rewriting the trailing `jne rel8` (`75 xx`) of each guard
+/// to `jmp rel8` (`EB xx`) with the same forward displacement.
+///
+/// Community spotmeter vignette patch (GPL-3.0-or-later), rebased onto this build table.
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// Image offsets and expected guard bytes for the aiming and high-speed blocks, each
+    /// ending in the short `jne rel8` (`75 xx`) that skips its block.
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    /// Image offsets of the two guards' trailing `jne rel8` instructions.
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
@@ -2581,6 +2694,27 @@ mod tests {
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 
+    #[test]
+    fn the_dyn_compaction_gut_nops_only_the_dynamic_flag_store() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.dyn_compaction)
+            .expect("1.0.2.1 dyn_compaction entry");
+        let store_target = |at: usize| {
+            assert_eq!(l.old[at..at + 2], [0x88, 0x1D], "mov byte [rip+disp32], bl at {at}");
+            let disp = i32::from_le_bytes(l.old[at + 2..at + 6].try_into().unwrap());
+            (l.rva + at + 6).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(l.rva, 0xCC_552C);
+        assert_eq!(l.old.len(), l.new.len());
+        assert_eq!(store_target(7), 0x840_D8B0, "the static flag's store, kept");
+        assert_eq!(store_target(13), 0x840_D8B1, "the dynamic flag's store, gutted");
+        let changed: Vec<usize> = (0..l.old.len()).filter(|&i| l.old[i] != l.new[i]).collect();
+        assert_eq!(changed.first(), Some(&13));
+        assert!(changed.iter().all(|i| (13..19).contains(i)));
+        assert_eq!(l.new[13..19], [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00], "a 6-byte nop");
+        assert_eq!(l.old[19], 0xE8, "the call after the stores is kept whole");
+    }
+
     /// The trap becomes `jmp short` back to the take's own empty return,
     /// whose bytes are kept, and nothing after the trap changes length.
     #[test]
@@ -2628,5 +2762,37 @@ mod tests {
         assert_eq!(lb.patch.old.len(), 4);
         assert!(lb.before.0 + lb.before.1.len() <= lb.patch.rva);
         assert_eq!(lb.patch.rva + lb.patch.old.len(), lb.after.0);
+    }
+
+    #[test]
+    fn frame_ring_entry_matches_graphics_init_and_page_size_load() {
+        let fr = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.frame_ring)
+            .expect("1.0.2.1 frame_ring entry");
+        assert_eq!(fr.graphics_init.rva, 0x247_8440);
+        assert!(fr.graphics_init.entry.len() >= 5);
+        assert!(fr.graphics_init.rip_relative.is_empty());
+        assert_eq!(fr.anchor_rva, 0x247_8465);
+        assert_eq!(fr.anchor_bytes.len(), 11);
+        assert_eq!(fr.anchor_bytes[0], 0xE8, "call rel32");
+        assert_eq!(&fr.anchor_bytes[5..7], &[0x8B, 0x05], "mov eax, [rip + rel32]");
+        let disp = i32::from_le_bytes(fr.anchor_bytes[7..11].try_into().unwrap()) as i64;
+        let target = fr.anchor_rva as i64 + fr.anchor_bytes.len() as i64 + disp;
+        assert_eq!(target as usize, fr.page_size);
+        assert_eq!(fr.page_size, 0xA94_3910);
+        assert_eq!(fr.page_count, fr.page_size + 4);
+    }
+
+    #[test]
+    fn the_aim_vignette_guards_end_in_a_short_jne() {
+        let av = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.aim_vignette.as_ref())
+            .expect("1.0.2.1 aim_vignette table");
+        assert_eq!(av.guards[0].0, 0x49_6aaf);
+        assert_eq!(av.guards[1].0, 0x49_6b47);
+        assert_eq!(av.jumps(), [0x49_6ab6, 0x49_6b51]);
+        for (_, bytes) in av.guards {
+            assert_eq!(bytes[bytes.len() - 2], 0x75, "guard must end in jne rel8");
+        }
     }
 }

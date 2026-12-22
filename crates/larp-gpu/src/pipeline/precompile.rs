@@ -267,12 +267,21 @@ fn compiled_in(
         .collect()
 }
 
-fn identity() -> [u8; 32] {
+fn identity_from(build: &[u8; 32], shader_replace: &[u8; 32], hdr_enabled: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(IDENTITY_DOMAIN);
-    hash.update(crate::shader_cache::build());
-    hash.update(&crate::shader_replace::identity());
+    hash.update(build);
+    hash.update(shader_replace);
+    hash.update(&[u8::from(hdr_enabled)]);
     *hash.finalize().as_bytes()
+}
+
+fn identity() -> [u8; 32] {
+    identity_from(
+        crate::shader_cache::build(),
+        &crate::shader_replace::identity(),
+        crate::hdr::hdr_enabled(),
+    )
 }
 
 fn writable_scope(scope: &Path) -> Result<larp_pipeline::PackfileStore, String> {
@@ -823,5 +832,16 @@ mod tests {
         );
         assert_eq!(merge_roots(&private, &main).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn done_marker_identity_distinguishes_hdr_from_sdr() {
+        let build = [0x11; 32];
+        let replace = [0x22; 32];
+        let sdr = identity_from(&build, &replace, false);
+        let hdr = identity_from(&build, &replace, true);
+        assert_ne!(sdr, hdr, "HDR precompile markers must carry the HDR salt");
+        assert_eq!(sdr, identity_from(&build, &replace, false));
+        assert_eq!(hdr, identity_from(&build, &replace, true));
     }
 }

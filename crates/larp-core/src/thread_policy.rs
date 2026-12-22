@@ -414,8 +414,131 @@ impl HybridTopology {
     }
 }
 
-/// Recording worker budget by logical processor count, matching the launcher's
-/// automatic rule. Capacity can be tuned independently of CPU placement.
+/// Host x86 CPU vendor string classification from CPUID leaf 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+impl CpuVendor {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intel => "GenuineIntel",
+            Self::Amd => "AuthenticAMD",
+            Self::Other => "Other",
+        }
+    }
+
+    #[must_use]
+    pub fn from_cpuid_vendor(bytes: &[u8; 12]) -> Self {
+        match bytes {
+            b"GenuineIntel" => Self::Intel,
+            b"AuthenticAMD" => Self::Amd,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Cached CPU vendor detected once via CPUID leaf 0.
+#[must_use]
+pub fn cpu_vendor() -> CpuVendor {
+    static VENDOR: OnceLock<CpuVendor> = OnceLock::new();
+    *VENDOR.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::__cpuid;
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::__cpuid;
+            let leaf0 = __cpuid(0);
+            let mut bytes = [0u8; 12];
+            bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+            bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+            bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+            CpuVendor::from_cpuid_vendor(&bytes)
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            CpuVendor::Other
+        }
+    })
+}
+
+/// Pure classifier for Intel hybrid / 12th-gen+ CPUs whose P-core `PAUSE`
+/// latency (~140 cycles) is ~2.2x AMD Zen 4/5 (~65 cycles).
+#[must_use]
+pub fn is_intel_hybrid_or_12th_plus(
+    vendor: CpuVendor,
+    is_hybrid: bool,
+    cpuid_leaf1_eax: u32,
+    cpuid_leaf7_edx: u32,
+) -> bool {
+    if vendor != CpuVendor::Intel {
+        return false;
+    }
+    // CPUID.(EAX=07H, ECX=0):EDX[15] marks hybrid Intel parts.
+    if is_hybrid || (cpuid_leaf7_edx & (1 << 15)) != 0 {
+        return true;
+    }
+    let base_family = (cpuid_leaf1_eax >> 8) & 0xF;
+    let ext_family = (cpuid_leaf1_eax >> 20) & 0xFF;
+    let family = if base_family == 0xF {
+        base_family + ext_family
+    } else {
+        base_family
+    };
+    if family > 6 {
+        return true;
+    }
+    if family != 6 {
+        return false;
+    }
+    let base_model = (cpuid_leaf1_eax >> 4) & 0xF;
+    let ext_model = (cpuid_leaf1_eax >> 16) & 0xF;
+    let model = (ext_model << 4) | base_model;
+    // Intel 12th gen+ (Alder Lake 0x97/0x9A/0xBE, Raptor Lake 0xB7/0xBA/0xBF,
+    // Meteor Lake 0xAA/0xAC, Arrow Lake 0xB5/0xC5/0xC6, Lunar Lake 0xBD,
+    // Panther Lake+ >= 0xCC). Explicitly excludes 10th/11th gen (0xA5/0xA7).
+    matches!(
+        model,
+        0x97 | 0x9A | 0xAA | 0xAC | 0xB5 | 0xB7 | 0xBA | 0xBD | 0xBE | 0xBF | 0xC5 | 0xC6
+            | 0xCC..=0xFF
+    )
+}
+
+/// True on `GenuineIntel` hybrid or 12th-gen+ hosts, used to calibrate
+/// spin-loop caps for Intel's ~140-cycle `PAUSE` instruction.
+#[must_use]
+pub fn is_intel_long_pause_cpu() -> bool {
+    static LONG_PAUSE: OnceLock<bool> = OnceLock::new();
+    *LONG_PAUSE.get_or_init(|| {
+        let vendor = cpu_vendor();
+        if vendor != CpuVendor::Intel {
+            return false;
+        }
+        let is_hybrid = hybrid_topology().is_some_and(|t| t.is_hybrid);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let (leaf1_eax, leaf7_edx) = {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::{__cpuid, __cpuid_count};
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            let max_leaf = __cpuid(0).eax;
+            let l1 = if max_leaf >= 1 { __cpuid(1).eax } else { 0 };
+            let l7 = if max_leaf >= 7 { __cpuid_count(7, 0).edx } else { 0 };
+            (l1, l7)
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let (leaf1_eax, leaf7_edx) = (0u32, 0u32);
+        is_intel_hybrid_or_12th_plus(vendor, is_hybrid, leaf1_eax, leaf7_edx)
+    })
+}
+
+/// Recording worker budget by logical processor count for uniform (non-hybrid)
+/// CPUs, matching the launcher's automatic rule.
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
@@ -423,6 +546,68 @@ pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
         13..=15 => 6,
         _ => 8,
     }
+}
+
+/// Recording worker budget on hybrid CPUs sized from physical P-cores and P-LPs
+/// so `HIGHEST`-priority Subrender workers do not spill onto slower E-cores or
+/// L3-less LP-E cores at the frame join barrier:
+/// - `<= 6` P-cores (`12600K`/`13600K`/`14600KF`/`185H`/`285H`): `5` workers
+///   (leaves P-core headroom for Render + Main + Audio).
+/// - `8` P-cores without HT (`265`/`275HX`/`285K`, `p_lps < 16`): `6` workers
+///   (`6` Subrender + `1` Render + `1` Main = `8` P-cores exact).
+/// - `>= 8` P-cores with HT (`p_lps >= 16`, `12700K`..`14900K`) or `>= 10`
+///   physical P-cores: `8` workers.
+#[must_use]
+pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -> usize {
+    if p_phys_cores <= 6 {
+        5
+    } else if p_phys_cores >= 10 || (p_phys_cores >= 8 && p_lps >= 16) {
+        8
+    } else {
+        6
+    }
+}
+
+/// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
+/// CPUs and preserves the exact logical-CPU rule on uniform CPUs (e.g. AMD
+/// `9800X3D` 8C/16T -> 8, 6C/12T -> 5).
+#[must_use]
+pub fn recommended_subrender_workers_for_topology(
+    logical_processors: usize,
+    hybrid: Option<&HybridTopology>,
+) -> usize {
+    if let Some(topo) = hybrid.filter(|t| t.is_hybrid && t.p_phys_cores > 0) {
+        return recommended_hybrid_subrender_workers(topo.p_phys_cores, topo.p_lps.len());
+    }
+    recommended_subrender_workers(logical_processors)
+}
+
+/// Emit a single startup `INFO` line summarizing CPU vendor, core topology,
+/// active thread placement mode, and active Subrender worker count.
+pub fn log_startup_cpu_topology(placement_mode: &str, subrender_workers: usize) {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
+        let vendor = cpu_vendor().as_str();
+        let logical_processors = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let topo = hybrid_topology();
+        let hybrid = topo.is_some_and(|t| t.is_hybrid);
+        let p_cores = topo.map_or(0, |t| t.p_phys_cores);
+        let p_lps = topo.map_or(0, |t| t.p_lps.len());
+        let ring_e_lps = topo.map_or(0, |t| t.ring_e_lps.len());
+        let lpe_lps = topo.map_or(0, |t| t.lpe_lps.len());
+        tracing::info!(
+            vendor,
+            logical_processors,
+            hybrid,
+            p_cores,
+            p_lps,
+            ring_e_lps,
+            lpe_lps,
+            placement_mode,
+            subrender_workers,
+            "cpu topology: startup summary"
+        );
+    });
 }
 
 /// Scheduling role for a thread governed by `LARP_SMT_POLICY`.
@@ -3078,5 +3263,76 @@ mod tests {
         );
         drop(policy);
         assert_eq!(unsafe { GetThreadPriority(thread) }, THREAD_PRIORITY_NORMAL);
+    }
+
+    #[test]
+    fn cpu_vendor_and_intel_long_pause_classification() {
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"GenuineIntel"), CpuVendor::Intel);
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"AuthenticAMD"), CpuVendor::Amd);
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"OtherVendor!"), CpuVendor::Other);
+
+        // Helper encoding Intel Family 6 extended model into CPUID leaf 1 EAX.
+        let fam6 = |model: u32| -> u32 {
+            (6u32 << 8) | ((model & 0xF) << 4) | (((model >> 4) & 0xF) << 16)
+        };
+        // AMD Zen 5 must never be classified as Intel long-PAUSE.
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Amd, false, 0x00B4_0F40, 0));
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Amd, true, 0x00B4_0F40, 1 << 15));
+        // Intel 10th/11th gen non-hybrid (Comet Lake 0xA5, Rocket Lake 0xA7) stay at 1024.
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA5), 0));
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA7), 0));
+        // Intel 12th+ gen & hybrids (Alder/Raptor/Meteor/Arrow/Lunar Lake) calibrate to 512.
+        for model in [0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xAA, 0xC5, 0xC6, 0xBD] {
+            assert!(
+                is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(model), 0),
+                "model {model:#x}"
+            );
+        }
+        assert!(is_intel_hybrid_or_12th_plus(CpuVendor::Intel, true, fam6(0xA7), 0));
+        assert!(is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA7), 1 << 15));
+    }
+
+    #[test]
+    fn recommended_subrender_workers_matches_hybrid_and_uniform_topologies() {
+        // (name, p_cores, p_smt, ring_e, lpe, expected_workers)
+        let cases = [
+            ("i5-12600K (6P/12T + 4E)", 6, 2, 4, 0, 5),
+            ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 5),
+            ("Core Ultra 9 185H (6P/12T + 8E + 2LP-E)", 6, 2, 8, 2, 5),
+            ("Core Ultra 9 285H (6P/6T + 8E + 2LP-E no-HT)", 6, 1, 8, 2, 5),
+            ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
+            ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
+            ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
+            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+        ];
+
+        for (name, p_cores, p_smt, ring_e, lpe, expected) in cases {
+            let is_hybrid = ring_e > 0 || lpe > 0;
+            let p_lps = p_cores * p_smt;
+            let total = p_lps + ring_e + lpe;
+            let allowed = (1u64 << total) - 1;
+            let mut cores: Vec<(u8, u64)> = (0..p_cores)
+                .map(|i| (u8::from(is_hybrid), ((1u64 << p_smt) - 1) << (i * p_smt)))
+                .collect();
+            for lp in p_lps..p_lps + ring_e {
+                cores.push((0, 1u64 << lp));
+            }
+            for lp in p_lps + ring_e..total {
+                cores.push((0, 1u64 << lp));
+            }
+            let l3_mask = (1u64 << (p_lps + ring_e)) - 1;
+            let caches = [(32u64 << 20, l3_mask)];
+            let topo = HybridTopology::from_masks(&cores, &caches, allowed).unwrap();
+            assert_eq!(topo.is_hybrid, is_hybrid, "{name}");
+            assert_eq!(topo.p_phys_cores, p_cores, "{name}");
+            assert_eq!(topo.p_lps.len(), p_lps, "{name}");
+            assert_eq!(topo.ring_e_lps.len(), ring_e, "{name}");
+            assert_eq!(topo.lpe_lps.len(), lpe, "{name}");
+            assert_eq!(
+                recommended_subrender_workers_for_topology(total, Some(&topo)),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

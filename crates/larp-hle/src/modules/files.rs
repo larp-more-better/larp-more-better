@@ -120,6 +120,12 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    push_tail(&mut out, tail);
+    out
+}
+
+fn push_tail(out: &mut Vec<u16>, tail: &[u16]) {
+    let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -134,7 +140,6 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
         out.push(backslash);
         out.extend_from_slice(part);
     }
-    out
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -162,18 +167,7 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    push_tail(&mut out, tail);
     out.push(0);
     Some(out)
 }
@@ -192,9 +186,13 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
+    const PATH_CAP: usize = 32_768;
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -2070,5 +2068,38 @@ mod extent_tests {
         };
         assert_eq!(run(true), run(false));
         close(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn host(path: &str) -> String {
+        let mut out = translate(&wide(path)).expect("translates");
+        assert_eq!(out.pop(), Some(0), "NUL-terminated");
+        String::from_utf16(&out).expect("UTF-16")
+    }
+
+    #[test]
+    fn a_tail_never_climbs_above_the_mount_root() {
+        let letter = b'X';
+        let root = root_wide(Path::new("C:\\mount\\root"));
+        let root_text = String::from_utf16(&root).expect("UTF-16");
+        drives().push((u16::from(letter), root.clone()));
+        assert_eq!(host("X:\\a\\b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host("X:\\a\\..\\..\\..\\b"), format!("{root_text}\\b"));
+        assert_eq!(host("X:..\\..\\b"), format!("{root_text}\\b"));
+        assert_eq!(host("X:\\..\\.."), root_text);
+        assert_eq!(host("X:\\a\\..\\"), root_text);
+        assert_eq!(host("X:/a/./b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host("X:"), root_text, "bare X: is the root");
+        let long = format!("X:\\{}", vec!["d"; 200].join("\\"));
+        assert!(host(&long).ends_with("\\d"));
+        drives().retain(|(l, _)| *l != u16::from(letter));
     }
 }

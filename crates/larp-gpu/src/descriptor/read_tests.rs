@@ -70,7 +70,7 @@ pub(super) fn check_wait_reset(handle: u64) {
         });
 
         let next = || events.recv_timeout(Duration::from_secs(5)).expect("reader checkpoint");
-        for _ in 0..super::READ_YIELDS {
+        for _ in 0..super::READ_YIELDS_WAIT {
             let (step, resume) = next();
             assert!(matches!(step, Step::Yielded { .. }));
             drop(resume);
@@ -83,7 +83,7 @@ pub(super) fn check_wait_reset(handle: u64) {
         let writer = stripe.write();
         drop(resume);
         let (step, resume) = next();
-        assert_eq!(step, Step::WaitReset { spins: super::READ_SPINS, backoff: 1, yields: super::READ_YIELDS });
+        assert_eq!(step, Step::WaitReset { spins: super::READ_SPINS, backoff: 1, yields: super::READ_YIELDS_WAIT });
         let expected = [super::VIEW_TAG, 9, 9, 9, 9, 9, 9, 9];
         // SAFETY: the live, aligned slot is exclusively held on this stripe.
         unsafe { super::store_words(handle, expected) };
@@ -308,5 +308,57 @@ fn descriptor_snapshot_discards_mixed_halves_across_sequence_rollover() {
         drop(events);
         drop(resume);
         assert_eq!(reader.join().unwrap(), new);
+    });
+}
+
+
+#[test]
+fn wait_on_addr_parks_after_short_yield_budget_with_zero_sleeps() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+    #[repr(align(32))]
+    struct Slot([u32; 8]);
+    let mut slot = Slot([0; 8]);
+    let handle = (&raw mut slot.0) as u64;
+    let expected = [super::VIEW_TAG, 7, 11, 13, 17, 19, 23, 29];
+    let stripe = super::Stripe { sequence: AtomicU64::new(0), waiters: AtomicU32::new(0) };
+
+    std::thread::scope(|scope| {
+        let stripe = &stripe;
+        let (steps, events) = channel();
+        let (before_wait, waiting) = channel();
+        let writer = stripe.write();
+        let reader = scope.spawn(move || {
+            super::TEST_WAIT_ON_ADDR.set(Some(true));
+            super::TEST_READER_WAITS.set(0);
+            super::TEST_READER_SLEEPS.set(0);
+            super::TEST_BEFORE_WAIT.with(|c| *c.borrow_mut() = Some(before_wait));
+            STEPS.set(Some(steps));
+            let words = super::read_record_on_stripe::<8>(handle, true, stripe);
+            (words, super::TEST_READER_WAITS.get(), super::TEST_READER_SLEEPS.get())
+        });
+
+        let next = || events.recv_timeout(Duration::from_secs(5)).expect("reader checkpoint");
+        let (step, resume) = next();
+        assert_eq!(step, Step::Yielded { spins: super::READ_SPINS });
+        drop(resume);
+        for _ in 1..super::READ_YIELDS_WAIT {
+            let (step, resume) = next();
+            assert_eq!(step, Step::Yielded { spins: super::READ_YIELD_SPINS });
+            drop(resume);
+        }
+        let resume_wait = waiting.recv_timeout(Duration::from_secs(5)).expect("reader must park after READ_YIELDS_WAIT");
+        assert_eq!(stripe.waiters.load(SeqCst), 1);
+        // SAFETY: exclusive stripe write guard held on live aligned slot.
+        unsafe { super::store_words(handle, expected) };
+        drop(writer);
+        drop(resume_wait);
+        drop(events);
+
+        let (words, waits, sleeps) = reader.join().unwrap();
+        assert_eq!(words, expected);
+        assert_eq!(waits, 1, "must park via WaitOnAddress after short yield budget");
+        assert_eq!(sleeps, 0, "writer completion must wake reader without Sleep(1)");
+        assert_eq!(stripe.waiters.load(SeqCst), 0);
     });
 }

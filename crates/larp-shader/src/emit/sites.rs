@@ -90,6 +90,13 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
+/// Committed triangle source for a device-qualified translation profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrianglePositions { Pool, Sm610, NvapiOp98 }
+
+pub const NVAPI_REGISTER: u32 = 127;
+pub const NVAPI_SPACE: u32 = 99;
+const HOST_NVAPI_OP98: u8 = 16;
 const HOST_INITIALIZED: u8 = 1;
 const HOST_RAY_QUERIES: u8 = 2;
 const HOST_TRIANGLE_POSITIONS: u8 = 4;
@@ -100,9 +107,15 @@ static HOST_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0
 
 /// Records the selected device's capabilities for RT translation.
 pub fn set_host_rt(queries: bool, triangle_positions: bool, committed_guard: bool) {
+    set_host_rt_mode(queries, if triangle_positions { TrianglePositions::Sm610 } else { TrianglePositions::Pool }, committed_guard);
+}
+
+/// Selects an explicit source. The runtime must qualify the extension before publishing it.
+pub fn set_host_rt_mode(queries: bool, positions: TrianglePositions, committed_guard: bool) {
     let bits = HOST_INITIALIZED
         | (u8::from(queries) * HOST_RAY_QUERIES)
-        | (u8::from(queries && triangle_positions) * HOST_TRIANGLE_POSITIONS)
+        | (u8::from(queries && positions == TrianglePositions::Sm610) * HOST_TRIANGLE_POSITIONS)
+        | (u8::from(queries && positions == TrianglePositions::NvapiOp98) * HOST_NVAPI_OP98)
         | (u8::from(queries && committed_guard) * HOST_COMMITTED_GUARD);
     HOST_RT.store(bits, std::sync::atomic::Ordering::Release);
 }
@@ -124,6 +137,21 @@ pub fn host_ray_queries() -> bool {
 /// Whether extended RT translations fetch triangle positions from the acceleration structure.
 pub fn triangle_positions_6_10() -> bool {
     HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_TRIANGLE_POSITIONS != 0
+}
+
+/// Offline translation can explicitly request the NVIDIA ABI. A device
+/// profile, including a failed or unavailable probe, always takes precedence.
+pub fn nvapi_op98() -> bool {
+    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
+    if host & HOST_INITIALIZED != 0 {
+        return host & HOST_NVAPI_OP98 != 0;
+    }
+    static OFFLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFLINE.get_or_init(|| std::env::var("LARP_RT_NVAPI_NATIVE").is_ok_and(|v| v == "1"))
+}
+
+pub(crate) fn has_vertex_consumers(hash: u64) -> bool {
+    table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::needs_triangle_vertices))
 }
 
 /// Guard all committed queries on affected Intel devices.
@@ -529,6 +557,13 @@ impl Site {
         }
     }
 
+    /// Every member writes the same committed field registers. A corner load at
+    /// the join may be listed on a different member from the one that traced.
+    pub(crate) fn needs_triangle_vertices(&self) -> bool {
+        let consumes = |s: &Site| s.loads.iter().any(|&(_, f)| matches!(f, Field::TriangleVertex(_)));
+        consumes(self) || self.group_sites().into_iter().any(consumes)
+    }
+
     /// The other sites of its group, where the site is one of the table's (found by its
     /// place) or of the entry the site finder is having checked; none for a site made
     /// elsewhere (the tests').
@@ -641,6 +676,7 @@ thread_local! {
 
 mod derive;
 mod local;
+pub mod sun_shadows;
 
 /// Programs in the table.
 pub const PROGRAMS: usize = ENTRIES.len() + local::MAX;

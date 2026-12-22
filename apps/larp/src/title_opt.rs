@@ -1255,6 +1255,10 @@ fn install_fast_scan_4da9ec0(base: usize) {
     if !std::arch::is_x86_feature_detected!("avx2") {
         return;
     }
+    if larp_recomp::bridge::recomp_owns(SCAN_4DA9EC0_RVA) {
+        tracing::info!("larp::title_opt: 0x4da9ec0 AVX2 scan skipped (owned by surgical recomp [render])");
+        return;
+    }
     let target = base + SCAN_4DA9EC0_RVA;
     // SAFETY: mapped retail title image before any title thread runs.
     let body = unsafe { std::slice::from_raw_parts(target as *const u8, SCAN_4DA9EC0_FULL_BODY.len()) };

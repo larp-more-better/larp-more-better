@@ -22,11 +22,15 @@ pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
 pub const MIN_DXCACHE_MB: u32 = 4096;
 pub const MAX_DXCACHE_MB: u32 = 1_048_576;
 /// The disk cache size set with the folder unless another is asked for, MiB.
-pub const DEFAULT_DXCACHE_MB: u32 = 10240;
+pub const DEFAULT_DXCACHE_MB: u32 = 16384;
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
+/// The minimum NVIDIA shader heap required for stable runtime operation, MiB.
+pub const REQUIRED_HEAP_MB: u32 = 2048;
+/// Known shipping engine executable file names that share a release `bin\` folder.
+const KNOWN_ENGINE_EXES: [&str; 3] = ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"];
 
 const MAX_DXCACHE_DIR_UTF16: usize = 230;
 const NVDRS_DWORD_TYPE: u32 = 0;
@@ -44,15 +48,78 @@ const EXECUTABLE_NOT_FOUND: i32 = -166;
 const EXECUTABLE_PATH_IS_AMBIGUOUS: i32 = -182;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
+/// Returned when NVIDIA DRS refuses a write because the process is not elevated.
+#[derive(Debug)]
+pub struct AdminPrivilegeRequired {
+    call: String,
+    status: i32,
+    manual_command: String,
+}
+
+impl std::fmt::Display for AdminPrivilegeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: the driver refused the change ({}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator):\n  {}",
+            self.call, self.status, self.manual_command
+        )
+    }
+}
+
+impl std::error::Error for AdminPrivilegeRequired {}
+
+/// True when `err` represents an NvAPI `INVALID_USER_PRIVILEGE` (`-137`) failure.
+pub fn is_admin_required_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<AdminPrivilegeRequired>().is_some()
+}
+
+/// Formats an exact, copy-pasteable Administrator PowerShell command targeting
+/// `exe_path`'s actual folder and executable filename (never a hardcoded version folder).
+fn manual_powershell_command(exe_path: Option<&Path>, mb: u32, heap_only: bool) -> String {
+    manual_powershell_command_from_str(exe_path.and_then(Path::to_str), mb, heap_only)
+}
+
+fn manual_powershell_command_from_str(exe_path: Option<&str>, mb: u32, heap_only: bool) -> String {
+    let stripped = exe_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix(r"\\?\").unwrap_or(s));
+    let (bin_dir, exe_leaf) = match stripped {
+        Some(path) => match path.rsplit_once(['\\', '/']) {
+            Some((dir, leaf)) if !dir.is_empty() && !leaf.is_empty() => (dir, leaf),
+            _ => (r"<your-extracted-folder>\bin", path),
+        },
+        None => (r"<your-extracted-folder>\bin", "larp.exe"),
+    };
+    let quoted_dir = if bin_dir.contains(['"', '$', '`']) {
+        format!("'{}'", bin_dir.replace('\'', "''"))
+    } else {
+        format!("\"{bin_dir}\"")
+    };
+    let exe_call = if exe_leaf
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        format!(r".\{exe_leaf}")
+    } else {
+        format!("& '.\\{}'", exe_leaf.replace('\'', "''"))
+    };
+    let heap_flag = if heap_only { " --heap-only" } else { "" };
+    format!("Set-Location -LiteralPath {quoted_dir}; {exe_call} nv-profile --mb {mb}{heap_flag}")
+}
+
 /// What a refused write of the driver's settings says to the user: NvAPI
 /// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
 /// depending on the driver it does so already at the first write (setting,
 /// profile, application), not only when the session is saved.
 fn write_failed(call: &str, status: i32) -> anyhow::Error {
     if status == INVALID_USER_PRIVILEGE {
-        anyhow::anyhow!(
-            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
-        )
+        let running = std::env::current_exe().ok();
+        anyhow::Error::new(AdminPrivilegeRequired {
+            call: call.to_owned(),
+            status,
+            manual_command: manual_powershell_command(running.as_deref(), REQUIRED_HEAP_MB, true),
+        })
     } else {
         anyhow::anyhow!("{call} failed ({status})")
     }
@@ -232,10 +299,15 @@ pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
 }
 
+/// Resolves the ordered, case-insensitively deduplicated executable list for
+/// `nv-profile`, defaulting first to the actual running executable filename
+/// (e.g. `larp-znver5.exe` when invoked as `larp-znver5.exe`), followed by
+/// `larp.exe` and any explicit `--exe` additions.
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("larp.exe")
-        .chain(own)
+    let candidates = own
+        .into_iter()
+        .chain(std::iter::once("larp.exe"))
         .chain(extra.iter().map(String::as_str));
     for name in candidates {
         let name = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
@@ -249,6 +321,27 @@ pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
         };
         if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             names.push(name);
+        }
+    }
+    names
+}
+
+/// Executable list for `nv-profile --mb <MB>`: starts with [`exe_names`] (actual
+/// running exe first, then `larp.exe` and any explicit `--exe` args) and also
+/// includes any sibling engine binaries (`larp-znver5.exe`, `larp-alderlake.exe`,
+/// `larp.exe`) present beside `running` so one admin run covers the whole install.
+pub fn install_exe_names(running: Option<&Path>, extra: &[String]) -> Vec<String> {
+    let own = running
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str());
+    let mut names = exe_names(own, extra);
+    if let Some(dir) = running.and_then(Path::parent) {
+        for cand in KNOWN_ENGINE_EXES {
+            if dir.join(cand).is_file()
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(cand))
+            {
+                names.push(cand.to_owned());
+            }
         }
     }
     names
@@ -599,7 +692,7 @@ pub fn shader_heap_report(
     };
     if renamed && let (Some(None), Some(Some(mb))) = (own, larp) {
         line.push_str(&format!(
-            "; larp.exe has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile` as admin"
+            "; larp.exe has {mb} MiB but the driver matches by file name, so run `{exe} nv-profile --mb 2048` as admin"
         ));
     }
     if !agility_core {
@@ -640,18 +733,18 @@ pub fn parse_driver_setting(arg: &str) -> std::result::Result<(u32, u32), String
     }
 }
 
-pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> {
-    if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
+fn prepare_extra_settings(
+    heap_only: bool,
+    settings: &[(u32, u32)],
+    var: impl Fn(&str) -> Option<OsString>,
+    prepare_dir: impl FnOnce(&Path) -> Result<String>,
+) -> (Option<String>, Vec<(u32, u32)>) {
+    if heap_only {
+        return (None, Vec::new());
     }
-    let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
-    let ours = match drs.find_profile(PROFILE)? {
-        Some(handle) => handle,
-        None => drs.create_profile(PROFILE)?,
-    };
-    let dxcache = match dxcache_dir(|name| std::env::var_os(name)) {
-        Some(dir) => match prepare_dxcache_dir(&dir) {
+
+    let dxcache = match dxcache_dir(&var) {
+        Some(dir) => match prepare_dir(&dir) {
             Ok(path) => Some(path),
             Err(e) => {
                 println!("NVIDIA DXCache: left as it is ({e:#})");
@@ -663,12 +756,30 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
             None
         }
     };
-    let cap = default_dxcache_cap(dxcache.is_some(), settings);
-    let run_cache_set = std::env::var_os("LARP_CACHE_DIR").is_some();
+    let run_cache_set = var("LARP_CACHE_DIR").is_some();
     let dwords = driver_dwords(run_cache_set, dxcache.is_some(), settings);
     if run_cache_set && settings.iter().any(|&(id, _)| id == SHADER_DISK_CACHE_MAX_SIZE_SETTING) {
         println!("NVIDIA DXCache size: left as it is (LARP_CACHE_DIR is set)");
     }
+    (dxcache, dwords)
+}
+
+fn install(mb: u32, exes: &[String], settings: &[(u32, u32)], heap_only: bool) -> Result<()> {
+    if !SIZES_MB.contains(&mb) {
+        bail!("--mb {mb}: use 1024 or 2048");
+    }
+    let bytes = bytes_of(mb);
+    let drs = Drs::open()?;
+    let ours = match drs.find_profile(PROFILE)? {
+        Some(handle) => handle,
+        None => drs.create_profile(PROFILE)?,
+    };
+    let (dxcache, dwords) = prepare_extra_settings(
+        heap_only,
+        settings,
+        |name| std::env::var_os(name),
+        prepare_dxcache_dir,
+    );
     let write = |profile| {
         drs.set_dword(profile, SHADER_HEAP_SETTING, bytes)?;
         for &(id, value) in &dwords {
@@ -696,11 +807,16 @@ pub fn install(mb: u32, exes: &[String], settings: &[(u32, u32)]) -> Result<()> 
         }
     }
     drs.save()?;
+    let own_exe = exes.first().map(String::as_str).unwrap_or("larp.exe");
+    let targets = exes.join(", ");
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "NVIDIA shader heap set to {mb} MiB for {targets}. Start the game again for it to apply; `.\\{own_exe} nv-profile --remove` takes it away."
     );
     if let Some(path) = &dxcache {
-        let mb = cap.map_or_else(|| "the size asked for".to_owned(), |(_, mb)| format!("{mb} MiB"));
+        let mb = default_dxcache_cap(true, settings).map_or_else(
+            || "the size asked for".to_owned(),
+            |(_, mb)| format!("{mb} MiB"),
+        );
         println!("NVIDIA DXCache: {path}, up to {mb}");
     }
     Ok(())
@@ -733,6 +849,610 @@ fn remove_refusal(var: impl Fn(&str) -> Option<OsString>, force: bool) -> Option
             preset.to_string_lossy()
         )
     })
+}
+
+// --------------------------------------------------------- startup guard & UAC
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptBypassReason {
+    SkipEnv,
+    AllowLowHeapEnv,
+    AlreadyRelaunched,
+    BenchEnv,
+    BenchArg,
+    CiOrTestEnv,
+    NonInteractiveSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardChoice {
+    ApplyNow,
+    ContinueAnyway,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupGuardOutcome {
+    Continue,
+    Relaunch,
+    Exit(i32),
+}
+
+fn env_truthy(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `Some(current_mb)` when an NVIDIA DRS store is active and the
+/// configured heap is below [`REQUIRED_HEAP_MB`] (2048 MiB). Returns `None` on
+/// non-NVIDIA systems or when `>= 2048 MiB` is already active.
+pub fn missing_required_heap(startup_heap: Option<Option<u32>>) -> Option<Option<u32>> {
+    match startup_heap {
+        Some(Some(mb)) if mb >= REQUIRED_HEAP_MB => None,
+        Some(current) => Some(current),
+        None => None,
+    }
+}
+
+/// Pure policy check deciding whether interactive NVIDIA shader-heap dialogs
+/// must be bypassed (benchmarks, automated QA/CI, explicit env opt-out, or
+/// non-interactive Windows sessions).
+pub fn prompt_bypass_reason<'a>(
+    vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+    args: impl IntoIterator<Item = &'a str>,
+    interactive_session: bool,
+) -> Option<PromptBypassReason> {
+    let mut saw_skip = false;
+    let mut saw_allow_low = false;
+    let mut saw_relaunched = false;
+    let mut saw_bench_env = false;
+    let mut saw_ci_env = false;
+
+    for (k, v) in vars {
+        if k.eq_ignore_ascii_case("LARP_SKIP_NV_PROFILE_PROMPT") && env_truthy(v) {
+            saw_skip = true;
+        } else if k.eq_ignore_ascii_case("LARP_ALLOW_LOW_NV_HEAP") && env_truthy(v) {
+            saw_allow_low = true;
+        } else if k.eq_ignore_ascii_case("LARP_NV_PROFILE_RELAUNCHED") && env_truthy(v) {
+            saw_relaunched = true;
+        } else if (k
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"LARP_BENCH_"))
+            && !v.trim().is_empty())
+            || (k.eq_ignore_ascii_case("LARP_INPUT_SCRIPT") && !v.trim().is_empty())
+        {
+            saw_bench_env = true;
+        } else if (k.eq_ignore_ascii_case("CI") && env_truthy(v))
+            || ((k.eq_ignore_ascii_case("GITHUB_ACTIONS")
+                || k.eq_ignore_ascii_case("TF_BUILD")
+                || k.eq_ignore_ascii_case("JENKINS_URL")
+                || k.eq_ignore_ascii_case("BUILDKITE")
+                || k.eq_ignore_ascii_case("GITLAB_CI")
+                || k.eq_ignore_ascii_case("RUST_TEST_THREADS"))
+                && !v.trim().is_empty())
+        {
+            saw_ci_env = true;
+        }
+    }
+
+    if saw_skip {
+        return Some(PromptBypassReason::SkipEnv);
+    }
+    if saw_allow_low {
+        return Some(PromptBypassReason::AllowLowHeapEnv);
+    }
+    if saw_relaunched {
+        return Some(PromptBypassReason::AlreadyRelaunched);
+    }
+    if saw_bench_env {
+        return Some(PromptBypassReason::BenchEnv);
+    }
+    for arg in args {
+        let a = arg.trim();
+        if a.eq_ignore_ascii_case("--bench")
+            || a.as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"--bench="))
+        {
+            return Some(PromptBypassReason::BenchArg);
+        }
+    }
+    if saw_ci_env {
+        return Some(PromptBypassReason::CiOrTestEnv);
+    }
+    if !interactive_session {
+        return Some(PromptBypassReason::NonInteractiveSession);
+    }
+    None
+}
+
+fn describe_current_mb(current_mb: Option<u32>) -> String {
+    match current_mb {
+        Some(mb) => format!("{mb} MiB"),
+        None => "512 MiB (NVIDIA driver default)".to_owned(),
+    }
+}
+
+/// Formats the loud stderr/log warning box for a missing 2048 MiB NVIDIA shader heap.
+/// Deliberately avoids harness-fatal log prefixes (`ERROR:`, `panic`, etc.) while
+/// remaining unmistakable to users.
+pub fn format_low_heap_banner(
+    exe_name: &str,
+    current_mb: Option<u32>,
+    manual_cmd: &str,
+) -> String {
+    let cur = describe_current_mb(current_mb);
+    format!(
+        "\
+================================================================================
+!!! REQUIRED NVIDIA SETUP MISSING -- BUILD WILL NOT WORK PROPERLY WITHOUT THIS !!!
+NVIDIA Shader Heap is NOT set to {REQUIRED_HEAP_MB} MiB for {exe_name} (currently {cur}).
+THIS BUILD WILL BE UNSTABLE (crashes, 0x887A0005 Device Lost, broken rendering,
+or pipeline failures) WITHOUT `nv-profile --mb {REQUIRED_HEAP_MB}`.
+
+Fix once in an Administrator PowerShell:
+  {manual_cmd}
+================================================================================"
+    )
+}
+
+/// Formats the native Windows `MessageBoxW` prompt body for interactive launches.
+pub fn format_low_heap_dialog(
+    exe_name: &str,
+    current_mb: Option<u32>,
+    manual_cmd: &str,
+    retry_note: Option<&str>,
+) -> String {
+    let cur = describe_current_mb(current_mb);
+    let prefix = match retry_note {
+        Some(note) if !note.is_empty() => format!("{note}\n\n"),
+        _ => String::new(),
+    };
+    format!(
+        "{prefix}REQUIRED NVIDIA SETUP MISSING:\n\
+NVIDIA Shader Heap is NOT set to {REQUIRED_HEAP_MB} MiB for {exe_name} (currently {cur}).\n\n\
+THIS BUILD WILL NOT WORK PROPERLY WITHOUT IT -- expect crashes (0x887A0005 Device Lost), broken rendering, or pipeline failures.\n\n\
+Choose how to proceed:\n\n\
+- YES (Recommended): Apply {REQUIRED_HEAP_MB} MiB NVIDIA Shader Heap now (1 Windows Admin prompt) and relaunch cleanly.\n\n\
+- NO: Continue Anyway (Acknowledge Risk) -- launch knowing this build will be unstable (crashes / broken rendering / pipeline failures) without `nv-profile --mb {REQUIRED_HEAP_MB}`.\n\n\
+- CANCEL: Exit now so you can run it manually in an Administrator PowerShell:\n\n\
+{manual_cmd}"
+    )
+}
+
+/// Formats the explicit warning logged when a user chooses to continue anyway.
+pub fn format_continue_anyway_warning(
+    exe_name: &str,
+    current_mb: Option<u32>,
+    manual_cmd: &str,
+) -> String {
+    let cur = describe_current_mb(current_mb);
+    format!(
+        "WARNING: Continuing without {REQUIRED_HEAP_MB} MiB NVIDIA Shader Heap for {exe_name} (currently {cur}) after explicit user risk acknowledgment. This build will be unstable (crashes, broken rendering, or pipeline failures) until applied: {manual_cmd}"
+    )
+}
+
+/// Pure interaction state machine for the startup guard so all paths are unit-tested.
+fn run_startup_guard_loop(
+    mut current_mb: Option<u32>,
+    mut prompt: impl FnMut(Option<u32>, Option<&str>) -> GuardChoice,
+    mut apply: impl FnMut() -> bool,
+    mut requery: impl FnMut() -> Option<Option<u32>>,
+) -> StartupGuardOutcome {
+    let mut retry_note: Option<&str> = None;
+    loop {
+        match prompt(current_mb, retry_note) {
+            GuardChoice::ApplyNow => {
+                let applied = apply();
+                let updated = requery().flatten();
+                if (applied || updated.is_some()) && updated.is_some_and(|mb| mb >= REQUIRED_HEAP_MB) {
+                    return StartupGuardOutcome::Relaunch;
+                }
+                current_mb = updated.or(current_mb);
+                retry_note = Some(
+                    "Admin setup was cancelled or did not apply 2048 MiB. Click YES to retry, NO to acknowledge instability risk and continue anyway, or CANCEL to exit and run it manually.",
+                );
+            }
+            GuardChoice::ContinueAnyway => return StartupGuardOutcome::Continue,
+            GuardChoice::Cancel => return StartupGuardOutcome::Exit(0),
+        }
+    }
+}
+
+#[repr(C)]
+struct UserObjectFlags {
+    inherit: i32,
+    reserved: i32,
+    flags: u32,
+}
+
+// Keep Win32 UI/Shell bindings local so enabling extra `windows-sys` features
+// does not perturb other crates' symbol hashes or release profiles.
+#[repr(C)]
+struct ShellExecuteInfo {
+    size: u32,
+    mask: u32,
+    window: *mut c_void,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    instance: *mut c_void,
+    id_list: *mut c_void,
+    class: *const u16,
+    class_key: *mut c_void,
+    hot_key: u32,
+    icon_or_monitor: *mut c_void,
+    process: *mut c_void,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<ShellExecuteInfo>() == 112);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetProcessWindowStation() -> *mut c_void;
+    fn GetUserObjectInformationW(
+        obj: *mut c_void,
+        index: i32,
+        info: *mut c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn MessageBoxW(
+        owner: *mut c_void,
+        text: *const u16,
+        caption: *const u16,
+        flags: u32,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+}
+
+fn is_interactive_window_station() -> bool {
+    const UOI_FLAGS: i32 = 1;
+    const WSF_VISIBLE: u32 = 0x0001;
+    // SAFETY: read-only query against the current process's window station.
+    unsafe {
+        let winsta = GetProcessWindowStation();
+        if winsta.is_null() {
+            return false;
+        }
+        let mut uof = UserObjectFlags {
+            inherit: 0,
+            reserved: 0,
+            flags: 0,
+        };
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(
+            winsta,
+            UOI_FLAGS,
+            (&mut uof as *mut UserObjectFlags).cast(),
+            size_of::<UserObjectFlags>() as u32,
+            &mut needed,
+        ) == 0
+        {
+            return false;
+        }
+        (uof.flags & WSF_VISIBLE) != 0
+    }
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn show_low_heap_dialog(
+    exe_name: &str,
+    current_mb: Option<u32>,
+    manual_cmd: &str,
+    retry_note: Option<&str>,
+) -> GuardChoice {
+    const MB_YESNOCANCEL: u32 = 0x0000_0003;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const MB_DEFBUTTON1: u32 = 0x0000_0000;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    const IDYES: i32 = 6;
+    const IDNO: i32 = 7;
+
+    let title = wide_nul("REQUIRED NVIDIA SETUP MISSING -- 2048 MiB Shader Heap");
+    let body = wide_nul(&format_low_heap_dialog(
+        exe_name, current_mb, manual_cmd, retry_note,
+    ));
+    let flags = MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND | MB_TOPMOST;
+    // SAFETY: both UTF-16 buffers are NUL-terminated and live for the duration of the call.
+    match unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), flags) } {
+        IDYES => GuardChoice::ApplyNow,
+        IDNO => GuardChoice::ContinueAnyway,
+        _ => GuardChoice::Cancel,
+    }
+}
+
+fn format_elevated_parameters(
+    mb: u32,
+    exes: &[String],
+    settings: &[(u32, u32)],
+    heap_only: bool,
+) -> String {
+    let mut params = format!("nv-profile --mb {mb} --elevated");
+    if heap_only {
+        params.push_str(" --heap-only");
+    }
+    for exe in exes {
+        let clean = exe.replace(['"', '\0'], "");
+        if !clean.is_empty() {
+            params.push_str(&format!(" --exe \"{clean}\""));
+        }
+    }
+    for &(id, value) in settings {
+        params.push_str(&format!(" --set {id:#010x}={value:#010x}"));
+    }
+    params
+}
+
+/// Launches `running` elevated (`runas`) to run `nv-profile --mb <mb> --elevated ...`
+/// and waits for the elevated helper to exit.
+fn run_elevated_install(
+    running: Option<&Path>,
+    mb: u32,
+    exes: &[String],
+    settings: &[(u32, u32)],
+    heap_only: bool,
+) -> Result<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+
+    const SW_SHOWNORMAL: i32 = 1;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+    const SEE_MASK_NOASYNC: u32 = 0x100;
+
+    let exe_owned;
+    let exe = match running {
+        Some(path) => path,
+        None => {
+            exe_owned = std::env::current_exe().context("locating current executable")?;
+            exe_owned.as_path()
+        }
+    };
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let verb = wide_nul("runas");
+    let params = wide_nul(&format_elevated_parameters(mb, exes, settings, heap_only));
+    let mut shell = ShellExecuteInfo {
+        size: size_of::<ShellExecuteInfo>() as u32,
+        mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        verb: verb.as_ptr(),
+        file: file.as_ptr(),
+        parameters: params.as_ptr(),
+        show: SW_SHOWNORMAL,
+        // SAFETY: remaining optional pointers and integer fields are zero-initialized.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `shell` and all UTF-16 string buffers outlive the `ShellExecuteExW` call.
+    if unsafe { ShellExecuteExW(&mut shell) } == 0 || shell.process.is_null() {
+        bail!("Windows elevation prompt was cancelled or could not start");
+    }
+    // SAFETY: `SEE_MASK_NOCLOSEPROCESS` transfers ownership of `shell.process`.
+    let process = unsafe { OwnedHandle::from_raw_handle(shell.process) };
+    let mut exit_code = 1u32;
+    // SAFETY: `process` is a valid owned process handle.
+    let completed = unsafe {
+        WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0
+            && GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) != 0
+    };
+    if !completed {
+        bail!("could not read exit code from elevated nv-profile process");
+    }
+    Ok(exit_code)
+}
+
+fn current_env_pairs() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn should_offer_cli_self_elevation() -> bool {
+    use std::io::IsTerminal;
+    let env_pairs = current_env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let args: Vec<String> = std::env::args().collect();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let interactive_console = std::io::stdin().is_terminal() || std::io::stdout().is_terminal();
+    interactive_console
+        && prompt_bypass_reason(env_refs, arg_refs, is_interactive_window_station()).is_none()
+}
+
+/// Runs `nv-profile --mb <MB>` from the CLI, automatically offering 1-click UAC
+/// elevation in interactive terminals when run without Administrator rights and
+/// printing the exact dynamic Administrator PowerShell command on failure.
+pub fn install_cli(
+    running: Option<&Path>,
+    mb: u32,
+    exes: &[String],
+    settings: &[(u32, u32)],
+    heap_only: bool,
+    already_elevated: bool,
+) -> Result<()> {
+    match install(mb, exes, settings, heap_only) {
+        Ok(()) => Ok(()),
+        Err(err) if is_admin_required_error(&err) => {
+            let manual_cmd = manual_powershell_command(running, mb, heap_only);
+            if !already_elevated && should_offer_cli_self_elevation() {
+                eprintln!(
+                    "Administrator rights are required to set the NVIDIA {mb} MiB shader heap profile. Opening Windows UAC prompt..."
+                );
+                if let Ok(0) = run_elevated_install(running, mb, exes, settings, heap_only) {
+                    let verified = !exes.is_empty()
+                        && exes
+                            .iter()
+                            .all(|exe| query_heap_mb(exe).flatten().is_some_and(|now| now >= mb));
+                    if verified {
+                        let targets = exes.join(", ");
+                        println!(
+                            "SUCCESS: NVIDIA shader heap set to {mb} MiB for {targets}. Restart the game for it to apply."
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            eprintln!(
+                "NVIDIA shader heap was NOT applied (Administrator rights required).\nRun this in an Administrator PowerShell:\n  {manual_cmd}"
+            );
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Startup runtime guard invoked on `larp run --execute` on Windows.
+///
+/// On NVIDIA GPUs whose active DRS shader heap for the running executable is
+/// below 2048 MiB:
+/// - Always emits an unmistakable `WARN` banner to logs/stderr.
+/// - Automatically bypasses interactive dialogs in benchmark/headless/CI runs
+///   (`LARP_BENCH_*`, `LARP_INPUT_SCRIPT`, `--bench`, `CI`,
+///   `LARP_SKIP_NV_PROFILE_PROMPT=1`, `LARP_ALLOW_LOW_NV_HEAP=1`, or
+///   non-interactive window stations).
+/// - For normal interactive launches, shows a 3-choice Windows dialog:
+///   YES = apply 2048 MiB via UAC and relaunch cleanly,
+///   NO = explicit acknowledge-risk & continue anyway with a loud instability warning,
+///   CANCEL = exit and print the exact dynamic Administrator PowerShell command.
+pub fn guard_startup_shader_heap(
+    running: Option<&Path>,
+    startup_heap: Option<Option<u32>>,
+    title_args: &[String],
+) -> StartupGuardOutcome {
+    let Some(current_mb) = missing_required_heap(startup_heap) else {
+        return StartupGuardOutcome::Continue;
+    };
+
+    let exe_name = running
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .unwrap_or("larp.exe")
+        .to_owned();
+    let manual_cmd = manual_powershell_command(running, REQUIRED_HEAP_MB, true);
+    let banner = format_low_heap_banner(&exe_name, current_mb, &manual_cmd);
+    tracing::warn!("{banner}");
+    eprintln!("{banner}");
+
+    let env_pairs = current_env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let process_args: Vec<String> = std::env::args().collect();
+    let arg_refs: Vec<&str> = process_args
+        .iter()
+        .chain(title_args.iter())
+        .map(String::as_str)
+        .collect();
+
+    if let Some(reason) = prompt_bypass_reason(env_refs, arg_refs, is_interactive_window_station()) {
+        tracing::warn!(
+            ?reason,
+            exe = %exe_name,
+            current_mb = ?current_mb,
+            "NVIDIA shader heap is below 2048 MiB; skipping interactive prompt due to bypass condition"
+        );
+        return StartupGuardOutcome::Continue;
+    }
+
+    let targets = install_exe_names(running, &[]);
+    let outcome = run_startup_guard_loop(
+        current_mb,
+        |cur, retry_note| show_low_heap_dialog(&exe_name, cur, &manual_cmd, retry_note),
+        || {
+            run_elevated_install(running, REQUIRED_HEAP_MB, &targets, &[], true)
+                .is_ok_and(|rc| rc == 0)
+        },
+        || query_heap_mb(&exe_name),
+    );
+
+    match outcome {
+        StartupGuardOutcome::Relaunch => {
+            let msg = format!(
+                "NVIDIA Shader Heap set to {REQUIRED_HEAP_MB} MiB for {}. Relaunching cleanly so the driver loads the new profile.",
+                targets.join(", ")
+            );
+            tracing::info!("{msg}");
+            eprintln!("{msg}");
+        }
+        StartupGuardOutcome::Continue => {
+            let warn = format_continue_anyway_warning(&exe_name, current_mb, &manual_cmd);
+            tracing::warn!("{warn}");
+            eprintln!("{warn}");
+        }
+        StartupGuardOutcome::Exit(_) => {
+            let msg = format!(
+                "Launch cancelled because NVIDIA {REQUIRED_HEAP_MB} MiB Shader Heap is missing for {exe_name}.\nRun this in an Administrator PowerShell, then start the game again:\n  {manual_cmd}"
+            );
+            tracing::warn!("{msg}");
+            eprintln!("{msg}");
+            println!("{msg}");
+        }
+    }
+    outcome
+}
+
+/// Relaunches `running` with the same arguments and waits for the child to exit
+/// so launcher Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) stay alive
+/// for the full game session.
+pub fn relaunch_and_wait(running: Option<&Path>) -> i32 {
+    let exe_owned;
+    let exe = match running {
+        Some(path) => path,
+        None => match std::env::current_exe() {
+            Ok(p) => {
+                exe_owned = p;
+                exe_owned.as_path()
+            }
+            Err(_) => return 0,
+        },
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    cmd.env("LARP_NV_PROFILE_RELAUNCHED", "1");
+    larp_hle::settings::remove_menu_env_on(&mut cmd);
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            tracing::warn!("nv-profile relaunch could not start child ({err})");
+            eprintln!(
+                "NVIDIA 2048 MiB Shader Heap was applied, but automatic relaunch failed ({err}). Please launch the game again."
+            );
+            const MB_OK: u32 = 0x0000_0000;
+            const MB_ICONINFORMATION: u32 = 0x0000_0040;
+            const MB_TOPMOST: u32 = 0x0004_0000;
+            let title = wide_nul("NVIDIA 2048 MiB Shader Heap Applied");
+            let body = wide_nul(
+                "NVIDIA 2048 MiB Shader Heap has been applied.\n\nPlease launch the game again now for the new NVIDIA driver profile to take effect.",
+            );
+            // SAFETY: NUL-terminated UTF-16 buffers live through the call.
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    body.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+                );
+            }
+            0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -777,6 +1497,33 @@ mod tests {
     }
 
     #[test]
+    fn heap_only_never_prepares_or_writes_disk_cache_settings() {
+        let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
+        let settings = [
+            (SHADER_DISK_CACHE_MAX_SIZE_SETTING, DEFAULT_DXCACHE_MB),
+            (0x0005_F543, 2),
+        ];
+        let (path, dwords) = prepare_extra_settings(true, &settings, env(&local), |_| {
+            panic!("heap-only must not prepare the DXCache directory");
+        });
+        assert_eq!(path, None);
+        assert!(dwords.is_empty());
+    }
+
+    #[test]
+    fn elevation_keeps_the_requested_profile_mode() {
+        let exes = ["larp.exe".to_owned()];
+        assert_eq!(
+            format_elevated_parameters(2048, &exes, &[], true),
+            "nv-profile --mb 2048 --elevated --heap-only --exe \"larp.exe\"",
+        );
+        assert_eq!(
+            format_elevated_parameters(2048, &exes, &[(0x0005_F543, 2)], false),
+            "nv-profile --mb 2048 --elevated --exe \"larp.exe\" --set 0x0005f543=0x00000002",
+        );
+    }
+
+    #[test]
     fn removing_the_profile_under_a_preset_cache_needs_force() {
         let bench = [("LARP_CACHE_DIR", r"D:\bench\cache")];
         let refusal = remove_refusal(env(&bench), false).expect("a preset cache refuses removal");
@@ -789,7 +1536,7 @@ mod tests {
     #[test]
     fn the_size_comes_with_the_folder_unless_one_is_asked_for() {
         assert_eq!(default_dxcache_cap(true, &[]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, DEFAULT_DXCACHE_MB)));
-        assert_eq!(default_dxcache_cap(true, &[(0x0005_F543, 2)]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, 10240)));
+        assert_eq!(default_dxcache_cap(true, &[(0x0005_F543, 2)]), Some((SHADER_DISK_CACHE_MAX_SIZE_SETTING, 16384)));
         assert_eq!(default_dxcache_cap(true, &[(SHADER_DISK_CACHE_MAX_SIZE_SETTING, u32::MAX)]), None);
         assert_eq!(default_dxcache_cap(false, &[]), None);
     }
@@ -867,5 +1614,257 @@ mod tests {
         let (warn2, line2) = shader_heap_report("larp.exe", Some(None), Some(None), true);
         assert!(warn2, "{line2}");
         assert!(line2.contains("512 MiB"), "{line2}");
+    }
+
+    #[test]
+    fn exe_names_defaults_to_running_executable_first_and_deduplicates() {
+        assert_eq!(
+            exe_names(Some("larp-znver5.exe"), &[]),
+            vec!["larp-znver5.exe", "larp.exe"]
+        );
+        assert_eq!(
+            exe_names(Some("larp-alderlake.exe"), &["LARP-ZNVER5.EXE".to_owned()]),
+            vec!["larp-alderlake.exe", "larp.exe", "LARP-ZNVER5.EXE"]
+        );
+        assert_eq!(
+            exe_names(Some("larp.exe"), &["larp.exe".to_owned()]),
+            vec!["larp.exe"]
+        );
+        assert_eq!(
+            exe_names(Some("custom-larp"), &[]),
+            vec!["custom-larp.exe", "larp.exe"]
+        );
+        assert_eq!(exe_names(None, &[]), vec!["larp.exe"]);
+    }
+
+    #[test]
+    fn install_exe_names_picks_up_sibling_engine_binaries() {
+        let dir = std::env::temp_dir().join(format!("larp-nvp-sib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let larp = dir.join("larp.exe");
+        let zn5 = dir.join("larp-znver5.exe");
+        std::fs::write(&larp, b"").unwrap();
+        std::fs::write(&zn5, b"").unwrap();
+
+        let from_v3 = install_exe_names(Some(&larp), &[]);
+        assert_eq!(from_v3, vec!["larp.exe", "larp-znver5.exe"]);
+
+        let from_zn5 = install_exe_names(Some(&zn5), &[]);
+        assert_eq!(from_zn5, vec!["larp-znver5.exe", "larp.exe"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_powershell_command_uses_actual_folder_and_exe_and_escapes_specials() {
+        assert_eq!(
+            manual_powershell_command_from_str(
+                Some(r"\\?\D:\Games\Larp v0.7.2\bin\larp-znver5.exe"),
+                2048,
+                true,
+            ),
+            r#"Set-Location -LiteralPath "D:\Games\Larp v0.7.2\bin"; .\larp-znver5.exe nv-profile --mb 2048 --heap-only"#
+        );
+        assert_eq!(
+            manual_powershell_command_from_str(
+                Some(r"C:\My $Dir\bin\my larp.exe"),
+                2048,
+                false,
+            ),
+            r#"Set-Location -LiteralPath 'C:\My $Dir\bin'; & '.\my larp.exe' nv-profile --mb 2048"#
+        );
+        assert_eq!(
+            manual_powershell_command_from_str(None, 2048, false),
+            r#"Set-Location -LiteralPath "<your-extracted-folder>\bin"; .\larp.exe nv-profile --mb 2048"#
+        );
+    }
+
+    #[test]
+    fn prompt_bypass_protects_bench_ci_headless_and_explicit_opt_outs() {
+        let none: [(&str, &str); 0] = [];
+        let no_args: [&str; 0] = [];
+        // Normal interactive launch MUST NOT bypass
+        assert_eq!(prompt_bypass_reason(none, no_args, true), None);
+        // Non-interactive Windows session bypasses
+        assert_eq!(
+            prompt_bypass_reason(none, no_args, false),
+            Some(PromptBypassReason::NonInteractiveSession)
+        );
+        // Bench / play / QA env vars bypass
+        assert_eq!(
+            prompt_bypass_reason([("LARP_BENCH_PROFILE", "bench_mix")], no_args, true),
+            Some(PromptBypassReason::BenchEnv)
+        );
+        assert_eq!(
+            prompt_bypass_reason([("LARP_BENCH_EVENT_PATH", r"D:\run\frame.json")], no_args, true),
+            Some(PromptBypassReason::BenchEnv)
+        );
+        assert_eq!(
+            prompt_bypass_reason([("LARP_INPUT_SCRIPT", r"D:\run\neutral.txt")], no_args, true),
+            Some(PromptBypassReason::BenchEnv)
+        );
+        // --bench CLI arg bypasses
+        assert_eq!(
+            prompt_bypass_reason(none, ["--bench"], true),
+            Some(PromptBypassReason::BenchArg)
+        );
+        assert_eq!(
+            prompt_bypass_reason(none, ["--bench=bench_mix"], true),
+            Some(PromptBypassReason::BenchArg)
+        );
+        // Explicit opt-outs bypass
+        assert_eq!(
+            prompt_bypass_reason([("LARP_SKIP_NV_PROFILE_PROMPT", "1")], no_args, true),
+            Some(PromptBypassReason::SkipEnv)
+        );
+        assert_eq!(
+            prompt_bypass_reason([("LARP_ALLOW_LOW_NV_HEAP", "1")], no_args, true),
+            Some(PromptBypassReason::AllowLowHeapEnv)
+        );
+        assert_eq!(
+            prompt_bypass_reason([("LARP_NV_PROFILE_RELAUNCHED", "1")], no_args, true),
+            Some(PromptBypassReason::AlreadyRelaunched)
+        );
+        // CI / test runner env bypasses
+        assert_eq!(
+            prompt_bypass_reason([("CI", "true")], no_args, true),
+            Some(PromptBypassReason::CiOrTestEnv)
+        );
+        assert_eq!(
+            prompt_bypass_reason([("RUST_TEST_THREADS", "4")], no_args, true),
+            Some(PromptBypassReason::CiOrTestEnv)
+        );
+        // False/0 opt-out values do NOT bypass
+        assert_eq!(
+            prompt_bypass_reason(
+                [("LARP_SKIP_NV_PROFILE_PROMPT", "0"), ("LARP_ALLOW_LOW_NV_HEAP", "0")],
+                no_args,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_required_heap_checks_strictly_below_2048_on_nvidia_only() {
+        assert_eq!(missing_required_heap(None), None);
+        assert_eq!(missing_required_heap(Some(Some(2048))), None);
+        assert_eq!(missing_required_heap(Some(Some(4096))), None);
+        assert_eq!(missing_required_heap(Some(Some(1024))), Some(Some(1024)));
+        assert_eq!(missing_required_heap(Some(None)), Some(None));
+    }
+
+    #[test]
+    fn warning_banner_and_dialog_are_clear_and_harness_log_safe() {
+        let cmd = manual_powershell_command_from_str(
+            Some(r"C:\Larp\bin\larp-znver5.exe"),
+            REQUIRED_HEAP_MB,
+            true,
+        );
+        let banner = format_low_heap_banner("larp-znver5.exe", None, &cmd);
+        assert!(banner.contains("REQUIRED NVIDIA SETUP MISSING"), "{banner}");
+        assert!(banner.contains("larp-znver5.exe"), "{banner}");
+        assert!(banner.contains("2048 MiB"), "{banner}");
+        assert!(banner.contains(&cmd), "{banner}");
+        // Must never emit fatal harness log tokens on stderr
+        assert!(!banner.contains("ERROR:"), "{banner}");
+        assert!(!banner.to_ascii_lowercase().contains("device removed"), "{banner}");
+        assert!(!banner.to_ascii_lowercase().contains("panic"), "{banner}");
+
+        let dialog = format_low_heap_dialog("larp-znver5.exe", Some(1024), &cmd, None);
+        assert!(dialog.contains("YES (Recommended)"), "{dialog}");
+        assert!(dialog.contains("Continue Anyway (Acknowledge Risk)"), "{dialog}");
+        assert!(dialog.contains("CANCEL"), "{dialog}");
+        assert!(dialog.contains(&cmd), "{dialog}");
+    }
+
+    #[test]
+    fn startup_guard_loop_handles_apply_retry_acknowledge_and_cancel() {
+        // 1. Immediate YES + successful apply -> Relaunch
+        let out = run_startup_guard_loop(
+            None,
+            |_, _| GuardChoice::ApplyNow,
+            || true,
+            || Some(Some(2048)),
+        );
+        assert_eq!(out, StartupGuardOutcome::Relaunch);
+
+        // 2. First YES declined/failed -> loops with retry note -> second YES succeeds -> Relaunch
+        let step = std::cell::Cell::new(0u32);
+        let out = run_startup_guard_loop(
+            Some(1024),
+            |cur, note| {
+                let n = step.get() + 1;
+                step.set(n);
+                if n == 1 {
+                    assert_eq!(cur, Some(1024));
+                    assert!(note.is_none());
+                } else {
+                    assert!(note.is_some());
+                }
+                GuardChoice::ApplyNow
+            },
+            || step.get() >= 2,
+            || if step.get() >= 2 { Some(Some(2048)) } else { Some(Some(1024)) },
+        );
+        assert_eq!(out, StartupGuardOutcome::Relaunch);
+        assert_eq!(step.get(), 2);
+
+        // 3. Explicit NO (Continue Anyway / Acknowledge Risk) -> Continue without locking user out
+        let out = run_startup_guard_loop(
+            None,
+            |_, _| GuardChoice::ContinueAnyway,
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert_eq!(out, StartupGuardOutcome::Continue);
+
+        // 4. First YES declined -> user then chooses NO -> Continue
+        let mut attempts = 0;
+        let out = run_startup_guard_loop(
+            None,
+            |_, note| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert!(note.is_none());
+                    GuardChoice::ApplyNow
+                } else {
+                    assert!(note.is_some());
+                    GuardChoice::ContinueAnyway
+                }
+            },
+            || false,
+            || Some(None),
+        );
+        assert_eq!(out, StartupGuardOutcome::Continue);
+        assert_eq!(attempts, 2);
+
+        // 5. CANCEL -> clean Exit(0)
+        let out = run_startup_guard_loop(
+            None,
+            |_, _| GuardChoice::Cancel,
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert_eq!(out, StartupGuardOutcome::Exit(0));
+    }
+
+    #[test]
+    fn renamed_exe_report_names_mb_2048_in_fix_hint() {
+        let (warn, line) = shader_heap_report("larp-znver5.exe", Some(None), Some(Some(2048)), true);
+        assert!(warn, "{line}");
+        assert!(line.contains("larp-znver5.exe nv-profile --mb 2048"), "{line}");
+    }
+
+    #[test]
+    fn admin_privilege_error_is_typed_and_includes_manual_command() {
+        let err = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE);
+        assert!(is_admin_required_error(&err));
+        let msg = err.to_string();
+        assert!(msg.contains("Set-Location -LiteralPath"), "{msg}");
+        assert!(msg.contains("nv-profile --mb 2048"), "{msg}");
+        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND);
+        assert!(!is_admin_required_error(&other));
     }
 }

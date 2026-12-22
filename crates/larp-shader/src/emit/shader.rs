@@ -11,6 +11,7 @@ thread_local! {
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static DECLARED_FLAGS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(crate) static FINISHED_CBUFFER_ROWS: std::cell::RefCell<Option<Vec<Vec<super::bitcode::cbuffer_rows::CbufferRow>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -24,6 +25,12 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
 pub const LAYER_CONSTANTS_SPACE: u32 = 50;
 pub const LAYER_CONSTANTS_BYTES: u32 = 128;
+/// Draw arguments for pure-native `rect_list_ms` (`b0, space 51`):
+/// `[total_rects, start_vertex, start_instance]`.
+pub const RECT_DRAW_REGISTER: u32 = 0;
+pub const RECT_DRAW_SPACE: u32 = 51;
+pub const RECT_DRAW_DWORDS: u32 = 4;
+pub const RECT_DRAW_BYTES: u32 = 16;
 /// Where `W11-PROMO-CBV-ULDC` promoted constant-buffer Root CBVs are bound:
 /// `b<reg>, space 2` (`reg in 0..stage_max_promo(stage)`).
 pub const PROMO_CBV_SPACE: u32 = 2;
@@ -41,6 +48,50 @@ pub const FLAT_TABLE_MAX_ENTRIES: u32 = 1 << 14;
 pub const MAX_FLAT_TABLES_GRAPHICS: usize = 3;
 /// Maximum promoted `space3` flat-table Root CBVs per compute stage (`<= 8` DW).
 pub const MAX_FLAT_TABLES_COMPUTE: usize = 4;
+/// Register space of promoted static SRV/UAV descriptor table (`space4`:
+/// compute uses `t0..t31` SRVs at offset `0..32` and `u0..u15` UAVs at offset `32..48`;
+/// pixel uses `t0..t63` SRVs at offset `0..64` and `u0..u15` UAVs at offset `64..80`).
+pub const STATIC_VIEW_SPACE: u32 = 4;
+/// Maximum promoted `space4` static SRVs per compute shader (`t0..t31`).
+pub const MAX_STATIC_SRVS_CS: usize = 32;
+/// Maximum promoted `space4` static SRVs per pixel shader (`t0..t63`).
+pub const MAX_STATIC_SRVS_PS: usize = 64;
+/// Compute `space4` static SRV cap (`t0..t31`; kept for CS ABI compatibility).
+pub const MAX_STATIC_SRVS: usize = MAX_STATIC_SRVS_CS;
+/// Maximum promoted `space4` static SRVs across all stages (`t0..t63`).
+pub const MAX_STATIC_SRVS_MAX: usize = MAX_STATIC_SRVS_PS;
+/// Maximum promoted `space4` static UAVs per shader (`u0..u15`).
+pub const MAX_STATIC_UAVS: usize = 16;
+
+/// Stage-specific `space4` static SRV cap (`32` for CS, `64` for PS).
+pub const fn stage_max_static_srvs(stage: crate::HwStage) -> usize {
+    match stage {
+        crate::HwStage::Cs => MAX_STATIC_SRVS_CS,
+        crate::HwStage::Ps => MAX_STATIC_SRVS_PS,
+        _ => 0,
+    }
+}
+
+/// One guest table SRV/UAV descriptor promoted out of bindless `ResourceDescriptorHeap`
+/// into the 1-DW contiguous `space4` descriptor table (`t<reg>` for SRV, `u<reg>` for UAV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StaticView {
+    /// Assigned `space4` register (`t<reg>` in `0..MAX_STATIC_SRVS` or `u<reg>` in `0..MAX_STATIC_UAVS`).
+    pub reg: u8,
+    /// Guest descriptor-table root parameter slot (`RootParam::slot`).
+    pub table_slot: u8,
+    /// Descriptor entry index in that table (`byte_offset / 32`, `< FLAT_TABLE_MAX_ENTRIES`).
+    pub entry_idx: u16,
+    /// `false` for SRV (`t<reg> space4`), `true` for UAV (`u<reg> space4`).
+    pub uav: bool,
+    /// DXIL resource shape (`1` Tex1D, `2` Tex2D, `4` Tex2DArray, `5` Tex3D,
+    /// `6` TexCube, `7` TexCubeArray, `9` Tex1DArray, `10` TypedBuffer, `11` RawBuffer).
+    pub shape: u8,
+    /// DXIL component type (`props.1 & 0xFF`) for typed views (`0` for raw `shape == 11`).
+    pub comp_ty: u8,
+    /// DXIL component count (`(props.1 >> 8) & 0xF`, `1..=4` for typed views, `0` for raw).
+    pub comp_count: u8,
+}
 
 /// Shared stage cap for `W11-PROMO-CBV-ULDC` (`space2` promoted Root CBVs).
 pub const fn stage_max_promo(stage: crate::HwStage) -> usize {
@@ -321,6 +372,8 @@ pub(crate) mod flags {
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// More than 8 declared UAVs (`m_b64UAVs`, SFI0 `0x8`).
+    pub const UAVS_64: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
@@ -420,28 +473,38 @@ pub(crate) struct Shader {
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     layer_cbv: Option<V>,
+    rect_draw_cbv: Option<V>,
     /// Promoted flat descriptor-table Root CBVs in [`FLAT_TABLE_SPACE`]:
     /// `(table_root_slot, max_entries, handle)`.
     pub flat_tables: Vec<(u8, u32, V)>,
     /// Promoted constant-buffer Root CBVs in [`PROMO_CBV_SPACE`]:
     /// `(PromoCbv, handle)`.
     pub promo_cbvs: Vec<(PromoCbv, V)>,
+    /// Promoted static SRV/UAV bindings in [`STATIC_VIEW_SPACE`]:
+    /// `(StaticView, annotated handle)` created once in entry block.
+    pub static_views: Vec<(StaticView, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    nvapi_handles: Option<(V, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
     /// The spilled BVH builder publishes payload across thread groups.
     /// Its release fences pair with globally coherent UAV declarations.
     pub(super) bvh_fences: bool,
+    /// Compute shader that exchanges UAV data across group barriers on AMD WGPs
+    /// (`lower::coherent_views_enabled`): every UAV is globally coherent (bit 14).
+    pub(super) coherent_views: bool,
     /// This module actually uses the SM 6.10 triangle-position query.
     pub(super) triangle_positions_6_10: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// A compute group of several rows declared as one row all the same ([`Shader::host_threads`]).
+    pub flatten_1d: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     /// Whether `W5-RAYQUERY-DEAD-LDS` may strip/compact `@lds` in `finish()`.
@@ -463,7 +526,7 @@ impl Shader {
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
-                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                wave != 0 && (t[0] % wave != 0 || self.flatten_1d) && t.iter().product::<u32>() % wave == 0
             }
             _ => false,
         }
@@ -534,16 +597,21 @@ impl Shader {
             sampler_handles: Vec::new(),
             root_cbvs: Vec::new(),
             layer_cbv: None,
+            rect_draw_cbv: None,
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            nvapi_handles: None,
             flags: 0,
             ordered_views: false,
             bvh_fences: false,
+            coherent_views: false,
             triangle_positions_6_10: false,
             threads: None,
             wave_size: None,
+            flatten_1d: false,
             lds_dwords: 0,
             strip_dead_lds_allowed: true,
             lds: None,
@@ -602,6 +670,10 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    pub(super) fn lds_global(&self) -> Option<V> {
+        self.lds
     }
 
     fn sync_lds_global(&mut self) {
@@ -673,6 +745,10 @@ impl Shader {
             }
             _ => args,
         };
+        self.dx_op(block, name, attr, ret, opcode, args)
+    }
+
+    pub(super) fn dx_op(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
         } else {
@@ -827,6 +903,83 @@ impl Shader {
         h
     }
 
+    /// The handle of a `space4` promoted static SRV/UAV view (`t<reg>` or `u<reg>`),
+    /// created once in the entry block.
+    pub fn static_view_handle(&mut self, sv: StaticView, props: (u32, u32)) -> V {
+        if let Some(&(_, h)) = self
+            .static_views
+            .iter()
+            .find(|&&(existing, _)| existing.uav == sv.uav && existing.reg == sv.reg)
+        {
+            return h;
+        }
+        let r = self.m.i32(u32::from(sv.reg));
+        let class = if sv.uav { 1u8 } else { 0u8 };
+        let bind = [r, r, self.m.i32(STATIC_VIEW_SPACE), self.m.i8(class)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, props.0, props.1);
+        self.static_views.push((sv, h));
+        h
+    }
+
+    fn static_view_md_type(&mut self, sv: StaticView) -> Ty {
+        if sv.shape == 11 {
+            let name = if sv.uav {
+                "struct.RWByteAddressBuffer"
+            } else {
+                "struct.ByteAddressBuffer"
+            };
+            return self.m.named_struct(name, vec![self.t.i32]);
+        }
+        let (scalar_ty, scalar_name) = match sv.comp_ty {
+            4 => (self.t.i32, "int"),
+            5 => (self.t.i32, "uint"),
+            _ => (self.t.f32, "float"),
+        };
+        let count = if (1..=4).contains(&sv.comp_count) {
+            u32::from(sv.comp_count)
+        } else {
+            4
+        };
+        let (elem_ty, elem_name) = if count == 1 {
+            (scalar_ty, scalar_name.to_string())
+        } else {
+            (
+                self.m.vector(count, scalar_ty),
+                format!("vector<{scalar_name}, {count}>"),
+            )
+        };
+        let kind_name = match (sv.uav, sv.shape) {
+            (false, 1) => "Texture1D",
+            (false, 2) => "Texture2D",
+            (false, 4) => "Texture2DArray",
+            (false, 5) => "Texture3D",
+            (false, 6) => "TextureCube",
+            (false, 7) => "TextureCubeArray",
+            (false, 9) => "Texture1DArray",
+            (false, 10) => "Buffer",
+            (true, 1) => "RWTexture1D",
+            (true, 2) => "RWTexture2D",
+            (true, 4) => "RWTexture2DArray",
+            (true, 5) => "RWTexture3D",
+            (true, 9) => "RWTexture1DArray",
+            (true, 10) => "RWBuffer",
+            _ => "Texture2D",
+        };
+        let name = format!("class.{kind_name}<{elem_name}>");
+        self.m.named_struct(&name, vec![elem_ty])
+    }
+
     /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's settings,
     /// larp-gpu `tonemap`: a root CBV the host adds to the pipelines
     /// of a program translated with [`super::hdr_join`]), made in the entry block.
@@ -842,6 +995,30 @@ impl Shader {
         let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
         let h = self.annotate(block, h, 13, LAYER_CONSTANTS_BYTES);
         self.layer_cbv = Some(h);
+        h
+    }
+
+    /// The handle of `rect_list_ms` draw-argument root constants (`b0 space51`:
+    /// `[total_rects, start_vertex, start_instance]`), made in the entry block.
+    pub(crate) fn rect_draw_cbv_handle(&mut self) -> V {
+        if let Some(h) = self.rect_draw_cbv {
+            return h;
+        }
+        let r = self.m.i32(RECT_DRAW_REGISTER);
+        let bind = [r, r, self.m.i32(RECT_DRAW_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, RECT_DRAW_BYTES);
+        self.rect_draw_cbv = Some(h);
         h
     }
 
@@ -899,6 +1076,23 @@ impl Shader {
         let h = self.heap_handle(block, index, false, false, (16, 0));
         self.flags |= flags::RAYTRACING_TIER_1_1;
         h
+    }
+
+    pub(super) fn nvapi_handles(&mut self) -> (V, V) {
+        if let Some(handles) = self.nvapi_handles {
+            return handles;
+        }
+        let reg = self.m.i32(super::sites::NVAPI_REGISTER);
+        let bind = [reg, reg, self.m.i32(super::sites::NVAPI_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let uniform = self.m.bool(false);
+        let h = self.op(self.entry, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, reg, uniform]);
+        // RWStructuredBuffer, log2(alignment)=2, stride 256. Only the
+        // IncrementCounter annotation carries the HasCounter property.
+        let counter = self.annotate(self.entry, h, 0x920c, 256);
+        let stores = self.annotate(self.entry, h, 0x120c, 256);
+        self.nvapi_handles = Some((counter, stores));
+        (counter, stores)
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -993,7 +1187,11 @@ impl Shader {
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         // The same property covers reads and writes to a payload UAV.
         // UAV is bit 12 and globally coherent is bit 14 in DXIL.
-        let props0 = if self.bvh_fences && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
+        let props0 = if (self.bvh_fences || self.coherent_views) && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         #[cfg(test)]
         record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
@@ -1226,10 +1424,18 @@ impl Shader {
             let cfg = super::bitcode::pass::PassConfig::resolve(passes);
             early_counts = cfg.early_counts;
             self.m.run_passes(&cfg, &ctx);
+            if (self.threads.is_some() || self.pixel)
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && passes & super::bitcode::opt::GUARDED != 0
+            {
+                self.m.guard_material_work();
+            }
             self.sync_lds_global();
         }
         self.m.verify_after("optimise");
-        let rayquery_dead_lds = super::rayquery_dead_lds_enabled()
+        let compact_lds = super::rayquery_dead_lds_enabled();
+        let rayquery_dead_lds = (compact_lds || super::write_only_lds_strip_enabled())
             && self.strip_dead_lds_allowed
             && self.mesh.is_none()
             && !self.pixel
@@ -1238,7 +1444,11 @@ impl Shader {
             && self.lds_dwords > 0;
         let mut stripped_lds = false;
         if rayquery_dead_lds {
-            let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+            let new_lds = if compact_lds {
+                self.m.strip_dead_lds(self.lds_dwords)
+            } else {
+                self.m.strip_write_only_lds(self.lds_dwords)
+            };
             stripped_lds = new_lds != self.lds_dwords;
             self.lds_dwords = new_lds;
             self.sync_lds_global();
@@ -1343,10 +1553,12 @@ impl Shader {
             || !self.sampler_registers.is_empty()
             || !self.root_cbvs.is_empty()
             || self.layer_cbv.is_some()
+            || self.rect_draw_cbv.is_some()
             || !self.flat_tables.is_empty()
             || !self.promo_cbvs.is_empty()
+            || !self.static_views.is_empty()
             || !self.root_srvs.is_empty()
-            || !self.root_uavs.is_empty()
+            || !self.root_uavs.is_empty() || self.nvapi_handles.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -1460,90 +1672,204 @@ impl Shader {
                     dxil_kind: 13,
                 });
             }
+            if self.rect_draw_cbv.is_some() {
+                let blob = self.m.array(RECT_DRAW_BYTES / 4, self.t.i32);
+                let ty = self.m.named_struct("RectDraw", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, RECT_DRAW_SPACE)),
+                    Some(i32c(&mut self, RECT_DRAW_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, RECT_DRAW_BYTES)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: RECT_DRAW_SPACE,
+                    register: RECT_DRAW_REGISTER,
+                    dxil_kind: 13,
+                });
+            }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
+            let mut static_srvs: Vec<StaticView> = self
+                .static_views
+                .iter()
+                .filter_map(|&(sv, _)| (!sv.uav).then_some(sv))
+                .collect();
+            static_srvs.sort_unstable_by_key(|sv| sv.reg);
+            let mut static_uavs: Vec<StaticView> = self
+                .static_views
+                .iter()
+                .filter_map(|&(sv, _)| sv.uav.then_some(sv))
+                .collect();
+            static_uavs.sort_unstable_by_key(|sv| sv.reg);
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+            if !self.root_srvs.is_empty() || !static_srvs.is_empty() {
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
-                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
-                    let rtas = super::sites::is_rtas_slot(slot);
-                    let (u, shape, extra) = if rtas {
-                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
-                        let p = self.m.ptr(ty);
-                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
-                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                if !self.root_srvs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    for (slot, _) in self.root_srvs.clone() {
+                        // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
+                        // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                        let rtas = super::sites::is_rtas_slot(slot);
+                        let (u, shape, extra) = if rtas {
+                            let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                            let p = self.m.ptr(ty);
+                            let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                            (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                        } else {
+                            (u, 11, None)
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, shape)),
+                            Some(i32c(&mut self, 0)),
+                            extra,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 4,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: shape,
+                        });
+                    }
+                }
+                for sv in static_srvs {
+                    let ty = self.static_view_md_type(sv);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let extra = if sv.shape == 11 {
+                        None
                     } else {
-                        (u, 11, None)
+                        let ex = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, u32::from(sv.comp_ty)))];
+                        Some(self.m.md_node(ex))
                     };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, list.len() as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, STATIC_VIEW_SPACE)),
+                        Some(i32c(&mut self, u32::from(sv.reg))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, shape)),
+                        Some(i32c(&mut self, u32::from(sv.shape))),
                         Some(i32c(&mut self, 0)),
                         extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: shape,
+                        kind: if sv.shape == 11 { 4 } else { 3 },
+                        space: STATIC_VIEW_SPACE,
+                        register: u32::from(sv.reg),
+                        dxil_kind: u32::from(sv.shape),
                     });
                 }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+            if !self.root_uavs.is_empty() || self.nvapi_handles.is_some() || !static_uavs.is_empty() {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
-                let coherent = if self.bvh_fences {
-                    let yes = self.m.bool(true);
-                    self.m.md_value(yes)
-                } else {
-                    no
-                };
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    // Id, variable, name, space, lower bound, range size,
-                    // shape (11: raw buffer), globally coherent, counter,
-                    // rasterizer ordered, no extra properties.
+                if !self.root_uavs.is_empty() {
+                    let ty = self
+                        .m
+                        .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let coherent = if self.bvh_fences || self.coherent_views {
+                        let yes = self.m.bool(true);
+                        self.m.md_value(yes)
+                    } else {
+                        no
+                    };
+                    for (slot, _) in self.root_uavs.clone() {
+                        // Id, variable, name, space, lower bound, range size,
+                        // shape (11: raw buffer), globally coherent, counter,
+                        // rasterizer ordered, no extra properties.
+                        let ops = vec![
+                            Some(i32c(&mut self, list.len() as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                            Some(i32c(&mut self, u32::from(slot))),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 11)),
+                            Some(coherent),
+                            Some(no),
+                            Some(no),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 7,
+                            space: ROOT_CBV_SPACE,
+                            register: u32::from(slot),
+                            dxil_kind: 11,
+                        });
+                    }
+                }
+                for sv in static_uavs {
+                    let ty = self.static_view_md_type(sv);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let extra = if sv.shape == 11 {
+                        None
+                    } else {
+                        let ex = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, u32::from(sv.comp_ty)))];
+                        Some(self.m.md_node(ex))
+                    };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, list.len() as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, STATIC_VIEW_SPACE)),
+                        Some(i32c(&mut self, u32::from(sv.reg))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(coherent),
+                        Some(i32c(&mut self, u32::from(sv.shape))),
                         Some(no),
                         Some(no),
-                        None,
+                        Some(no),
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: 11,
+                        kind: if sv.shape == 11 { 7 } else { 6 },
+                        space: STATIC_VIEW_SPACE,
+                        register: u32::from(sv.reg),
+                        dxil_kind: u32::from(sv.shape),
                     });
+                }
+                if self.nvapi_handles.is_some() {
+                    let data = self.m.array(64, self.t.i32);
+                    let element = self.m.named_struct("NvMagic", vec![data]);
+                    let buffer = self.m.named_struct("class.RWStructuredBuffer<NvMagic>", vec![element]);
+                    let ptr = self.m.ptr(buffer);
+                    let undef = self.m.undef(ptr);
+                    let counter = self.m.bool(true);
+                    let extra = vec![Some(i32c(&mut self, 1)), Some(i32c(&mut self, 256))];
+                    let extra = self.m.md_node(extra);
+                    let ops = vec![Some(i32c(&mut self, list.len() as u32)), Some(self.m.md_value(undef)), Some(empty),
+                        Some(i32c(&mut self, super::sites::NVAPI_SPACE)), Some(i32c(&mut self, super::sites::NVAPI_REGISTER)),
+                        Some(i32c(&mut self, 1)), Some(i32c(&mut self, 12)), Some(no), Some(self.m.md_value(counter)), Some(no), Some(extra)];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 9, space: super::sites::NVAPI_SPACE, register: super::sites::NVAPI_REGISTER, dxil_kind: 12 });
                 }
                 uavs = Some(self.m.md_node(list));
             }
@@ -1580,7 +1906,7 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 | 8 | 9 => 3,
                 _ => 2,
             });
         }
@@ -1673,12 +1999,21 @@ impl Shader {
         // (RTAS-only root SRVs without SLOT_TABLES/raw SRV/UAV must NOT set RAW_BUFFERS).
         // DXIL SM 6.6 dxv sets RAW_BUFFERS (1<<4) strictly from declared dx.resources
         // raw/structured SRV/UAV bindings (NOT createHandleFromHeap dynamic resources).
-        let declares_raw_view = !self.root_uavs.is_empty()
-            || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot));
+        let declares_raw_view = self.nvapi_handles.is_some() || !self.root_uavs.is_empty()
+            || self.root_srvs.iter().any(|&(slot, _)| !super::sites::is_rtas_slot(slot))
+            || self.static_views.iter().any(|&(sv, _)| sv.shape == 11);
         if declares_raw_view {
             self.flags |= flags::RAW_BUFFERS;
         } else {
             self.flags &= !flags::RAW_BUFFERS;
+        }
+        let total_uavs = self.root_uavs.len()
+            + self.static_views.iter().filter(|&&(sv, _)| sv.uav).count()
+            + usize::from(self.nvapi_handles.is_some());
+        if total_uavs > 8 {
+            self.flags |= flags::UAVS_64;
+        } else {
+            self.flags &= !flags::UAVS_64;
         }
         #[cfg(test)]
         DECLARED_FLAGS.with(|f| f.set(Some(self.flags)));
@@ -1766,10 +2101,21 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        if passes & (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
+            != (super::bitcode::opt::FOLD | super::bitcode::opt::DEAD)
+        {
+            self.m.break_loop_guard_aborts();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         self.m.verify_after("final");
+        #[cfg(test)]
+        FINISHED_CBUFFER_ROWS.with_borrow_mut(|rows| {
+            if let Some(rows) = rows {
+                rows.push(self.m.cbuffer_rows());
+            }
+        });
         let bitcode = self.m.write_with(native_16bit);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x60 | minor).to_le_bytes());
@@ -1783,6 +2129,9 @@ impl Shader {
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
+        }
+        if self.flags & flags::UAVS_64 != 0 {
+            features |= 0x8;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
@@ -2081,6 +2430,30 @@ mod tests {
         let handles = |ops: &[String]| ops.iter().filter(|op| op.starts_with("handle ")).cloned().collect::<Vec<_>>();
         assert_eq!(handles(&off_ops), ["handle 0x100b 0x0", "handle 0xb 0x0", "handle 0x100b 0x0", "handle 0x100a 0x105"]);
         assert_eq!(handles(&on_ops), ["handle 0x500b 0x0", "handle 0xb 0x0", "handle 0x500b 0x0", "handle 0x500a 0x105"]);
+    }
+
+    #[test]
+    fn coherent_views_make_root_and_heap_uavs_globally_coherent() {
+        let emit = |enabled| {
+            super::recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([1024, 1, 1]);
+                s.coherent_views = enabled;
+                let b = s.entry;
+                s.root_uav_handle(0);
+                s.root_srv_handle(0);
+                let slot = s.m.i32(7);
+                s.heap_handle(b, slot, false, false, (0x100a, 0x405));
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            })
+        };
+        let (off, off_ops) = emit(false);
+        let (on, on_ops) = emit(true);
+        assert_ne!(off, on);
+        let handles = |ops: &[String]| ops.iter().filter(|op| op.starts_with("handle ")).cloned().collect::<Vec<_>>();
+        assert_eq!(handles(&off_ops), ["handle 0x100b 0x0", "handle 0xb 0x0", "handle 0x100a 0x405"]);
+        assert_eq!(handles(&on_ops), ["handle 0x500b 0x0", "handle 0xb 0x0", "handle 0x500a 0x405"]);
     }
 
     #[test]

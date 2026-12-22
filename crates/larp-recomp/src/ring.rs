@@ -380,6 +380,111 @@ unsafe extern "win64" fn recomp_set_bound_cbv_dir(ctx: *mut u8, slot: usize, new
     unsafe { set_bound_ring_ptr_inner(ctx, slot, new_ptr, allow_flush, BOUND_CBV_TABLE_OFF) }
 }
 
+type BumpFn = unsafe extern "win64" fn(*mut u8, u32, u32) -> *mut u8;
+type IncFn = unsafe extern "win64" fn(*mut u8);
+
+unsafe fn ring_globals(base: usize) -> (u64, u32, usize) {
+    unsafe {
+        (
+            *((base + RING_BASE_GLOBAL_RVA) as *const u64),
+            *((base + RING_PAGE_SIZE_GLOBAL_RVA) as *const u32),
+            *((base + RING_RECORDS_GLOBAL_RVA) as *const usize),
+        )
+    }
+}
+
+fn users_counter(ptr: usize, ring_base: u64, page_size: u32, records_base: usize) -> usize {
+    let offset = (ptr as u64).wrapping_sub(ring_base);
+    let page_idx = if page_size.is_power_of_two() {
+        (offset >> page_size.trailing_zeros()) as u32 as usize
+    } else {
+        (offset / u64::from(page_size.max(1))) as u32 as usize
+    };
+    records_base + page_idx * PAGE_RECORD_STRIDE + PAGE_RECORD_USERS_OFF
+}
+
+unsafe fn shadow_bump(ctx_ring: *mut u8, size: u32, align: u32, ring_base: u64) -> ([u8; 0xa0], usize) {
+    let mut shadow = [0u8; 0xa0];
+    unsafe {
+        std::ptr::copy_nonoverlapping(ctx_ring.add(0x90), shadow.as_mut_ptr().add(0x90), 0x10);
+        let got = bump_alloc_fast_inner(shadow.as_mut_ptr(), size, align, ring_base);
+        (shadow, got as usize)
+    }
+}
+
+unsafe fn ring_fields(ctx_ring: *const u8, shadow: &[u8; 0xa0]) -> [(usize, u64, u64); 2] {
+    let rd64 = |b: *const u8| unsafe { (b.add(0x90) as *const u64).read_unaligned() };
+    let rd32 = |b: *const u8| unsafe { u64::from((b.add(0x98) as *const u32).read_unaligned()) };
+    [(0x90, rd64(ctx_ring), rd64(shadow.as_ptr())), (0x98, rd32(ctx_ring), rd32(shadow.as_ptr()))]
+}
+
+pub(crate) unsafe fn check_bump_fast(ctx_ring: *mut u8, size: u32, align: u32, base: usize, original: usize) -> *mut u8 {
+    unsafe {
+        let (ring_base, _, _) = ring_globals(base);
+        let (shadow, got) = shadow_bump(ctx_ring, size, align, ring_base);
+        let f: BumpFn = std::mem::transmute(original);
+        let ret = f(ctx_ring, size, align);
+        let [cursor, left] = ring_fields(ctx_ring, &shadow);
+        super::check::fields(super::check::BUMP_FAST, &[cursor, left, (super::check::RETURN, ret as u64, got as u64)]);
+        ret
+    }
+}
+
+pub(crate) unsafe fn check_inc_users(ptr: *mut u8, base: usize, original: usize) {
+    unsafe {
+        let (ring_base, page_size, records_base) = ring_globals(base);
+        let counter = users_counter(ptr as usize, ring_base, page_size, records_base) as *const u32;
+        let before = counter.read_volatile();
+        let f: IncFn = std::mem::transmute(original);
+        f(ptr);
+        let after = counter.read_volatile();
+        let grew = after.wrapping_sub(before) >= 1 && after.wrapping_sub(before) < 0x8000_0000;
+        let want = if grew { u64::from(after) } else { u64::from(before.wrapping_add(1)) };
+        super::check::fields(
+            super::check::INC_USERS,
+            &[((counter as usize).wrapping_sub(records_base), want, u64::from(after))],
+        );
+    }
+}
+
+pub(crate) unsafe fn check_alloc(
+    site: usize,
+    base_ctx: *mut u8,
+    size: u32,
+    align: u32,
+    gfx: bool,
+    base: usize,
+    original: usize,
+) -> *mut u8 {
+    unsafe {
+        let ctx_ring = base_ctx.wrapping_add(if gfx { GFX_RING_CTX_OFFSET } else { CMP_RING_CTX_OFFSET });
+        let (ring_base, page_size, records_base) = ring_globals(base);
+        let (shadow, got) = shadow_bump(ctx_ring, size, align, ring_base);
+        let counter = (got != 0).then(|| users_counter(got, ring_base, page_size, records_base) as *const u32);
+        let before = counter.map(|c| c.read_volatile());
+        let f: BumpFn = std::mem::transmute(original);
+        let ret = f(base_ctx, size, align);
+        match (counter, before) {
+            (Some(c), Some(before)) => {
+                let after = c.read_volatile();
+                let grew = after.wrapping_sub(before).wrapping_sub(1) < 0x8000_0000;
+                let [cursor, left] = ring_fields(ctx_ring, &shadow);
+                super::check::fields(
+                    site,
+                    &[
+                        cursor,
+                        left,
+                        (super::check::RETURN, ret as u64, got as u64),
+                        ((c as usize).wrapping_sub(records_base), u64::from(grew), 1),
+                    ],
+                );
+            }
+            _ => super::check::unverified(site),
+        }
+        ret
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Installer.
 

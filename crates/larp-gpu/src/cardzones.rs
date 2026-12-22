@@ -411,6 +411,38 @@ thread_local! {
 /// Layers whose runs were read, or will not be: their timestamps are
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+const MAX_SPARE_LAYERS: usize = 64;
+
+fn extend_capped<T>(pool: &mut Vec<T>, mut items: Vec<T>, cap: usize) -> Vec<T> {
+    let room = cap.saturating_sub(pool.len());
+    let take = room.min(items.len());
+    pool.extend(items.drain(..take));
+    items
+}
+
+fn return_spare_layer(layer: Layer) {
+    let overflow = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < MAX_SPARE_LAYERS {
+            spare.push(layer);
+            None
+        } else {
+            Some(layer)
+        }
+    };
+    drop(overflow);
+}
+
+fn return_spare_layers(layers: Vec<Layer>) {
+    if layers.is_empty() {
+        return;
+    }
+    let overflow = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        extend_capped(&mut spare, layers, MAX_SPARE_LAYERS)
+    };
+    drop(overflow);
+}
 
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
@@ -473,7 +505,7 @@ pub(crate) fn layer_unsent(list: &ID3D12GraphicsCommandList) {
         found.map(|i| layers.remove(i))
     });
     if let Some(layer) = unsent {
-        SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+        return_spare_layer(layer);
     }
 }
 
@@ -599,7 +631,7 @@ pub(crate) fn layers_unread() {
     }
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
+    return_spare_layers(layers);
 }
 
 /// As a flight lands, before its title list of place `run` in the order
@@ -615,7 +647,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     for layer in &done {
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
     }
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    return_spare_layers(done);
 }
 
 /// A host queue's row in the profiler, and when the profiler was last told
@@ -1018,6 +1050,20 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod spare_cap_tests {
+    use super::{MAX_SPARE_LAYERS, extend_capped};
+
+    #[test]
+    fn spare_layers_pool_caps_and_returns_overflow_for_unlocked_drop() {
+        let mut pool: Vec<usize> = (0..MAX_SPARE_LAYERS - 2).collect();
+        let overflow = extend_capped(&mut pool, vec![100, 101, 102, 103], MAX_SPARE_LAYERS);
+        assert_eq!(pool.len(), MAX_SPARE_LAYERS);
+        assert_eq!(pool[MAX_SPARE_LAYERS - 2..], [100, 101]);
+        assert_eq!(overflow, vec![102, 103]);
     }
 }
 

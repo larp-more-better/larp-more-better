@@ -35,6 +35,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_core::thread_policy::CpuVendor;
+use larp_ingame_ui::{PrewarmLook, PrewarmReport};
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -415,16 +418,31 @@ fn keep_lasting_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let value = std::env::var("LARP_KEEP_LASTING_PIPELINES").ok();
-        let on = !offline_preload() && keep_lasting_pipelines(value.as_deref(), total_ram_mib);
+        let low_memory = std::env::var("LARP_LOW_MEMORY").ok();
+        let on = !offline_preload()
+            && keep_lasting_pipelines_with_low_memory(value.as_deref(), low_memory.as_deref(), total_ram_mib);
         tracing::info!(on, "pipelines: retain blocking graphics pipelines (LARP_KEEP_LASTING_PIPELINES)");
         on
     })
 }
 
+#[cfg(test)]
 fn keep_lasting_pipelines(value: Option<&str>, ram_mib: impl FnOnce() -> Option<u64>) -> bool {
+    keep_lasting_pipelines_with_low_memory(value, None, ram_mib)
+}
+
+fn keep_lasting_pipelines_with_low_memory(
+    value: Option<&str>,
+    low_memory: Option<&str>,
+    ram_mib: impl FnOnce() -> Option<u64>,
+) -> bool {
     match value {
         Some(value) => parse_keep_drawn_pipelines(Some(value)),
-        None => ram_mib().is_some_and(|ram| ram > 32_768),
+        None => match low_memory.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "yes" | "true") => false,
+            Some("0" | "off" | "no" | "false") => true,
+            _ => ram_mib().is_some_and(|ram| ram > 32_768),
+        },
     }
 }
 
@@ -585,19 +603,21 @@ struct SystemCommit {
 
 impl SystemCommit {
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
             return None;
         }
-        Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+        Self::from_page_file(status.ullTotalPageFile, status.ullAvailPageFile)
+    }
+
+    fn from_page_file(total: u64, available: u64) -> Option<Self> {
+        (total != 0).then(|| Self {
+            used: total.saturating_sub(available),
+            limit: total,
         })
     }
 
@@ -1223,9 +1243,34 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation is counted towards the in-play split
 /// ([`super::blobs::in_play`]).
+fn panic_summary(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Runs `work` inside `catch_unwind` so a panic during shader translation or
+/// driver PSO creation never kills a compile worker or leaves `p.done`,
+/// `BUSY`, or `WAITING` stuck forever (which would hang the menu hold).
+fn make_caught(p: &Pending, work: impl FnOnce()) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        tracing::error!(
+            key = %p.key,
+            panic = %panic_summary(&*payload),
+            "pipeline: compile worker panicked; marking pipeline failed so waiters and menu hold do not hang"
+        );
+        p.maker.store(0, Ordering::Release);
+        p.finish_with(None);
+    }
+}
+
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    make_caught(p, || super::blobs::in_play(|| p.make()));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1409,7 +1454,7 @@ fn queue(p: &Arc<Pending>) {
             start(p, QUEUED);
         } else if !p.drain_queued.swap(true, Ordering::Relaxed) {
             DEFERRED.fetch_add(1, Ordering::Relaxed);
-            if deferred_drain() {
+            if drains_left_out(prewarm_tier(), deferred_drain) {
                 QUEUE.defer(p);
             }
         }
@@ -1421,6 +1466,11 @@ enum PrewarmTier {
     Full,
     Essential,
     Fast,
+    Off,
+}
+
+fn drains_left_out(tier: PrewarmTier, drain: impl FnOnce() -> bool) -> bool {
+    tier != PrewarmTier::Off && drain()
 }
 
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
@@ -1465,7 +1515,7 @@ fn prewarm_tier() -> PrewarmTier {
     static TIER: OnceLock<PrewarmTier> = OnceLock::new();
     *TIER.get_or_init(|| {
         let tier = parse_prewarm_tier(std::env::var("LARP_PREWARM_TIER").ok().as_deref());
-        tracing::info!(?tier, "pipelines: prewarm tier (LARP_PREWARM_TIER=full|essential|fast)");
+        tracing::info!(?tier, "pipelines: prewarm tier (LARP_PREWARM_TIER=full|essential|fast|off)");
         tier
     })
 }
@@ -1474,6 +1524,7 @@ fn parse_prewarm_tier(value: Option<&str>) -> PrewarmTier {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("essential") => PrewarmTier::Essential,
         Some("fast") => PrewarmTier::Fast,
+        Some("off" | "none" | "0") => PrewarmTier::Off,
         _ => PrewarmTier::Full,
     }
 }
@@ -1481,6 +1532,7 @@ fn parse_prewarm_tier(value: Option<&str>) -> PrewarmTier {
 fn prewarms(p: &Pending) -> bool {
     match prewarm_tier() {
         PrewarmTier::Full => true,
+        PrewarmTier::Off => false,
         PrewarmTier::Essential => essential(p, drawn_or_quad()),
         PrewarmTier::Fast => {
             fast_or_essential(p, HEARTBEAT.load(Ordering::Relaxed) != 0, dispatched_compute(), drawn_or_quad())
@@ -1745,9 +1797,6 @@ fn finished() {
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 fn progress() {
-    /// A batch smaller than this after the hold is not shown: a handful
-    /// made in play would flash the bar.
-    const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1757,6 +1806,7 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let bench = crate::overlay::ingame::bench_mode(std::env::vars());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
@@ -1802,6 +1852,7 @@ fn progress() {
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+                    crate::overlay::ingame::end_prewarm();
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1810,9 +1861,45 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            if hold || waiting > 0 {
+                if loading_cache {
+                    crate::progress::emit(
+                        "loading_cache",
+                        made,
+                        of,
+                        &format!("Loading shader cache ({made} / {of})..."),
+                    );
+                } else {
+                    crate::progress::emit(
+                        "prewarm",
+                        made,
+                        of,
+                        &format!("Warming shaders ({made} / {of})..."),
+                    );
+                }
+            }
+            let loading_screen = !bench && crate::overlay::ingame::on_loading_screen();
+            let look = prewarm_look(hold, waiting, of, loading_screen, show_compile_banner_in_gameplay() && crate::overlay::perf::shader_toast());
+            let native = !bench && crate::overlay::ingame::draws_prewarm();
+            let legacy = match look {
+                Some(look) if native => {
+                    crate::overlay::ingame::report_prewarm(PrewarmReport::active(made, of, loading_cache, look));
+                    false
+                }
+                Some(_) => {
+                    crate::overlay::ingame::report_prewarm(PrewarmReport::IDLE);
+                    true
+                }
+                None => {
+                    crate::overlay::ingame::end_prewarm();
+                    false
+                }
+            };
+            if legacy && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            } else if !legacy && shown.take().is_some() {
+                crate::overlay::hide_top();
             }
         }
     });
@@ -1822,6 +1909,31 @@ fn progress() {
         crate::drivercache::gameplay_entered_unheld();
         lower_all_workers_below_normal();
     }
+}
+
+/// A batch smaller than this after the hold is not shown: a handful
+/// made in play would flash the bar.
+const SHOWN_FROM: u64 = 10;
+
+pub(crate) fn prewarm_look(hold: bool, waiting: u64, of: u64, loading_screen: bool, banner: bool) -> Option<PrewarmLook> {
+    if hold || (waiting > 0 && of >= SHOWN_FROM && loading_screen) {
+        Some(PrewarmLook::Boot)
+    } else if banner && of >= SHOWN_FROM {
+        Some(PrewarmLook::Banner)
+    } else {
+        None
+    }
+}
+
+/// Whether the shader-compile banner may appear during active gameplay (`!hold`).
+/// Hidden by default so background compiles do not intrude during play; opt in via `LARP_COMPILE_BANNER=1`.
+fn show_compile_banner_in_gameplay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_COMPILE_BANNER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 /// The progress panel: the count, and a bar under it, the panel widened
@@ -2287,7 +2399,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            make_caught(p, || p.make());
         }
         return;
     }
@@ -2333,12 +2445,18 @@ fn worker_count() -> (usize, usize) {
         .or_else(|_| std::env::var("LARP_PIPELINE_WORKERS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let (workers, while_held) = worker_policy(logical, ram_gib, env_val.as_deref());
-    tracing::info!(workers, while_held, logical, ?ram_gib, memory_cap = memory_cap(ram_gib), "host pipeline workers: started");
+    let vendor = larp_core::thread_policy::cpu_vendor();
+    let (workers, while_held) = worker_policy(logical, ram_gib, vendor, env_val.as_deref());
+    tracing::info!(workers, while_held, logical, ?ram_gib, memory_cap = memory_cap(ram_gib), vendor = vendor.as_str(), "host pipeline workers: started");
     (workers, while_held)
 }
 
-fn worker_policy(logical: usize, ram_gib: Option<u64>, override_value: Option<&str>) -> (usize, usize) {
+fn worker_policy(
+    logical: usize,
+    ram_gib: Option<u64>,
+    vendor: CpuVendor,
+    override_value: Option<&str>,
+) -> (usize, usize) {
     let asked = match override_value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
@@ -2349,7 +2467,7 @@ fn worker_policy(logical: usize, ram_gib: Option<u64>, override_value: Option<&s
     };
     match asked {
         Some(n) => (n, n),
-        None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        None => (default_workers_for(logical, ram_gib, vendor), hold_workers_for(logical, ram_gib, vendor)),
     }
 }
 
@@ -2381,14 +2499,29 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
     }
 }
 
-/// Default pipeline compiler worker count: three quarters of logical threads.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    (logical * 3 / 4).min(24).min(memory_cap(ram_gib)).max(2)
+/// Default cap for automatic steady and startup-hold bulk pipeline compilation.
+/// Prevents 24-28 concurrent `nvgpucomp64.dll` threads on 28-32T CPUs (which
+/// spike RAM to ~29 GB and trigger Raptor Lake all-core Vmin instability),
+/// while leaving <=16T CPUs (e.g. 9800X3D) unchanged and honoring explicit
+/// `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` overrides.
+const INTEL_BULK_COMPILER_CAP: usize = 16;
+const STEADY_COMPILER_CAP: usize = 24;
+const HOLD_COMPILER_CAP: usize = 28;
+
+fn steady_compiler_cap(vendor: CpuVendor) -> usize {
+    if vendor == CpuVendor::Intel { INTEL_BULK_COMPILER_CAP } else { STEADY_COMPILER_CAP }
 }
 
-/// Leave one logical processor free during the startup menu hold.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.saturating_sub(1).min(28).min(memory_cap(ram_gib)).max(2)
+fn hold_compiler_cap(vendor: CpuVendor) -> usize {
+    if vendor == CpuVendor::Intel { INTEL_BULK_COMPILER_CAP } else { HOLD_COMPILER_CAP }
+}
+
+fn default_workers_for(logical: usize, ram_gib: Option<u64>, vendor: CpuVendor) -> usize {
+    (logical * 3 / 4).min(steady_compiler_cap(vendor)).min(memory_cap(ram_gib)).max(2)
+}
+
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>, vendor: CpuVendor) -> usize {
+    logical.saturating_sub(1).min(hold_compiler_cap(vendor)).min(memory_cap(ram_gib)).max(2)
 }
 
 /// Whether startup pipeline-warmup hold is still active (true until the title receives input).
@@ -2434,7 +2567,7 @@ fn active_workers(pool: usize, steady: usize, play_cap: usize, presented: u64, h
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -2821,11 +2954,15 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         if speculative {
-                            hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            make_caught(&p, || {
+                                hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                            });
                         } else {
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            let _blob = BlobBackground::enter(i, &p, requested);
-                            p.make();
+                            make_caught(&p, || {
+                                let _making = Making::new(&p.maker, worker_id(i));
+                                let _blob = BlobBackground::enter(i, &p, requested);
+                                p.make();
+                            });
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         raised = after_made(lock, mark, raised);
@@ -3357,6 +3494,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_second_boot_prewarm_after_the_hold_shows_the_boot_screen_while_the_title_loads() {
+        assert_eq!(prewarm_look(false, 10_316, 22_866, true, false), Some(PrewarmLook::Boot));
+        assert_eq!(prewarm_look(false, 10_316, 22_866, true, true), Some(PrewarmLook::Boot));
+    }
+
+    #[test]
+    fn the_hold_always_shows_the_boot_screen() {
+        assert_eq!(prewarm_look(true, 0, 0, false, false), Some(PrewarmLook::Boot));
+        assert_eq!(prewarm_look(true, 5, 5, false, true), Some(PrewarmLook::Boot));
+    }
+
+    #[test]
+    fn compiles_in_play_stay_hidden_unless_the_banner_is_asked_for() {
+        assert_eq!(prewarm_look(false, 400, 900, false, false), None);
+        assert_eq!(prewarm_look(false, 400, 900, false, true), Some(PrewarmLook::Banner));
+    }
+
+    #[test]
+    fn a_handful_of_pipelines_after_the_hold_never_flashes_anything() {
+        assert_eq!(prewarm_look(false, 3, SHOWN_FROM - 1, true, true), None);
+        assert_eq!(prewarm_look(false, 0, 40, true, false), None);
+    }
+
+    #[test]
     fn the_watchdog_is_fed_while_pipelines_are_made_or_a_submission_stall_holds_a_lease() {
         assert!(feeds_now(0x1000, true, false));
         assert!(feeds_now(0x1000, false, true));
@@ -3415,6 +3576,24 @@ mod tests {
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    fn system_commit_is_read_from_the_page_file_totals() {
+        let commit = SystemCommit::sample().expect("GlobalMemoryStatusEx answers");
+        assert!(commit.limit > 0);
+        assert!(commit.used <= commit.limit, "used {} past limit {}", commit.used, commit.limit);
+        assert!(commit.headroom() <= commit.limit);
+    }
+
+    #[test]
+    fn page_file_totals_become_used_and_limit() {
+        let commit = SystemCommit::from_page_file(64 << 30, 24 << 30).expect("a nonzero limit");
+        assert_eq!((commit.used, commit.limit), (40 << 30, 64 << 30));
+        assert_eq!(commit.headroom(), 24 << 30);
+        let overreported = SystemCommit::from_page_file(8 << 30, 9 << 30).expect("a nonzero limit");
+        assert_eq!((overreported.used, overreported.limit), (0, 8 << 30));
+        assert!(SystemCommit::from_page_file(0, 0).is_none());
     }
 
     #[test]
@@ -3636,15 +3815,35 @@ mod tests {
 
     #[test]
     fn default_workers_match_three_quarters_of_logical_threads() {
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(16, Some(15)), 8);
-        assert_eq!(default_workers_for(22, Some(15)), 8);
-        assert_eq!(default_workers_for(22, Some(23)), 12);
-        assert_eq!(default_workers_for(24, Some(31)), 18);
-        assert_eq!(default_workers_for(32, Some(63)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        for vendor in [CpuVendor::Intel, CpuVendor::Amd, CpuVendor::Other] {
+            assert_eq!(default_workers_for(12, Some(31), vendor), 9);
+            assert_eq!(default_workers_for(16, Some(31), vendor), 12);
+            assert_eq!(default_workers_for(16, Some(15), vendor), 8);
+            assert_eq!(default_workers_for(22, Some(15), vendor), 8);
+            assert_eq!(default_workers_for(22, Some(23), vendor), 12);
+            assert_eq!(default_workers_for(1, Some(7), vendor), 2);
+            assert_eq!(default_workers_for(4, Some(127), vendor), 3);
+        }
+        assert_eq!(default_workers_for(24, Some(31), CpuVendor::Intel), 16);
+        assert_eq!(default_workers_for(28, Some(63), CpuVendor::Intel), 16);
+        assert_eq!(default_workers_for(32, Some(63), CpuVendor::Intel), 16);
+        assert_eq!(default_workers_for(64, Some(255), CpuVendor::Intel), 16);
+        for uncapped in [CpuVendor::Amd, CpuVendor::Other] {
+            assert_eq!(default_workers_for(24, Some(31), uncapped), 18);
+            assert_eq!(default_workers_for(32, Some(63), uncapped), 24);
+            assert_eq!(default_workers_for(64, Some(255), uncapped), 24);
+        }
+    }
+
+    #[test]
+    fn the_16_compiler_cap_holds_on_intel_alone() {
+        assert_eq!(worker_policy(32, Some(63), CpuVendor::Intel, None), (16, 16));
+        assert_eq!(worker_policy(28, Some(63), CpuVendor::Intel, None), (16, 16));
+        assert_eq!(worker_policy(32, Some(63), CpuVendor::Amd, None), (24, 28));
+        assert_eq!(worker_policy(16, Some(63), CpuVendor::Amd, None), (12, 15));
+        assert_eq!(worker_policy(16, Some(63), CpuVendor::Intel, None), (12, 15));
+        assert_eq!(worker_policy(32, Some(16), CpuVendor::Amd, None), (8, 8));
+        assert_eq!(worker_policy(32, Some(63), CpuVendor::Intel, Some("24")), (24, 24));
     }
 
     #[test]
@@ -3652,15 +3851,21 @@ mod tests {
         for (ram, cap) in [(Some(11), 4), (Some(12), 4), (Some(15), 8), (Some(16), 8),
             (Some(17), 12), (Some(23), 12), (Some(24), 12), (Some(31), usize::MAX),
             (Some(63), usize::MAX), (None, usize::MAX)] {
-            for logical in [1_usize, 2, 12, 22, 32] {
-                let steady = (logical * 3 / 4).clamp(2, 24);
-                let held = logical.saturating_sub(1).clamp(2, 28);
-                assert_eq!(worker_policy(logical, ram, None), (steady.min(cap), held.min(cap)));
-                for (value, expected) in [("1", 1), (" 12 ", 12), ("LOW", (logical / 4).max(1)),
-                    ("medium", (logical / 2).max(2)), ("high", steady), ("max", logical.clamp(2, 32))] {
-                    assert_eq!(worker_policy(logical, ram, Some(value)), (expected, expected));
+            for (vendor, steady_cap, hold_cap) in [
+                (CpuVendor::Intel, INTEL_BULK_COMPILER_CAP, INTEL_BULK_COMPILER_CAP),
+                (CpuVendor::Amd, STEADY_COMPILER_CAP, HOLD_COMPILER_CAP),
+            ] {
+                for logical in [1_usize, 2, 12, 16, 22, 28, 32] {
+                    let steady = (logical * 3 / 4).clamp(2, steady_cap);
+                    let held = logical.saturating_sub(1).clamp(2, hold_cap);
+                    let high_override = (logical * 3 / 4).clamp(2, 24);
+                    assert_eq!(worker_policy(logical, ram, vendor, None), (steady.min(cap), held.min(cap)));
+                    for (value, expected) in [("1", 1), (" 12 ", 12), ("24", 24), ("LOW", (logical / 4).max(1)),
+                        ("medium", (logical / 2).max(2)), ("high", high_override), ("max", logical.clamp(2, 32))] {
+                        assert_eq!(worker_policy(logical, ram, vendor, Some(value)), (expected, expected));
+                    }
+                    assert_eq!(worker_policy(logical, ram, vendor, Some("bad")), (steady.min(cap), held.min(cap)));
                 }
-                assert_eq!(worker_policy(logical, ram, Some("bad")), (steady.min(cap), held.min(cap)));
             }
         }
     }
@@ -4004,10 +4209,14 @@ mod tests {
             hash: name.to_owned(),
             cull: false,
             shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
             container: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -4211,8 +4420,8 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_tier_is_full_unless_set_to_essential_or_fast() {
-        for full in [None, Some(""), Some("full"), Some("FULL"), Some("lazy"), Some("0")] {
+    fn prewarm_tier_is_full_unless_set_to_essential_fast_or_off() {
+        for full in [None, Some(""), Some("full"), Some("FULL"), Some("lazy")] {
             assert_eq!(parse_prewarm_tier(full), PrewarmTier::Full, "{full:?}");
         }
         for essential in [Some("essential"), Some(" Essential ")] {
@@ -4221,6 +4430,16 @@ mod tests {
         for fast in [Some("fast"), Some(" FAST ")] {
             assert_eq!(parse_prewarm_tier(fast), PrewarmTier::Fast, "{fast:?}");
         }
+        for off in [Some("off"), Some(" NONE "), Some("0")] {
+            assert_eq!(parse_prewarm_tier(off), PrewarmTier::Off, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn prewarm_off_leaves_every_pipeline_to_its_first_draw() {
+        assert!(!drains_left_out(PrewarmTier::Off, || unreachable!("off never asks for the background drain")));
+        assert!(drains_left_out(PrewarmTier::Essential, || true));
+        assert!(!drains_left_out(PrewarmTier::Fast, || false));
     }
 
     #[test]
@@ -4230,10 +4449,14 @@ mod tests {
             hash: "cv".to_owned(),
             cull: true,
             shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
             container: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         });
         let pair = |vertex: Arc<Shader>, pixel: Arc<Shader>| Arc::new(Pending::new(vec![vertex, pixel], None));
         let asked = pair(shader("vertex", "asked"), shader("pixel", "asked"));
@@ -4273,10 +4496,14 @@ mod tests {
                 hash: name.to_owned(),
                 cull,
                 shadow,
+                flicker_foliage: false,
+                flicker_transform: false,
                 container: Default::default(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             })
         };
         let drawn_with = |vertex: Arc<Shader>, pixel: Arc<Shader>| {
@@ -4319,10 +4546,14 @@ mod tests {
             hash: name.to_owned(),
             cull: false,
             shadow: false,
+            flicker_foliage: false,
+            flicker_transform: false,
             container: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            rr_strip: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 
@@ -4481,9 +4712,13 @@ mod tests {
     }
 
     #[test]
-    fn menu_workers_leave_one_logical_cpu_and_cap_at_28() {
-        for (logical, expected) in [(1, 2), (4, 3), (12, 11), (16, 15), (32, 28)] {
-            assert_eq!(hold_workers_for(logical, Some(31)), expected);
+    fn menu_workers_leave_one_logical_cpu_and_cap_at_16_on_intel_and_28_elsewhere() {
+        for (logical, intel, elsewhere) in
+            [(1, 2, 2), (4, 3, 3), (12, 11, 11), (16, 15, 15), (20, 16, 19), (24, 16, 23), (28, 16, 27), (32, 16, 28), (64, 16, 28)]
+        {
+            assert_eq!(hold_workers_for(logical, Some(63), CpuVendor::Intel), intel);
+            assert_eq!(hold_workers_for(logical, Some(63), CpuVendor::Amd), elsewhere);
+            assert_eq!(hold_workers_for(logical, Some(63), CpuVendor::Other), elsewhere);
         }
     }
 
@@ -4808,6 +5043,9 @@ mod tests {
         assert!(keep_lasting_pipelines(None, || Some(32_769)));
         assert!(keep_lasting_pipelines(Some("1"), || panic!("explicit on skips RAM detection")));
         assert!(!keep_lasting_pipelines(Some("0"), || panic!("explicit off skips RAM detection")));
+        assert!(keep_lasting_pipelines_with_low_memory(None, Some("0"), || Some(16_384)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, Some("1"), || Some(65_536)));
+        assert!(!keep_lasting_pipelines_with_low_memory(None, None, || Some(16_384)));
     }
 
     #[test]
@@ -5307,5 +5545,24 @@ mod leave_out_tests {
             );
             assert!(super::parse_amd_leave_out(Some(bad), true, false).is_empty());
         }
+    }
+
+    #[test]
+    fn make_caught_marks_panicking_pipeline_done_and_clears_maker() {
+        use super::{Ordering, Pending, make_caught};
+        let ok = Pending::new(Vec::new(), None);
+        ok.maker.store(5, Ordering::Release);
+        let mut ran = false;
+        make_caught(&ok, || ran = true);
+        assert!(ran);
+        assert!(!ok.is_done(), "non-panicking work owns its own completion");
+        assert_eq!(ok.maker.load(Ordering::Acquire), 5);
+
+        let panicked = Pending::new(Vec::new(), None);
+        panicked.maker.store(9, Ordering::Release);
+        make_caught(&panicked, || panic!("simulated compile worker panic"));
+        assert!(panicked.is_done(), "panicking worker must mark pipeline done so waiters wake");
+        assert!(matches!(panicked.made.get(), Some(None)), "failed pipeline must record None");
+        assert_eq!(panicked.maker.load(Ordering::Acquire), 0, "maker id must clear on panic");
     }
 }

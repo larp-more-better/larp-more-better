@@ -118,7 +118,15 @@ impl AtClose {
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
+        const PREFETCH_AHEAD: usize = 6;
+        let fills = self.fills.as_slice();
+        for &(_, src, len) in fills.iter().take(PREFETCH_AHEAD) {
+            crate::safecopy::prefetch_range(src as *const u8, len);
+        }
+        for (i, &(dst, src, len)) in fills.iter().enumerate() {
+            if let Some(&(_, next_src, next_len)) = fills.get(i + PREFETCH_AHEAD) {
+                crate::safecopy::prefetch_range(next_src as *const u8, next_len);
+            }
             // Its source in place where views the runtime mapped show it
             // (`crate::safecopy::read`), as the step at submission reads it.
             let read = crate::safecopy::step();

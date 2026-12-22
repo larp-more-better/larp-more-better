@@ -2,12 +2,16 @@ use larp_ui::hits::{HitMap, Part};
 use larp_ui::primitives::{FramePacket, OutputSpec, PacketError};
 use larp_ui::text::TextSystem;
 
+use crate::achievements::{AchievementNotice, AchievementSettingsView, AchievementsSnapshot};
 use crate::bundle::BundleNotice;
-use crate::host::{DisplayInfo, HostError, OverlayHost, ToastKind};
+use crate::host::{DisplayInfo, HostError, OverlayHost, ScreenshotNotice, ToastKind};
 use crate::input::{InputEvent, InputKind, Key, PadButton, PadFamily};
+use crate::line::Line;
 use crate::settings::{SettingId, Settings, When, value};
 use crate::shell::{OverlayShell, node};
 use crate::telemetry::{FgHealth, FrameSample, PerfStatus};
+use crate::truth::PipelineBase;
+use larp_settings_core::pipeline::{GpuVendor, NvidiaArch, PipelineIntent, SystemCaps};
 
 pub const NAMES: [&str; 5] = [
     "01_hint_toast_4k.png",
@@ -19,22 +23,33 @@ pub const NAMES: [&str; 5] = [
 
 #[derive(Clone, Debug, Default)]
 pub struct RecordingHost {
-    pub applied: Vec<(SettingId, u8, When)>,
-    pub persisted: Vec<(SettingId, u8)>,
-    pub undone: Vec<Vec<(SettingId, u8)>>,
+    pub applied: Vec<(SettingId, u16, When)>,
+    pub persisted: Vec<(SettingId, u16)>,
+    pub undone: Vec<Vec<(SettingId, u16)>>,
     pub toasts: Vec<ToastKind>,
     pub force_restart: Option<SettingId>,
     pub fail_apply: Option<SettingId>,
     pub fail_persist: Option<SettingId>,
     pub timing: Vec<(SettingId, When)>,
-    pub holds: Vec<(SettingId, u8)>,
-    pub full_menus: usize,
-    pub refuse_full_menu: bool,
+    pub holds: Vec<(SettingId, u16)>,
+    pub exports: usize,
+    pub refuse_export: bool,
     pub held: Option<Settings>,
     pub fixed: Vec<SettingId>,
+    pub clamped: Vec<SettingId>,
     pub bundles: usize,
     pub refuse_bundle: bool,
     pub bundle_done: Option<BundleNotice>,
+    pub shot_done: Option<ScreenshotNotice>,
+    pub exits: usize,
+    pub achievements: Option<AchievementsSnapshot>,
+    pub ach_toasts: Vec<AchievementNotice>,
+    pub ach_settings_saved: Vec<AchievementSettingsView>,
+    pub ach_test_toasts: usize,
+    pub caps: Option<SystemCaps>,
+    pub intent: Option<PipelineIntent>,
+    pub no_pipeline: bool,
+    pub saved: [Option<&'static str>; crate::host::SAVED_PRESET_SLOTS],
 }
 
 impl RecordingHost {
@@ -47,7 +62,7 @@ impl OverlayHost for RecordingHost {
     fn apply_live_setting(
         &mut self,
         id: SettingId,
-        value: u8,
+        value: u16,
         when: When,
     ) -> Result<When, HostError> {
         if self.fail_apply == Some(id) {
@@ -62,7 +77,7 @@ impl OverlayHost for RecordingHost {
         Ok(effective)
     }
 
-    fn persist_setting(&mut self, id: SettingId, value: u8) -> Result<(), HostError> {
+    fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError> {
         if self.fail_persist == Some(id) {
             return Err(HostError::Io);
         }
@@ -70,7 +85,7 @@ impl OverlayHost for RecordingHost {
         Ok(())
     }
 
-    fn undo_last(&mut self, restored: &[(SettingId, u8)]) {
+    fn undo_last(&mut self, restored: &[(SettingId, u16)]) {
         self.undone.push(restored.to_vec());
     }
 
@@ -89,21 +104,86 @@ impl OverlayHost for RecordingHost {
             .map_or(id.spec().when, |(_, w)| *w)
     }
 
-    fn current(&self, id: SettingId) -> Option<u8> {
+    fn current(&self, id: SettingId) -> Option<u16> {
         self.holds.iter().find(|(h, _)| *h == id).map(|(_, v)| *v)
     }
 
-    fn open_full_menu(&mut self) -> bool {
-        self.full_menus += 1;
-        !self.refuse_full_menu
+    fn export_preset(&mut self) -> Result<Line<192>, HostError> {
+        if self.refuse_export {
+            return Err(HostError::Io);
+        }
+        self.exports += 1;
+        Ok(Line::format(format_args!("exported-{}.toml", self.exports)))
     }
 
     fn snapshot(&self) -> Option<Settings> {
         self.held
     }
 
+    fn saved_preset_names(&self) -> [Option<Line<32>>; crate::host::SAVED_PRESET_SLOTS] {
+        self.saved.map(|name| name.map(|name| Line::format(format_args!("{name}"))))
+    }
+
+    fn pipeline_base(&self) -> Option<PipelineBase> {
+        (!self.no_pipeline).then(|| PipelineBase {
+            intent: self.intent.clone().unwrap_or_default(),
+            caps: self.caps.unwrap_or_else(rtx_50_caps),
+        })
+    }
+
+    fn poll_achievement_toast(&mut self) -> Option<AchievementNotice> {
+        if self.ach_toasts.is_empty() {
+            None
+        } else {
+            Some(self.ach_toasts.remove(0))
+        }
+    }
+
+    fn achievements_snapshot(&self) -> Option<AchievementsSnapshot> {
+        self.achievements
+    }
+
+    fn set_achievement_settings(&mut self, settings: AchievementSettingsView) -> Result<(), HostError> {
+        self.ach_settings_saved.push(settings);
+        if let Some(snap) = self.achievements.as_mut() {
+            snap.settings = settings;
+        }
+        Ok(())
+    }
+
+    fn trigger_test_achievement_toast(&mut self) -> Result<(), HostError> {
+        self.ach_test_toasts += 1;
+        let pos = self
+            .achievements
+            .map_or(Default::default(), |s| s.settings.position);
+        self.ach_toasts.push(AchievementNotice {
+            id: 14,
+            title: crate::line::Line::format(format_args!("Daredevil Circuit")),
+            subtitle: crate::line::Line::format(format_args!("Test Preview · 40G")),
+            gamerscore: 40,
+            tier: crate::achievements::AchievementTier::Silver,
+            secret: false,
+            progress_only: false,
+            position: pos,
+        });
+        Ok(())
+    }
+
     fn fixed(&self, id: SettingId) -> bool {
         self.fixed.contains(&id)
+    }
+
+    fn clamped(&self, id: SettingId) -> bool {
+        self.clamped.contains(&id)
+    }
+
+    fn poll_screenshot_toast(&mut self) -> Option<ScreenshotNotice> {
+        self.shot_done.take()
+    }
+
+    fn exit_game(&mut self) -> bool {
+        self.exits += 1;
+        true
     }
 
     fn request_bug_bundle(&mut self) -> Result<(), HostError> {
@@ -116,6 +196,25 @@ impl OverlayHost for RecordingHost {
 
     fn poll_bundle_toast(&mut self) -> Option<BundleNotice> {
         self.bundle_done.take()
+    }
+}
+
+/// An RTX 50 machine with every optional runtime installed.
+pub fn rtx_50_caps() -> SystemCaps {
+    SystemCaps {
+        gpu_vendor: GpuVendor::Nvidia,
+        nvidia_arch: NvidiaArch::Blackwell50,
+        vram_mib: 32_768,
+        hags_enabled: true,
+        has_streamline_dll: true,
+        has_dlssg_dll: true,
+        has_mfg_unlocker_dll: true,
+        has_xess_fg_dll: true,
+        has_dlss5_fp8: true,
+        has_dlss5_fp16: true,
+        hdr_capable: true,
+        vrr_capable: true,
+        refresh_hz: Some(144),
     }
 }
 
@@ -141,6 +240,8 @@ pub fn perf_status() -> PerfStatus {
         reflex_cap_fps: 118,
         vram_used_gb: 9.8,
         vram_total_gb: 31.4,
+        ram_used_gb: 18.4,
+        ..PerfStatus::default()
     }
 }
 
@@ -284,8 +385,8 @@ pub fn states(spec: OutputSpec) -> Result<Vec<(&'static str, OverlayShell)>, Pac
     b.feed_until(8.0);
     b.chord();
     b.wait(0.3);
-    for _ in 0..2 {
-        b.pad(PadButton::Rb);
+    for _ in 0..b.shell.rows().as_slice().iter().position(|&id| id == SettingId::RtQuality).unwrap_or(0) {
+        b.pad(PadButton::DpadDown);
     }
     b.pad(PadButton::DpadRight);
     b.wait(1.0);
@@ -360,7 +461,7 @@ mod tests {
         assert!(stats.jitter_ms < 1.0);
         let conflict = &s[3].1;
         assert_eq!(conflict.sheet_state(), SheetState::Open);
-        assert_eq!(conflict.conflicts().count(), 1);
+        assert_eq!(conflict.truth().count(), 1);
         assert_eq!(conflict.pending_restart().count(), 1);
         assert_eq!(conflict.focused(), Some(SettingId::RtQuality));
         assert_eq!(
@@ -368,12 +469,12 @@ mod tests {
             value::RT_CRISP
         );
         let fixed = &s[4].1;
-        assert!(fixed.conflicts().is_empty());
+        assert!(fixed.truth().is_empty());
         assert_eq!(fixed.pending_restart().count(), 1);
         assert!(fixed.restart_banner_visible());
         assert!(fixed.undo_available());
         assert_eq!(fixed.toast_state(), ToastState::Visible);
-        assert!(fixed.view().flash[SettingId::RayReconstruction.index()] > 0.2);
+        assert!(fixed.view().flash[SettingId::Upscaler.index()] > 0.2);
     }
 
     fn overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -435,7 +536,7 @@ mod tests {
                     let glass = packet.glass();
                     let corner = glass.iter().find(|g| g.slot == SLOT_CORNER).unwrap();
                     let margin = (crate::paint::HUD_MARGIN * ui_scale(SPEC.width, SPEC.height)) as i32;
-                    assert_eq!(&corner.rect[..2], &[margin, margin]);
+                    assert_eq!(corner.rect[1], margin);
                     assert!(glass.iter().any(|g| g.slot == SLOT_MIDDLE));
                     assert!(glass.iter().filter(|g| g.slot == SLOT_MIDDLE).all(|g| !overlaps(corner.rect, g.rect)));
                     let (tops, huds, hits) = toast_and_hud_pairs(&packet);

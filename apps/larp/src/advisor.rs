@@ -1,31 +1,129 @@
 //! Startup hardware & driver health advisor for `larp`.
 //!
 //! Checks (read-only, sub-millisecond, no admin required):
-//! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
+//! 1. Detected GPU name + NVIDIA driver version check (`< 621.01`, exposed to F9 specs strip).
+//! 2. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
-//! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
-//! Set `LARP_NO_ADVISOR=1` to silence.
+//! Set `LARP_NO_ADVISOR=1` to silence warnings (GPU specs are still recorded for F9 HUD).
+
+use std::sync::OnceLock;
+
+/// Minimum recommended NVIDIA driver version in hundredths (`621.01`).
+pub const MIN_NVIDIA_DRIVER_VERSION: u32 = 62101;
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+static DETECTED_GPU: OnceLock<(String, Option<String>)> = OnceLock::new();
+
+/// Returns the detected `(gpu_name, driver_version_string)` cached during startup preflight.
+#[allow(dead_code)]
+pub fn detected_gpu() -> Option<(String, Option<String>)> {
+    DETECTED_GPU.get().cloned()
+}
+
+/// Converts a DXGI 64-bit UMD driver version (WDDM `a.b.c.d`) into NVIDIA hundredths
+/// (e.g. `32.0.16.2101` -> `62101` = `621.01`).
+pub fn nvidia_version_from_umd(umd: u64) -> u32 {
+    let c = ((umd >> 16) & 0xffff) as u32;
+    let d = (umd & 0xffff) as u32;
+    (c % 10) * 10_000 + d
+}
+
+/// Parses either a WDDM 4-part string (`"32.0.16.2101"`) or NVIDIA branch string (`"621.01"`, `"572.83"`)
+/// into hundredths (`62101`, `57283`).
+pub fn parse_nvidia_driver_version(text: &str) -> Option<u32> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    match parts.as_slice() {
+        [_, _, c, d] => {
+            let c: u32 = c.trim().parse().ok()?;
+            let d: u32 = d.trim().parse().ok()?;
+            if d > 9999 {
+                return None;
+            }
+            Some((c % 10) * 10_000 + d)
+        }
+        [major, minor] => {
+            let major: u32 = major.trim().parse().ok()?;
+            let minor_str = minor.trim();
+            if minor_str.is_empty() || minor_str.len() > 2 {
+                return None;
+            }
+            let minor: u32 = minor_str.parse().ok()?;
+            let scaled_minor = if minor_str.len() == 1 { minor * 10 } else { minor };
+            Some(major * 100 + scaled_minor)
+        }
+        _ => None,
+    }
+}
+
+/// Formats NVIDIA driver hundredths (`62101`) as `"621.01"`.
+pub fn format_nvidia_driver_version(ver: u32) -> String {
+    format!("{}.{:02}", ver / 100, ver % 100)
+}
+
+/// Returns `true` when an NVIDIA driver version (in hundredths) is below `621.01`.
+pub fn is_nvidia_driver_outdated(ver: u32) -> bool {
+    ver > 0 && ver < MIN_NVIDIA_DRIVER_VERSION
+}
 
 #[cfg(windows)]
 pub fn check() {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    let silent = std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1");
+
+    // 1. GPU identity + NVIDIA driver version (< 621.01) preflight
+    if let Some((gpu_name, vendor_id, umd)) = larp_gpu::probe_primary_gpu() {
+        let driver_str = if vendor_id == NVIDIA_VENDOR_ID {
+            umd.map(nvidia_version_from_umd).map(format_nvidia_driver_version)
+        } else {
+            umd.map(|v| {
+                format!(
+                    "{}.{}.{}.{}",
+                    (v >> 48) & 0xffff,
+                    (v >> 32) & 0xffff,
+                    (v >> 16) & 0xffff,
+                    v & 0xffff
+                )
+            })
+        };
+        let _ = DETECTED_GPU.set((gpu_name.clone(), driver_str.clone()));
+        larp_gpu::overlay::ingame::set_detected_gpu_specs(gpu_name.clone(), driver_str.clone());
+
+        if !silent && vendor_id == NVIDIA_VENDOR_ID {
+            if let Some(ver) = umd.map(nvidia_version_from_umd) {
+                if is_nvidia_driver_outdated(ver) {
+                    let shown = format_nvidia_driver_version(ver);
+                    let msg = format!(
+                        "advisor        WARNING: NVIDIA driver {shown} on {gpu_name} is below 621.01. Update to 621.01 or newer to prevent crashes, DLSS/FG errors, and shader failures."
+                    );
+                    eprintln!("{msg}");
+                    println!("{msg}");
+                }
+            }
+        }
+    }
+
+    if silent {
         return;
     }
 
-    // 1. NVIDIA shader heap check
+    // 2. NVIDIA shader heap check
     let own = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "larp.exe".to_owned());
     if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
+        if heap_mb.is_none_or(|mb| mb < crate::nvprofile::REQUIRED_HEAP_MB) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", nv_heap_fix(&own));
         }
     }
 
-    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
+    // 3. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
@@ -33,6 +131,16 @@ pub fn check() {
 
 #[cfg(not(windows))]
 pub fn check() {}
+
+/// The shader-heap remedy for the binary that is running. The NVIDIA driver
+/// matches profiles by file name, and `nv-profile` without `--exe` covers
+/// `larp.exe` plus the binary it was invoked as, so naming `larp.exe` here
+/// would leave `larp-znver5.exe` (or any renamed copy) on the 512 MiB
+/// default the warning just reported.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(own: &str) -> String {
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&own])
+}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -114,7 +222,33 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_smbios_ram_below_rated;
+    use super::{
+        MIN_NVIDIA_DRIVER_VERSION, format_nvidia_driver_version, is_nvidia_driver_outdated,
+        nvidia_version_from_umd, parse_nvidia_driver_version, nv_heap_fix, parse_smbios_ram_below_rated,
+    };
+
+    #[test]
+    fn parses_nvidia_wddm_and_branch_driver_versions_and_flags_below_621_01() {
+        assert_eq!(parse_nvidia_driver_version("32.0.16.2101"), Some(62101));
+        assert_eq!(parse_nvidia_driver_version("32.0.16.2100"), Some(62100));
+        assert_eq!(parse_nvidia_driver_version("32.0.16.2147"), Some(62147));
+        assert_eq!(parse_nvidia_driver_version("32.0.15.7283"), Some(57283));
+        assert_eq!(parse_nvidia_driver_version("621.01"), Some(62101));
+        assert_eq!(parse_nvidia_driver_version("621.00"), Some(62100));
+        assert_eq!(parse_nvidia_driver_version("572.83"), Some(57283));
+        assert_eq!(parse_nvidia_driver_version(""), None);
+        assert_eq!(parse_nvidia_driver_version("not-a-version"), None);
+
+        // UMD 32.0.16.2101 packed into u64
+        let umd_62101 = (32u64 << 48) | (16u64 << 16) | 2101u64;
+        assert_eq!(nvidia_version_from_umd(umd_62101), MIN_NVIDIA_DRIVER_VERSION);
+        assert_eq!(format_nvidia_driver_version(62101), "621.01");
+        assert!(!is_nvidia_driver_outdated(62101));
+        assert!(!is_nvidia_driver_outdated(62147));
+        assert!(is_nvidia_driver_outdated(62100));
+        assert!(is_nvidia_driver_outdated(57283));
+        assert!(!is_nvidia_driver_outdated(0));
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
@@ -173,5 +307,19 @@ mod tests {
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn nv_heap_remedy_names_the_running_binary() {
+        for own in ["larp.exe", "larp-znver5.exe", "larp-alderlake.exe"] {
+            let line = nv_heap_fix(own);
+            assert!(
+                line.contains(&format!("{own} nv-profile --mb 2048")),
+                "{line}"
+            );
+        }
+        let znver5 = nv_heap_fix("larp-znver5.exe");
+        assert!(!znver5.contains(" larp.exe nv-profile"), "{znver5}");
+        assert!(!znver5.contains("{0}"), "{znver5}");
     }
 }

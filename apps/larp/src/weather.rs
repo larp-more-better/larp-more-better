@@ -8,9 +8,16 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
-//! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
-//! are not installed, and no state of theirs is armed, otherwise.
+//! One weather choice, `LARP_WEATHER=off|fix|varied` ([`choice`]): `off` is
+//! the game's own weather, which follows the story chapters, and nothing here
+//! or in `larp_weather` is installed; `fix` is these fixes; `varied` is the
+//! built-in varied weather (`larp_weather`, ported from Beer 0.13.0). Never
+//! both: they drive the same weather and would fight. Unset or empty,
+//! `LARP_WEATHER_FIX` decides as it always did.
+//!
+//! The fixes are installed only when chosen and this build has a weather hook
+//! table (`larp_game::hooks::Hooks::weather`). They are not installed, and no
+//! state of theirs is armed, otherwise.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,6 +40,10 @@ struct At {
 }
 
 static AT: OnceLock<At> = OnceLock::new();
+
+pub fn installed() -> bool {
+    AT.get().is_some()
+}
 
 fn at() -> &'static At {
     AT.get().expect("weather hooks installed before title runs")
@@ -1190,6 +1201,8 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    // SAFETY: still on the title thread, immediately after its dynamic update.
+    unsafe { crate::rain::tick() };
 
     unsafe {
         if !weather_tables_ready(t) {
@@ -1344,13 +1357,85 @@ fn parse_enabled(value: Option<&str>) -> bool {
     }
 }
 
-fn env_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let legacy = std::env::var("LARP_WEATHER").ok();
-        let fix = std::env::var("LARP_WEATHER_FIX").ok();
-        parse_enabled(fix.as_deref()) && parse_enabled(legacy.as_deref())
-    })
+/// The weather choice (`LARP_WEATHER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// The game's own weather, untouched.
+    Off,
+    /// The dynamic weather and season fixes of this module.
+    Fix,
+    /// The built-in varied weather (`larp_weather`).
+    Varied,
+}
+
+/// The choice `LARP_WEATHER` (`weather`) makes, any case: `off` (or `0`,
+/// `false`, `no`), `fix` or `varied` decide on their own. Unset or empty, and
+/// the older `on` / `1` / `true` / `yes`, leave it to `LARP_WEATHER_FIX`
+/// (`fix`) as before: [`parse_enabled`] picks `fix`, else `off`. Any other
+/// value is read as `on`, with the reason.
+fn choice(weather: Option<&str>, fix: Option<&str>) -> (Choice, Option<String>) {
+    let legacy = || if parse_enabled(fix) { Choice::Fix } else { Choice::Off };
+    let Some(w) = weather.map(str::trim).filter(|w| !w.is_empty()) else {
+        return (legacy(), None);
+    };
+    match w.to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "no" => (Choice::Off, None),
+        "fix" => (Choice::Fix, None),
+        "varied" => (Choice::Varied, None),
+        "on" | "1" | "true" | "yes" => (legacy(), None),
+        _ => (legacy(), Some(format!("LARP_WEATHER={w} is not off, fix or varied: read as on"))),
+    }
+}
+
+/// `LARP_WEATHER_VARIANCE`: `low`, `medium`, `high` (unset: the default) or
+/// `extreme`. Anything else is `high`, with the reason.
+fn variance(value: Option<&str>) -> (larp_weather::Variance, Option<String>) {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (larp_weather::Variance::High, None);
+    };
+    match larp_weather::Variance::parse(v) {
+        Some(x) => (x, None),
+        None => (
+            larp_weather::Variance::High,
+            Some(format!("LARP_WEATHER_VARIANCE={v} is not low, medium, high or extreme: high")),
+        ),
+    }
+}
+
+/// Installs what `LARP_WEATHER` asks for in the mapped image at `base`: the
+/// fixes ([`install_fix`]), the varied weather ([`install_varied`]) or
+/// nothing. Call before the title runs.
+pub fn install(blake3_hex: &str, base: usize) {
+    let env = |k: &str| std::env::var(k).ok();
+    let (chosen, why) = choice(env("LARP_WEATHER").as_deref(), env("LARP_WEATHER_FIX").as_deref());
+    if let Some(why) = why {
+        tracing::warn!("weather: {why}");
+    }
+    match chosen {
+        Choice::Off => tracing::info!("weather: the game's own weather (LARP_WEATHER=off / LARP_WEATHER_FIX=0)"),
+        Choice::Fix => install_fix(blake3_hex, base),
+        Choice::Varied => install_varied(base),
+    }
+}
+
+/// Starts the built-in varied weather (`larp_weather`) on the image at `base`,
+/// its variance from `LARP_WEATHER_VARIANCE`, everything else its defaults.
+fn install_varied(base: usize) {
+    let env = |k: &str| std::env::var(k).ok();
+    let (variance, why) = variance(env("LARP_WEATHER_VARIANCE").as_deref());
+    if let Some(why) = why {
+        tracing::warn!("weather: {why}");
+    }
+    let settings = larp_weather::Settings {
+        variance,
+        #[cfg(feature = "diagnostics")]
+        dev: larp_weather::Dev::parse(env("LARP_WEATHER_DEV").as_deref(), env("LARP_WEATHER_FORCE").as_deref()),
+        ..larp_weather::Settings::default()
+    };
+    match larp_weather::start(base, settings) {
+        Ok(()) => tracing::info!("weather: varied weather on, variance {}", variance.name()),
+        Err(e) => tracing::warn!("weather: varied weather left off: {}; the game's own weather", e.0),
+    }
 }
 
 /// Atomically places the 1 byte patch + 10 detours; if ANY site fails to patch
@@ -1408,11 +1493,7 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
-pub fn install(blake3_hex: &str, base: usize) {
-    if !env_enabled() {
-        tracing::info!("weather: disabled (LARP_WEATHER_FIX=0 / LARP_WEATHER=off)");
-        return;
-    }
+fn install_fix(blake3_hex: &str, base: usize) {
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
         tracing::debug!("weather: no hook table for this build");
         return;
@@ -1539,9 +1620,9 @@ mod tests {
     use super::{
         AT, AtomicUsize, FREEROAM_TIMEOUT_SEC, MAX_SUBSEASONS, MAX_WEATHER_TYPES, Ordering,
         POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap, install_all_atomic,
-        overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
+        Choice, choice, overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
         should_preserve_overtime_as_persist, should_reset_overrides_run, should_sync_season,
-        watchdog_policy,
+        variance, watchdog_policy,
     };
 
     /// Weather fixes default ON when unset; explicit 0/off/false/no disables them.
@@ -1557,6 +1638,51 @@ mod tests {
         assert!(!parse_enabled(Some("off")));
         assert!(!parse_enabled(Some("OFF")));
         assert!(!parse_enabled(Some("false")));
+    }
+
+    /// Unset, `LARP_WEATHER_FIX` decides as before; `off`, `fix` and `varied`
+    /// decide on their own and never name both; the older `on` still defers to
+    /// `LARP_WEATHER_FIX`.
+    #[test]
+    fn one_weather_choice_keeps_the_fix_default() {
+        assert_eq!(choice(None, None), (Choice::Fix, None));
+        assert_eq!(choice(Some(""), None), (Choice::Fix, None));
+        assert_eq!(choice(Some(" "), Some("1")), (Choice::Fix, None));
+        assert_eq!(choice(None, Some("0")), (Choice::Off, None));
+        assert_eq!(choice(None, Some("off")), (Choice::Off, None));
+        assert_eq!(choice(Some("on"), None), (Choice::Fix, None));
+        assert_eq!(choice(Some("ON"), Some("0")), (Choice::Off, None));
+        assert_eq!(choice(Some("1"), Some("1")), (Choice::Fix, None));
+        assert_eq!(choice(Some("off"), None), (Choice::Off, None));
+        assert_eq!(choice(Some("off"), Some("1")), (Choice::Off, None));
+        assert_eq!(choice(Some("0"), None), (Choice::Off, None));
+        assert_eq!(choice(Some("false"), Some("1")), (Choice::Off, None));
+        assert_eq!(choice(Some("no"), None), (Choice::Off, None));
+        assert_eq!(choice(Some("fix"), None), (Choice::Fix, None));
+        assert_eq!(choice(Some("Fix"), Some("0")), (Choice::Fix, None));
+        assert_eq!(choice(Some("varied"), None), (Choice::Varied, None));
+        assert_eq!(choice(Some(" VARIED "), Some("1")), (Choice::Varied, None));
+        assert_eq!(choice(Some("varied"), Some("0")), (Choice::Varied, None));
+        let (c, why) = choice(Some("sunny"), None);
+        assert_eq!(c, Choice::Fix);
+        assert!(why.is_some());
+        let (c, why) = choice(Some("sunny"), Some("0"));
+        assert_eq!(c, Choice::Off);
+        assert!(why.is_some());
+    }
+
+    #[test]
+    fn variance_defaults_to_high() {
+        use larp_weather::Variance;
+        assert_eq!(variance(None), (Variance::High, None));
+        assert_eq!(variance(Some("")), (Variance::High, None));
+        assert_eq!(variance(Some("low")), (Variance::Low, None));
+        assert_eq!(variance(Some("MEDIUM")), (Variance::Medium, None));
+        assert_eq!(variance(Some(" high ")), (Variance::High, None));
+        assert_eq!(variance(Some("extreme")), (Variance::Extreme, None));
+        let (v, why) = variance(Some("wild"));
+        assert_eq!(v, Variance::High);
+        assert!(why.is_some());
     }
 
     /// If any detour fails mid-install, every previously placed patch/detour

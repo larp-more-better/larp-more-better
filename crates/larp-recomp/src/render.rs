@@ -120,6 +120,8 @@ pub(crate) const INDIRECT_DRAW_OFFSET_PROLOGUE: &[u8] = &[
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
+use super::check::{Direct, Journal, Mem};
+
 // ---------------------------------------------------------------------------
 // 1. `vic_BindShaderMaterialParams` (`+0x4da8bd0`).
 
@@ -134,60 +136,52 @@ struct CbvDesc {
 
 /// Inlined `vic_WriteDynamicCbvRecordGraphics` (`+0x4da8e70`) + `+0x4da8e30`/`+0x4da8e40`.
 #[inline(always)]
-unsafe fn write_dynamic_cbv_gfx(
-    ctx: *mut u8,
-    reg_code: u16,
-    buf_ptr: usize,
-    cb_size: u32,
-    base: usize,
-) {
+unsafe fn write_dynamic_cbv_gfx<M: Mem>(m: &mut M, ctx: usize, reg_code: u16, buf_ptr: usize, cb_size: u32, base: usize) {
     // SAFETY: offsets verified directly against `+0x4da8e30`, `+0x4da8e40`, `+0x4da8e70`.
     unsafe {
-        let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+        let heap_base = m.rd::<u64>(base + HEAP_BASE_PTR_RVA);
         let rel_off = (buf_ptr as u32).wrapping_sub(heap_base as u32);
         let slot = (reg_code as usize) >> 2;
         // `ctx + 0x12780 - 0xb340 = ctx + 0x7440`
-        let slot_base = ctx.add(0x7440 + (slot << 6));
+        let slot_base = ctx + 0x7440 + (slot << 6);
 
-        (slot_base.add(0x08) as *mut u32).write(cb_size >> 4);
-        let flags_ptr = slot_base.add(0x0c) as *mut u16;
-        let old_flags = (slot_base.add(0x0c) as *const u32).read();
-        flags_ptr.write(((old_flags & 0xffff_f000) | 0x10) as u16);
-        (slot_base.add(0x14) as *mut u32).write(rel_off);
-        (slot_base.add(0x20) as *mut u64).write(0);
+        m.wr::<u32>(slot_base + 0x08, cb_size >> 4);
+        let old_flags = m.rd::<u32>(slot_base + 0x0c);
+        m.wr::<u16>(slot_base + 0x0c, ((old_flags & 0xffff_f000) | 0x10) as u16);
+        m.wr::<u32>(slot_base + 0x14, rel_off);
+        m.wr::<u64>(slot_base + 0x20, 0);
 
-        let desc_dst = *(slot_base.add(0x38) as *const *mut u8);
+        let desc_dst = m.rd::<usize>(slot_base + 0x38);
         let gpu_addr = heap_base.wrapping_add(rel_off as u64);
         let size_plus_15 = cb_size.wrapping_add(15);
-        let dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
+        let dev = m.rd::<usize>(base + DEVICE_PTR_RVA);
 
-        if *dev.add(0x18) == 0 {
-            (desc_dst as *mut u64).write(gpu_addr.wrapping_add(0x0010_0000_0000_0000));
-            (desc_dst.add(8) as *mut u64)
-                .write(0x0002_403c_0000_0000u64 | ((size_plus_15 >> 4) as u64));
-        } else {
+        if m.rd::<u8>(dev + 0x18) == 0 {
+            m.wr::<u64>(desc_dst, gpu_addr.wrapping_add(0x0010_0000_0000_0000));
+            m.wr::<u64>(desc_dst + 8, 0x0002_403c_0000_0000u64 | ((size_plus_15 >> 4) as u64));
+        } else if m.runs_calls() {
             let desc = CbvDesc { gpu_addr, size_bytes: size_plus_15 & !15 };
             let vtable = *(dev as *const *const usize);
             let create_cbv: CreateCbvFn = std::mem::transmute(*vtable.add(0x88 / 8));
-            create_cbv(dev, &desc, desc_dst);
+            create_cbv(dev as *mut u8, &desc, desc_dst as *mut u8);
         }
 
         // `ctx + 0x12780 - 0x12760 = ctx + 0x20`; `ctx + 0x12780 - 0xd240 = ctx + 0x5540`.
-        let dirty = ctx.add(0x20) as *mut u64;
-        dirty.write(dirty.read() | (0x1000u64 << (reg_code & 3)));
-        (ctx.add(0x5540 + slot * 8) as *mut *mut u8).write(slot_base);
+        let dirty = m.rd::<u64>(ctx + 0x20);
+        m.wr::<u64>(ctx + 0x20, dirty | (0x1000u64 << (reg_code & 3)));
+        m.wr::<usize>(ctx + 0x5540 + slot * 8, slot_base);
     }
 }
 
 /// Fast-path for `+0x4da8e20` → `+0x6b10`: skips the call entirely when the
 /// tracked slot at `ctx + 0xdb40 + slot * 8` is already zero.
 #[inline(always)]
-unsafe fn clear_tracked_cbv_slot(ctx: *mut u8, slot: usize, base: usize) {
+unsafe fn clear_tracked_cbv_slot<M: Mem>(m: &mut M, ctx: usize, slot: usize, base: usize) {
     // SAFETY: matches `+0x6b10` lines `140006b1d..140006b6f`.
     unsafe {
-        if *(ctx.add(0xdb40 + slot * 8) as *const usize) != 0 {
+        if m.rd::<usize>(ctx + 0xdb40 + slot * 8) != 0 && m.runs_calls() {
             let clear_fn: ClearTrackedFn = std::mem::transmute(base + CLEAR_CBV_TRACKED_RVA);
-            clear_fn(ctx, slot, 0, 1);
+            clear_fn(ctx as *mut u8, slot, 0, 1);
         }
     }
 }
@@ -195,22 +189,22 @@ unsafe fn clear_tracked_cbv_slot(ctx: *mut u8, slot: usize, base: usize) {
 /// Fast-path for `+0x4d9dcb0` → `+0x4430`: skips the call entirely when the
 /// tracked slot at `ctx + 0xe800 + slot * 8` is already zero.
 #[inline(always)]
-unsafe fn clear_tracked_srv_slot(ctx: *mut u8, slot: usize, base: usize) {
+unsafe fn clear_tracked_srv_slot<M: Mem>(m: &mut M, ctx: usize, slot: usize, base: usize) {
     // SAFETY: matches `+0x4430` lines `14000443d..14000448f`.
     unsafe {
-        if *(ctx.add(0xe800 + slot * 8) as *const usize) != 0 {
+        if m.rd::<usize>(ctx + 0xe800 + slot * 8) != 0 && m.runs_calls() {
             let clear_fn: ClearTrackedFn = std::mem::transmute(base + CLEAR_SRV_TRACKED_RVA);
-            clear_fn(ctx, slot, 0, 1);
+            clear_fn(ctx as *mut u8, slot, 0, 1);
         }
     }
 }
 
 /// Inlined `+0x4ee12a0`: resolves a shader texture/resource slot entry.
 #[inline(always)]
-unsafe fn resolve_material_resource(table: *const usize, idx: usize, base: usize) -> usize {
+unsafe fn resolve_material_resource<M: Mem>(m: &mut M, table: usize, idx: usize, base: usize) -> usize {
     // SAFETY: verified against `+0x4ee12a0`.
     unsafe {
-        let raw = *table.add(idx);
+        let raw = m.rd::<usize>(table + idx * 8);
         if (raw as isize) >= 0 {
             return raw;
         }
@@ -218,126 +212,129 @@ unsafe fn resolve_material_resource(table: *const usize, idx: usize, base: usize
         if masked == 0 {
             return raw;
         }
-        let handle = *((masked as *const u8).add(6) as *const u16) as usize;
-        let global_tbl = *((base + TEX_HANDLE_TABLE_RVA) as *const *const u8);
-        let entry = global_tbl.add(handle << 4);
-        let flags = (entry.add(0x0c) as *const u32).read();
-        let b14 = entry.add(0x0e).read();
+        let handle = m.rd::<u16>(masked + 6) as usize;
+        let global_tbl = m.rd::<usize>(base + TEX_HANDLE_TABLE_RVA);
+        let entry = global_tbl + (handle << 4);
+        let flags = m.rd::<u32>(entry + 0x0c);
+        let b14 = m.rd::<u8>(entry + 0x0e);
         if b14.min(flags as u8) == 0 {
             return 0;
         }
-        let obj = *(entry as *const *const u8);
-        *(obj.add(0x28) as *const usize)
+        let obj = m.rd::<usize>(entry);
+        m.rd::<usize>(obj + 0x28)
+    }
+}
+
+#[inline(always)]
+unsafe fn m00_of<M: Mem>(m: &mut M, mat: usize) -> usize {
+    unsafe {
+        let m0 = m.rd::<usize>(mat);
+        m.rd::<usize>(m0)
     }
 }
 
 /// Core implementation of `vic_BindShaderMaterialParams` (`+0x4da8bd0`).
 #[inline(always)]
-unsafe fn bind_shader_material_params_inner(
-    mat: *const u8,
-    ctx: *mut u8,
-    mut bc: *const u8,
-    base: usize,
-) {
+unsafe fn bind_shader_material_params_inner<M: Mem>(m: &mut M, mat: usize, ctx: usize, mut bc: usize, base: usize) {
     // SAFETY: all offsets verified against `+0x4da8bd0` disassembly.
     unsafe {
-        let b0 = *bc;
+        let b0 = m.rd::<u8>(bc);
         if b0 != 0xff {
-            let m00 = **(mat as *const *const *const u8);
-            let idx = (*m00) as usize;
-            let buf_tbl = *(mat.add(0x30) as *const *mut u8);
-            let buf_ptr = *(buf_tbl.add(idx << 4) as *const usize);
-            let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const usize);
+            let m00 = m00_of(m, mat);
+            let idx = m.rd::<u8>(m00) as usize;
+            let buf_tbl = m.rd::<usize>(mat + 0x30);
+            let buf_ptr = m.rd::<usize>(buf_tbl + (idx << 4));
+            let heap_base = m.rd::<usize>(base + HEAP_BASE_PTR_RVA);
             let rel = buf_ptr.wrapping_sub(heap_base) as u32;
             let slot = (b0 & 0x7f) as usize;
 
             // Inlined `+0x4da1210` (b0 >= 0) / `+0x4e89080` → `+0x4e89380` (b0 < 0), 1 dword.
             let dst_off = if (b0 & 0x80) == 0 { 0x47a48 } else { 0x475a0 };
-            let dst = ctx.add(dst_off + slot * 4) as *mut u32;
-            if *dst != rel {
-                *dst = rel;
-                let dirty_byte = ctx.add(0x24);
-                *dirty_byte |= 0x40;
+            let dst = ctx + dst_off + slot * 4;
+            if m.rd::<u32>(dst) != rel {
+                m.wr::<u32>(dst, rel);
+                let dirty_byte = m.rd::<u8>(ctx + 0x24);
+                m.wr::<u8>(ctx + 0x24, dirty_byte | 0x40);
             }
 
-            let m00_2 = **(mat as *const *const *const u8);
-            let idx2 = (*m00_2) as usize;
-            let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-            let buf_tbl2 = *(mat.add(0x30) as *const *mut u8);
-            (buf_tbl2.add((idx2 << 4) + 8) as *mut u64).write(stamp);
-        } else if *bc.add(1) != 0 {
-            let m0 = *(mat as *const *const u8);
-            let cb_words = *m0.add(0xcfd) as u32;
+            let m00_2 = m00_of(m, mat);
+            let idx2 = m.rd::<u8>(m00_2) as usize;
+            let stamp = m.rd::<u32>(base + FRAME_STAMP_RVA) as u64;
+            let buf_tbl2 = m.rd::<usize>(mat + 0x30);
+            m.wr::<u64>(buf_tbl2 + (idx2 << 4) + 8, stamp);
+        } else if m.rd::<u8>(bc + 1) != 0 {
+            let m0 = m.rd::<usize>(mat);
+            let cb_words = m.rd::<u8>(m0 + 0xcfd) as u32;
             let mut m0_for_stamp = m0;
             if cb_words != 0 {
-                let reg_code = *((base + DEFAULT_CBV_REG_RVA) as *const u16);
+                let reg_code = m.rd::<u16>(base + DEFAULT_CBV_REG_RVA);
                 if reg_code != 0 {
-                    let m00 = *(m0 as *const *const u8);
-                    let idx = (*m00) as usize;
-                    let buf_tbl = *(mat.add(0x30) as *const *const u8);
-                    let buf_ptr = *(buf_tbl.add(idx << 4) as *const usize);
-                    write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_words << 2, base);
+                    let m00 = m.rd::<usize>(m0);
+                    let idx = m.rd::<u8>(m00) as usize;
+                    let buf_tbl = m.rd::<usize>(mat + 0x30);
+                    let buf_ptr = m.rd::<usize>(buf_tbl + (idx << 4));
+                    write_dynamic_cbv_gfx(m, ctx, reg_code, buf_ptr, cb_words << 2, base);
                     let slot = (reg_code as usize) >> 2;
-                    clear_tracked_cbv_slot(ctx, slot, base);
-                    (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
-                    m0_for_stamp = *(mat as *const *const u8);
+                    clear_tracked_cbv_slot(m, ctx, slot, base);
+                    m.wr::<u16>(ctx + 0x70c0 + slot * 2, 0);
+                    m0_for_stamp = m.rd::<usize>(mat);
                 }
             }
-            let m00 = *(m0_for_stamp as *const *const u8);
-            let idx = (*m00) as usize;
-            let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-            let buf_tbl = *(mat.add(0x30) as *const *mut u8);
-            (buf_tbl.add((idx << 4) + 8) as *mut u64).write(stamp);
+            let m00 = m.rd::<usize>(m0_for_stamp);
+            let idx = m.rd::<u8>(m00) as usize;
+            let stamp = m.rd::<u32>(base + FRAME_STAMP_RVA) as u64;
+            let buf_tbl = m.rd::<usize>(mat + 0x30);
+            m.wr::<u64>(buf_tbl + (idx << 4) + 8, stamp);
         }
 
-        let tex_count = *bc.add(2) as usize;
-        bc = bc.add(3);
+        let tex_count = m.rd::<u8>(bc + 2) as usize;
+        bc += 3;
 
         // Bind texture / SRV slots.
         for _ in 0..tex_count {
-            let param_idx = *bc as usize;
-            let res_tbl = *(mat.add(0x10) as *const *const usize);
-            let tex_val = resolve_material_resource(res_tbl, param_idx, base);
-            let m00 = **(mat as *const *const *const u8);
-            let slot_map = *(m00.add(0x30) as *const *const u16);
-            let reg_code = *slot_map.add(param_idx);
+            let param_idx = m.rd::<u8>(bc) as usize;
+            let res_tbl = m.rd::<usize>(mat + 0x10);
+            let tex_val = resolve_material_resource(m, res_tbl, param_idx, base);
+            let m00 = m00_of(m, mat);
+            let slot_map = m.rd::<usize>(m00 + 0x30);
+            let reg_code = m.rd::<u16>(slot_map + param_idx * 2);
             if reg_code != 0 {
                 let slot = (reg_code as usize) >> 2;
-                let cur = ctx.add(0x40 + slot * 8) as *mut usize;
-                if *cur != tex_val {
-                    *cur = tex_val;
-                    let dirty = ctx.add(0x20) as *mut u64;
-                    dirty.write(dirty.read() | (1u64 << (reg_code & 3)));
-                    clear_tracked_srv_slot(ctx, slot, base);
-                    (ctx.add(0x6200 + slot * 2) as *mut u16).write(0);
+                let cur = ctx + 0x40 + slot * 8;
+                if m.rd::<usize>(cur) != tex_val {
+                    m.wr::<usize>(cur, tex_val);
+                    let dirty = m.rd::<u64>(ctx + 0x20);
+                    m.wr::<u64>(ctx + 0x20, dirty | (1u64 << (reg_code & 3)));
+                    clear_tracked_srv_slot(m, ctx, slot, base);
+                    m.wr::<u16>(ctx + 0x6200 + slot * 2, 0);
                 }
             }
-            bc = bc.add(1);
+            bc += 1;
         }
 
         // Bind dynamic CBV slots.
-        let cbv_count = *bc as usize;
+        let cbv_count = m.rd::<u8>(bc) as usize;
         if cbv_count != 0 {
-            let mut buf_tbl = *(mat.add(0x30) as *const *mut u8);
+            let mut buf_tbl = m.rd::<usize>(mat + 0x30);
             for i in 0..cbv_count {
-                let param_idx = *bc.add(i + 1) as usize;
-                let m00 = **(mat as *const *const *const u8);
-                let size_map = *(m00.add(0x18) as *const *const u16);
-                let cb_size = *size_map.add(param_idx) as u32;
+                let param_idx = m.rd::<u8>(bc + i + 1) as usize;
+                let m00 = m00_of(m, mat);
+                let size_map = m.rd::<usize>(m00 + 0x18);
+                let cb_size = m.rd::<u16>(size_map + param_idx * 2) as u32;
                 if cb_size != 0 {
-                    let reg_map = *(m00.add(0x28) as *const *const u16);
-                    let reg_code = *reg_map.add(param_idx);
+                    let reg_map = m.rd::<usize>(m00 + 0x28);
+                    let reg_code = m.rd::<u16>(reg_map + param_idx * 2);
                     if reg_code != 0 {
-                        let buf_ptr = *(buf_tbl.add(param_idx << 4) as *const usize);
-                        write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_size, base);
+                        let buf_ptr = m.rd::<usize>(buf_tbl + (param_idx << 4));
+                        write_dynamic_cbv_gfx(m, ctx, reg_code, buf_ptr, cb_size, base);
                         let slot = (reg_code as usize) >> 2;
-                        clear_tracked_cbv_slot(ctx, slot, base);
-                        (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
-                        buf_tbl = *(mat.add(0x30) as *const *mut u8);
+                        clear_tracked_cbv_slot(m, ctx, slot, base);
+                        m.wr::<u16>(ctx + 0x70c0 + slot * 2, 0);
+                        buf_tbl = m.rd::<usize>(mat + 0x30);
                     }
                 }
-                let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-                (buf_tbl.add((param_idx << 4) + 8) as *mut u64).write(stamp);
+                let stamp = m.rd::<u32>(base + FRAME_STAMP_RVA) as u64;
+                m.wr::<u64>(buf_tbl + (param_idx << 4) + 8, stamp);
             }
         }
     }
@@ -350,7 +347,20 @@ pub extern "win64" fn recomp_bind_shader_material_params(
 ) {
     let base = IMAGE_BASE.load(Relaxed);
     // SAFETY: `IMAGE_BASE` is set once before detours are installed.
-    unsafe { bind_shader_material_params_inner(mat, ctx, bc, base) };
+    unsafe { bind_shader_material_params_inner(&mut Direct, mat as usize, ctx as usize, bc as usize, base) };
+}
+
+pub(crate) unsafe fn check_bind_material(mat: usize, ctx: usize, bc: usize, base: usize, original: usize) -> u64 {
+    let mut journal = Journal::new();
+    unsafe { bind_shader_material_params_inner(&mut journal, mat, ctx, bc, base) };
+    let f: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(original) };
+    let result = f(mat, ctx, bc);
+    if journal.overflow {
+        super::check::unverified(super::check::BIND_MATERIAL);
+    } else {
+        unsafe { journal.verify(super::check::BIND_MATERIAL, ctx) };
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -432,13 +442,8 @@ unsafe fn clear_slots_scalar(ctx: *mut u8, release: ReleaseSlotFn) {
     }
 }
 
-pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: matches `+0x4da9ec0` exactly.
+unsafe fn clear_slots_dispatch(ctx: *mut u8, release: ReleaseSlotFn) {
     unsafe {
-        let pre: ClearPreFn = std::mem::transmute(base + CLEAR_SLOTS_PRE_RVA);
-        pre(ctx);
-        let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
@@ -452,6 +457,41 @@ pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
         }
         clear_slots_scalar(ctx, release);
     }
+}
+
+pub extern "win64" fn recomp_clear_bound_descriptor_slots(ctx: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    // SAFETY: matches `+0x4da9ec0` exactly.
+    unsafe {
+        let pre: ClearPreFn = std::mem::transmute(base + CLEAR_SLOTS_PRE_RVA);
+        pre(ctx);
+        let release: ReleaseSlotFn = std::mem::transmute(base + RELEASE_BOUND_SLOT_RVA);
+        clear_slots_dispatch(ctx, release);
+    }
+}
+
+unsafe extern "win64" fn released_into_shadow(_: *mut u8, _: usize) {}
+
+thread_local! {
+    static CLEAR_SHADOW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) unsafe fn check_clear_slots(ctx: *mut u8, original: unsafe extern "win64" fn(*mut u8)) {
+    CLEAR_SHADOW.with(|shadow| {
+        let mut shadow = shadow.borrow_mut();
+        shadow.resize(CLEAR_SLOTS_END, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ctx.add(CLEAR_SLOTS_START),
+                shadow.as_mut_ptr().add(CLEAR_SLOTS_START),
+                CLEAR_SLOTS_END - CLEAR_SLOTS_START,
+            );
+            original(ctx);
+            clear_slots_dispatch(shadow.as_mut_ptr(), released_into_shadow);
+            let title = std::slice::from_raw_parts(ctx.add(CLEAR_SLOTS_START), CLEAR_SLOTS_END - CLEAR_SLOTS_START);
+            super::check::bytes(super::check::CLEAR_SLOTS, title, &shadow[CLEAR_SLOTS_START..]);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,6 +1428,14 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        if super::bridge::recomp_owns(t.offset) {
+            tracing::info!(
+                func = t.name,
+                offset = format_args!("{:#x}", t.offset),
+                "surgical recomp [render]: entry owned by sga record, skipped"
+            );
+            continue;
+        }
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {

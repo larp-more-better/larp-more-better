@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::{
-    FLAT_TABLE_SPACE, PROMO_CBV_SPACE, PromoCbv, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, sites,
+    FLAT_TABLE_SPACE, MAX_STATIC_SRVS, MAX_STATIC_UAVS, PROMO_CBV_SPACE, PromoCbv, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+    STATIC_VIEW_SPACE, StaticSampler, StaticView, USER_DATA_SPACE, sites,
 };
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -46,6 +47,7 @@ pub(crate) const STD_PARAM_SLOT_STRIDES: u32 = 3;
 pub(crate) const STD_PARAM_FLAT_0: u32 = 4;
 pub(crate) const STD_PARAM_FLAT_1: u32 = 5;
 pub(crate) const STD_PARAM_PROMO_BASE: u32 = 6;
+pub(crate) const STD_PARAM_STATIC_VIEWS: u32 = STD_PARAM_PROMO_BASE + CS_CANON_STD_PROMO_CAP as u32;
 
 pub(crate) const RT_PARAM_USER_DATA: u32 = 0;
 pub(crate) const RT_PARAM_SLOT_TABLES: u32 = 1;
@@ -57,14 +59,21 @@ pub(crate) const RT_PARAM_RTAS_0: u32 = 6;
 pub(crate) const RT_PARAM_FLAT_0: u32 = 10;
 pub(crate) const RT_PARAM_FLAT_1: u32 = 11;
 pub(crate) const RT_PARAM_PROMO_BASE: u32 = 12;
+pub(crate) const RT_PARAM_STATIC_VIEWS: u32 = RT_PARAM_PROMO_BASE + CS_CANON_RT_PROMO_CAP as u32;
+pub(crate) const RT_PARAM_NVAPI_EXTN: u32 = RT_PARAM_STATIC_VIEWS + 1;
 
 pub(crate) const CS_CANON_STD_DWORDS: u32 =
-    CS_CANON_STD_USER_DATA_MAX + 1 + 2 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_STD_PROMO_CAP as u32) * 2;
+    CS_CANON_STD_USER_DATA_MAX + 1 + 2 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_STD_PROMO_CAP as u32) * 2 + 1;
 pub(crate) const CS_CANON_RT_DWORDS: u32 =
-    CS_CANON_RT_USER_DATA_MAX + 1 + 8 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_RT_PROMO_CAP as u32) * 2;
+    CS_CANON_RT_USER_DATA_MAX + 1 + 8 * 2 + (CS_CANON_FLAT_SLOTS.len() as u32) * 2 + (CS_CANON_RT_PROMO_CAP as u32) * 2 + 1;
+pub(crate) const CS_CANON_RT_NVAPI_DWORDS: u32 = CS_CANON_RT_DWORDS + 1;
 
-const _: () = assert!(CS_CANON_STD_DWORDS == 45 && CS_CANON_STD_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(CS_CANON_RT_DWORDS == 61 && CS_CANON_RT_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(CS_CANON_STD_DWORDS == 46 && CS_CANON_STD_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(CS_CANON_RT_DWORDS == 62 && CS_CANON_RT_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(CS_CANON_RT_NVAPI_DWORDS == 63 && CS_CANON_RT_NVAPI_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(STD_PARAM_STATIC_VIEWS == 14);
+const _: () = assert!(RT_PARAM_STATIC_VIEWS == 18);
+const _: () = assert!(RT_PARAM_NVAPI_EXTN == 19);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CsCanonKind {
@@ -79,6 +88,13 @@ impl CsCanonKind {
             CsCanonKind::ExtendedRt => CS_CANON_RT_DWORDS,
         }
     }
+
+    pub(crate) const fn dword_budget_with(self, nvapi_extn: bool) -> u32 {
+        match (self, nvapi_extn) {
+            (CsCanonKind::ExtendedRt, true) => CS_CANON_RT_NVAPI_DWORDS,
+            _ => self.dword_budget(),
+        }
+    }
 }
 
 #[inline]
@@ -91,8 +107,10 @@ fn unsigned_zero(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+const PLAIN_ANISOTROPIC: u32 = 0x55;
+
 pub(crate) fn promote_static_sampler(mut s: StaticSampler, promote_aniso_16: bool) -> StaticSampler {
-    if promote_aniso_16 && (s.filter & 0x7f) == 0x55 && s.max_anisotropy < 16 {
+    if promote_aniso_16 && s.filter == PLAIN_ANISOTROPIC && s.max_anisotropy < 16 {
         s.max_anisotropy = 16;
     }
     s
@@ -165,12 +183,13 @@ impl CanonStaticSampler {
 pub(crate) struct CsCanonKey {
     pub(crate) kind: CsCanonKind,
     pub(crate) samplers: Vec<CanonStaticSampler>,
+    pub(crate) nvapi_extn: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CsCanonRootKey {
     Keyed(CsCanonKey, RootDataStatic),
-    GlobalTitle { kind: CsCanonKind, root_data: RootDataStatic, aniso16: bool },
+    GlobalTitle { kind: CsCanonKind, root_data: RootDataStatic, aniso16: bool, nvapi_extn: bool },
 }
 
 impl CsCanonRootKey {
@@ -190,13 +209,14 @@ impl CsCanonRootKey {
     pub(crate) fn sampler_key(&self) -> CsCanonKey {
         match self {
             CsCanonRootKey::Keyed(key, _) => key.clone(),
-            CsCanonRootKey::GlobalTitle { kind, aniso16, .. } => CsCanonKey {
+            CsCanonRootKey::GlobalTitle { kind, aniso16, nvapi_extn, .. } => CsCanonKey {
                 kind: *kind,
                 samplers: title_static_samplers(*aniso16)
                     .iter()
                     .enumerate()
                     .map(|(n, s)| CanonStaticSampler::from_binding(n as u32, SAMPLER_SPACE, s))
                     .collect(),
+                nvapi_extn: *kind == CsCanonKind::ExtendedRt && *nvapi_extn,
             },
         }
     }
@@ -279,9 +299,12 @@ pub(crate) struct MappedCsCanon {
     pub(crate) user_data: Option<(u32, u32)>,
     pub(crate) flat_tables: Vec<(u8, u32)>,
     pub(crate) promo_cbvs: Vec<(PromoCbv, u32)>,
+    pub(crate) static_views: Vec<StaticView>,
+    pub(crate) static_views_param: Option<u32>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     pub(crate) root_uavs: Vec<(u8, u32)>,
     pub(crate) unused_cbv_params: Vec<u32>,
+    pub(crate) nvapi_extn_param: Option<u32>,
 }
 
 pub(crate) fn cs_canon_root_env_enabled() -> bool {
@@ -337,23 +360,28 @@ pub(crate) fn map_compute_stage_with_samplers(
     t: &larp_shader::emit::HostShader,
     registers: &[u32],
     samplers: &[StaticSampler],
+    nvapi_extn: bool,
 ) -> Result<MappedCsCanon, CsCanonFallback> {
     if !t.root_cbvs.is_empty() {
         return Err(CsCanonFallback::RootCbv);
     }
-    map_compute_stage_keyed(t, canonical_stage_static_samplers(registers, samplers)?)
+    map_compute_stage_keyed(t, canonical_stage_static_samplers(registers, samplers)?, nvapi_extn)
 }
 
-pub(crate) fn map_compute_stage_global(t: &larp_shader::emit::HostShader) -> Result<MappedCsCanon, CsCanonFallback> {
+pub(crate) fn map_compute_stage_global(
+    t: &larp_shader::emit::HostShader,
+    nvapi_extn: bool,
+) -> Result<MappedCsCanon, CsCanonFallback> {
     if !t.root_cbvs.is_empty() {
         return Err(CsCanonFallback::RootCbv);
     }
-    map_compute_stage_keyed(t, Vec::new())
+    map_compute_stage_keyed(t, Vec::new(), nvapi_extn)
 }
 
 fn map_compute_stage_keyed(
     t: &larp_shader::emit::HostShader,
     canon_samplers: Vec<CanonStaticSampler>,
+    nvapi_extn: bool,
 ) -> Result<MappedCsCanon, CsCanonFallback> {
     for &(slot, _) in &t.flat_tables {
         if !CS_CANON_FLAT_SLOTS.contains(&slot) {
@@ -361,7 +389,7 @@ fn map_compute_stage_keyed(
         }
     }
     let ud = t.user_data_dwords();
-    let needs_rt_slots = !t.root_uavs.is_empty()
+    let needs_rt_slots = nvapi_extn || !t.root_uavs.is_empty()
         || t.root_srvs.iter().any(|&s| !matches!(s, SLOT_TABLES | SLOT_SHIFTS | SLOT_STRIDES));
 
     let kind = if !needs_rt_slots && ud <= CS_CANON_STD_USER_DATA_MAX {
@@ -449,17 +477,26 @@ fn map_compute_stage_keyed(
         }
     }
 
+    let static_views_param = (!t.static_views.is_empty()).then_some(match kind {
+        CsCanonKind::Standard => STD_PARAM_STATIC_VIEWS,
+        CsCanonKind::ExtendedRt => RT_PARAM_STATIC_VIEWS,
+    });
+    let key_nvapi = kind == CsCanonKind::ExtendedRt && nvapi_extn;
     Ok(MappedCsCanon {
         key: CsCanonKey {
             kind,
             samplers: canon_samplers,
+            nvapi_extn: key_nvapi,
         },
         user_data: (ud > 0).then_some((ud_param, ud)),
         flat_tables,
         promo_cbvs,
+        static_views: t.static_views.clone(),
+        static_views_param,
         root_srvs,
         root_uavs,
         unused_cbv_params,
+        nvapi_extn_param: key_nvapi.then_some(RT_PARAM_NVAPI_EXTN),
     })
 }
 
@@ -469,7 +506,7 @@ pub(crate) fn map_declared(
     promote_aniso_16: bool,
 ) -> Result<MappedCsCanon, CsCanonFallback> {
     let (registers, samplers) = declared_static_samplers(t, promote_aniso_16);
-    map_compute_stage_with_samplers(t, &registers, &samplers)
+    map_compute_stage_with_samplers(t, &registers, &samplers, false)
 }
 
 #[cfg(test)]
@@ -538,9 +575,73 @@ fn push_root_desc(
     });
 }
 
+static STATIC_VIEWS_RANGES: [D3D12_DESCRIPTOR_RANGE1; 2] = [
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: MAX_STATIC_SRVS as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: STATIC_VIEW_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE.0
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE.0,
+        ),
+        OffsetInDescriptorsFromTableStart: 0,
+    },
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: MAX_STATIC_UAVS as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: STATIC_VIEW_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAGS(
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE.0
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE.0,
+        ),
+        OffsetInDescriptorsFromTableStart: MAX_STATIC_SRVS as u32,
+    },
+];
+
+pub(crate) fn push_static_views_table(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    visibility: D3D12_SHADER_VISIBILITY,
+) {
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: STATIC_VIEWS_RANGES.len() as u32,
+                pDescriptorRanges: STATIC_VIEWS_RANGES.as_ptr(),
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+}
+
+pub(crate) fn push_nvapi_table(params: &mut Vec<D3D12_ROOT_PARAMETER1>, ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, visibility: D3D12_SHADER_VISIBILITY) {
+    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: 1,
+        BaseShaderRegister: crate::nvapi::NVAPI_EXTN_REGISTER,
+        RegisterSpace: crate::nvapi::NVAPI_EXTN_SPACE,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }));
+    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("just pushed");
+    params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
+            },
+        },
+        ShaderVisibility: visibility,
+    });
+}
+
 pub(crate) fn build_cs_canon_desc(
     kind: CsCanonKind,
     root_mode: RootDataStatic,
+    nvapi_extn: bool,
 ) -> (
     Vec<D3D12_ROOT_PARAMETER1>,
     Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
@@ -622,7 +723,20 @@ pub(crate) fn build_cs_canon_desc(
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
         );
     }
-    debug_assert_eq!(root_signature_dwords(&params), kind.dword_budget());
+    debug_assert_eq!(
+        params.len() as u32,
+        match kind {
+            CsCanonKind::Standard => STD_PARAM_STATIC_VIEWS,
+            CsCanonKind::ExtendedRt => RT_PARAM_STATIC_VIEWS,
+        }
+    );
+    push_static_views_table(&mut params, D3D12_SHADER_VISIBILITY_ALL);
+    let has_nvapi = kind == CsCanonKind::ExtendedRt && nvapi_extn;
+    if has_nvapi {
+        debug_assert_eq!(params.len() as u32, RT_PARAM_NVAPI_EXTN);
+        push_nvapi_table(&mut params, &mut ranges, D3D12_SHADER_VISIBILITY_ALL);
+    }
+    debug_assert_eq!(root_signature_dwords(&params), kind.dword_budget_with(has_nvapi));
     (params, ranges, flags)
 }
 
@@ -630,7 +744,7 @@ pub(crate) fn serialize_cs_canon(
     key: &CsCanonKey,
     root_mode: RootDataStatic,
 ) -> windows::core::Result<Vec<u8>> {
-    let (params, _ranges, flags) = build_cs_canon_desc(key.kind, root_mode);
+    let (params, _ranges, flags) = build_cs_canon_desc(key.kind, root_mode, key.nvapi_extn);
     let static_samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = key
         .samplers
         .iter()
@@ -816,6 +930,7 @@ mod tests {
             slot_views: Vec::new(),
             flat_tables: flat_slots.iter().map(|&s| (s, 16)).collect(),
             promo_cbvs,
+            static_views: Vec::new(),
         }
     }
 
@@ -836,7 +951,7 @@ mod tests {
     #[test]
     fn canonical_compute_buckets_respect_64_dword_cap_and_collapse_shapes() {
         for kind in [CsCanonKind::Standard, CsCanonKind::ExtendedRt] {
-            let (params, _ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off);
+            let (params, _ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off, false);
             let cost = root_signature_dwords(&params);
             assert_eq!(cost, kind.dword_budget());
             assert!(cost <= MAX_ROOT_SIGNATURE_DWORDS, "{kind:?} exceeded 64 DW: {cost}");
@@ -905,7 +1020,7 @@ mod tests {
     #[test]
     fn canonical_compute_static_samplers_share_key_and_stay_off_sampler_tables() {
         for kind in [CsCanonKind::Standard, CsCanonKind::ExtendedRt] {
-            let (params, ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off);
+            let (params, ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off, false);
             assert!(ranges.iter().all(|r| r.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER), "{kind:?}");
             assert_eq!(root_signature_dwords(&params), kind.dword_budget());
         }
@@ -1022,6 +1137,7 @@ mod tests {
             let empty_key = CsCanonKey {
                 kind,
                 samplers: Vec::new(),
+                nvapi_extn: false,
             };
             let (b1, h1) = serialized_cs_canon_blob(&empty_key, RootDataStatic::Off).expect("serialize off");
             let (b2, h2) = serialized_cs_canon_blob(&empty_key, RootDataStatic::Off).expect("cached off");
@@ -1102,8 +1218,14 @@ mod tests {
                     _ => {
                         let table = param.Anonymous.DescriptorTable;
                         for range in std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize) {
-                            assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
-                            registers.insert((KIND_SRV, range.RegisterSpace, range.BaseShaderRegister));
+                            let kind = match range.RangeType {
+                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV => KIND_SRV,
+                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV => KIND_UAV,
+                                other => panic!("unexpected descriptor table range type {other:?}"),
+                            };
+                            for reg in range.BaseShaderRegister..range.BaseShaderRegister + range.NumDescriptors {
+                                registers.insert((kind, range.RegisterSpace, reg));
+                            }
                         }
                     }
                 }
@@ -1135,15 +1257,45 @@ mod tests {
             .collect()
     }
 
+    fn static_with(filter: u32, max_anisotropy: u32) -> StaticSampler {
+        StaticSampler {
+            filter,
+            address: [1, 1, 1],
+            mip_lod_bias: 0.0,
+            max_anisotropy,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 12.0,
+        }
+    }
+
+    #[test]
+    fn only_plain_anisotropic_static_samplers_are_promoted_to_16x() {
+        assert_eq!(promote_static_sampler(static_with(0x55, 4), true).max_anisotropy, 16);
+        assert_eq!(promote_static_sampler(static_with(0x55, 4), false).max_anisotropy, 4);
+        for reduction in 1..=3u32 {
+            let reduced = static_with(0x55 | reduction << 7, 4);
+            assert_eq!(promote_static_sampler(reduced, true), reduced, "reduction {reduction}");
+        }
+        let bilinear = static_with(0x15, 1);
+        assert_eq!(promote_static_sampler(bilinear, true), bilinear);
+        let point = static_with(0x00, 1);
+        assert_eq!(promote_static_sampler(point, true), point);
+    }
+
     fn global_root(kind: CsCanonKind, aniso16: bool) -> CsCanonRootKey {
-        CsCanonRootKey::GlobalTitle { kind, root_data: RootDataStatic::Off, aniso16 }
+        CsCanonRootKey::GlobalTitle { kind, root_data: RootDataStatic::Off, aniso16, nvapi_extn: false }
     }
 
     #[test]
     fn the_global_roots_declare_all_title_samplers_at_their_places_for_no_root_cost() {
         let mut hashes = std::collections::HashSet::new();
-        for (kind, cost) in [(CsCanonKind::Standard, 45), (CsCanonKind::ExtendedRt, 61)] {
-            let (params, ..) = build_cs_canon_desc(kind, RootDataStatic::Off);
+        for (kind, cost) in [
+            (CsCanonKind::Standard, CS_CANON_STD_DWORDS),
+            (CsCanonKind::ExtendedRt, CS_CANON_RT_DWORDS),
+        ] {
+            let (params, ..) = build_cs_canon_desc(kind, RootDataStatic::Off, false);
             assert_eq!(root_signature_dwords(&params), cost, "{kind:?}");
             for aniso16 in [false, true] {
                 let root = global_root(kind, aniso16);
@@ -1166,7 +1318,7 @@ mod tests {
     #[test]
     fn a_root_is_classed_by_its_kind_and_the_shader_replaced_in_it() {
         let standard = global_root(CsCanonKind::Standard, false);
-        let rt = CsCanonRootKey::Keyed(CsCanonKey { kind: CsCanonKind::ExtendedRt, samplers: Vec::new() }, RootDataStatic::Off);
+        let rt = CsCanonRootKey::Keyed(CsCanonKey { kind: CsCanonKind::ExtendedRt, samplers: Vec::new(), nvapi_extn: false }, RootDataStatic::Off);
         assert_eq!(cs_root_class(Some(&standard), false), CS_ROOT_STD);
         assert_eq!(cs_root_class(Some(&standard), true), CS_ROOT_STD | CS_ROOT_REPLACED);
         assert_eq!(cs_root_class(Some(&rt), false), CS_ROOT_RT);
@@ -1204,7 +1356,7 @@ mod tests {
                             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
                             let keyed = emitted(&bytes, false);
                             let keyed = map_declared(&keyed, false);
-                            let mapped = map_compute_stage_global(&t).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                            let mapped = map_compute_stage_global(&t, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                             let (_, declared) = roots.iter().find(|(kind, _)| *kind == mapped.key.kind).unwrap();
                             assert_eq!(undeclared(&t, declared), Vec::<[u32; 4]>::new(), "{name}");
                             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1230,5 +1382,93 @@ mod tests {
             rows.iter().map(|r| global_root(r.0, false)).collect::<std::collections::HashSet<_>>().len()
         );
         assert!(rows.iter().all(|r| r.1));
+    }
+
+    #[test]
+    fn canonical_compute_maps_space4_static_views_table_within_64_dwords() {
+        let mut std_cs = make_cs(12, &[0], 2, &[SLOT_SHIFTS], &[], 0);
+        std_cs.static_views.push(StaticView {
+            reg: 0,
+            table_slot: 0,
+            entry_idx: 3,
+            uav: false,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        });
+        let mapped_std = map_compute_stage(&std_cs).expect("std static_views maps");
+        assert_eq!(mapped_std.key.kind, CsCanonKind::Standard);
+        assert_eq!(mapped_std.static_views_param, Some(STD_PARAM_STATIC_VIEWS));
+        assert_eq!(mapped_std.static_views.len(), 1);
+
+        let mut rt_cs = make_cs(20, &[0, 1], 4, &[SLOT_SHIFTS, SLOT_MEMORY], &[SLOT_FAULTS], 0);
+        rt_cs.static_views.push(StaticView {
+            reg: 0,
+            table_slot: 0,
+            entry_idx: 5,
+            uav: true,
+            shape: 2,
+            comp_ty: 9,
+            comp_count: 4,
+        });
+        let mapped_rt = map_compute_stage(&rt_cs).expect("rt static_views maps");
+        assert_eq!(mapped_rt.key.kind, CsCanonKind::ExtendedRt);
+        assert_eq!(mapped_rt.static_views_param, Some(RT_PARAM_STATIC_VIEWS));
+        assert_eq!(mapped_rt.static_views.len(), 1);
+
+        for (kind, param_idx) in [
+            (CsCanonKind::Standard, STD_PARAM_STATIC_VIEWS),
+            (CsCanonKind::ExtendedRt, RT_PARAM_STATIC_VIEWS),
+        ] {
+            let (params, _ranges, _) = build_cs_canon_desc(kind, RootDataStatic::Off, false);
+            let p = &params[param_idx as usize];
+            assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+            let tbl = unsafe { p.Anonymous.DescriptorTable };
+            assert_eq!(tbl.NumDescriptorRanges, 2);
+            let rs = unsafe { std::slice::from_raw_parts(tbl.pDescriptorRanges, 2) };
+            assert_eq!(rs[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+            assert_eq!(rs[0].RegisterSpace, STATIC_VIEW_SPACE);
+            assert_eq!(rs[0].NumDescriptors, MAX_STATIC_SRVS as u32);
+            assert_eq!(rs[0].OffsetInDescriptorsFromTableStart, 0);
+            assert_eq!(rs[1].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+            assert_eq!(rs[1].RegisterSpace, STATIC_VIEW_SPACE);
+            assert_eq!(rs[1].NumDescriptors, MAX_STATIC_UAVS as u32);
+            assert_eq!(rs[1].OffsetInDescriptorsFromTableStart, MAX_STATIC_SRVS as u32);
+        }
+    }
+
+    #[test]
+    fn extended_rt_nvapi_appends_u127_space99_uav_table_at_param_18() {
+        let (base_params, _, _) = build_cs_canon_desc(CsCanonKind::ExtendedRt, RootDataStatic::Off, false);
+        let (nv_params, nv_ranges, _) = build_cs_canon_desc(CsCanonKind::ExtendedRt, RootDataStatic::Off, true);
+        assert_eq!(base_params.len(), RT_PARAM_NVAPI_EXTN as usize);
+        assert_eq!(nv_params.len(), RT_PARAM_NVAPI_EXTN as usize + 1);
+        assert_eq!(root_signature_dwords(&base_params), CS_CANON_RT_DWORDS);
+        assert_eq!(root_signature_dwords(&nv_params), CS_CANON_RT_NVAPI_DWORDS);
+        assert!(CS_CANON_RT_NVAPI_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+
+        let last = &nv_params[RT_PARAM_NVAPI_EXTN as usize];
+        assert_eq!(last.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+        // SAFETY: checked `ParameterType == DESCRIPTOR_TABLE`; `nv_ranges` outlives the read.
+        let tbl = unsafe { last.Anonymous.DescriptorTable };
+        assert_eq!(tbl.NumDescriptorRanges, 1);
+        let range = nv_ranges.last().expect("nvapi range");
+        assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
+        assert_eq!(range.NumDescriptors, 1);
+        assert_eq!(range.BaseShaderRegister, crate::nvapi::NVAPI_EXTN_REGISTER);
+        assert_eq!(range.RegisterSpace, crate::nvapi::NVAPI_EXTN_SPACE);
+        assert_eq!(range.Flags, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+
+        // Standard canonical root is unaffected by nvapi_extn.
+        let (std_params, _, _) = build_cs_canon_desc(CsCanonKind::Standard, RootDataStatic::Off, true);
+        assert_eq!(root_signature_dwords(&std_params), CS_CANON_STD_DWORDS);
+
+        let key_off = CsCanonKey { kind: CsCanonKind::ExtendedRt, samplers: Vec::new(), nvapi_extn: false };
+        let key_on = CsCanonKey { kind: CsCanonKind::ExtendedRt, samplers: Vec::new(), nvapi_extn: true };
+        assert_ne!(key_off, key_on);
+        let (blob_off, hash_off) = serialized_cs_canon_blob(&key_off, RootDataStatic::Off).expect("serialize off");
+        let (blob_on, hash_on) = serialized_cs_canon_blob(&key_on, RootDataStatic::Off).expect("serialize on");
+        assert_ne!(blob_off, blob_on);
+        assert_ne!(hash_off, hash_on);
     }
 }

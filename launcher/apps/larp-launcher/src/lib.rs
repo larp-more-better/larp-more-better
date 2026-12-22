@@ -115,7 +115,7 @@ pub fn resolved_root(root: &Path) -> Result<PathBuf> {
     let p = launch_path(p);
     Ok(p)
 }
-fn no_link(p: &Path) -> Result<()> {
+pub fn no_link(p: &Path) -> Result<()> {
     match fs::symlink_metadata(p) {
         Ok(md) => {
             ensure!(!md.is_symlink(), "link");
@@ -130,6 +130,24 @@ fn no_link(p: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn is_directory_link(path: &Path) -> bool {
+    let Ok(sym) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let is_link = sym.is_symlink() || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            sym.file_attributes() & 0x400 != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    is_link && fs::metadata(path).is_ok_and(|md| md.is_dir())
+}
+
 pub fn inside(root: &Path, relative: &Path) -> Result<PathBuf> {
     // Compare canonical paths in the same namespace even when only the
     // child crosses MAX_PATH.
@@ -139,13 +157,44 @@ pub fn inside(root: &Path, relative: &Path) -> Result<PathBuf> {
     #[cfg(not(windows))]
     let mut p = base.clone();
     no_cache(relative)?;
-    for part in relative.components() {
+    let mut parts = relative.components().peekable();
+    let mut boundary = base;
+    // Allow a safely symlinked/junctioned top-level `data/` directory (#185)
+    // so users can share saves/settings across installs, while still rejecting
+    // broken links, file symlinks, cache targets, and any symlinked children
+    // inside `data/` or anywhere else under `root`.
+    if let Some(std::path::Component::Normal(first)) = parts.peek().copied()
+        && first.eq_ignore_ascii_case("data")
+    {
+        let data_candidate = p.join(first);
+        if is_directory_link(&data_candidate) {
+            parts.next();
+            let resolved_data = canonical_path(&data_candidate)?;
+            ensure!(
+                resolved_data.is_dir(),
+                "symlinked data target is not a directory"
+            );
+            boundary = resolved_data.clone();
+            #[cfg(windows)]
+            {
+                p = launch_path(resolved_data);
+            }
+            #[cfg(not(windows))]
+            {
+                p = resolved_data;
+            }
+        }
+    }
+    for part in parts {
         ensure!(matches!(part, std::path::Component::Normal(_)));
         p.push(part);
         no_link(&p)?;
     }
     if p.try_exists()? {
-        ensure!(canonical_path(&p)?.starts_with(&base), "outside release")
+        ensure!(
+            canonical_path(&p)?.starts_with(&boundary),
+            "outside release"
+        )
     }
     Ok(p)
 }
@@ -186,6 +235,29 @@ fn links() {
     assert!(inside(&alias, Path::new("game")).is_ok());
     std::os::unix::fs::symlink(d.path(), root.join("bin")).unwrap();
     assert!(inside(&alias, Path::new("bin/game")).is_err());
+
+    // Symlinked top-level `data/` directory is allowed (#185), while symlinked
+    // files inside `data/` remain rejected.
+    let shared_data = d.path().join("shared-data");
+    fs::create_dir_all(shared_data.join("1234ABCD")).unwrap();
+    fs::write(
+        shared_data.join("1234ABCD/settings.ini"),
+        b"[picture]
+",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&shared_data, root.join("data")).unwrap();
+    let settings = inside(&root, Path::new("data/1234ABCD/settings.ini")).unwrap();
+    assert_eq!(
+        read(&settings, 1024).unwrap(),
+        b"[picture]
+"
+    );
+
+    let outside_file = d.path().join("secret.ini");
+    fs::write(&outside_file, b"nope").unwrap();
+    std::os::unix::fs::symlink(&outside_file, shared_data.join("1234ABCD/evil.ini")).unwrap();
+    assert!(inside(&root, Path::new("data/1234ABCD/evil.ini")).is_err());
 }
 pub fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     clean(path)?;
@@ -280,11 +352,39 @@ pub fn lock(dir: &Path, name: &str) -> Result<fs::File> {
     file.try_lock()?;
     Ok(file)
 }
+pub mod achievements;
 pub mod art;
 pub mod discover;
+pub mod large_pages;
 pub mod launch;
+pub mod mfg_unlocker;
+pub mod migrate;
+pub mod mods;
 pub mod nv_heap;
+pub mod pagefile;
+pub mod preflight;
+pub mod preset_library;
 pub mod report;
+pub mod saves;
 pub mod steam_shortcut;
+pub mod updater;
 
 mod nvidia;
+
+/// Return the active launcher executable path under `root`, supporting renamed binaries
+/// (e.g. `Play GTA VI.exe`) while falling back to `root/larp-launcher.exe` when running
+/// from a test harness outside `root`.
+pub fn current_launcher_exe(root: &Path) -> PathBuf {
+    if let Ok(cur) = std::env::current_exe()
+        && cur.is_file()
+        && cur
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && let (Ok(canon_root), Ok(canon_cur)) = (root.canonicalize(), cur.canonicalize())
+        && canon_cur.parent() == Some(canon_root.as_path())
+    {
+        return root.join(cur.file_name().unwrap());
+    }
+    root.join("larp-launcher.exe")
+}

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -41,7 +41,7 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    functions: AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
@@ -52,7 +52,7 @@ unsafe impl Sync for Object {}
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: AtomicPtr::new(table.0.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
@@ -60,7 +60,11 @@ impl Object {
 
     /// The object's function table: which kind of object it is.
     pub(crate) fn table(&self) -> *const *const () {
-        self.functions
+        self.functions.load(Ordering::Relaxed).cast_const()
+    }
+
+    pub(crate) fn swap_table(&self, table: *const *const ()) {
+        self.functions.store(table.cast_mut(), Ordering::Release);
     }
 }
 
@@ -91,6 +95,9 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     }
     let hr = match found {
         Some(object) => {
+            if crate::slot_census::enabled() {
+                crate::slot_census::adopt(kind, object);
+            }
             add_ref(object);
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(object) };
@@ -130,6 +137,22 @@ pub(crate) fn hand_out<T>(
         return S_FALSE;
     }
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
+}
+
+pub(crate) fn hand_out_shared<T>(
+    kind: usize,
+    object: std::sync::Arc<T>,
+    iid: *const Iid,
+    known: &[Iid],
+    out: *mut This,
+) -> HRESULT {
+    if !is(iid, known) {
+        return answer(kind, iid, None, out);
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    answer(kind, iid, Some(std::sync::Arc::into_raw(object).cast()), out)
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
@@ -202,7 +225,19 @@ pub(crate) fn release_boxed_quarantined<T>(this: This) -> u32 {
 /// (the locks under which those others read the object, the object taken
 /// off their list under them).
 pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
-    // SAFETY: `this` is the header of a boxed `T`.
+    release_last(this, hold, || {
+        // SAFETY: that was the last reference to a `Box<T>`.
+        drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+    })
+}
+
+pub(crate) fn release_shared<T, G>(this: This, unregister: impl FnOnce() -> G) -> u32 {
+    release_last(this, unregister, || {
+        drop(unsafe { std::sync::Arc::from_raw(this.cast::<T>()) });
+    })
+}
+
+fn release_last<G>(this: This, hold: impl FnOnce() -> G, free: impl FnOnce()) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
@@ -214,8 +249,7 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
             if NAMED_LEN.load(Ordering::Acquire) != 0 {
                 remove_title_name(addr);
             }
-            // SAFETY: that was the last reference to a `Box<T>`.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            free();
             drop(held);
             0
         }
@@ -399,7 +433,7 @@ pub(crate) const ROOT_SIGNATURE: usize = 12;
 pub(crate) const QUERY_HEAP: usize = 13;
 pub(crate) const COMMAND_SIGNATURE: usize = 14;
 pub(crate) const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
+pub(crate) const KINDS: [&str; 16] = [
     "device",
     "DXGI device",
     "adapter",

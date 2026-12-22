@@ -179,8 +179,14 @@ impl Marks {
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
+    if let Some(done) = larp_gpu::gut_uma::written_back(address, len) {
+        return done;
+    }
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    if larp_gpu::uma_harvest::on() {
+        larp_gpu::uma_harvest::ranges_published(&[(address, len)]);
+    }
     if !heapfeed::on() {
         return original(address, len);
     }
@@ -212,7 +218,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 extern "system" fn flipping() -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
-    // The tick's frame is built: its number goes to the render thread.
+    // Simulation-to-render handoff before RAGE's T_render wait: closes Reflex
+    // SimulationEnd (1) early and publishes the tick's frame number to T_render.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {
         return original();
@@ -1175,7 +1182,19 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
             }
         }
     }
-    let result = original(material, ctx, descriptor);
+    bound_then_waited(material, ctx, descriptor, original)
+}
+
+/// The bind body (the title's function, or the Rust body recomp published
+/// into its slot), then the fence and the wait for a setter in flight.
+#[inline(always)]
+fn bound_then_waited(
+    material: usize,
+    ctx: usize,
+    descriptor: usize,
+    body: extern "system" fn(usize, usize, usize) -> u64,
+) -> u64 {
+    let result = body(material, ctx, descriptor);
     fence(Ordering::SeqCst);
     if setters(material).mask.load(Ordering::Relaxed) & material_bit(material) != 0 {
         setters_done(material);
@@ -1611,21 +1630,32 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         ("drawpacket_build", &e.drawpacket_build, drawpacket_built as *const () as usize, DRAWPACKET_BUILD),
         ("frameheap_view_finish_fill_items", &e.view_finish, view_finished as *const () as usize, VIEW_FINISH),
     ];
-    for (name, f, hook, row) in detours {
-        // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
-            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
-            Err(e) => {
-                tracing::warn!(
-                    "hook: {name} at title+{:#x} not placed: {e}; the hooks after it are not placed and the \
-                     graphics heap is not fed (heap events)",
-                    f.rva
-                );
-                return;
+    let rows = detours.map(|(name, f, _, row)| (name, f.rva, row));
+    let placed = place_all(
+        &rows,
+        |i| {
+            let (_, f, hook, row) = detours[i];
+            // SAFETY: the table is for this exact image (its hash), mapped at
+            // `base`, and no title code runs yet.
+            unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) }
+        },
+        |rva| unsafe { larp_recomp::bridge::yield_to_host(base, rva) },
+    );
+    match placed {
+        Ok(_) => {
+            for (name, rva, _) in rows {
+                tracing::debug!("hook: {name} at title+{rva:#x} (heap events)");
             }
         }
+        Err((name, rva, e)) => {
+            tracing::warn!(
+                "hook: {name} at title+{rva:#x} not placed: {e}; the hooks after it are not placed and the \
+                 graphics heap is not fed (heap events)"
+            );
+            return;
+        }
     }
+    larp_recomp::bridge::host_owns(e.material_bind.rva, &ORIGINALS[MATERIAL_BIND]);
     // Diagnostics: the hit records' builder, for the slots their material
     // tables name (`larp_gpu` `tableslots`). Nothing rests on it.
     #[cfg(feature = "diagnostics")]
@@ -1644,6 +1674,116 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // SAFETY: mapped title image; no title thread runs yet.
     unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+/// Places each row in order through `place`; a row whose entry recomp had
+/// patched is given back (`give_back`) and placed again, so no later row is
+/// dropped for it. Returns the count placed, or the first row that could not
+/// be placed.
+fn place_all<E>(
+    rows: &[(&'static str, usize, usize)],
+    mut place: impl FnMut(usize) -> Result<(), E>,
+    mut give_back: impl FnMut(usize) -> bool,
+) -> Result<usize, (&'static str, usize, E)> {
+    for (i, &(name, rva, _)) in rows.iter().enumerate() {
+        if let Err(first) = place(i) {
+            if !give_back(rva) {
+                return Err((name, rva, first));
+            }
+            place(i).map_err(|e| (name, rva, e))?;
+        }
+    }
+    Ok(rows.len())
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex as StdMutex;
+
+    fn rows() -> Vec<(&'static str, usize, usize)> {
+        (0..17).map(|i| ("row", 0x100 + i * 0x10, i)).collect()
+    }
+
+    #[test]
+    fn a_recomp_patched_entry_is_given_back_and_no_later_hook_is_dropped() {
+        let rows = rows();
+        let patched = 0x100 + MATERIAL_BIND * 0x10;
+        let recomp_jump = std::cell::Cell::new(true);
+        let mut placed = Vec::new();
+        let mut gave_back = Vec::new();
+        let result = place_all(
+            &rows,
+            |i| {
+                if rows[i].1 == patched && recomp_jump.get() {
+                    return Err("other code");
+                }
+                placed.push(rows[i].1);
+                Ok(())
+            },
+            |rva| {
+                gave_back.push(rva);
+                recomp_jump.set(false);
+                true
+            },
+        );
+        assert_eq!(result, Ok(17));
+        assert_eq!(placed, rows.iter().map(|r| r.1).collect::<Vec<_>>());
+        assert_eq!(gave_back, [patched]);
+    }
+
+    #[test]
+    fn an_entry_nobody_can_give_back_stops_the_rows_as_before() {
+        let rows = rows();
+        let mut placed = 0;
+        let result = place_all(&rows, |i| if i == 3 { Err("other code") } else { placed += 1; Ok(()) }, |_| false);
+        assert_eq!(result, Err(("row", 0x130, "other code")));
+        assert_eq!(placed, 3);
+    }
+
+    #[test]
+    fn the_material_bind_slot_is_owned_once_and_recomp_publishes_into_it() {
+        static SLOT: AtomicUsize = AtomicUsize::new(0);
+        let rva = 0x7e00_8bd0;
+        SLOT.store(0x1000, Ordering::Release);
+        assert!(larp_recomp::bridge::host_owns(rva, &SLOT));
+        assert!(larp_recomp::bridge::host_owns(rva, &SLOT));
+        assert!(larp_recomp::bridge::host_claimed(rva));
+        assert_eq!(larp_recomp::bridge::host_original(rva), Some(0x1000));
+        assert!(!larp_recomp::bridge::recomp_owns(rva));
+    }
+
+    static LOG: StdMutex<Vec<&'static str>> = StdMutex::new(Vec::new());
+    static BODY_RAN: AtomicBool = AtomicBool::new(false);
+
+    extern "system" fn logged_body(_: usize, _: usize, _: usize) -> u64 {
+        LOG.lock().unwrap().push("body");
+        BODY_RAN.store(true, Ordering::SeqCst);
+        0x5a
+    }
+
+    #[test]
+    fn the_bind_body_runs_before_the_wait_for_a_setter_in_flight() {
+        let material = 0x3_0000_0b70usize;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let setter = std::thread::spawn(move || {
+            let setting = Setting::new(material);
+            entered_tx.send(()).unwrap();
+            while !BODY_RAN.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            LOG.lock().unwrap().push("setter announced");
+            drop(setting);
+        });
+        entered_rx.recv().unwrap();
+        let result = bound_then_waited(material, 0, 0, logged_body);
+        LOG.lock().unwrap().push("bind returned");
+        setter.join().unwrap();
+        assert_eq!(result, 0x5a);
+        assert_eq!(*LOG.lock().unwrap(), ["body", "setter announced", "bind returned"]);
+    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,28 @@ larp-more-better v0.6.0
 Windows x64 runtime for Xbox Series (GDK) titles
 ================================================
 
+================================================================================
+!!! REQUIRED FOR NVIDIA GPUS -- BUILD WILL NOT WORK WITHOUT THIS !!!
+================================================================================
+NVIDIA GPUs MUST have the 2048 MiB shader heap profile (`nv-profile --mb 2048`)
+applied before playing. Without it, this build WILL NOT WORK PROPERLY (expect
+crashes / 0x887A0005 Device Lost, broken rendering, or pipeline failures).
+
+- Automatic setup (1 click): The launcher and runtime apply it automatically on
+  first launch via ONE Windows Administrator (UAC) prompt -- DO NOT CLICK NO.
+- Manual fallback (run in an Administrator PowerShell, replacing the folder
+  with the actual folder where you extracted this release):
+
+    Set-Location -LiteralPath "<your-extracted-folder>\bin"
+    .\larp.exe nv-profile --mb 2048
+
+- CPU-specific binaries: If your PC runs bin\larp-znver5.exe (AMD Zen 5) or
+  bin\larp-alderlake.exe (Intel Alder Lake+), you can run that executable
+  directly (for example `.\larp-znver5.exe nv-profile --mb 2048`). Running
+  `nv-profile --mb 2048` automatically registers the running binary AND any
+  sibling larp*.exe binaries in the same bin\ folder.
+================================================================================
+
 Use your own legally obtained title directory containing MicrosoftGame.config,
 the title executable and its data archives.
 
@@ -28,8 +50,9 @@ Quick Start
 1. Open larp-launcher.exe, select your title folder, choose a hardware profile
    and click Play. PS5 Pro uses the monitor's native resolution, uncapped FPS
    and Balanced DLSS Ray Reconstruction. You can also use launcher.cmd.
-2. On NVIDIA GPUs, apply the shader heap profile once (nv-profile --mb 2048
-   or --mb 1024). This is also available in the launcher.
+2. On NVIDIA GPUs, approve the one-time Administrator prompt to apply the
+   required 2048 MiB shader heap (`nv-profile --mb 2048`). Do not click No --
+   see the REQUIRED FOR NVIDIA GPUS box at the top for manual instructions.
 3. Press F10 for the Quick Side Panel or Shift+F10 for the Classic Menu.
    Keyboard, mouse and controller work together in Auto. Button icons follow
    the last device used (#66). USB DualSense plays Pad-group sounds on the
@@ -54,7 +77,9 @@ Memory mode (Performance tab)
 
 DLSS Multi Frame Generation
 ---------------------------
-With mfg_unlocker = auto, the launcher looks for winmm.dll or MFGUnlocker.dll
+With mfg_unlocker = auto, the launcher requests an external unlocker on
+non-RTX-50 cards only for saved 2x or higher DLSS frame generation with
+the Streamline backend and runtime. It looks for winmm.dll or MFGUnlocker.dll
 in bin\mfg and mfg, then in the larp mfg or mfg-unlocker folders
 under LocalAppData. A bin\winmm.dll proxy beside larp.exe is the last candidate.
 An explicit LARP_MFG_UNLOCKER_DLL selects a single file in place of the search.

@@ -83,54 +83,82 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if kept() {
         return;
     }
+    let unowned;
+    let ranges = if crate::gut_uma::any() {
+        unowned = crate::gut_uma::without_owned(ranges);
+        &unowned[..]
+    } else {
+        ranges
+    };
     let _zone = larp_tracy::zone!("write watch: ask ahead");
-    let mut pieces: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|r| r.0 < r.1)
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
-    // Known views would fail the asking of every run they are in: left to
-    // `writes`, which guards them.
+    ASK_PIECES.with_borrow_mut(|(pieces, views)| {
+        unviewed_pieces(ranges, pieces, views);
+        if pieces.len() < 2 {
+            return;
+        }
+        let mut j = journal_write();
+        if j.kept {
+            return;
+        }
+        let j = &mut *j;
+        j.asked += 1;
+        j.ahead_asked = j.asked;
+        j.ahead.clear();
+        ask_grouped(j, pieces, AHEAD_GAP);
+        #[cfg(feature = "diagnostics")]
+        calls::covering(&j.ahead, ranges);
+        normalize_ahead(&mut j.ahead);
+    });
+}
+
+thread_local! {
+    static ASK_PIECES: std::cell::RefCell<(Vec<(usize, usize)>, Vec<usize>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_ASK_ONCE_PASSES: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn unviewed_pieces(ranges: &[(usize, usize)], pieces: &mut Vec<(usize, usize)>, views: &mut Vec<usize>) {
+    pieces.clear();
+    views.clear();
     {
         let g = guards();
-        let before = pieces.len();
-        pieces.retain(|p| !known_view(&g, p.0));
-        for _ in pieces.len()..before {
-            crate::vmcalls::spared();
+        for &(start, end) in ranges {
+            if start >= end {
+                continue;
+            }
+            let piece = (start / PAGE, end.div_ceil(PAGE));
+            if known_view(&g, piece.0) {
+                views.push(piece.0);
+            } else {
+                pieces.push(piece);
+            }
         }
     }
-    if pieces.len() < 2 {
-        return;
+    for _ in 0..views.len() {
+        crate::vmcalls::spared();
     }
     pieces.sort_unstable();
-    let mut j = journal_write();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if j.kept {
-        return;
-    }
-    let j = &mut *j;
-    j.asked += 1;
-    j.ahead_asked = j.asked;
-    j.ahead.clear();
+    views.sort_unstable();
+}
+
+fn ask_grouped(j: &mut Journal, pieces: &[(usize, usize)], gap: usize) {
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
+        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
             last = last.max(pieces[k].1);
             k += 1;
         }
         ask_run(j, &pieces[i..k]);
         i = k;
     }
-    #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
-    normalize_ahead(&mut j.ahead);
 }
 
 /// Sorts and merges overlapping or adjacent `[first, last)` page runs in
@@ -275,43 +303,47 @@ pub(crate) fn ask_ahead_done() {
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
-    ask_once_end();
-    ask_ahead(ranges);
-    let mut j = journal_write();
-    let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
+    ASK_PIECES.with_borrow_mut(|(pieces, views)| {
+        unviewed_pieces(ranges, pieces, views);
+        let mut j = journal_write();
+        let j = &mut *j;
         j.asked += 1;
         j.ahead_asked = j.asked;
-    }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    let mut ahead = std::mem::take(&mut j.ahead);
-    let added = ask_once_uncovered(
-        &mut ahead,
-        ranges,
-        |first| {
-            if known_view(&guards(), first) {
-                crate::vmcalls::spared();
-                true
-            } else {
-                false
+        j.ahead.clear();
+        if pieces.len() >= 2 {
+            ask_grouped(j, pieces, AHEAD_GAP);
+            #[cfg(feature = "diagnostics")]
+            calls::covering(&j.ahead, ranges);
+            normalize_ahead(&mut j.ahead);
+        }
+        #[cfg(test)]
+        BETWEEN_ASK_ONCE_PASSES.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
             }
-        },
-        |first, last| ask_kernel(j, first, last),
-    );
-    j.ahead = ahead;
-    #[cfg(feature = "diagnostics")]
-    if !added.is_empty() {
-        calls::covering(&added, ranges);
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = added;
-    j.kept = !j.ahead.is_empty();
-    KEPT.store(j.kept, Ordering::Release);
+        });
+        // `ask_ahead` leaves a range that lies alone to `writes`, which asks
+        // once per flush: with one asking for the submission that was every
+        // such range asked again at each of its 70 flushes (one run: 2,300
+        // askings a frame with the switch on, as without it). They are asked
+        // here, once; what is not write-watched stays with `writes`.
+        let mut ahead = std::mem::take(&mut j.ahead);
+        let added = ask_once_uncovered(
+            &mut ahead,
+            ranges,
+            |first| views.binary_search(&first).is_ok(),
+            |first, last| ask_kernel(j, first, last),
+        );
+        j.ahead = ahead;
+        #[cfg(feature = "diagnostics")]
+        if !added.is_empty() {
+            calls::covering(&added, ranges);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = added;
+        j.kept = !j.ahead.is_empty();
+        KEPT.store(j.kept, Ordering::Release);
+    });
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -2971,5 +3003,98 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod ask_once_tests {
+    use super::*;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+    struct Region {
+        base: usize,
+    }
+
+    impl Region {
+        fn new(len: usize) -> Region {
+            // SAFETY: a fresh reservation of our own, freed on drop.
+            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+            assert!(!ptr.is_null());
+            Region { base: ptr as usize }
+        }
+    }
+
+    impl Drop for Region {
+        fn drop(&mut self) {
+            // SAFETY: the reservation made in `new`.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    fn local_journal() -> Journal {
+        Journal { asked: 1, written: PageU64::new(), found: Vec::new(), ahead: Vec::new(), ahead_asked: 1, kept: false }
+    }
+
+    #[test]
+    fn a_write_between_the_grouped_and_single_passes_is_never_missed() {
+        let pages = 2 + 2 * AHEAD_GAP + 4;
+        let region = Region::new(pages * PAGE);
+        let single = region.base + (pages - 1) * PAGE;
+        let stored = 100usize;
+        let ranges = [(region.base, region.base + PAGE), (region.base + PAGE, region.base + 2 * PAGE), (single, single + PAGE)];
+        let (since, _) = dirty_4k_spans(single, PAGE, 0).expect("write-watched");
+
+        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            start_rx.recv().expect("start");
+            let (asked, spans) = dirty_4k_spans(single, PAGE, since).expect("write-watched");
+            // SAFETY: inside the committed region the test owns.
+            unsafe { ((single + stored) as *mut u8).write_volatile(7) };
+            let _ = done_tx.send(());
+            (asked, spans)
+        });
+        let mut start = Some(start_tx);
+        BETWEEN_ASK_ONCE_PASSES.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                if let Some(start) = start.take() {
+                    start.send(()).expect("writer waiting");
+                    let _ = done_rx.recv_timeout(Duration::from_millis(300));
+                }
+            }));
+        });
+        ask_once(&ranges);
+        BETWEEN_ASK_ONCE_PASSES.with_borrow_mut(|hook| *hook = None);
+        let (writer_asked, writer_spans) = writer.join().expect("writer");
+        let (_, later_spans) = dirty_4k_spans(single, PAGE, writer_asked).expect("write-watched");
+        ask_once_end();
+
+        let seen = writer_spans.iter().chain(&later_spans).any(|&(a, b)| a <= stored && stored < b);
+        assert!(seen, "the store after dirty_4k_spans returned {writer_asked} was lost: writer spans {writer_spans:?}, later spans {later_spans:?}");
+    }
+
+    #[test]
+    fn grouped_runs_join_pieces_only_within_the_gap_and_the_default_gap_stays_8_mib() {
+        assert_eq!(AHEAD_GAP * PAGE, 8 << 20);
+        let region = Region::new(200 * PAGE);
+        let pieces = [(0, 1), (5, 6), (22, 23), (167, 168), (170, 171)];
+        let at = |p: &[(usize, usize)]| -> Vec<(usize, usize)> {
+            let base = region.base / PAGE;
+            p.iter().map(|&(a, b)| (base + a, base + b)).collect()
+        };
+        for &(gap, expected) in &[
+            (8usize, &[(0usize, 6usize), (167, 171)][..]),
+            (16, &[(0, 23), (167, 171)][..]),
+            (AHEAD_GAP, &[(0, 23), (167, 171)][..]),
+            (200, &[(0, 171)][..]),
+        ] {
+            let mut j = local_journal();
+            ask_grouped(&mut j, &at(&pieces), gap);
+            normalize_ahead(&mut j.ahead);
+            assert_eq!(j.ahead, at(expected), "gap {gap} pages");
+        }
     }
 }

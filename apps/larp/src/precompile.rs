@@ -48,13 +48,29 @@ pub(crate) struct Args {
         help = "Cache folder holding pipelines/ (the recipe catalog) and shaders/"
     )]
     cache_dir: PathBuf,
+    #[arg(
+        long,
+        help = "Title settings.ini path (to honour pipeline_cache_dir matching larp run)"
+    )]
+    settings: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Title folder holding MicrosoftGame.config (resolves <LARP_DATA_DIR>/<TitleId>/settings.ini when --settings is omitted)"
+    )]
+    title_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Exit cleanly without error when no created-pipelines.bin exists yet (first-boot skip)"
+    )]
+    skip_missing_catalog: bool,
     #[arg(long, help = "Worker processes (default from RAM and cores)", value_parser = clap::value_parser!(u32).range(1..=64))]
     procs: Option<u32>,
     #[arg(long, help = "Compile threads per worker (default from RAM and cores)", value_parser = clap::value_parser!(u32).range(1..=64))]
     threads: Option<u32>,
     #[arg(long, value_enum, default_value_t = Tier::Full, help = "Every recipe, or only compute, culling, shadow and drawn ones")]
     tier: Tier,
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(0..=1), help = "1 turns off the NVIDIA driver's own disk cache in each worker")]
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1), help = "1 turns off the NVIDIA driver's own disk cache in each worker (0 warms DXCache)")]
     disable_dxcache: u8,
     #[arg(long, help = "Consider only the first N recipes of the chosen tier")]
     limit: Option<usize>,
@@ -70,20 +86,80 @@ pub(crate) struct Args {
     shard_tag: Option<String>,
 }
 
+pub(crate) fn resolve_pipelines_dir_from(
+    cache_dir: &Path,
+    env: Option<&std::ffi::OsStr>,
+    settings: Option<&Path>,
+) -> PathBuf {
+    use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+    let setting = settings.and_then(|p| larp_hle::settings::layer_value(p, "pipeline_cache_dir"));
+    if let Some((dir, from)) = pipelines_override(env, setting.as_deref()) {
+        let by = match from {
+            PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
+            PipelinesFrom::Settings => format!(
+                "pipeline_cache_dir in {}",
+                settings.map_or_else(|| "settings.ini".to_owned(), |p| p.display().to_string())
+            ),
+        };
+        match cache_dir_at(&dir) {
+            Ok(valid) => return valid,
+            Err(e) => eprintln!(
+                "precompile: ignoring {by} ({e}); using {}",
+                cache_dir.join("pipelines").display()
+            ),
+        }
+    }
+    cache_dir.join("pipelines")
+}
+
+/// Resolves the title's `settings.ini` matching `apps/larp/src/run.rs:213-216`:
+/// explicit `--settings` wins; otherwise `--title-dir` derives `<data_dir>/<TitleId>/settings.ini`
+/// from `MicrosoftGame.config` and `LARP_DATA_DIR` (or `larp_core::Config::load().data_dir`).
+pub(crate) fn resolve_settings_path(
+    settings: Option<&Path>,
+    title_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = settings {
+        return Some(path.to_path_buf());
+    }
+    let title_dir = title_dir?;
+    let base_data_dir = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => larp_core::Config::load().ok()?.data_dir,
+    };
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    Some(base_data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
+}
+
+pub(crate) fn resolve_pipelines_dir(cache_dir: &Path, settings: Option<&Path>) -> PathBuf {
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    resolve_pipelines_dir_from(cache_dir, env.as_deref(), settings)
+}
+
 pub(crate) fn run(args: &Args) -> Result<()> {
-    let pipelines = args.cache_dir.join("pipelines");
+    let effective_settings = resolve_settings_path(args.settings.as_deref(), args.title_dir.as_deref(), None);
+    let pipelines = resolve_pipelines_dir(&args.cache_dir, effective_settings.as_deref());
     let shaders = args.cache_dir.join(SHADERS_DIR);
     if let Some(manifest) = &args.worker_manifest {
         return worker(args, manifest, &pipelines);
     }
     if !pipelines.join(CATALOG_FILE).is_file() {
+        if args.skip_missing_catalog {
+            println!(
+                "precompile: skipped (no {CATALOG_FILE} in {} yet; first boot builds on demand)",
+                pipelines.display()
+            );
+            return Ok(());
+        }
         bail!("no {CATALOG_FILE} in {}", pipelines.display());
     }
     larp_gpu::pipeline::use_pipeline_cache(pipelines.clone());
     if let Some(game) = &args.check_sources {
         return check_sources(game);
     }
-    parent(args, &pipelines, &shaders)
+    parent(args, effective_settings.as_deref(), &pipelines, &shaders)
 }
 
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
@@ -444,6 +520,7 @@ struct Supervisor<'a> {
     exe: PathBuf,
     run_id: &'a str,
     cache_dir: &'a Path,
+    settings: Option<&'a Path>,
     pipelines: &'a Path,
     shaders: &'a Path,
     threads: usize,
@@ -460,7 +537,7 @@ struct ShardOutcome {
     gave_up: Option<String>,
 }
 
-fn parent(args: &Args, pipelines: &Path, shaders: &Path) -> Result<()> {
+fn parent(args: &Args, effective_settings: Option<&Path>, pipelines: &Path, shaders: &Path) -> Result<()> {
     let began = Instant::now();
     let _lock = lock_pipelines(pipelines)?;
     let scope = precompile::probe_scope(pipelines).context("no hardware adapter to compile for")?;
@@ -502,6 +579,7 @@ fn parent(args: &Args, pipelines: &Path, shaders: &Path) -> Result<()> {
     let translation = plan
         .translate(&pending, translate_threads(logical, ram))
         .map_err(anyhow::Error::msg)?;
+    larp_gpu::shader_cache::flush();
     println!(
         "precompile: translated {} of {} shaders ({} failed) and {} quad mask variants in {:.1} s",
         translation.translated,
@@ -531,6 +609,7 @@ fn parent(args: &Args, pipelines: &Path, shaders: &Path) -> Result<()> {
         exe: std::env::current_exe().context("finding larp.exe")?,
         run_id: &run_id,
         cache_dir: &args.cache_dir,
+        settings: effective_settings,
         pipelines,
         shaders,
         threads,
@@ -976,6 +1055,36 @@ fn poll_until<C, S>(
     }
 }
 
+fn worker_args(
+    cache_dir: &Path,
+    settings: Option<&Path>,
+    manifest: &Path,
+    shard: &str,
+    threads: usize,
+    disable_dxcache: u8,
+) -> Vec<std::ffi::OsString> {
+    let mut out = vec![
+        std::ffi::OsString::from("precompile"),
+        std::ffi::OsString::from("--cache-dir"),
+        cache_dir.as_os_str().to_owned(),
+    ];
+    if let Some(settings) = settings {
+        out.push(std::ffi::OsString::from("--settings"));
+        out.push(settings.as_os_str().to_owned());
+    }
+    out.extend([
+        std::ffi::OsString::from("--worker-manifest"),
+        manifest.as_os_str().to_owned(),
+        std::ffi::OsString::from("--shard-tag"),
+        std::ffi::OsString::from(shard),
+        std::ffi::OsString::from("--threads"),
+        std::ffi::OsString::from(threads.to_string()),
+        std::ffi::OsString::from("--disable-dxcache"),
+        std::ffi::OsString::from(disable_dxcache.to_string()),
+    ]);
+    out
+}
+
 fn spawn_worker(
     context: &Supervisor<'_>,
     private: &Path,
@@ -987,18 +1096,18 @@ fn spawn_worker(
     let log_path = private.join(format!("worker-{shard}.log"));
     let log = std::fs::File::create(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
-    let mut child = Command::new(&context.exe)
-        .arg("precompile")
-        .arg("--cache-dir")
-        .arg(context.cache_dir)
-        .arg("--worker-manifest")
-        .arg(manifest)
-        .arg("--shard-tag")
-        .arg(shard)
-        .arg("--threads")
-        .arg(threads.to_string())
-        .arg("--disable-dxcache")
-        .arg(context.disable_dxcache.to_string())
+    let mut cmd = Command::new(&context.exe);
+    for arg in worker_args(
+        context.cache_dir,
+        context.settings,
+        manifest,
+        shard,
+        threads,
+        context.disable_dxcache,
+    ) {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
@@ -1704,5 +1813,245 @@ mod tests {
                 missing: vec!["00000000000000aa".to_owned(), "00000000000000bb".to_owned()]
             }
         );
+    }
+
+    #[test]
+    fn disable_dxcache_defaults_to_zero_and_accepts_one() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: Args,
+        }
+        let default_args = Wrapper::try_parse_from(["precompile", "--cache-dir", "c"]).unwrap().args;
+        assert_eq!(default_args.disable_dxcache, 0, "DXCache warming must be enabled by default");
+        let disabled = Wrapper::try_parse_from(["precompile", "--cache-dir", "c", "--disable-dxcache", "1"])
+            .unwrap()
+            .args;
+        assert_eq!(disabled.disable_dxcache, 1);
+    }
+
+    #[test]
+    fn resolve_pipelines_dir_honours_shell_env_and_settings_parity() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let root = std::env::temp_dir().join(format!("larp-pc-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("cache");
+        let env_dir = root.join("env-pipelines");
+        let settings_dir = root.join("settings-pipelines");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&settings_dir).unwrap();
+
+        let ini = root.join("settings.ini");
+        std::fs::write(
+            &ini,
+            format!("[caches]\npipeline_cache_dir = {}\n", settings_dir.display()),
+        )
+        .unwrap();
+        let ini_default = root.join("settings-default.ini");
+        std::fs::write(&ini_default, "[caches]\npipeline_cache_dir = default\n").unwrap();
+
+        // 1. Bare default falls back to <cache_dir>/pipelines.
+        assert_eq!(resolve_pipelines_dir_from(&base, None, None), base.join("pipelines"));
+        assert_eq!(
+            resolve_pipelines_dir_from(&base, Some(std::ffi::OsStr::new("  ")), Some(&ini_default)),
+            base.join("pipelines")
+        );
+
+        // 2. Settings-only `pipeline_cache_dir` finds catalog present ONLY there.
+        std::fs::write(settings_dir.join(CATALOG_FILE), b"VICPSOS2").unwrap();
+        let resolved_settings = resolve_pipelines_dir_from(&base, None, Some(&ini));
+        assert_eq!(resolved_settings, settings_dir);
+        assert!(resolved_settings.join(CATALOG_FILE).is_file());
+        assert!(!base.join("pipelines").join(CATALOG_FILE).is_file());
+
+        // 3. Shell-only `LARP_PIPELINE_CACHE_DIR` overrides settings and finds catalog ONLY there.
+        std::fs::write(env_dir.join(CATALOG_FILE), b"VICPSOS2").unwrap();
+        let resolved_env = resolve_pipelines_dir_from(&base, Some(env_dir.as_os_str()), Some(&ini));
+        assert_eq!(resolved_env, env_dir);
+        assert!(resolved_env.join(CATALOG_FILE).is_file());
+
+        // 4. Worker argv forwards `--settings` and round-trips through clap Args.
+        let argv = worker_args(&base, Some(&ini), Path::new("m.bin"), "1-0", 4, 0);
+        let parsed = Wrapper::try_parse_from(&argv).unwrap().args;
+        assert_eq!(parsed.settings.as_deref(), Some(ini.as_path()));
+        assert_eq!(parsed.disable_dxcache, 0);
+        assert_eq!(
+            resolve_pipelines_dir_from(&parsed.cache_dir, None, parsed.settings.as_deref()),
+            settings_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn absent_drive_override_falls_back_to_cache_pipelines_and_skip_missing_catalog() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: Args,
+        }
+
+        let root = std::env::temp_dir().join(format!("larp-pc-absent-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("cache");
+        let fallback_pipes = base.join("pipelines");
+        std::fs::create_dir_all(&fallback_pipes).unwrap();
+
+        // Pick a guaranteed-absent Windows drive letter (fallback to a file-blocked parent).
+        let absent_dir = ('Q'..='Y')
+            .map(|d| PathBuf::from(format!("{d}:\\")))
+            .find(|p| !p.exists())
+            .map(|drive| drive.join("larp-absent-drive-pipelines"))
+            .unwrap_or_else(|| {
+                let blocker = root.join("blocker-file");
+                std::fs::write(&blocker, b"not-a-dir").unwrap();
+                blocker.join("child-pipelines")
+            });
+
+        let ini = root.join("settings.ini");
+        std::fs::write(
+            &ini,
+            format!("[caches]\npipeline_cache_dir = {}\n", absent_dir.display()),
+        )
+        .unwrap();
+
+        // Catalog exists ONLY in the fallback `<cache>/pipelines` folder.
+        std::fs::write(fallback_pipes.join(CATALOG_FILE), b"VICPSOS2").unwrap();
+
+        // 1. Absent drive in LARP_PIPELINE_CACHE_DIR falls back to `<cache>/pipelines` and finds catalog.
+        let resolved_env = resolve_pipelines_dir_from(&base, Some(absent_dir.as_os_str()), None);
+        assert_eq!(resolved_env, fallback_pipes);
+        assert!(resolved_env.join(CATALOG_FILE).is_file());
+
+        // 2. Absent drive in settings.ini `pipeline_cache_dir` also falls back to `<cache>/pipelines`.
+        let resolved_ini = resolve_pipelines_dir_from(&base, None, Some(&ini));
+        assert_eq!(resolved_ini, fallback_pipes);
+        assert!(resolved_ini.join(CATALOG_FILE).is_file());
+
+        // 3. With no catalog anywhere, `--skip-missing-catalog` exits Ok(()) cleanly (first-boot skip),
+        //    whereas omitting the flag still returns an error.
+        let empty_cache = root.join("empty-cache");
+        std::fs::create_dir_all(&empty_cache).unwrap();
+        let skip_args = Wrapper::try_parse_from([
+            "precompile",
+            "--cache-dir",
+            empty_cache.to_str().unwrap(),
+            "--settings",
+            ini.to_str().unwrap(),
+            "--skip-missing-catalog",
+        ])
+        .unwrap()
+        .args;
+        assert!(skip_args.skip_missing_catalog);
+        run(&skip_args).expect("first-boot skip must succeed cleanly when catalog is absent");
+
+        let strict_args = Wrapper::try_parse_from([
+            "precompile",
+            "--cache-dir",
+            empty_cache.to_str().unwrap(),
+            "--settings",
+            ini.to_str().unwrap(),
+        ])
+        .unwrap()
+        .args;
+        assert!(!strict_args.skip_missing_catalog);
+        assert!(run(&strict_args).is_err(), "strict CLI mode must fail when catalog is absent");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn title_dir_and_redirected_data_dir_resolve_settings_matching_run_rs() {
+        let root = std::env::temp_dir().join(format!("larp-pc-datadir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        let title_dir = root.join("game");
+        let orig_data = root.join("orig-data");
+        let redirected_data = root.join("redirected-data");
+        let orig_pipes = root.join("orig-pipes");
+        let redirected_pipes = root.join("redirected-pipes");
+        let explicit_pipes = root.join("explicit-pipes");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&title_dir).unwrap();
+        std::fs::create_dir_all(orig_data.join("1234ABCD")).unwrap();
+        std::fs::create_dir_all(redirected_data.join("1234ABCD")).unwrap();
+        std::fs::create_dir_all(redirected_data.join("00000000")).unwrap();
+        std::fs::create_dir_all(&orig_pipes).unwrap();
+        std::fs::create_dir_all(&redirected_pipes).unwrap();
+        std::fs::create_dir_all(&explicit_pipes).unwrap();
+
+        std::fs::write(
+            orig_data.join("1234ABCD").join("settings.ini"),
+            format!("[caches]\npipeline_cache_dir = {}\n", orig_pipes.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            redirected_data.join("00000000").join("settings.ini"),
+            "[caches]\npipeline_cache_dir = default\n",
+        )
+        .unwrap();
+        std::fs::write(
+            redirected_data.join("1234ABCD").join("settings.ini"),
+            format!("[caches]\npipeline_cache_dir = {}\n", redirected_pipes.display()),
+        )
+        .unwrap();
+        // Catalog exists ONLY under the redirected data dir's configured pipeline cache.
+        std::fs::write(redirected_pipes.join(CATALOG_FILE), b"VICPSOS2").unwrap();
+
+        let manifests = [
+            (
+                "unnamespaced",
+                "<Game><TitleId>1234abcd</TitleId></Game>",
+            ),
+            (
+                "default-namespaced",
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><Game xmlns=\"http://schemas.microsoft.com/gaming/2018/gameconfig\" configVersion=\"1\"><TitleId>1234abcd</TitleId></Game>",
+            ),
+        ];
+
+        for (label, xml) in manifests {
+            std::fs::write(title_dir.join("MicrosoftGame.config"), xml).unwrap();
+            let settings = resolve_settings_path(None, Some(&title_dir), Some(&redirected_data))
+                .expect("must resolve redirected settings.ini");
+            assert_eq!(
+                settings,
+                redirected_data.join("1234ABCD").join("settings.ini"),
+                "{label} manifest must resolve 1234ABCD (not 00000000)"
+            );
+            let resolved = resolve_pipelines_dir_from(&cache, None, Some(&settings));
+            assert_eq!(resolved, redirected_pipes, "{label} manifest must find redirected catalog");
+            assert!(resolved.join(CATALOG_FILE).is_file());
+            assert!(!orig_pipes.join(CATALOG_FILE).is_file());
+        }
+
+        // Deliberate CLI `--settings` override still takes precedence over `--title-dir`.
+        let explicit_ini = root.join("explicit.ini");
+        std::fs::write(
+            &explicit_ini,
+            format!("[caches]\npipeline_cache_dir = {}\n", explicit_pipes.display()),
+        )
+        .unwrap();
+        let explicit = resolve_settings_path(
+            Some(&explicit_ini),
+            Some(&title_dir),
+            Some(&redirected_data),
+        )
+        .expect("explicit --settings must win");
+        assert_eq!(explicit, explicit_ini);
+        assert_eq!(
+            resolve_pipelines_dir_from(&cache, None, Some(&explicit)),
+            explicit_pipes
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

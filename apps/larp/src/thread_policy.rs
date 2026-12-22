@@ -26,6 +26,23 @@ fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueWake {
+    Off,
+    One,
+    Cap2,
+    Exact,
+}
+
+fn parse_queue_wake(raw: Option<&str>) -> QueueWake {
+    match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => QueueWake::One,
+        "cap2" => QueueWake::Cap2,
+        "exact" => QueueWake::Exact,
+        _ => QueueWake::Off,
+    }
+}
+
 fn render_park_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
@@ -47,6 +64,11 @@ pub(crate) fn linked_recheck_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
 }
 
+pub(crate) fn queue_wake() -> QueueWake {
+    static MODE: OnceLock<QueueWake> = OnceLock::new();
+    *MODE.get_or_init(|| parse_queue_wake(std::env::var("LARP_SYSDEP_QUEUE_WAKE").ok().as_deref()))
+}
+
 unsafe fn queue_head_published(queue: usize) -> bool {
     let dequeue = unsafe { &*((queue + QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
     let seq = unsafe { &*((queue + QUEUE_SEQS + 4 * (dequeue & QUEUE_MASK) as usize) as *const AtomicU32) };
@@ -65,6 +87,50 @@ pub(crate) unsafe fn pool_has_published_job(pool: usize) -> bool {
     (0..=top as usize)
         .rev()
         .any(|priority| unsafe { queue_head_published(queues + priority * QUEUE_STRIDE) })
+}
+
+/// A reserved tail says nothing about how much work a consumer can take.
+/// Count only a contiguous published prefix of each stable ring.
+pub(crate) unsafe fn published_prefix(pool: usize, limit: usize) -> usize {
+    if pool == 0 || limit == 0 {
+        return 0;
+    }
+    let top = unsafe { ((pool + POOL_TOP_PRIORITY) as *const i32).read_volatile() };
+    let queues = unsafe { ((pool + POOL_QUEUES) as *const usize).read_volatile() };
+    if top < 0 || queues == 0 {
+        return 0;
+    }
+    let mut total = 0;
+    for level in (0..=top as usize).rev() {
+        let q = queues + level * QUEUE_STRIDE;
+        let d = unsafe { &*((q + QUEUE_DEQUEUE) as *const AtomicU32) };
+        total += stable_prefix(d, limit - total, |pos| {
+            let offset = QUEUE_SEQS + 4 * (pos & QUEUE_MASK) as usize;
+            unsafe { &*((q + offset) as *const AtomicU32) }.load(Ordering::Acquire)
+        });
+        if total == limit {
+            break;
+        }
+    }
+    total
+}
+
+#[inline]
+fn stable_prefix(d: &AtomicU32, limit: usize, seq: impl Fn(u32) -> u32) -> usize {
+    let start = d.load(Ordering::Acquire);
+    let mut k = 0;
+    while k < limit {
+        let pos = start.wrapping_add(k as u32);
+        if seq(pos) != pos.wrapping_add(1) {
+            break;
+        }
+        k += 1;
+    }
+    if d.load(Ordering::Acquire) == start {
+        k
+    } else {
+        0
+    }
 }
 
 pub(crate) unsafe fn linked_job_waiting(slot: usize) -> bool {
@@ -106,12 +172,44 @@ pub(crate) fn sysdep_spin_iters() -> u32 {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WakeStats {
+    pub(crate) woken: u32,
+    pub(crate) awake: usize,
+    pub(crate) sleepers: usize,
+    pub(crate) published: usize,
+    pub(crate) extra: u32,
+    pub(crate) failed: u32,
+}
+
+#[cfg(test)]
 pub(crate) fn wake_exact<'a>(
     n: usize,
     ask: i32,
     slot: impl Fn(usize) -> &'a AtomicU32,
-    mut wake: impl FnMut(usize),
+    wake: impl FnMut(usize),
 ) -> Option<u32> {
+    wake_exact_with_stats(
+        n,
+        ask,
+        QueueWake::Off,
+        false,
+        slot,
+        wake,
+        |_| unreachable!(),
+    )
+    .map(|stats| stats.woken)
+}
+
+pub(crate) fn wake_exact_with_stats<'a>(
+    n: usize,
+    ask: i32,
+    policy: QueueWake,
+    traced: bool,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    mut wake: impl FnMut(usize),
+    snapshot: impl FnOnce(usize) -> usize,
+) -> Option<WakeStats> {
     if n > MAX_EXACT_SLOTS {
         return None;
     }
@@ -127,19 +225,61 @@ pub(crate) fn wake_exact<'a>(
             sleepers += 1;
         }
     }
-    let mut woken = 0;
+    // A notified worker can consume the last job before the producer logs it.
+    let covered = need <= 0;
+    let limit = match policy {
+        QueueWake::Cap2 if covered => sleepers.min(2),
+        QueueWake::Exact if covered => sleepers,
+        QueueWake::Off if !traced => 0,
+        _ => sleepers.min(1),
+    };
+    let published = if limit == 0 {
+        0
+    } else {
+        snapshot(limit).min(limit)
+    };
+    let mut failed = 0;
+    let mut claim = |i: u8| {
+        let i = usize::from(i);
+        let claimed = slot(i)
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok();
+        if claimed {
+            wake(i);
+        } else {
+            failed += 1;
+        }
+        claimed
+    };
+    let mut woken = 0u32;
     for &i in &asleep[..sleepers] {
         if need <= 0 {
             break;
         }
-        let i = usize::from(i);
-        if slot(i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-            wake(i);
+        if claim(i) {
             woken += 1;
         }
         need -= 1;
     }
-    Some(woken)
+    let extra = match policy {
+        // The one-worker policy skips contested slots until one claim wins.
+        QueueWake::One if covered && woken == 0 && published != 0 => {
+            u32::from(asleep[..sleepers].iter().any(|&i| claim(i)))
+        }
+        // Here another producer's claim spends one unit of the budget.
+        QueueWake::Cap2 | QueueWake::Exact if covered => {
+            asleep[..published].iter().filter(|&&i| claim(i)).count() as u32
+        }
+        _ => 0,
+    };
+    Some(WakeStats {
+        woken: woken + extra,
+        awake: n - sleepers,
+        sleepers,
+        published,
+        extra,
+        failed,
+    })
 }
 
 pub(crate) fn start() {
@@ -159,6 +299,10 @@ pub(crate) fn start() {
         tracing::info!("LARP_SYSDEP_RENDER_PARK requested for SysDependency futex waits");
     }
     tracing::info!(enabled = linked_recheck_enabled(), "LARP_SYSDEP_LINKED_RECHECK: SysDependency workers recheck the linked pool before sleeping");
+    tracing::info!(
+        mode = ?queue_wake(),
+        "LARP_SYSDEP_QUEUE_WAKE: pool 0 published-work policy"
+    );
 }
 
 #[cfg(test)]
@@ -412,6 +556,25 @@ mod tests {
     }
 
     #[test]
+    fn queue_wake_is_opt_in() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("no"),
+            Some("typo"),
+        ] {
+            assert_eq!(parse_queue_wake(value), QueueWake::Off, "{value:?}");
+        }
+        for value in [Some("1"), Some("true"), Some(" ON "), Some("Yes")] {
+            assert_eq!(parse_queue_wake(value), QueueWake::One, "{value:?}");
+        }
+        assert_eq!(parse_queue_wake(Some("cap2")), QueueWake::Cap2);
+        assert_eq!(parse_queue_wake(Some("exact")), QueueWake::Exact);
+    }
+
+    #[test]
     fn legacy_spin_budget_changes_only_during_render_with_render_park() {
         for active in [false, true, false] {
             assert_eq!(spin_iters(false, false, active), 16);
@@ -447,6 +610,242 @@ mod tests {
         assert_eq!(woken_by(&[0, 0, 0], 0), (Some(0), vec![], vec![0, 0, 0]));
         assert_eq!(woken_by(&[0, 0, 0], -3), (Some(0), vec![], vec![0, 0, 0]));
         assert_eq!(woken_by(&[], 5), (Some(0), vec![], vec![]));
+    }
+
+    #[test]
+    fn snapshot_precedes_claim_and_last_job_consumption() {
+        let pool = sysdep_fake::Pool::new(0);
+        pool.push(0, 123);
+        let word = AtomicU32::new(0);
+        let sampled = std::cell::Cell::new(false);
+        let stats = wake_exact_with_stats(
+            1,
+            1,
+            QueueWake::Off,
+            true,
+            |_| &word,
+            |_| {
+                assert!(sampled.get());
+                assert_eq!(pool.pop(0), Some(123));
+            },
+            |limit| {
+                assert_eq!(word.load(Ordering::SeqCst), 0);
+                assert!(!sampled.replace(true));
+                unsafe { published_prefix(pool.at(), limit) }
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.published, 1);
+        assert_eq!(unsafe { published_prefix(pool.at(), 8) }, 0);
+    }
+
+    #[test]
+    fn published_prefix_respects_holes_priorities_and_ring_wrap() {
+        let pool = sysdep_fake::Pool::new(19);
+        for i in 0..2047 {
+            pool.push(19, i);
+            assert_eq!(pool.pop(19), Some(i));
+        }
+        pool.push(19, 1);
+        pool.push(19, 2);
+        let hole = pool.reserve(19);
+        pool.push(19, 4);
+        pool.push(2, 5);
+        assert_eq!(unsafe { published_prefix(pool.at(), 8) }, 3);
+        pool.publish(19, hole, 3);
+        assert_eq!(unsafe { published_prefix(pool.at(), 4) }, 4);
+        assert_eq!(unsafe { published_prefix(pool.at(), 8) }, 5);
+        let d = AtomicU32::new(u32::MAX);
+        assert_eq!(stable_prefix(&d, 3, |p| p.wrapping_add(1)), 3);
+        assert_eq!(
+            stable_prefix(&d, 3, |p| {
+                d.store(1, Ordering::Release);
+                p.wrapping_add(1)
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn covered_extras_are_bounded_even_under_contention() {
+        for (policy, cap) in [
+            (QueueWake::One, 1),
+            (QueueWake::Cap2, 2),
+            (QueueWake::Exact, 8),
+        ] {
+            for ready in [0, 1, 5, 49] {
+                let s = slots(&[0; 8]);
+                let mut hit = vec![];
+                let stats = wake_exact_with_stats(
+                    8,
+                    i32::MIN,
+                    policy,
+                    false,
+                    |i| &s[i],
+                    |i| hit.push(i),
+                    |limit| ready.min(limit),
+                )
+                .unwrap();
+                assert_eq!(hit, (0..ready.min(cap)).collect::<Vec<_>>());
+                assert_eq!(stats.extra as usize, hit.len());
+            }
+            for ask in [0, 1] {
+                let s = slots(&[0; 8]);
+                let mut hit = vec![];
+                let stats = wake_exact_with_stats(
+                    8,
+                    ask,
+                    policy,
+                    false,
+                    |i| &s[i],
+                    |i| hit.push(i),
+                    |limit| {
+                        s[0].store(1, Ordering::SeqCst);
+                        limit
+                    },
+                )
+                .unwrap();
+                let expected = if ask > 0 {
+                    0
+                } else if policy == QueueWake::One {
+                    1
+                } else {
+                    cap - 1
+                };
+                assert_eq!(hit, (1..=expected).collect::<Vec<_>>());
+                assert_eq!(stats.extra as usize, expected);
+                assert!(stats.failed >= 1);
+            }
+        }
+    }
+
+    fn queue_woken_by(
+        awake: &[u32],
+        ask: i32,
+        queue_wake: bool,
+        published: bool,
+    ) -> (WakeStats, Vec<usize>, Vec<u32>, u32) {
+        let s = slots(awake);
+        let mut hit = Vec::new();
+        let asked = std::cell::Cell::new(0);
+        let stats = wake_exact_with_stats(
+            s.len(),
+            ask,
+            if queue_wake {
+                QueueWake::One
+            } else {
+                QueueWake::Off
+            },
+            false,
+            |i| &s[i],
+            |i| hit.push(i),
+            |_| {
+                asked.set(asked.get() + 1);
+                usize::from(published)
+            },
+        )
+        .unwrap();
+        let after = s.iter().map(|a| a.load(Ordering::SeqCst)).collect();
+        (stats, hit, after, asked.get())
+    }
+
+    fn stats(woken: u32, awake: usize, sleepers: usize, published: usize, extra: u32) -> WakeStats {
+        WakeStats {
+            woken,
+            awake,
+            sleepers,
+            published,
+            extra,
+            failed: 0,
+        }
+    }
+
+    #[test]
+    fn queue_wake_off_never_wakes_when_the_ask_is_covered() {
+        for ask in [-1, 0, 1, 2] {
+            assert_eq!(
+                queue_woken_by(&[1, 0, 0, 1, 0], ask, false, true),
+                (stats(0, 2, 3, 0, 0), vec![], vec![1, 0, 0, 1, 0], 0)
+            );
+        }
+    }
+
+    #[test]
+    fn queue_wake_wakes_exactly_the_lowest_sleeper_for_a_published_job() {
+        for ask in [-1, 0, 1, 2] {
+            assert_eq!(
+                queue_woken_by(&[1, 0, 0, 1, 0], ask, true, true),
+                (stats(1, 2, 3, 1, 1), vec![1], vec![1, 1, 0, 1, 0], 1)
+            );
+        }
+        assert_eq!(
+            queue_woken_by(&[0, 0, 1], 1, true, true),
+            (stats(1, 1, 2, 1, 1), vec![0], vec![1, 0, 1], 1)
+        );
+    }
+
+    #[test]
+    fn queue_wake_wakes_nothing_without_a_published_job() {
+        assert_eq!(
+            queue_woken_by(&[1, 0, 0, 1, 0], 2, true, false),
+            (stats(0, 2, 3, 0, 0), vec![], vec![1, 0, 0, 1, 0], 1)
+        );
+    }
+
+    #[test]
+    fn queue_wake_adds_nothing_once_the_exact_wake_woke_a_sleeper() {
+        assert_eq!(
+            queue_woken_by(&[1, 0, 0, 1, 0], 3, true, true),
+            (stats(1, 2, 3, 1, 0), vec![1], vec![1, 1, 0, 1, 0], 1)
+        );
+        assert_eq!(
+            queue_woken_by(&[1, 0, 0, 1, 0], 4, true, true),
+            (stats(2, 2, 3, 1, 0), vec![1, 2], vec![1, 1, 1, 1, 0], 1)
+        );
+    }
+
+    #[test]
+    fn queue_wake_wakes_nothing_when_every_slot_is_awake() {
+        for ask in [0, 1, 3, 9] {
+            assert_eq!(
+                queue_woken_by(&[1, 1, 1], ask, true, true),
+                (stats(0, 3, 0, 0, 0), vec![], vec![1, 1, 1], 0)
+            );
+        }
+        assert_eq!(
+            queue_woken_by(&[], 1, true, true),
+            (stats(0, 0, 0, 0, 0), vec![], vec![], 0)
+        );
+    }
+
+    #[test]
+    fn queue_wake_skips_a_sleeper_claimed_after_the_scan_and_stops_after_one() {
+        let s = slots(&[1, 0, 0, 0]);
+        let mut hit = Vec::new();
+        let woke = wake_exact_with_stats(
+            s.len(),
+            1,
+            QueueWake::One,
+            false,
+            |i| &s[i],
+            |i| hit.push(i),
+            |_| {
+                s[1].store(1, Ordering::SeqCst);
+                1
+            },
+        );
+        assert_eq!(
+            woke,
+            Some(WakeStats {
+                failed: 1,
+                ..stats(1, 1, 3, 1, 1)
+            })
+        );
+        assert_eq!(hit, [2]);
+        assert_eq!(
+            [1u32, 1, 1, 0],
+            [0, 1, 2, 3].map(|i| s[i].load(Ordering::SeqCst))
+        );
     }
 
     #[test]

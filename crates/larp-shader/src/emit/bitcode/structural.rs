@@ -310,6 +310,14 @@ impl Module {
     /// offset-bounded leftover BVH-stack `lds` arrays (`W5-RAYQUERY-DEAD-LDS`).
     /// Returns the updated `lds_dwords` count.
     pub(crate) fn strip_dead_lds(&mut self, current_lds_dwords: u32) -> u32 {
+        self.strip_lds(current_lds_dwords, true)
+    }
+
+    pub(crate) fn strip_write_only_lds(&mut self, current_lds_dwords: u32) -> u32 {
+        self.strip_lds(current_lds_dwords, false)
+    }
+
+    fn strip_lds(&mut self, current_lds_dwords: u32, compact: bool) -> u32 {
         let lds_globals: Vec<usize> = self
             .globals
             .iter()
@@ -423,6 +431,9 @@ impl Module {
             self.drop_dead();
             self.drop_unused_globals_all();
             return 0;
+        }
+        if !compact {
+            return current_lds_dwords;
         }
 
         let mut active_geps: Vec<(u32, V)> = gep_indices
@@ -721,7 +732,7 @@ impl Module {
         });
         let renumber = |v: &mut V| {
             if let V::Global(g) = *v
-                && used[g as usize]
+                && used.get(g as usize) == Some(&true)
             {
                 *v = V::Global(new[g as usize]);
             }
@@ -789,6 +800,9 @@ mod tests {
             &[uav, z, u, rf, rf, rf, rf, m1],
         );
         s2.m.terminate(e2, Term::Ret);
+        let whole = s2.m.write();
+        assert_eq!(s2.m.strip_write_only_lds(s2.lds_dwords), 1155);
+        assert_eq!(s2.m.write(), whole);
         assert_eq!(s2.m.strip_dead_lds(s2.lds_dwords), 2);
 
         // 3. Interval-bounded dynamic indices 1024..=1026 in [1027 x i32] -> 3 dwords

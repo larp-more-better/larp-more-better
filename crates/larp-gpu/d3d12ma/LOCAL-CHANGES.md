@@ -2,6 +2,10 @@
 
 `D3D12MemAlloc.h` and `D3D12MemAlloc.cpp` are AMD's D3D12 Memory Allocator 3.3.0 as released, with the changes below. Each one is marked `larp:` in the code, except `AllocateDenser` (below), which is found by its name. `shim.cpp` is ours and is not part of the release. To update the allocator, take the new release and apply these changes again.
 
+## TLSF lookup misses start at the end of the lists
+
+`BlockMetadata_TLSF::CreateAllocationRequest` initializes both list indices to `m_ListsCount`. A failed lookup leaves the index untouched. When the larger-bucket lookup misses, only the request's own bucket can fit, and the allocator has already walked it and checked the tail. The fallback walk then ends regardless of `LARP_TEXHEAP_FAST_SEARCH`.
+
 ## Empty blocks stay until the layer releases them
 
 Upstream keeps at most one completely empty block per block vector and deletes the others in `BlockVector::Free`. It also deletes a block that empties while the process is over the system's budget, and deletes an empty last block when another block frees a piece.
