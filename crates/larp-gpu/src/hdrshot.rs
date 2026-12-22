@@ -174,6 +174,45 @@ pub fn key() {
     STAGE.store(3, Relaxed);
 }
 
+/// [`STAGE`]: a photo of the title's own wanted.
+const PHOTO: u8 = 5;
+/// Presents until the photo asked for is taken; 0 none.
+static PHOTO_IN: AtomicU8 = AtomicU8::new(0);
+
+/// A photo of the title's own (photo mode's shutter): the picture shown two presents from now is
+/// saved to the screenshots' folder as `photo_<local date>_<time>.png`. No calibration frames follow.
+///
+/// `false`, and nothing changes, while an earlier photo is still to be taken: the caller must not
+/// tell the title this one was.
+#[must_use]
+pub fn photo() -> bool {
+    STAGE.load(Relaxed) != PHOTO && PHOTO_IN.compare_exchange(0, 2, Relaxed, Relaxed).is_ok()
+}
+
+/// One present nearer to the photo asked for; at the last, and once no other shot is being taken, it is wanted.
+fn photo_step(photo_in: &AtomicU8, stage: &AtomicU8) {
+    match photo_in.load(Relaxed) {
+        0 => {}
+        1 => {
+            if stage.compare_exchange(0, PHOTO, Relaxed, Relaxed).is_ok() {
+                photo_in.store(0, Relaxed);
+            }
+        }
+        n => photo_in.store(n - 1, Relaxed),
+    }
+}
+
+/// The local time as `photo_<date>_<time>_<milliseconds>`.
+fn photo_stamp() -> String {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a plain query into a structure of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "photo_{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
 /// After the screenshot: arm the calibration capture whenever HDR or tone mapping
 /// is active and a calibration folder can be resolved (#94).
 fn calibration_next() {
@@ -238,7 +277,7 @@ pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> R
     Reads {
         now: wanted || stage != 0,
         scene: matches!(stage, 1 | 2 | 4),
-        shot: stage == 3,
+        shot: matches!(stage, 3 | PHOTO),
         bundle_gen,
         bundle_slot,
     }
@@ -246,6 +285,7 @@ pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> R
 
 /// This present's read-back decision, `wanted` when the frame is saved or listed.
 pub(crate) fn reads(wanted: bool) -> Reads {
+    photo_step(&PHOTO_IN, &STAGE);
     decide(STAGE.load(Relaxed), wanted, &crate::bug_bundle::ARM)
 }
 
@@ -600,7 +640,10 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
     if !reads.shot {
         return;
     }
-    calibration_next();
+    let photo = STAGE.compare_exchange(PHOTO, 0, Relaxed, Relaxed).is_ok();
+    if !photo {
+        calibration_next();
+    }
     let f = footprint.Footprint;
     let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let hdr = is_hdr10_format(f.Format);
@@ -629,7 +672,13 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
             publish_screenshot(ScreenshotNotice::Failed(Line::format(format_args!("No screenshot folder (LARP_SCREENSHOTS)"))));
             return;
         };
-        let base = dir.join(stamp());
+        let base = dir.join(if photo { photo_stamp() } else { stamp() });
+        // Photo mode says itself that a photo was taken: only a failure is shown.
+        let publish_screenshot = |notice: ScreenshotNotice| {
+            if !photo || matches!(notice, ScreenshotNotice::Failed(_)) {
+                publish_screenshot(notice);
+            }
+        };
         if let Err(error) = std::fs::create_dir_all(&dir) {
             publish_screenshot(screenshot_notice(&dir, Err(error)));
             return;
@@ -647,6 +696,17 @@ pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRE
                     if bgr { png.extend([p[2], p[1], p[0]]) } else { png.extend_from_slice(p) }
                 }
             }
+        } else if photo && !larp_core::switch::on("LARP_PHOTO_HDR_COPY") {
+            // The peak the title grades up to is white, as in the console's own capture.
+            let white = crate::hdr::display_info().map_or(peak, |[_, peak, _]| peak);
+            let sdr = crate::photo_sdr::Hdr10ToSdr::new(white);
+            for y in 0..h {
+                for p in rows[y * pitch..][..w * 4].chunks_exact(4) {
+                    png.extend(sdr.srgb8(crate::photo_sdr::rgb10_codes(p)));
+                }
+            }
+        }
+        if !png.is_empty() {
             let saved = crate::capture::write_png(&png_path, w as u32, h as u32, png);
             publish_screenshot(screenshot_notice(&png_path, saved));
             return;
@@ -733,6 +793,23 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_photo_is_taken_at_the_second_present_and_waits_for_a_shot_under_way() {
+        let (photo_in, stage) = (AtomicU8::new(2), AtomicU8::new(0));
+        photo_step(&photo_in, &stage);
+        assert_eq!(stage.load(Relaxed), 0);
+        stage.store(3, Relaxed);
+        photo_step(&photo_in, &stage);
+        assert_eq!((stage.load(Relaxed), photo_in.load(Relaxed)), (3, 1), "a shot under way is not cut short");
+        stage.store(0, Relaxed);
+        photo_step(&photo_in, &stage);
+        assert_eq!((stage.load(Relaxed), photo_in.load(Relaxed)), (PHOTO, 0));
+        let reads = decide(PHOTO, false, &crate::bug_bundle::ARM);
+        assert!(reads.now && reads.shot && !reads.scene);
+        photo_step(&photo_in, &AtomicU8::new(0));
+        assert_eq!(photo_in.load(Relaxed), 0, "one photo per press");
+    }
 
     #[test]
     fn f11_accepts_both_sdr8_and_hdr10_formats() {
