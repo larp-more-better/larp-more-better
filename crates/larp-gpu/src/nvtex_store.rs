@@ -1846,7 +1846,7 @@ mod tests {
         let log_path = temp_path("roundtrip-log", "jsonl");
         let store_none_path = temp_path("roundtrip-none", "nvtex");
         let store_zlib_path = temp_path("roundtrip-zlib", "nvtex");
-        let file_id = *blake3::hash(b"synthetic-gta6-textures.rpf").as_bytes();
+        let file_id = *blake3::hash(b"synthetic-game-textures.rpf").as_bytes();
 
         // 1) BC7_UNORM 256x128 SW_64KB_S (9 mips, non-square)
         let desc_bc7 = TextureDesc {
@@ -1929,7 +1929,7 @@ mod tests {
         // Record JSONL (including a duplicate to verify dedup and Windows backslash escaping).
         let recorder = NvTexRecorder::open(&log_path).expect("open recorder");
         let rec_bc7 = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\ExampleGame\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_bc7.offset,
             raw_size: key_bc7.raw_size,
@@ -1943,7 +1943,7 @@ mod tests {
             intermediate_size: None,
         };
         let rec_bc4 = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\ExampleGame\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_bc4.offset,
             raw_size: key_bc4.raw_size,
@@ -1957,7 +1957,7 @@ mod tests {
             intermediate_size: None,
         };
         let rec_rgba = RequestLogRecord {
-            file_path: r"D:\GTA6\x64\textures.rpf",
+            file_path: r"D:\ExampleGame\x64\textures.rpf",
             file_identity_hash: file_id,
             offset: key_rgba.offset,
             raw_size: key_rgba.raw_size,
@@ -1983,7 +1983,7 @@ mod tests {
         let log_text = std::fs::read_to_string(&log_path).expect("read jsonl");
         let lines: Vec<&str> = log_text.lines().collect();
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains(r#""file_path":"D:\\GTA6\\x64\\textures.rpf""#));
+        assert!(lines[0].contains(r#""file_path":"D:\\ExampleGame\\x64\\textures.rpf""#));
         assert!(lines[0].contains(r#""format":"BC7_UNORM""#));
         assert!(lines[0].contains(r#""swizzle_mode":"SW_64KB_S""#));
         assert!(lines[0].contains(r#""encoding":"raw_tiled""#));
@@ -2331,7 +2331,7 @@ mod tests {
                 swizzle_mode: Swizzle::SW_4KB_S.0,
             };
             let rec = RequestLogRecord {
-                file_path: r"D:\GTA6\x64\idle_flush.rpf",
+                file_path: r"D:\ExampleGame\x64\idle_flush.rpf",
                 file_identity_hash: file_id,
                 offset,
                 raw_size: 4096,
@@ -2452,7 +2452,7 @@ mod tests {
                     assert_eq!(linear.as_ref(), want.as_slice());
 
                     let rec = RequestLogRecord {
-                        file_path: r"D:\GTA6\x64\mt8.rpf",
+                        file_path: r"D:\ExampleGame\x64\mt8.rpf",
                         file_identity_hash: key.file_identity_hash,
                         offset: key.offset,
                         raw_size: key.raw_size,

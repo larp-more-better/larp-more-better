@@ -2744,7 +2744,7 @@ mod tests {
         let raw = "\u{FEFF}# Top comment\n\
             [meta]\n\
             schema_version = 1 ; inline semicolon comment\n\
-            game_dir = \"D:\\Games\\GTA6\\Content\" # unescaped Windows backslashes\n\
+            game_dir = \"D:\\Games\\ExampleGame\\Content\" # unescaped Windows backslashes\n\
             cache_dir = 'C:\\Users\\Alice\\AppData\\Local\\larp\\cache-v07'\n\
             setup_done = on\n\
             custom_meta_keep = \"stay\"\n\
@@ -2763,7 +2763,7 @@ mod tests {
 
         let doc = LmbDocument::parse(raw);
         assert_eq!(doc.get_i64("meta", "schema_version"), Some(1));
-        assert_eq!(doc.get_str("meta", "game_dir").as_deref(), Some(r"D:\Games\GTA6\Content"));
+        assert_eq!(doc.get_str("meta", "game_dir").as_deref(), Some(r"D:\Games\ExampleGame\Content"));
         assert_eq!(
             doc.get_str("meta", "cache_dir").as_deref(),
             Some(r"C:\Users\Alice\AppData\Local\larp\cache-v07")
@@ -2778,7 +2778,7 @@ mod tests {
         assert_eq!(doc.get_i64("user.custom_section", "mystery_flag"), Some(42));
 
         let serialized = doc.serialize();
-        assert!(serialized.contains("game_dir = 'D:\\Games\\GTA6\\Content'"), "{serialized}");
+        assert!(serialized.contains("game_dir = 'D:\\Games\\ExampleGame\\Content'"), "{serialized}");
         assert!(serialized.contains("custom_meta_keep = \"stay\""), "{serialized}");
         assert!(serialized.contains("[user.custom_section]\nmystery_flag = 42"), "{serialized}");
 

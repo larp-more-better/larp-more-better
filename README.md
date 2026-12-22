@@ -12,6 +12,10 @@ Extract `LarpMoreBetter-0.8.1.zip` into a fresh folder and open `larp-launcher.e
 
 The single ZIP includes the launcher at the top level, both engine builds in `bin/` and a quick-start guide in `README.txt`. The launcher selects `bin/larp-znver5.exe` on AMD Zen 5 and `bin/larp.exe` on other supported x86-64-v3 CPUs.
 
+## Linux launch script
+
+This fork includes `linux/start.sh` for launching the packaged LarpMoreBetter runtime through UMU and GE-Proton. See the [Linux setup and launch guide](linux/README.md) for automatic Proton downloads, pinned versions, game executable selection, environment variables and troubleshooting.
+
 On NVIDIA GPUs, accept the one-time Windows administrator prompt to set the game's driver shader cache to 2048 MiB. If you decline, you can retry from the launcher.
 
 ## Upgrading

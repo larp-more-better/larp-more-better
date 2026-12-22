@@ -1388,7 +1388,7 @@ mod tests {
 
         let mut cfg = LmbConfig::default();
         cfg.apply_profile("high-end")?;
-        cfg.meta.game_dir = r"C:\Users\AliceSecret\Games\GTA6".into();
+        cfg.meta.game_dir = r"C:\Users\Example\Games\ExampleGame".into();
         cfg.meta.cache_dir = r"D:\Users\AliceSecret\Cache".into();
         cfg.overrides
             .insert("LARP_DLSS_PATH".into(), r"C:\Users\AliceSecret\dlss".into());
