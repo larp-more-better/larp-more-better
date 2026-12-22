@@ -31,6 +31,10 @@ pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
 mod overlay;
 mod haptics;
+#[cfg(windows)]
+mod radio;
+#[cfg(windows)]
+mod radio_sbc;
 
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};

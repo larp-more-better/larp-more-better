@@ -320,6 +320,11 @@ fn gain_from_env(ps5_gain: bool) -> f32 {
 }
 
 #[cfg(windows)]
+pub(super) fn bluetooth_gain() -> f32 {
+    f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed))
+}
+
+#[cfg(windows)]
 fn speaker_gain_from_env() -> f32 {
     speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref())
 }
@@ -441,6 +446,11 @@ unsafe fn take_mono(group: usize, ring: &mut Ring) {
             return;
         }
         let mono = std::slice::from_raw_parts(first, FRAME);
+        #[cfg(windows)]
+        if bluetooth_enabled() && BT_READY.load(Ordering::Acquire) {
+            super::radio::push(2000, mono);
+            return;
+        }
         ring.push(mono, mono);
     }
 }
@@ -511,7 +521,7 @@ fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
 
 pub(super) fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
-        && PLAYING.load(Ordering::Relaxed)
+        && (PLAYING.load(Ordering::Relaxed) || BT_READY.load(Ordering::Acquire))
         && SPEAKER.load(Ordering::Relaxed)
         && PAD_GROUP.load(Ordering::Acquire) != 0
         && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
@@ -523,6 +533,23 @@ fn route_six() -> u32 {
 
 fn radio_on() -> bool {
     RADIO.load(Ordering::Relaxed) && speaker_live()
+}
+
+#[cfg(windows)]
+pub(super) fn bluetooth_enabled() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+        && SPEAKER.load(Ordering::Relaxed)
+        && !PLAYING.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+}
+
+static BT_READY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn bluetooth_ready(ready: bool) {
+    if BT_READY.swap(ready, Ordering::AcqRel) != ready {
+        refresh_route_six();
+        tracing::info!(ready, "DS4 Bluetooth speaker transport");
+    }
 }
 
 fn refresh_route_six() {

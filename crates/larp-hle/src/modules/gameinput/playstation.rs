@@ -881,7 +881,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1645,6 +1645,11 @@ mod host {
             // 64 bytes are Bluetooth's too.
             let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
             let link = Link {
+                radio: lower.contains("vid&0002054c_pid&09cc")
+                    && bluetooth
+                    && reports.output == 547
+                    && reports.input.len() == 547
+                    && pad == Sony::DualShock4,
                 pad,
                 dongle,
                 bluetooth,
@@ -1732,6 +1737,7 @@ mod host {
     /// What a reader needs to know about its pad.
     #[derive(Clone, Copy)]
     struct Link {
+        radio: bool,
         pad: Sony,
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
@@ -1744,6 +1750,7 @@ mod host {
     /// to a pad that went quiet would hold up.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         let Link {
+            radio,
             pad: kind,
             dongle,
             bluetooth,
@@ -1775,6 +1782,7 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut speaker = None;
         let mut sent_path: Option<AudioPath> = None;
         let mut sent_haptics_mode: Option<bool> = None;
         let mut headphones = false;
@@ -1789,6 +1797,19 @@ mod host {
             }
             if event.is_null() {
                 break 'pad "no event";
+            }
+            if radio && !wrote.is_null() && super::super::haptics::bluetooth_enabled() {
+                let sender = speaker.get_or_insert_with(super::super::radio::Radio::new);
+                if let Some(packet) = sender.packet(lightbar()) {
+                    let ok = write(handle, wrote, &packet);
+                    if !ok && sender.failures == 0 {
+                        tracing::warn!("DS4 Bluetooth speaker write failed");
+                    }
+                    sender.completed(ok);
+                }
+                super::super::haptics::bluetooth_ready(super::super::radio::ready());
+            } else {
+                speaker = None;
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
