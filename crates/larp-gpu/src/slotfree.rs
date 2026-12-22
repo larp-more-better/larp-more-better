@@ -44,6 +44,11 @@
 //! the push the pool may give the slot to a view on any thread at once, and
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
+//! Every other slot, buffer views' among them, keeps its descriptor, resource
+//! and stride for as long ([`waits`]), and is made null at the same place
+//! (`crate::descriptor::view_slot_returning`): made null at the free, it
+//! reads as nothing, or as whatever is written there next, to a dispatch in
+//! flight that picks it.
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
@@ -184,24 +189,30 @@ const PUSHED: usize = 1;
 const EARLY: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
-/// views (must be 0: `crate::texevents::freed_held` keeps a registry
-/// texture's), of buffer views (the draws' pass over the buffer views picked
-/// by index, `crate::draw`, looks at a freed one again and makes it null).
+/// views, of buffer views (both must be 0: `crate::texevents::freed_held`
+/// and [`waits`] keep them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
+/// The slots in [`QUEUE`], by their record's address, for [`waits`].
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// How many [`WAITING`] holds, so that [`waits`] takes no lock when none.
+static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether freed view slots are held back here: the detour is placed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its
+/// push, its host slot showing what it did (`crate::descriptor::host`).
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
@@ -215,10 +226,14 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Before the record is cleared, so whoever reads it as no view finds the
+    // slot waiting (the record's stripe orders the two). Not before the
+    // detour is placed: nothing would take the slot out again.
+    if active() && WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot) {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
     crate::descriptor::invalidate_record(slot);
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,6 +280,12 @@ pub(crate) fn send() {
     finish_send(push, ready, early, waited_frames);
 }
 
+/// Gives `slot` back now, as [`send`] does one whose lists have finished.
+#[cfg(test)]
+pub(crate) fn give_back(slot: u64) {
+    finish_send(PUSH.load(Relaxed), vec![slot], 0, 0);
+}
+
 fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
@@ -282,11 +303,9 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
+        let gone = ready.iter().filter(|&slot| w.remove(slot)).count();
+        WAITING_COUNT.fetch_sub(gone, Release);
     }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the

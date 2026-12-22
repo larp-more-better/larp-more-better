@@ -475,12 +475,13 @@ pub fn view_slot_freeing(handle: u64) {
 /// names no view from there on ([`view`]), and this is the only word of
 /// it: what keeps, from pass to pass, what a slot
 /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// shaders pick by index) is told the slot changed, unless `crate::slotfree`
+/// holds it: then [`view_slot_returning`] tells it.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        host.buffer_slot_freed(index, crate::slotfree::active());
     }
 }
 
@@ -495,11 +496,12 @@ pub fn view_slot_freed(handle: u64) {
 /// it a slot that showed a texture object held it until the pool handed the
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
-/// here, so in other slots, and the old targets' memory stayed.
+/// here, so in other slots, and the old targets' memory stayed. And one that
+/// held a buffer view kept its descriptor and stride.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && host.holds_view(index)
     {
         mirror_now(handle);
     }

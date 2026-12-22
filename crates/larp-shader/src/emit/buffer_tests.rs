@@ -1265,7 +1265,8 @@ mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those (a raw
+    /// one of `R32_TYPELESS`, a constant buffer view of `UNKNOWN`).
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
@@ -1353,15 +1354,29 @@ mod gpu {
                         std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
                         std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), 2);
                         b.Unmap(0, None);
+                        let raw = t.format == DXGI_FORMAT_R32_TYPELESS;
                         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, ..Default::default() },
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 4,
+                                    Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { Default::default() },
+                                    ..Default::default()
+                                },
                             },
                         };
-                        device.CreateShaderResourceView(&b, Some(&view), at);
+                        if t.format == DXGI_FORMAT_UNKNOWN {
+                            let view = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                                BufferLocation: b.GetGPUVirtualAddress(),
+                                SizeInBytes: 256,
+                            };
+                            device.CreateConstantBufferView(Some(&view), at);
+                        } else {
+                            device.CreateShaderResourceView(&b, Some(&view), at);
+                        }
                         _source = Some(b);
                     }
                 }
@@ -1586,6 +1601,48 @@ mod gpu {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
         }
+    }
+
+    /// A load through a slot the program picks from the view heap reads the
+    /// descriptor there only as what the host's table says it is: a buffer
+    /// view (scalar, vector and byte loads), or a constant buffer view
+    /// (scalar loads); a slot of word 0 (a texture, a slot made null) reads
+    /// zeros whatever lies in it.
+    #[test]
+    fn loads_picked_from_the_heap_read_only_what_the_stride_table_names() {
+        use super::super::VIEW_CONSTANT;
+        let program = |load: &[u32]| {
+            // s7 = 0; v5 = 0, the element; s[12:15] the descriptor at byte s3 of the heap.
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            body.extend(load);
+            build_cs(&body, true)
+        };
+        // s_buffer_load_dword s16, s[12:15], 0; v_mov_b32 v0, s16.
+        let scalar = [0x3D << 26 | 0x08 << 18 | 16 << 6 | 6, 125 << 25, vop1(0x001, 0, 16)];
+        let vector = mubuf(0x0C, 0, 5, 12, true, 0);
+        let byte = mubuf(0x08, 0, 5, 12, true, 0);
+        let data = [0xBEEF_1234u32, 0x8001_7FFF];
+        let (raw, constant) = (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN);
+        let mut wrong = Vec::new();
+        for (what, load, format, stride, want) in [
+            ("scalar, buffer", &scalar[..], raw, 4, data[0]),
+            ("scalar, constant", &scalar, constant, VIEW_CONSTANT, data[0]),
+            ("scalar, none", &scalar, constant, 0, 0),
+            ("vector, buffer", &vector, raw, 4, data[0]),
+            ("vector, none", &vector, raw, 0, 0),
+            ("vector, constant", &vector, raw, VIEW_CONSTANT, 0),
+            ("byte, buffer", &byte, raw, 4, data[0] & 0xFF),
+            ("byte, none", &byte, raw, 0, 0),
+        ] {
+            let typed = Typed { slot: 2, format, stride, read: Some(data) };
+            run_cases_with(&program(load), &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                if got != want {
+                    wrong.push(format!("{backend}: {what}: {got:#010x}, want {want:#010x}"));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// d16 data through a typed view the program picks from the view heap,

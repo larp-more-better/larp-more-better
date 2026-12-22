@@ -147,7 +147,11 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// `cbufferLoad` when this bit is set, so a raced or reused texture slot can
 /// never be read as a `V#` buffer descriptor on AMD RDNA (where `T#.WORD0`
 /// holds `va >> 8` and triggers an immediate GPU page fault).
-pub const VIEW_CONSTANT: u32 = 0;
+///
+/// [`VIEW_SIGNED`] without [`VIEW_INTEGER`], which no typed view has: the
+/// stride under it stays 0, so every reader of the stride still finds no
+/// buffer there.
+pub const VIEW_CONSTANT: u32 = VIEW_SIGNED;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw

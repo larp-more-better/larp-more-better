@@ -787,7 +787,22 @@ fn view_kind_elements(elems: (u32, bool, u32)) -> u32 {
 /// stride; 0 for textures, ray-tracing structures, and non-integer buffers.
 /// (Upstream integer view fix.)
 fn view_kind(view: &View) -> u32 {
+    if matches!(view, View::Constant(..)) {
+        return larp_shader::emit::VIEW_CONSTANT;
+    }
     view_elements(view).map_or(0, view_kind_elements)
+}
+
+/// Orders the stride table's and the view heap's writes, both in memory that
+/// may be write-combined, where a `Release` fence orders nothing.
+#[inline]
+fn wc_store_fence() {
+    // SAFETY: `SFENCE` is part of every x86-64.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 }
 
 fn view_elements_words(words: &[u32; 10], unordered: bool) -> (u32, bool, u32) {
@@ -1914,8 +1929,19 @@ impl HostHeap {
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
+    #[cfg(test)]
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// Whether title slot `index` still shows a view: it holds a host
+    /// resource, was made from a record, is counted as a buffer view's, or
+    /// has a word in the stride table (a constant buffer view no draw made).
+    pub(crate) fn holds_view(&self, index: u32) -> bool {
+        self.made.get(index as usize).is_some_and(|m| m.load(Ordering::Relaxed) != 0)
+            || self.buffer_bits.is_buffer(index)
+            || self.strides_held.get(index as usize).is_some_and(|s| s.load(Ordering::Relaxed) != 0)
+            || self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     /// What title slot `index` keeps alive.
@@ -2199,6 +2225,8 @@ impl HostHeap {
             return None;
         }
         Self::update_reverse_index(&self.by_table_entry, index, key, 0);
+        // Out of the stride table before the descriptor goes.
+        self.note_buffer(index, None);
         let saved_kind = self
             .slot_null_kind
             .get(index as usize)
@@ -2220,7 +2248,6 @@ impl HostHeap {
             }
         }
         self.set_shift(index, 0);
-        self.note_buffer(index, None);
         self.replace_kept(index, None)
     }
 
@@ -2296,11 +2323,17 @@ impl HostHeap {
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
-    pub(crate) fn buffer_slot_freed(&self, index: u32) {
+    /// there; not while `crate::slotfree` holds the slot (`held`), which
+    /// ends that when no list in flight can read it. Counted.
+    pub(crate) fn buffer_slot_freed(&self, index: u32, held: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
-        if self.buffer_bits.mark_changed_if_buffer(index) {
+        let buffer = if held {
+            self.buffer_bits.is_buffer(index)
+        } else {
+            self.buffer_bits.mark_changed_if_buffer(index)
+        };
+        if buffer {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
         }
     }
@@ -2364,7 +2397,7 @@ impl HostHeap {
     fn note_buffer(&self, index: u32, view: Option<&View>) {
         let stride_val = self.note_buffer_tracking(index, view);
         self.write_stride(index, stride_val);
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        wc_store_fence();
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -2476,10 +2509,6 @@ impl HostHeap {
     /// Makes slot `index` read nothing (a null view, or a plain sampler) and
     /// returns any displaced resource so callers holding a descriptor stripe
     /// lock can retire it after releasing the lock.
-    fn make_null_displaced(&self, index: u32) -> Option<ID3D12Resource> {
-        self.make_null_displaced_as(index, &NullDesc::Shader(null_view_desc()))
-    }
-
     fn make_null_displaced_as(&self, index: u32, null: &NullDesc) -> Option<ID3D12Resource> {
         if self.sampler {
             self.null_sampler(index);
@@ -2888,7 +2917,7 @@ impl HostHeap {
         };
         if stride_val == 0 {
             self.write_stride(index, 0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            wc_store_fence();
         }
         if !fed_bytes
             && crate::bufahead::on()
@@ -2908,7 +2937,7 @@ impl HostHeap {
                 sk.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
             }
             if stride_val != 0 {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                wc_store_fence();
                 self.write_stride(index, stride_val);
             }
             #[cfg(feature = "diagnostics")]
@@ -2929,7 +2958,7 @@ impl HostHeap {
             None
         };
         if stride_val != 0 {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            wc_store_fence();
             self.write_stride(index, stride_val);
         }
         #[cfg(feature = "diagnostics")]
@@ -3187,6 +3216,11 @@ impl HostHeap {
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
+        // So does every other slot, buffer views' among them: descriptor,
+        // resource and stride stay until `crate::slotfree` gives it back.
+        if view.is_none() && crate::slotfree::waits(handle) {
+            return None;
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -3268,13 +3302,24 @@ impl HostHeap {
                 }
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 Self::update_reverse_index(&self.by_table_entry, index, prev_made, 0);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                let displaced = self.make_null_displaced(index);
-                let shown = prev_was_structure.then(|| crate::rt::displaced_shown(self.paging_id, handle)).flatten();
+                // A null of the kind the slot held: a null texture where a
+                // shader reads a buffer is a mismatch ([`null_desc_for`]).
+                let was = (!self.sampler && prev_made != REMADE_AWAY)
+                    .then(|| view_at(prev_made as u32, (prev_made >> 32) as u32))
+                    .flatten();
+                let (null, kind) = match &was {
+                    Some(was) => (null_desc_for(was), null_kind_for(was)),
+                    None if self.buffer_bits.is_buffer(index) => {
+                        (NullDesc::Shader(null_buffer_view_desc()), NULL_KIND_BUF_SRV)
+                    }
+                    None if self.sampler => (NullDesc::Shader(null_view_desc()), NULL_KIND_OTHER),
+                    None => (NullDesc::Shader(null_view_desc()), NULL_KIND_DEFAULT_SRV),
+                };
+                self.null_kind[index as usize].store(kind, std::sync::atomic::Ordering::Relaxed);
+                // Out of the stride table before the descriptor goes.
                 self.note_buffer(index, None);
+                let displaced = self.make_null_displaced_as(index, &null);
+                let shown = prev_was_structure.then(|| crate::rt::displaced_shown(self.paging_id, handle)).flatten();
                 crate::texevents::not_shown(handle);
                 drop(_made_guard);
                 if let Some(old) = shown {
@@ -3291,6 +3336,10 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
             } else {
+                if by == By::Drain {
+                    // The same, as `crate::slotfree` gives the slot back.
+                    self.note_buffer(index, None);
+                }
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
                 crate::texevents::not_held(handle);
@@ -3373,9 +3422,16 @@ impl HostHeap {
             // Texture T# or RT structure), clear SLOT_STRIDES to 0 BEFORE
             // writing the descriptor into the shader-visible heap so no
             // in-flight compute wave can read the new T# as a V# buffer/CBV.
-            if stride_val == 0 {
+            // So too for a constant buffer view over a buffer view: its slot
+            // has a stride until then.
+            let strided = stride_val == larp_shader::emit::VIEW_CONSTANT
+                && self
+                    .strides_held
+                    .get(index as usize)
+                    .is_some_and(|s| s.load(Ordering::Relaxed) & larp_shader::emit::VIEW_STRIDE_BITS != 0);
+            if stride_val == 0 || strided {
                 self.write_stride(index, 0);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                wc_store_fence();
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -3548,7 +3604,7 @@ impl HostHeap {
             // SLOT_STRIDES word ONLY AFTER the buffer/CBV/null descriptor has
             // overwritten any prior live Texture T# in the heap slot.
             if stride_val != 0 {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                wc_store_fence();
                 self.write_stride(index, stride_val);
             }
             let kept_res = kept.map(|k| k.0);
@@ -7075,7 +7131,8 @@ mod tests {
         assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
-        assert_eq!(view_kind(&View::Constant(0, 256)), 0, "constant stays 0 for 30-bit t255 ABI");
+        assert_eq!(view_kind(&View::Constant(0, 256)), VIEW_CONSTANT, "a constant buffer view");
+        assert!(![0, VIEW_INTEGER, VIEW_INTEGER | VIEW_SIGNED].contains(&VIEW_CONSTANT), "a mark of its own");
         assert_eq!(view_stride(&View::Constant(0, 256)), None, "constant has no element stride");
         assert_eq!(view_kind(&tex_srv), 0, "texture SRV stays 0");
         assert_eq!(view_stride(&tex_srv), None, "texture SRV has no stride");
@@ -8542,6 +8599,51 @@ mod paging_retry_tests {
         assert_eq!(host_heap.kept_by(0), None);
         assert_eq!(host_heap.made[0].load(Ordering::Acquire), 0);
         crate::resource::release_paging_test_texture(title);
+    }
+
+    /// A freed slot of a buffer view, or of a constant buffer view, keeps its
+    /// word in the stride table while `crate::slotfree` holds it, whatever
+    /// looks at its cleared record; once it goes back the word is 0.
+    #[test]
+    #[inline(never)]
+    fn a_freed_buffer_slot_keeps_its_stride_until_it_returns_to_the_pool() {
+        if !in_child("descriptor::host::paging_retry_tests::a_freed_buffer_slot_keeps_its_stride_until_it_returns_to_the_pool") {
+            return;
+        }
+        extern "system" fn push(_: u64) -> u64 {
+            0
+        }
+        crate::slotfree::placed(push as *const () as usize);
+        let heap = title_heap();
+        let host_heap = heap.host().unwrap();
+        let address = 0x24_0000_0000u64;
+        let resource = [1, 0, 0, 0, 256, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let desc = [39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+        let [buffer, constant] = [0, 1].map(|i| heap.handle(i).unwrap());
+        super::super::create_placed_srv(std::ptr::null_mut(), &resource, &desc, buffer);
+        super::super::record(constant, View::Constant(address, 256));
+        let word = |index: u32| host_heap.test_slot_state(index).1;
+        let held = [word(0), word(1)];
+        assert_ne!(held[0] & larp_shader::emit::VIEW_STRIDE_BITS, 0);
+        assert_eq!(held[1], larp_shader::emit::VIEW_CONSTANT);
+
+        // What the writes above left: the frees below must add nothing.
+        host_heap.buffer_changes();
+        for (index, handle) in [(0, buffer), (1, constant)] {
+            crate::slotfree::defer(handle);
+            super::super::view_slot_freed(handle);
+            assert!(crate::slotfree::waits(handle));
+            assert!(host_heap.mirror(index, handle, true).is_none());
+            assert_eq!(word(index), held[index as usize], "slot {index} waits");
+        }
+        assert!(host_heap.buffer_changes().is_empty());
+        assert!(host_heap.buffer_slots().contains(&0));
+        for (index, handle) in [(0, buffer), (1, constant)] {
+            crate::slotfree::give_back(handle);
+            assert!(!crate::slotfree::waits(handle));
+            assert_eq!(word(index), 0, "slot {index} is back in the pool");
+        }
+        assert!(!host_heap.buffer_slots().contains(&0));
     }
 
     fn record_as_ownerless_entry(handle: u64, view: View) {

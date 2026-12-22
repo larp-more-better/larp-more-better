@@ -13428,7 +13428,7 @@ impl<'a> Lower<'a> {
         // it passed no meshlet and every indirect mesh draw ran empty.
         // The host's table of strides by heap slot distinguishes a buffer view
         // (`word & VIEW_STRIDE_BITS != 0`), a constant buffer view
-        // (`word & VIEW_CONSTANT != 0`), and anything else (`0`: live texture
+        // (`word == VIEW_CONSTANT`), and anything else (`0`: live texture
         // `T#`, ray-tracing structure, or null slot). Only the load matching
         // the slot runs; non-buffer/non-CBV slots safely return 0 so a live
         // texture descriptor is never interpreted as a `V#` buffer descriptor.
@@ -13441,6 +13441,8 @@ impl<'a> Lower<'a> {
             let stride_bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             let stride = self.s.m.bin(self.cur, Bin::And, word, stride_bits);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+            let is_constant = self.s.m.cmp(self.cur, pred::EQ, word, constant);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift_bounded`).
@@ -13478,14 +13480,16 @@ impl<'a> Lower<'a> {
                 }
                 k += n;
             }
-            // The initial false edge proves stride == 0. Keep both handle
-            // creations and all reads inside their respective branches.
-            let (raw, at) = if let Some(at) = self.load_plan.cbv_else(&mut self.s, &mut self.cur, at) {
-                (raw.into_iter().map(|(x, _)| x).collect::<Vec<_>>(), Some(at))
+            // The initial false edge proves stride == 0, not that the slot
+            // holds a constant buffer: a null slot or a live texture has the
+            // same stride. Keep both handle creations and all reads inside
+            // their respective branches.
+            let (raw, at, inner) = if let Some(at) = self.load_plan.cbv_else(&mut self.s, &mut self.cur, at) {
+                let raw = raw.into_iter().map(|(x, _)| x).collect::<Vec<_>>();
+                (raw, Some(at), self.begin_guarded(Some(is_constant)))
             } else {
                 let values = self.end_guarded(at, &raw);
-                let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
-                (values, self.begin_guarded(Some(other)))
+                (values, self.begin_guarded(Some(is_constant)), None)
             };
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let mut both = Vec::new();
@@ -13495,6 +13499,11 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
                 let x = self.cbuffer_dword(h, a);
                 both.push((x, r));
+            }
+            if inner.is_some() {
+                let read: Vec<(V, V)> = both.iter().map(|&(x, _)| (x, zero)).collect();
+                let read = self.end_guarded(inner, &read);
+                both = read.into_iter().zip(raw).collect();
             }
             // Match the measured predecessor order: raw first, CBV second.
             let both = self.finish_guarded(at, &both, self.load_plan == LoadPlan::Diamond);
@@ -15176,6 +15185,18 @@ impl<'a> Lower<'a> {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
         }))
+    }
+
+    /// Whether a load runs (`guard`) and the heap slot it picks holds a buffer
+    /// view, by its `stride` in the host's table ([`Self::slot_stride`]).
+    fn picked_buffer(&mut self, stride: V, guard: Option<V>) -> V {
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let buffer = self.s.m.cmp(c, pred::NE, stride, zero);
+        match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, buffer),
+            None => buffer,
+        }
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
@@ -20758,7 +20779,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -20770,6 +20790,12 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                let picked = match heap_stride {
+                    Some(stride) if !uav && used.is_none() => Some(self.picked_buffer(stride, guard)),
+                    _ => None,
+                };
+                let load = self.begin_guarded(picked);
+                let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
@@ -20786,7 +20812,7 @@ impl<'a> Lower<'a> {
                     l.as_int(f)
                 };
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(self.cur, Bin::LShr, low, shift);
                 // Speculating the straddling second dword load unconditionally triggers
                 // OOB buffer faults on D3D12 when reading at the end of a 2-byte-unaligned
                 // allocation or descriptor edge; guard it dynamically.
@@ -20804,12 +20830,14 @@ impl<'a> Lower<'a> {
                     x = self.s.m.bin(c, Bin::Shl, x, up);
                     x = self.s.m.bin(c, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(load, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             let v = self.s.m.bin(c, Bin::And, v, ones);
@@ -21015,6 +21043,46 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count, d16)?.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // A raw load through a view picked from the heap reads the slot only
+        // while the host's table says it holds a buffer view, else zeros.
+        if !typed
+            && !uav
+            && !d16
+            && !halves
+            && used.is_none()
+            && index.is_none()
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let picked = self.picked_buffer(stride, guard);
+            let at = self.begin_guarded(Some(picked));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let (mask, align) = (self.s.m.i8((1u8 << count) - 1), self.s.m.i32(4));
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut vals = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                vals.push((self.as_int(x), zero));
+            }
+            if let Some(a) = self.sun_leaf_anchor(inst) {
+                vals[0].0 = self.sun_leaf_kinds(&a, h, off, vals[0].0, guard)?;
+            }
+            for (k, x) in self.end_guarded(at, &vals).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
