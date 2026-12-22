@@ -978,6 +978,36 @@ fn decode_into_scratch<'a>(
     Some(&pcm[first * channels..(first + count) * channels])
 }
 
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn deinterleave_stereo_f32_avx2(src: &[f32], left: *mut u8, right: *mut u8, frames: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let sp = src.as_ptr();
+    while i + 8 <= frames {
+        // SAFETY: `2 * (i + 8) <= src.len()`, and `left`/`right` each have `frames * 4` bytes.
+        unsafe {
+            let p0 = _mm256_loadu_ps(sp.add(i * 2));
+            let p1 = _mm256_loadu_ps(sp.add(i * 2 + 8));
+            let evens = _mm256_shuffle_ps::<0x88>(p0, p1);
+            let odds = _mm256_shuffle_ps::<0xDD>(p0, p1);
+            let l = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(evens)));
+            let r = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(odds)));
+            _mm256_storeu_ps(left.add(i * 4).cast::<f32>(), l);
+            _mm256_storeu_ps(right.add(i * 4).cast::<f32>(), r);
+        }
+        i += 8;
+    }
+    while i < frames {
+        // SAFETY: `i < frames`, writing unaligned 4-byte LE representations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(sp.add(i * 2).cast::<u8>(), left.add(i * 4), 4);
+            std::ptr::copy_nonoverlapping(sp.add(i * 2 + 1).cast::<u8>(), right.add(i * 4), 4);
+        }
+        i += 1;
+    }
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
@@ -1007,20 +1037,51 @@ fn process(
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;
     if bytes > 0 {
-        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-            let (left, right) = out.split_at_mut(frames * 4);
-            let (left, _) = left.as_chunks_mut::<4>();
-            let (right, _) = right.as_chunks_mut::<4>();
-            for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[i] = frame[0].to_le_bytes();
-                right[i] = frame[1].to_le_bytes();
+            #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: `output` is non-null with `>= frames * 8` bytes, `kept.len() == frames * 2`.
+                    unsafe {
+                        deinterleave_stereo_f32_avx2(kept, output, output.add(frames * 4), frames);
+                    }
+                } else {
+                    let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+                    let (left, right) = out.split_at_mut(frames * 4);
+                    let (left, _) = left.as_chunks_mut::<4>();
+                    let (right, _) = right.as_chunks_mut::<4>();
+                    for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                        left[i] = frame[0].to_le_bytes();
+                        right[i] = frame[1].to_le_bytes();
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_endian = "little")))]
+            {
+                let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+                let (left, right) = out.split_at_mut(frames * 4);
+                let (left, _) = left.as_chunks_mut::<4>();
+                let (right, _) = right.as_chunks_mut::<4>();
+                for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                    left[i] = frame[0].to_le_bytes();
+                    right[i] = frame[1].to_le_bytes();
+                }
             }
         } else {
-            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                *dst = sample.to_le_bytes();
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `output` is non-null and holds at least `bytes` bytes;
+                // `kept` is our scratch `Vec<f32>`, disjoint from title memory.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, bytes);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                    *dst = sample.to_le_bytes();
+                }
             }
         }
     }
@@ -1580,5 +1641,29 @@ mod abi {
             id: 0, state: 24, state_data: 28, usec: 36, error: 44, frames: 48, output_length: 52,
             output: 56, pitch: 64, input_length: 68, input: 72,
         });
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    fn deinterleave_stereo_avx2_is_bit_exact() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for frames in [0usize, 1, 7, 8, 9, 16, 23, 64, 960] {
+            let src: Vec<f32> = (0..frames * 2)
+                .map(|i| if i % 2 == 0 { (i as f32) * 0.125 - 5.0 } else { -(i as f32) * 0.25 + 3.0 })
+                .collect();
+            let mut got = vec![0u8; frames * 8];
+            let mut exp = vec![0u8; frames * 8];
+            unsafe {
+                deinterleave_stereo_f32_avx2(&src, got.as_mut_ptr(), got.as_mut_ptr().add(frames * 4), frames);
+            }
+            let (left, right) = exp.split_at_mut(frames * 4);
+            for i in 0..frames {
+                left[i * 4..i * 4 + 4].copy_from_slice(&src[i * 2].to_le_bytes());
+                right[i * 4..i * 4 + 4].copy_from_slice(&src[i * 2 + 1].to_le_bytes());
+            }
+            assert_eq!(got, exp, "frames={frames}");
+        }
     }
 }

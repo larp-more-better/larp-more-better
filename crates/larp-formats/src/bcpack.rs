@@ -871,6 +871,31 @@ fn plain<'a>(
 
 /// 2-bit index residuals: one symbol per 2x2 quad.
 fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
+    if s.len() == 4 && ix.len() >= 16 {
+        let s = &s[..4];
+        let ix = &mut ix[..16];
+        let v0 = rank[usize::from(s[0])];
+        ix[0] = v0 & 3;
+        ix[1] = (v0 >> 2) & 3;
+        ix[4] = (v0 >> 4) & 3;
+        ix[5] = (v0 >> 6) & 3;
+        let v1 = rank[usize::from(s[1])];
+        ix[2] = v1 & 3;
+        ix[3] = (v1 >> 2) & 3;
+        ix[6] = (v1 >> 4) & 3;
+        ix[7] = (v1 >> 6) & 3;
+        let v2 = rank[usize::from(s[2])];
+        ix[8] = v2 & 3;
+        ix[9] = (v2 >> 2) & 3;
+        ix[12] = (v2 >> 4) & 3;
+        ix[13] = (v2 >> 6) & 3;
+        let v3 = rank[usize::from(s[3])];
+        ix[10] = v3 & 3;
+        ix[11] = (v3 >> 2) & 3;
+        ix[14] = (v3 >> 4) & 3;
+        ix[15] = (v3 >> 6) & 3;
+        return;
+    }
     for (q, &sym) in s.iter().enumerate() {
         let v = rank[usize::from(sym)];
         let base = (q >> 1) * 8 + (q & 1) * 2;
@@ -939,14 +964,17 @@ const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
 const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
 
 fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
+    let ep = &ep[..6];
+    let ix = &ix[..16];
+    let out = &mut out[..8];
     let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
     let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let bits = (0..16).fold(0, |acc, p| {
-        acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
-    });
-    out[..2].copy_from_slice(&c0.to_le_bytes());
-    out[2..4].copy_from_slice(&c1.to_le_bytes());
-    out[4..8].copy_from_slice(&bits.to_le_bytes());
+    let mut bits = 0u32;
+    for (p, &v) in ix.iter().enumerate() {
+        bits |= BC1_CODE[usize::from(v & 3)] << (2 * p);
+    }
+    let packed = u64::from(c0) | (u64::from(c1) << 16) | (u64::from(bits) << 32);
+    out.copy_from_slice(&packed.to_le_bytes());
 }
 
 /// BC4 half: endpoints are kept 128 below their stored value.

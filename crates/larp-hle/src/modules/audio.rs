@@ -1354,6 +1354,48 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, tuning: Tuning
     true
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn peak_saturating_abs_avx2(mut peak: i16, samples: &[i16]) -> i16 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_si256();
+    let ptr = samples.as_ptr();
+    let len = samples.len();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast::<__m256i>()) };
+        let abs = _mm256_abs_epi16(v);
+        acc = _mm256_max_epu16(acc, abs);
+        i += 16;
+    }
+    let lo = _mm256_castsi256_si128(acc);
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let mut m = _mm_max_epu16(lo, hi);
+    m = _mm_max_epu16(m, _mm_srli_si128::<8>(m));
+    m = _mm_max_epu16(m, _mm_srli_si128::<4>(m));
+    m = _mm_max_epu16(m, _mm_srli_si128::<2>(m));
+    let v_max = (_mm_extract_epi16::<0>(m) as u16).min(i16::MAX as u16) as i16;
+    peak = peak.max(v_max);
+    for &sample in &samples[i..] {
+        peak = peak.max(sample.saturating_abs());
+    }
+    peak
+}
+
+#[inline]
+fn peak_saturating_abs(mut peak: i16, samples: &[i16]) -> i16 {
+    #[cfg(target_arch = "x86_64")]
+    if samples.len() >= 16 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked above.
+        return unsafe { peak_saturating_abs_avx2(peak, samples) };
+    }
+    for &sample in samples {
+        peak = peak.max(sample.saturating_abs());
+    }
+    peak
+}
+
 /// Copies one output block from `voice.pcm` into the ring if the ring is
 /// writable and a complete block (or the padded tail of an ended voice) is
 /// ready. Returns the next write-block index to publish.
@@ -1376,18 +1418,41 @@ fn fill_block(context: &ContextWords, voice: &mut Voice) -> Option<u32> {
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
     let n1 = take - n0;
-    let dst = out.as_chunks_mut::<2>().0;
     let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    #[cfg(target_endian = "little")]
+    {
+        if n0 > 0 {
+            // SAFETY: `n0 * 2 <= BLOCK_BYTES == out.len()`, disjoint buffers.
+            unsafe {
+                std::ptr::copy_nonoverlapping(s0.as_ptr().cast::<u8>(), out.as_mut_ptr(), n0 * 2);
+            }
+            peak = peak_saturating_abs(peak, &s0[..n0]);
+        }
+        if n1 > 0 {
+            // SAFETY: `(n0 + n1) * 2 <= BLOCK_BYTES == out.len()`, disjoint buffers.
+            unsafe {
+                std::ptr::copy_nonoverlapping(s1.as_ptr().cast::<u8>(), out.as_mut_ptr().add(n0 * 2), n1 * 2);
+            }
+            peak = peak_saturating_abs(peak, &s1[..n1]);
+        }
+        if take < SAMPLES_PER_BLOCK {
+            out[take * 2..].fill(0);
+        }
     }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    if take < SAMPLES_PER_BLOCK {
-        dst[take..].fill([0, 0]);
+    #[cfg(not(target_endian = "little"))]
+    {
+        let dst = out.as_chunks_mut::<2>().0;
+        for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        if take < SAMPLES_PER_BLOCK {
+            dst[take..].fill([0, 0]);
+        }
     }
     voice.trace.peak = peak;
     voice.pcm.drain(..take);
@@ -3619,5 +3684,24 @@ mod residency_tests {
         assert_eq!(residency_delta(Some(("pagefile", 900)), Some(("private_ws", 100))), None);
         assert_eq!(residency_delta(None, Some(("private_ws", 900))), None);
         assert_eq!(residency_delta(Some(("private_ws", 100)), None), None);
+    }
+
+    #[test]
+    fn peak_saturating_abs_matches_scalar_including_i16_min() {
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 65, 512] {
+            let mut samples: Vec<i16> = (0..len)
+                .map(|i| ((i as i32 * 1793 - 20000) % 32767) as i16)
+                .collect();
+            let exp = samples.iter().fold(0i16, |p, &s| p.max(s.saturating_abs()));
+            assert_eq!(peak_saturating_abs(0, &samples), exp, "len={len}");
+            if let Some(last) = samples.last_mut() {
+                *last = i16::MIN;
+                assert_eq!(peak_saturating_abs(0, &samples), i16::MAX, "i16::MIN tail len={len}");
+            }
+            if !samples.is_empty() {
+                samples[0] = i16::MIN;
+                assert_eq!(peak_saturating_abs(0, &samples), i16::MAX, "i16::MIN head len={len}");
+            }
+        }
     }
 }
