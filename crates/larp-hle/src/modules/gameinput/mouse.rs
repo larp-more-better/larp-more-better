@@ -544,6 +544,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         aliases: &[],
     },
     ControlMeta {
+        key: "force_on_foot",
+        aliases: &[],
+    },
+    ControlMeta {
         key: "radio_wheel",
         aliases: &[],
     },
@@ -678,6 +682,8 @@ struct Bindings {
     walk_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
+    /// Pressed: toggles force on-foot mode (`keyboard_driving` off). None by default.
+    force_on_foot_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
     /// Held while driving: headlights (presses B). None by default.
@@ -1076,6 +1082,13 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
+impl Bindings {
+    /// Whether the key message `wparam` is one of the `force_on_foot` keys.
+    fn toggles_force_on_foot(&self, wparam: usize) -> bool {
+        u8::try_from(wparam).is_ok_and(|vk| self.force_on_foot_vks.contains(&vk))
+    }
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -1204,6 +1217,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn", "input_veh_horn"]),
+        force_on_foot_vks: optional_keys(&["force_on_foot"]),
         radio_vks: optional_keys(&["radio_wheel"]),
         headlights_vks: optional_keys(&["headlights", "input_veh_headlight_next"]),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
@@ -3917,7 +3931,7 @@ fn window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F10 releases mouse capture cleanly; the `force_on_foot` key toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
@@ -3927,9 +3941,9 @@ fn window_message(
             } else if !is_repeat
                 && !crate::settings::is_open()
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if load_config().toggles_force_on_foot(wparam) {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
-                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled (force_on_foot key)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     let press = f6_toggle(
@@ -4053,7 +4067,7 @@ fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
-/// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
+/// The `force_on_foot` key temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
@@ -5323,6 +5337,7 @@ mod tests {
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
+            force_on_foot_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
             left_drag_vks: Vec::new(),
@@ -5907,6 +5922,19 @@ Alias INPUT_SELECT_WEAPON_UNARMED = INPUT_0xE0C80020
         let cfg2 = build_bindings(&overridden);
         assert_eq!(eval_buttons(&cfg2, &[ks(b'G')], 0, false, false, false), X);
         assert_eq!(eval_buttons(&cfg2, &[ks(0x10)], 0, false, false, false), A | LEFT_STICK);
+    }
+
+    #[test]
+    fn force_on_foot_is_toggled_only_by_its_bound_key() {
+        const F5: usize = 0x74;
+        // F5 is a mod's menu key, or a pad shortcut's: unbound, it is left alone.
+        let unbound = build_bindings(&HashMap::new());
+        assert!(!unbound.toggles_force_on_foot(F5));
+        let bound = build_bindings(&parse_ini_text("force_on_foot = K\n"));
+        assert!(bound.toggles_force_on_foot(usize::from(b'K')));
+        assert!(!bound.toggles_force_on_foot(F5));
+        assert!(!bound.toggles_force_on_foot(0x100 + usize::from(b'K')));
+        assert!(build_bindings(&parse_ini_text("force_on_foot = F5\n")).toggles_force_on_foot(F5));
     }
 
     #[test]
