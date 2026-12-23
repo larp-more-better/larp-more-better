@@ -210,8 +210,12 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
 }
 
 /// Title images hear of thread starts and ends from us, not from the
-/// Windows loader (`larp_loader::disable_thread_calls`).
+/// Windows loader (`larp_loader::disable_thread_calls`). HLE pseudo-handles
+/// are not real host modules, so accept them here without forwarding.
 pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
+    if registry().iter().any(|m| handle(m) == module) {
+        return 1;
+    }
     host::disable_thread_library_calls(module)
 }
 
@@ -646,5 +650,30 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_thread_library_calls_accepts_hle_pseudo_handles() {
+        let m = registry().first().expect("at least one HLE module registered");
+        let h = handle(m);
+        assert_eq!(DisableThreadLibraryCalls(h), 1);
+        assert_eq!(FreeLibrary(h), 1);
+    }
+
+    #[test]
+    fn disable_thread_library_calls_does_not_short_circuit_title_images() {
+        let fake_base = 0x1234_0000usize;
+        runtime::set_image_path(fake_base, std::path::Path::new("fake_title_mod.dll"));
+        let res = DisableThreadLibraryCalls(fake_base as *mut c_void);
+        runtime::forget_image(fake_base);
+        assert_eq!(
+            res, 0,
+            "a title image must go to host::disable_thread_library_calls, not be answered with 1 here"
+        );
     }
 }
