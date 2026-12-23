@@ -879,7 +879,12 @@ impl Engine {
             self.held = None;
         }
         if self.held.is_none() {
-            let k = self.current.unwrap_or(Kind::Clouds);
+            let Some(k) = self
+                .current
+                .or_else(|| self.available.contains(&Kind::Clouds).then_some(Kind::Clouds))
+            else {
+                return Act::Nothing;
+            };
             let end = self.current_end_min;
             let act = self.change_to(k, l);
             self.current_end_min = end.max(l.clock_min + 1);
@@ -1370,5 +1375,13 @@ mod tests {
     #[test]
     fn fast_blends_are_short() {
         assert!(Tuning::new(Variance::Low, true, 40, (4, 48), true).blend_ms.1 <= 30_000);
+    }
+
+    #[test]
+    fn empty_available_stays_nothing_across_ticks() {
+        let mut e = Engine::new(Tuning::new(Variance::High, true, 0, (4, 12), false), 1, Vec::new());
+        for i in 0..5u64 {
+            assert_eq!(e.tick(&look(i * 1000, i as i64 * 100, false, Holder::Nobody)), Act::Nothing);
+        }
     }
 }
