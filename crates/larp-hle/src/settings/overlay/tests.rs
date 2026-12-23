@@ -1387,6 +1387,16 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
     assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "Raw Engine Tweaks is never saved");
 
+    assert_eq!(host.timing(SettingId::SettledLight), Takes::Now);
+    assert_eq!(host.current(SettingId::SettledLight), Some(value::OFF));
+    for (v, on) in [(value::ON, true), (value::OFF, false)] {
+        assert_eq!(host.apply_live_setting(SettingId::SettledLight, v, Takes::Now), Ok(Takes::Now));
+        host.persist_setting(SettingId::SettledLight, v).unwrap();
+        assert_eq!((host.current(SettingId::SettledLight), larp_gpu::rrraw::settled()), (Some(v), on));
+        assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
+    }
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "the dark corner fix is never saved");
+
     assert_eq!(host.timing(SettingId::GraphicsPreset), Takes::Start);
     assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, SERIES_X, Takes::Now), Ok(Takes::Start));
     host.persist_setting(SettingId::GraphicsPreset, SERIES_X).unwrap();

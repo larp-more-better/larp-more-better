@@ -1349,6 +1349,7 @@ impl HostPipeline {
         match &self.sibling {
             None => &self.pso,
             Some(Sibling::Raw(raw)) => raw.bound(token).unwrap_or(&self.pso),
+            Some(Sibling::Settled(settled)) => settled.bound(self.stages.first(), &self.root).unwrap_or(&self.pso),
             Some(Sibling::Strip(_)) => self.bound_pso_for(
                 super::rr_rt_blend(),
                 crate::dlss::rr_denoising(),
@@ -2233,11 +2234,16 @@ impl HostPipeline {
             });
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
             let raw_program = bound.first().and_then(|stage| stage.shader.rr_raw_wanted());
+            let raw_name = || -> RawName {
+                let blob = root_blob.to_vec();
+                Box::new(move |bytes| super::blobs::name_with_hdr_mode("compute", &blob, &[bytes], salt, hdr_layer, hdr_mode))
+            };
             let sibling = match (bound.first(), raw_program) {
                 (Some(stage), Some(program)) => {
-                    let blob = root_blob.to_vec();
-                    let name = move |bytes: &[u8]| super::blobs::name_with_hdr_mode("compute", &blob, &[bytes], salt, hdr_layer, hdr_mode);
-                    Some(Sibling::Raw(RawSibling::new(program, stage, &host.device, &root, Box::new(name))))
+                    Some(Sibling::Raw(RawSibling::new(program, stage, &host.device, &root, raw_name())))
+                }
+                (Some(stage), None) if stage.shader.settles() => {
+                    Some(Sibling::Settled(SettledSibling::new(&host.device, raw_name())))
                 }
                 (Some(stage), None) => rr_strip_sibling(stage, &host.device, &root, compute_name).map(Sibling::Strip),
                 (None, _) => None,
@@ -2983,6 +2989,7 @@ pub(crate) struct RrStripSibling {
 pub(crate) enum Sibling {
     Strip(RrStripSibling),
     Raw(RawSibling),
+    Settled(SettledSibling),
 }
 
 const RAW_KEEP_SLOTS: usize = 4;
@@ -3084,6 +3091,49 @@ impl RawSibling {
     }
 }
 
+pub(crate) struct SettledSibling {
+    device: ID3D12Device,
+    name: RawName,
+    made: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+}
+
+impl SettledSibling {
+    fn new(device: &ID3D12Device, name: RawName) -> Self {
+        Self { device: device.clone(), name, made: std::sync::OnceLock::new() }
+    }
+
+    #[inline]
+    fn bound(&self, stage: Option<&Stage>, root: &ID3D12RootSignature) -> Option<&ID3D12PipelineState> {
+        if !crate::rrraw::settled() || super::blobs::is_cached_only() {
+            return None;
+        }
+        self.made.get_or_init(|| settled_sibling(stage?, &self.device, root, &self.name)).as_ref()
+    }
+}
+
+fn settled_sibling(
+    stage: &Stage,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: &dyn Fn(&[u8]) -> String,
+) -> Option<ID3D12PipelineState> {
+    let hash = &stage.shader.hash;
+    let made = raw_variant_fits(stage).and_then(|()| {
+        let variant = stage.shader.settled_translated().ok_or(crate::rrraw::state::Refusal::NoDxil)?;
+        raw_variant_pso(stage, &variant, device, root, name, "settled")
+    });
+    match made {
+        Ok(pso) => {
+            tracing::info!("LARP_RR_SETTLE_PSO program={hash} result=ok");
+            Some(pso)
+        }
+        Err(refusal) => {
+            tracing::warn!("LARP_RR_SETTLE_PSO program={hash} result={refusal}");
+            None
+        }
+    }
+}
+
 #[cold]
 fn raw_sibling_absent() {
     crate::rrraw::state::taint(crate::rrraw::state::Taint::Refused(crate::rrraw::SIBLING_ABSENT));
@@ -3096,15 +3146,7 @@ fn rr_raw_sibling(
     name: &dyn Fn(&[u8]) -> String,
     keep: u16,
 ) -> Result<ID3D12PipelineState, crate::rrraw::state::Refusal> {
-    use crate::rrraw::state::Refusal;
-    let hash = &stage.shader.hash;
-    let stock = stage.translated();
-    if stage.quad || stage.fallback || stage.specialized.is_some() || stock.replaced {
-        return Err(Refusal::BoundOther);
-    }
-    if super::blobs::is_cached_only() {
-        return Err(Refusal::CachedOnly);
-    }
+    raw_variant_fits(stage)?;
     let other_keep;
     let variant = if keep == crate::rrraw::state::boot_keep() {
         stage.shader.rr_raw_translated()
@@ -3112,7 +3154,32 @@ fn rr_raw_sibling(
         other_keep = stage.shader.rr_raw_translated_for(keep);
         other_keep.as_deref()
     }
-    .ok_or(Refusal::NoDxil)?;
+    .ok_or(crate::rrraw::state::Refusal::NoDxil)?;
+    raw_variant_pso(stage, variant, device, root, name, &format!("rr raw {keep:03x}"))
+}
+
+fn raw_variant_fits(stage: &Stage) -> crate::rrraw::state::SiblingResult {
+    use crate::rrraw::state::Refusal;
+    if stage.quad || stage.fallback || stage.specialized.is_some() || stage.translated().replaced {
+        return Err(Refusal::BoundOther);
+    }
+    if super::blobs::is_cached_only() {
+        return Err(Refusal::CachedOnly);
+    }
+    Ok(())
+}
+
+fn raw_variant_pso(
+    stage: &Stage,
+    variant: &super::Translated,
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    name: &dyn Fn(&[u8]) -> String,
+    kind: &str,
+) -> Result<ID3D12PipelineState, crate::rrraw::state::Refusal> {
+    use crate::rrraw::state::Refusal;
+    let hash = &stage.shader.hash;
+    let stock = stage.translated();
     if let Some(field) = super::dual::abi_difference(&stock.host, &variant.host) {
         return Err(Refusal::Abi(field));
     }
@@ -3130,11 +3197,11 @@ fn rr_raw_sibling(
     let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() };
     match compute_pipeline(device, root, cs, &name(&code), variant_native) {
         Ok(pso) => {
-            crate::host::name(&pso, || format!("{hash} rr raw {keep:03x}"));
+            crate::host::name(&pso, || format!("{hash} {kind}"));
             Ok(pso)
         }
         Err(error) => {
-            tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
+            tracing::warn!(%hash, kind, %error, "rr raw variant: refused, the stock program stays bound");
             Err(Refusal::PsoRefused)
         }
     }
@@ -4131,6 +4198,42 @@ mod rr_strip_hardware {
         assert_eq!(sibling_count, expected_siblings);
         eprintln!("RR_STRIP_HW_OK blend={blend:?} siblings={sibling_count}");
         // SAFETY: live device handle.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod settled_hardware {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    #[ignore = "requires native D3D12, LARP_RR_TEST_CORPUS and LARP_RR_RAW=1"]
+    fn the_settled_light_average_binds_only_while_asked() {
+        crate::shader_replace::open().unwrap();
+        let host = host().expect("D3D12 host");
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_RR_TEST_CORPUS").unwrap());
+        crate::descriptor::host::probe_view_limit();
+        larp_shader::emit::set_view_heap_limit(999_999);
+        larp_shader::emit::set_view_title_limit(1_000_000 - (2 + (1 << 17) + (1 << 18)));
+        let made = |hash: &str| {
+            let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
+            let shader = super::super::shader("compute", &bytes);
+            HostPipeline::new(std::slice::from_ref(&shader), None, false).expect("compute PSO")
+        };
+        let bound = |pipeline: &HostPipeline| pipeline.bound_pso(crate::rrraw::state::Token::STOCK).as_raw() as usize;
+        let average = made("34fb51b8a0312e82");
+        let probes = made("2dc364df5d3278b8");
+        let own = [&average, &probes].map(|pipeline| pipeline.pso.as_raw() as usize);
+        assert!(matches!(average.sibling, Some(Sibling::Settled(_))));
+        assert!(probes.sibling.is_none());
+        assert_eq!([bound(&average), bound(&probes)], own);
+        crate::rrraw::settle(true);
+        let settled = bound(&average);
+        assert_ne!(settled, own[0]);
+        assert_eq!([bound(&average), bound(&probes)], [settled, own[1]]);
+        crate::rrraw::settle(false);
+        assert_eq!([bound(&average), bound(&probes)], own);
         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     }
 }

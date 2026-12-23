@@ -31,6 +31,10 @@ impl Sites {
         self.hash != 0
     }
 
+    fn settled(&self) -> bool {
+        RrRaw { keep: self.keep }.settled()
+    }
+
     pub(super) fn verify(&self) -> Result<(), Stop> {
         #[cfg(test)]
         if !RESTORE.get().is_empty() && self.seen == 0 {
@@ -38,6 +42,7 @@ impl Sites {
         }
         let expected = match self.hash {
             MATERIAL => 0xff,
+            LIGHT_IN_TIME if self.settled() => 0x1f,
             OPAQUE | LIGHT_IN_TIME => 7,
             WATER | WATER_SSR | CULL => 3,
             PROBES | THIN_PROBES => 1,
@@ -242,9 +247,17 @@ impl Lower<'_> {
         if !self.raw.applies(inst) {
             return Ok(r);
         }
-        let Some(light) = averaged(self.raw.hash).filter(|light| inst.machine.offset == light.weight.0) else {
+        let Some(light) = averaged(self.raw.hash) else {
             return Ok(r);
         };
+        if self.raw.settled()
+            && let Some(cut) = light.darkness.iter().position(|cut| inst.machine.offset == cut.0)
+        {
+            return self.raw_whole(inst, light.darkness[cut], 8 << cut);
+        }
+        if inst.machine.offset != light.weight.0 {
+            return Ok(r);
+        }
         if inst.name() != "v_mul_legacy_f32" {
             return Err("raw reflection history weight");
         }
@@ -253,6 +266,15 @@ impl Lower<'_> {
         let kept = self.as_float(kept);
         self.raw.seen |= 4;
         Ok(self.s.m.select(self.cur, own, r, kept))
+    }
+
+    fn raw_whole(&mut self, inst: &Inst, (at, memory): (usize, u8), seen: u8) -> Result<V, Why> {
+        if inst.name() != "v_mul_legacy_f32" {
+            return Err("raw reflection history cut");
+        }
+        let memory = self.raw_read(at, Reg::V(memory))?;
+        self.raw.seen |= seen;
+        Ok(self.as_float(memory))
     }
 
     pub(super) fn raw_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
@@ -539,16 +561,19 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
             return;
         }
-        let sites: [(u64, &'static [usize]); 8] = [
-            (LIGHT_IN_TIME, &[0x1200, 0x13b0, 0x15bc]),
-            (PROBES, &[0x1ff4]),
-            (THIN_PROBES, &[0x2cd4]),
-            (OPAQUE, &[0x1930, 0x1ab8, 0x1abc]),
-            (WATER, &[0x6e8, 0x6ec]),
-            (WATER_SSR, &[0x818, 0x81c]),
-            (CULL, &[0xa4c, 0xb94]),
+        let raw = RrRaw { keep: 0x744 };
+        let sites: [(u64, RrRaw, &'static [usize]); 9] = [
+            (LIGHT_IN_TIME, raw, &[0x1200, 0x13b0, 0x15bc]),
+            (LIGHT_IN_TIME, RrRaw::SETTLED, &[0x102c, 0x1098, 0x1200, 0x13b0, 0x15bc]),
+            (PROBES, raw, &[0x1ff4]),
+            (THIN_PROBES, raw, &[0x2cd4]),
+            (OPAQUE, raw, &[0x1930, 0x1ab8, 0x1abc]),
+            (WATER, raw, &[0x6e8, 0x6ec]),
+            (WATER_SSR, raw, &[0x818, 0x81c]),
+            (CULL, raw, &[0xa4c, 0xb94]),
             (
                 MATERIAL,
+                raw,
                 &[
                     0x334c, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4,
                 ],
@@ -556,13 +581,13 @@ mod tests {
         ];
         crate::with_translation_setting(&TEST_HOST_WAVE, Some(32), || {
             with_static_view_promo(true, || {
-                for (h, offsets) in sites {
+                for (h, raw, offsets) in sites {
                     let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
                     let stock = translate(&bytes).unwrap();
                     let restored = |list| {
                         crate::with_translation_setting(&LIGHT_ASKED, Some(true), || {
                             crate::with_translation_setting(&RESTORE, list, || {
-                                translate_rr_raw(&bytes, RrRaw { keep: 0x744 })
+                                translate_rr_raw(&bytes, raw)
                             })
                         })
                     };
@@ -572,6 +597,13 @@ mod tests {
                         "unrelated edit in {h:016x}"
                     );
                     assert!(!same(&restored(&[]).unwrap()), "no change in {h:016x}");
+                    if raw == RrRaw::SETTLED {
+                        let light = crate::with_translation_setting(&LIGHT_ASKED, Some(true), || translate(&bytes)).unwrap();
+                        assert!(restored(&[]).unwrap().dxil != light.dxil, "the settled average is the light one");
+                        for cut in [&[0x102c_usize] as &'static [usize], &[0x1098]] {
+                            assert!(restored(cut).is_err(), "a cut left out passes for the settled average");
+                        }
+                    }
                     if h == MATERIAL {
                         let shifted: &'static [usize] = &[
                             0x3350, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4,

@@ -17,6 +17,16 @@ pub struct RrRaw {
 }
 
 impl RrRaw {
+    pub const SETTLED: Self = Self { keep: 0x1000 };
+
+    pub fn settles(hash: u64) -> bool {
+        averaged(hash).is_some() && Self::light()
+    }
+
+    pub(in crate::emit) fn settled(self) -> bool {
+        self.keep & Self::SETTLED.keep != 0
+    }
+
     pub fn light() -> bool {
         #[cfg(test)]
         if let Some(asked) = LIGHT_ASKED.get() {
@@ -75,6 +85,7 @@ pub(in crate::emit) struct Averaged {
     pub compare: usize,
     pub sign: usize,
     pub weight: (usize, u8),
+    pub darkness: [(usize, u8); 2],
 }
 
 pub(in crate::emit) fn averaged(hash: u64) -> Option<Averaged> {
@@ -83,6 +94,7 @@ pub(in crate::emit) fn averaged(hash: u64) -> Option<Averaged> {
         compare: 0x1200,
         sign: 0x13b0,
         weight: (0x15bc, 34),
+        darkness: [(0x102c, 35), (0x1098, 24)],
     })
 }
 
@@ -105,8 +117,12 @@ pub(in crate::emit) fn with_rr_raw<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
 }
 
 pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
-    if reserve(hash).is_some() || averaged(hash).is_some() {
+    if reserve(hash).is_some() {
         return RrRaw::light().then_some(RrRaw { keep: 0 });
+    }
+    if averaged(hash).is_some() {
+        let settled = RR_RAW_SCOPE.get().is_some_and(RrRaw::settled);
+        return RrRaw::light().then_some(if settled { RrRaw::SETTLED } else { RrRaw { keep: 0 } });
     }
     RR_RAW_SCOPE
         .get()
@@ -121,7 +137,7 @@ pub(super) fn feed_rr_raw(hash: u64, f: &mut Feed) -> bool {
         return false;
     };
     f.u64(RR_RAW_TAG);
-    if hash == CULL {
+    if hash == CULL || raw.settled() {
         f.u32(u32::from(raw.keep));
     }
     true
@@ -179,6 +195,37 @@ mod tests {
         }
         for raw in [None, Some("0"), Some("off")] {
             assert!(!light_asked(raw, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_light_average_has_a_settled_form_and_only_with_the_light() {
+        let digest = |hash| {
+            let mut feed = Feed(blake3::Hasher::new());
+            feed_rr_raw(hash, &mut feed).then(|| *feed.0.finalize().as_bytes())
+        };
+        let every = RR_RAW.into_iter().chain([PROBES, THIN_PROBES, LIGHT_IN_TIME]);
+        for asked in [false, true] {
+            crate::with_translation_setting(&LIGHT_ASKED, Some(asked), || {
+                for hash in every.clone() {
+                    let averages = hash == LIGHT_IN_TIME;
+                    assert_eq!(RrRaw::settles(hash), averages && asked, "{hash:016x} {asked}");
+                    let base = digest(hash);
+                    let default = with_rr_raw(RrRaw::default(), || digest(hash));
+                    let settled = with_rr_raw(RrRaw::SETTLED, || digest(hash));
+                    if averages {
+                        assert_eq!(default, base, "{asked}");
+                        assert_eq!(settled != base, asked);
+                    }
+                }
+                with_rr_raw(RrRaw::SETTLED, || {
+                    assert_eq!(scoped_rr_raw(LIGHT_IN_TIME), asked.then_some(RrRaw::SETTLED));
+                    for hash in [PROBES, THIN_PROBES] {
+                        assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: 0 }), "{hash:016x}");
+                    }
+                });
+                assert_eq!(scoped_rr_raw(LIGHT_IN_TIME), asked.then_some(RrRaw { keep: 0 }));
+            });
         }
     }
 

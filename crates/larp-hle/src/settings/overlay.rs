@@ -247,7 +247,7 @@ fn link(id: SettingId) -> Link {
         | SettingId::FrameWarpWithFg
         | SettingId::WaterDisturberOrder => Link::Canon,
         SettingId::GraphicsPreset => Link::Template,
-        SettingId::RawTweaks => Link::Session,
+        SettingId::RawTweaks | SettingId::SettledLight => Link::Session,
         SettingId::RawAmbientLightingQuality
         | SettingId::RawDesiredFps
         | SettingId::RawGlobalIlluminationQuality
@@ -832,7 +832,12 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
             Ok(Takes::Start)
         }
         Link::Session => {
-            s.store.raw_tweaks = v == value::ON;
+            let on = v == value::ON;
+            if id == SettingId::SettledLight {
+                larp_gpu::rrraw::settle(on);
+            } else {
+                s.store.raw_tweaks = on;
+            }
             Ok(Takes::Now)
         }
         Link::Template => {
@@ -941,6 +946,7 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
         )),
         Link::Achievements => Some(u16::from(crate::achievements::config().enabled)),
         Link::Canon => shown_canon(s, id),
+        Link::Session if id == SettingId::SettledLight => Some(u16::from(larp_gpu::rrraw::settled())),
         Link::Session => Some(u16::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { key, var, values, .. } => {

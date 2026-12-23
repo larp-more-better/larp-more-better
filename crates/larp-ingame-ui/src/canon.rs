@@ -187,7 +187,8 @@ mod tests {
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
     const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
-    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
+    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 6] = [
+        SettingId::SettledLight,
         SettingId::LookSensitivity,
         SettingId::InvertY,
         SettingId::WheelInvert,

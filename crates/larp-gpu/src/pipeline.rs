@@ -933,12 +933,27 @@ impl Shader {
     }
 
     pub(crate) fn rr_raw_translated_for(&self, keep: u16) -> Option<Box<Translated>> {
+        self.rr_raw_program()?;
+        self.raw_variant(larp_shader::emit::RrRaw { keep })
+    }
+
+    pub(crate) fn settles(&self) -> bool {
+        u64::from_str_radix(&self.hash, 16).is_ok_and(larp_shader::emit::RrRaw::settles)
+    }
+
+    pub(crate) fn settled_translated(&self) -> Option<Box<Translated>> {
+        if !self.settles() {
+            return None;
+        }
+        self.raw_variant(larp_shader::emit::RrRaw::SETTLED)
+    }
+
+    fn raw_variant(&self, raw: larp_shader::emit::RrRaw) -> Option<Box<Translated>> {
         if self.container.is_empty() {
             return None;
         }
-        self.rr_raw_program()?;
         let zone = larp_tracy::zone!("shader translation (rr raw variant)", "{}", self.hash);
-        let done = translate_for(&self.container, TranslationKind::RrRaw(larp_shader::emit::RrRaw { keep }), false);
+        let done = translate_for(&self.container, TranslationKind::RrRaw(raw), false);
         drop(zone);
         match done {
             Ok(mut t) => {
@@ -946,7 +961,7 @@ impl Shader {
                 Some(Box::new(t))
             }
             Err(e) => {
-                tracing::warn!(hash = %self.hash, keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
+                tracing::warn!(hash = %self.hash, keep = raw.keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
                 None
             }
         }

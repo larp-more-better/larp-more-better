@@ -95,6 +95,7 @@ pub enum SettingId {
     Exposure,
     HdrPeak,
     Sharpening,
+    SettledLight,
     TextureDetail,
     MotionBlur,
     HudPlacement,
@@ -283,7 +284,7 @@ pub enum SettingId {
     MotionBlurScale,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 204;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -304,6 +305,7 @@ impl SettingId {
         SettingId::Exposure,
         SettingId::HdrPeak,
         SettingId::Sharpening,
+        SettingId::SettledLight,
         SettingId::TextureDetail,
         SettingId::MotionBlur,
         SettingId::HudPlacement,
@@ -940,6 +942,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         blurb: [
             "Makes the upscaled picture look crisper.",
             "Too much can make edges look harsh.",
+        ],
+    },
+    SettingSpec {
+        id: SettingId::SettledLight,
+        label: "Dark Corner Grain Fix",
+        home: Tab::Graphics,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 0,
+        blurb: [
+            "Averages light longer in dark corners so the grain settles.",
+            "Shadows may lag behind movement. Off again after a restart.",
         ],
     },
     SettingSpec {
@@ -3347,6 +3363,16 @@ mod tests {
                     .contains(&SettingId::RrRaw)
             );
         }
+    }
+
+    #[test]
+    fn the_dark_corner_fix_is_live_off_by_default_and_follows_sharpening() {
+        let spec = SettingId::SettledLight.spec();
+        assert_eq!((spec.when, spec.control, spec.default), (When::Now, Control::Toggle, value::OFF));
+        assert_eq!(SettingId::SettledLight.canon(), None);
+        let rows = Rows::for_tab(Tab::Graphics, false);
+        assert!(rows.as_slice().windows(2).any(|rows| rows == [SettingId::Sharpening, SettingId::SettledLight]));
+        assert!(Rows::search("grain", false).as_slice().contains(&SettingId::SettledLight));
     }
 
     #[test]

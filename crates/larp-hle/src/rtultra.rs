@@ -289,6 +289,7 @@ static STOCK_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TUNING: AtomicBool = AtomicBool::new(false);
 static WROTE: AtomicU32 = AtomicU32::new(0);
+static STEADY: AtomicBool = AtomicBool::new(false);
 static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
 
@@ -656,6 +657,10 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
     }
 }
 
+fn with_stock_light_memory(t: Tune) -> Tune {
+    Tune { screen_hyst: RR_LIGHT.screen_hyst, screen_weight: RR_LIGHT.screen_weight, hyst: RR_LIGHT.hyst, ..t }
+}
+
 /// Resolves the active per-frame denoiser preset:
 /// - Explicit `LARP_RT_ULTRA` (`crisp`/`max`/`raw`/`rr`/`auto`, or explicit `stock`/`keep`) always wins.
 fn effective_tune(
@@ -863,7 +868,11 @@ pub fn frame() {
     }
     match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising()) {
         Some((which, t)) => {
-            unsafe { apply_tune(base, t) };
+            let steady = larp_gpu::rrraw::settled();
+            unsafe { apply_tune(base, if steady { with_stock_light_memory(t) } else { t }) };
+            if STEADY.swap(steady, Relaxed) != steady {
+                tracing::info!("LARP_RR_SETTLE_LIGHT stock_memory={}", u8::from(steady));
+            }
             if WROTE.swap(which, Relaxed) != which {
                 if q3_ready() {
                     unsafe { write_q3_row(base, false) };
@@ -1308,6 +1317,16 @@ mod tests {
         }
         assert_eq!(parse_rr_denoiser(Some(" Light ")), RrDenoiser::Light);
         assert_eq!(parse_rr_denoiser(Some("RAW")), RrDenoiser::Raw);
+    }
+
+    #[test]
+    fn the_stock_light_memory_replaces_only_the_memory_of_a_preset() {
+        for preset in [CRISP, MAX, RAW] {
+            let steady = with_stock_light_memory(preset);
+            assert_eq!((steady.screen_hyst, steady.screen_weight, steady.hyst), (0.995, 8.0, [0.995, 0.95, 0.95]));
+            let Tune { screen_hyst, screen_weight, hyst, .. } = preset;
+            assert_eq!(Tune { screen_hyst, screen_weight, hyst, ..steady }, preset);
+        }
     }
 
     #[test]

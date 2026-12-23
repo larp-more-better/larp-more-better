@@ -182,6 +182,17 @@ static PREPARED: AtomicBool = AtomicBool::new(false);
 static EVAL_RAW: AtomicBool = AtomicBool::new(false);
 static OTHER_VIEWS: AtomicU64 = AtomicU64::new(0);
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+pub fn settle(on: bool) {
+    if SETTLED.swap(on, Relaxed) != on {
+        tracing::info!("LARP_RR_SETTLE asked={}", u8::from(on));
+    }
+}
+
+pub fn settled() -> bool {
+    SETTLED.load(Relaxed)
+}
 
 fn seen() -> MutexGuard<'static, Seen> {
     SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
