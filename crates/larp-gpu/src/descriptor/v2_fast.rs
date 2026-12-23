@@ -188,8 +188,17 @@ impl AtomicSlotPool {
             let mut w = first;
             while w <= last {
                 let mask = word_mask(w, start, end);
-                let old = self.bits[w].load(Relaxed);
-                if old & mask != 0 || self.bits[w].compare_exchange(old, old | mask, Acquire, Relaxed).is_err() {
+                let mut old = self.bits[w].load(Relaxed);
+                let ok = loop {
+                    if old & mask != 0 {
+                        break false;
+                    }
+                    match self.bits[w].compare_exchange_weak(old, old | mask, Acquire, Relaxed) {
+                        Ok(_) => break true,
+                        Err(current) => old = current,
+                    }
+                };
+                if !ok {
                     break;
                 }
                 w += 1;
@@ -468,6 +477,42 @@ mod tests {
         short.mark_kept(2);
         short.clear_kept(2);
         assert_eq!(short.release_with(1, 64, |_| panic!("cleared kept bit")), 64);
+    }
+
+    #[test]
+    fn atomic_slot_pool_multiword_alloc_retries_unrelated_word_changes() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+
+        let pool = AtomicSlotPool::new(128);
+        assert_eq!(pool.alloc(128), Some(0));
+        // Leave one 34-slot run spanning words 0 and 1 ([50..84]).
+        assert_eq!(pool.release_with(50, 34, |_| {}), 34);
+        let stop = AtomicBool::new(false);
+        let barrier = Barrier::new(5);
+        std::thread::scope(|scope| {
+            for (word, bit) in [(0usize, 0u32), (0, 1), (1, 62), (1, 63)] {
+                let (pool, stop, barrier) = (&pool, &stop, &barrier);
+                let mask = 1u64 << bit;
+                scope.spawn(move || {
+                    barrier.wait();
+                    while !stop.load(Relaxed) {
+                        pool.bits[word].fetch_xor(mask, Relaxed);
+                    }
+                });
+            }
+            let _stop_guard = StopOnDrop(&stop);
+            barrier.wait();
+            for _ in 0..50_000 {
+                let at = pool.alloc(34).expect("unrelated word churn must not skip a free run");
+                assert_eq!(at, 50);
+                assert_eq!(pool.release_with(at, 34, |_| {}), 34);
+            }
+        });
     }
 
     #[test]
