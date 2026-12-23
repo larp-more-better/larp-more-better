@@ -1518,6 +1518,7 @@ fn by_need_budget(native_auto: bool, budget: u64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShareNeed {
     Size,
+    RawSize,
     Headroom,
     WorldReserve,
 }
@@ -1526,6 +1527,7 @@ impl ShareNeed {
     pub(crate) fn why(self) -> &'static str {
         match self {
             Self::Size => "unshared members exceed their share of the local budget",
+            Self::RawSize => "unshared members take over a third of the local budget",
             Self::Headroom => "unshared members leave too little local budget headroom",
             Self::WorldReserve => "unshared members leave less than 3 GiB for world data",
         }
@@ -1536,11 +1538,14 @@ pub(crate) fn shares_by_need(native_auto: bool, budget: u64, own: u64, non_alias
     if !by_need_budget(native_auto, budget) {
         return None;
     }
-    if !raw_title_armed && own > budget * SHARE_OVER / 100 {
-        return Some(ShareNeed::Size);
-    }
     let total = own.saturating_add(non_alias_local);
-    if total > budget * 85 / 100 {
+    if raw_title_armed {
+        if own > budget * RAW_SHARE_OVER / 100 {
+            return Some(ShareNeed::RawSize);
+        }
+    } else if own > budget * SHARE_OVER / 100 {
+        return Some(ShareNeed::Size);
+    } else if total > budget * 85 / 100 {
         return Some(ShareNeed::Headroom);
     }
     if budget < 9 << 30 && total.saturating_add(3 << 30) > budget {
@@ -1608,6 +1613,7 @@ const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// The percentage of the budget past which the members of the alias pool
 /// share memory on a constrained native Windows card ([`shares_by_need`]).
 const SHARE_OVER: u64 = 20;
+const RAW_SHARE_OVER: u64 = 35;
 
 /// The budget from which the alias pool no longer shares by what it needs
 /// ([`shares_by_need`]): 16 GB cards have budgets under this line; 20/24/32 GB
@@ -1731,12 +1737,18 @@ mod share_tests {
     use super::{ShareNeed, parse_alias_share_override, share_decision, shares_by_need};
 
     #[test]
-    fn raw_title_mode_keeps_own_memory_over_the_size_line() {
+    fn raw_title_mode_keeps_own_memory_until_the_pool_takes_a_third_of_the_budget() {
         let budget = 15209 << 20;
         let own = 3_441_229_824;
         assert_eq!(shares_by_need(true, budget, own, 0, false), Some(ShareNeed::Size));
         assert_eq!(shares_by_need(true, budget, own, 0, true), None);
-        assert_eq!(shares_by_need(true, budget, own, budget * 85 / 100, true), Some(ShareNeed::Headroom));
+        assert_eq!(shares_by_need(true, budget, own, budget * 85 / 100, true), None);
+        let quality = 4_086_038_528;
+        assert_eq!(shares_by_need(true, 15280 << 20, quality, 10900 << 20, true), None);
+        assert_eq!(shares_by_need(true, 12712 << 20, quality, 11019 << 20, true), None);
+        let native = 6_280_904_704;
+        assert_eq!(shares_by_need(true, 15179 << 20, native, 0, true), Some(ShareNeed::RawSize));
+        assert_ne!(ShareNeed::RawSize.why(), ShareNeed::Size.why());
         assert_eq!(shares_by_need(true, 8192 << 20, 2048 << 20, 3200 << 20, true), Some(ShareNeed::WorldReserve));
     }
 
