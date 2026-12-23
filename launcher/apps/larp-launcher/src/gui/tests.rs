@@ -2736,3 +2736,154 @@ fn large_pages_ui_renders_active_button_and_post_uac_states() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_sliders_knob_follows_the_mouse_and_its_arrows_step_by_one() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = on_graphics(d.path())?;
+    a.goto(Page::Display);
+    show(&mut a, "frame_rate")?;
+    let (id, i) = (row_id("frame_rate"), key("frame_rate"));
+    let part = |a: &AppState, part| {
+        a.hits
+            .iter()
+            .find(|h| h.node == id && h.part == part)
+            .map(|h| h.rect)
+            .context("part")
+    };
+    let value = |a: &AppState| ROWS[i].get(&a.cfg);
+    a.set_row(i, "0")?;
+    a.flush()?;
+    frame(&mut a)?;
+    let track = part(&a, Part::SliderTrack)?;
+    let scale = track.w / (TRACK_W + 2. * TRACK_GRAB);
+    // 1000 frames over the track: 5 each point.
+    let at = |fps: f32| track.x + (TRACK_GRAB + fps / 5.) * scale;
+    let y = track.y + 3.; // well above the line that is drawn
+    let bytes = fs::read(d.path().join("lmb.toml"))?;
+
+    // Taken beside its middle the knob does not jump, then goes along.
+    a.input(Input::Move(at(0.) + 4. * scale, y))?;
+    a.input(Input::Down(at(0.) + 4. * scale, y))?;
+    assert_eq!(value(&a), "0");
+    for fps in [5, 60, 145, 100] {
+        a.input(Input::Move(at(fps as f32) + 4. * scale, y))?;
+        assert_eq!(value(&a), fps.to_string());
+        frame(&mut a)?;
+    }
+    // Off the row, and past both ends of the track.
+    a.input(Input::Move(at(120.) + 4. * scale, y + 300.))?;
+    assert_eq!(value(&a), "120");
+    a.input(Input::Move(-50., y))?;
+    assert_eq!(value(&a), "0");
+    a.input(Input::Move(5000., y))?;
+    assert_eq!(value(&a), "1000");
+    a.input(Input::Move(at(145.) + 4. * scale, y))?;
+    // Saved when it is let go, not while it is held.
+    std::thread::sleep(Duration::from_millis(300));
+    a.poll()?;
+    assert_eq!(fs::read(d.path().join("lmb.toml"))?, bytes);
+    a.input(Input::Up(at(145.) + 4. * scale, y))?;
+    a.poll()?;
+    assert_ne!(fs::read(d.path().join("lmb.toml"))?, bytes);
+    a.input(Input::Move(at(500.), y))?;
+    assert_eq!((value(&a).as_str(), a.focus), ("145", id));
+
+    // One by one.
+    for (arrow, fps) in [
+        (Part::StepLeft, "144"),
+        (Part::StepRight, "145"),
+        (Part::StepRight, "146"),
+    ] {
+        frame(&mut a)?;
+        let r = part(&a, arrow)?;
+        let (x, y) = (r.x + r.w / 2., r.y + r.h / 2.);
+        a.input(Input::Down(x, y))?;
+        a.input(Input::Up(x, y))?;
+        assert_eq!(value(&a), fps);
+    }
+    // On its name nothing changes; elsewhere on the track the knob comes.
+    let row = part(&a, Part::Row)?;
+    a.input(Input::Down(row.x + 30., row.y + 30.))?;
+    a.input(Input::Up(row.x + 30., row.y + 30.))?;
+    assert_eq!(value(&a), "146");
+    a.input(Input::Down(at(400.), y))?;
+    a.input(Input::Up(at(400.), y))?;
+    assert_eq!(value(&a), "400");
+    // The window taken away while it is held: it stays, and is let go.
+    a.input(Input::Down(at(400.), y))?;
+    a.clear_pointer(false);
+    a.input(Input::Move(at(200.), y))?;
+    assert_eq!(value(&a), "400");
+    Ok(())
+}
+
+#[test]
+fn sliders_move_by_round_numbers_a_point_can_tell_apart() {
+    assert_eq!(slider_stride(0, 1000, 1), 5);
+    assert_eq!(slider_stride(0, 10000, 1), 50);
+    assert_eq!(slider_stride(0, 65536, 1), 500);
+    assert_eq!(slider_stride(80, 500, 1), 5);
+    assert_eq!(slider_stride(-12, 12, 1), 1);
+    assert_eq!(
+        (slider_arrow(0, 1000, 1), slider_arrow(0, 65536, 1)),
+        (1, 500)
+    );
+}
+
+#[test]
+fn reset_all_settings_asks_first_and_starts_over_but_for_the_game_folder() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Changed", |c| {
+        c.meta.game_dir = "/games/six".into();
+        c.meta.cache_epoch = "epoch".into();
+        c.launcher.allow_custom_binary = true;
+        c.ui.perf_overlay = "full".into();
+        c.controls.invert_y = true;
+        c.display.resolution = "2560x1440".into();
+        Ok(())
+    })?;
+    a.preset(4)?;
+    a.edit("Raw", |c| c.meta.console = "series-s".into())?;
+    a.flush()?;
+    let before = saved(&a)?;
+
+    a.goto(Page::Tools);
+    frame(&mut a)?;
+    click(&mut a, HISTORY)?;
+    frame(&mut a)?;
+    click(&mut a, SETTINGS_RESET)?;
+    assert!(a.settings_reset_armed());
+    assert_eq!(saved(&a)?, before, "asked first");
+    a.input(Input::Key(27))?;
+    assert!(!a.settings_reset_armed());
+    assert_eq!(a.page, Page::Snapshots);
+
+    click(&mut a, SETTINGS_RESET)?;
+    frame(&mut a)?;
+    click(&mut a, SETTINGS_RESET)?;
+    assert_eq!(a.page, Page::Setup(1));
+    let after = saved(&a)?;
+    let mut fresh = LmbConfig::default();
+    fresh.meta.game_dir = "/games/six".into();
+    fresh.meta.cache_epoch = "epoch".into();
+    fresh.launcher.allow_custom_binary = true;
+    let raw = fs::read_to_string(d.path().join("lmb.toml"))?;
+    assert_eq!(
+        after.document().to_toml(),
+        fresh.document().to_toml(),
+        "{raw}"
+    );
+    assert!(
+        !raw.contains("launcher_preset") && !raw.contains("raw_block"),
+        "{raw}"
+    );
+
+    // Taken back at once.
+    frame(&mut a)?;
+    click(&mut a, UNDO)?;
+    assert_eq!(saved(&a)?, before);
+    assert_eq!(a.page, Page::Home);
+    Ok(())
+}

@@ -1228,17 +1228,34 @@ impl AppState {
             Kind::Slider { min, max, .. } => {
                 let raw = row.value(&self.settings);
                 let v = raw.parse::<i64>().unwrap_or(min);
-                let track = Rect::new(r.right() - 330., r.y + 27., 200., 6.);
+                let track = Rect::new(r.right() - 380., r.y + 27., TRACK_W, 6.);
                 let f = ((v - min) as f32 / (max - min).max(1) as f32).clamp(0., 1.);
+                let left = Rect::new(track.x - TRACK_GRAB - 40., r.y + 10., 40., 40.);
+                let right = Rect::new(track.right() + TRACK_GRAB, r.y + 10., 40., 40.);
+                let held = self.drag.is_some_and(|d| d.row == i);
+                let knob = if held { 11. } else { TRACK_GRAB };
                 p.hit(id, Part::Row, r);
+                p.shape(left.inset(13., 12.), Shape::TriangleLeft, SUB);
+                p.shape(right.inset(13., 12.), Shape::TriangleRight, SUB);
                 p.rect(track, LINE, 3.);
                 p.rect(Rect::new(track.x, track.y, track.w * f, 6.), CYAN, 3.);
                 p.rect(
-                    Rect::new(track.x + track.w * f - 9., r.y + 21., 18., 18.),
+                    Rect::new(
+                        track.x + track.w * f - knob,
+                        r.y + 30. - knob,
+                        2. * knob,
+                        2. * knob,
+                    ),
                     WHITE,
-                    9.,
+                    knob,
                 );
-                p.hit(id, Part::SliderTrack, track);
+                p.hit(id, Part::StepLeft, left);
+                p.hit(id, Part::StepRight, right);
+                p.hit(
+                    id,
+                    Part::SliderTrack,
+                    Rect::new(track.x - TRACK_GRAB, r.y, TRACK_W + 2. * TRACK_GRAB, r.h),
+                );
                 p.text_right(
                     &row.label(&raw),
                     r.right() - 20.,
@@ -1685,7 +1702,11 @@ impl AppState {
                 "Save manager",
                 "Import, back up and restore saves".into(),
             ),
-            (HISTORY, "Snapshots", "Restore earlier settings".into()),
+            (
+                HISTORY,
+                "Snapshots & reset",
+                "Restore earlier settings or start fresh".into(),
+            ),
             (
                 OVERLAY_PAGE,
                 "Overlay & HUD",
@@ -2020,6 +2041,18 @@ impl AppState {
     }
     fn history(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Snapshots");
+        let armed = self.settings_reset_armed();
+        self.button(
+            p,
+            SETTINGS_RESET,
+            Rect::new(x + 952., y + 100., 280., 42.),
+            if armed {
+                "Click to confirm reset"
+            } else {
+                "Reset all settings"
+            },
+            armed,
+        );
         let rows: Vec<_> = self
             .snapshots
             .iter()

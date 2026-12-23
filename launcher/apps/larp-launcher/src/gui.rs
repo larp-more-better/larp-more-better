@@ -7,7 +7,7 @@ use larp_launcher::{
 };
 use larp_settings::{
     legacy,
-    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig},
+    lmb_config::{ADDON_ULTIMATE_EDITION, ADDON_VICE_CITY_PACK, LmbConfig, MetaConfig},
 };
 use larp_settings_core::{
     pipeline::EffectivePipeline,
@@ -167,6 +167,7 @@ const PRESET_EXPORT: u32 = 2047;
 const ALLOW_CUSTOM_EXE: u32 = 2048;
 const CACHE_PORTABLE: u32 = 2049;
 const HOME_DLC_ULTIMATE: u32 = 2050;
+const SETTINGS_RESET: u32 = 2081;
 const HOME_DLC_VICE_CITY: u32 = 2051;
 const LARGE_PAGES: u32 = 2052;
 const POWER_SETTINGS: u32 = 2054;
@@ -273,6 +274,44 @@ enum LargePageNotice {
     GrantedRebootAndRunAsAdmin,
     Canceled,
     Error(String),
+}
+/// A slider's track in the list, and how far beside its ends it can be
+/// grabbed: half its knob.
+const TRACK_W: f32 = 200.;
+const TRACK_GRAB: f32 = 9.;
+
+/// A slider whose knob is held: its row, its track on the screen and how far
+/// from the knob's middle it was taken.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    row: usize,
+    left: f32,
+    width: f32,
+    off: f32,
+}
+
+/// What a slider moves by under the mouse: its step, or the next round number
+/// of steps that a point of its track can tell apart.
+fn slider_stride(min: i64, max: i64, step: i64) -> i64 {
+    let mut round = step;
+    loop {
+        for by in [1, 2, 5] {
+            if (max - min) as f32 / (round * by) as f32 <= TRACK_W {
+                return round * by;
+            }
+        }
+        round *= 10;
+    }
+}
+
+/// What a step of a slider's arrows is: its own, if it takes no more than a
+/// thousand of them from end to end.
+fn slider_arrow(min: i64, max: i64, step: i64) -> i64 {
+    if max - min <= 1000 * step {
+        step
+    } else {
+        slider_stride(min, max, step)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InputMode {
@@ -388,6 +427,7 @@ pub struct AppState {
     page: Page,
     focus: u32,
     down: Option<(u32, Part)>,
+    drag: Option<Drag>,
     hover: Option<u32>,
     pointer: Option<(f32, f32)>,
     mode: InputMode,
@@ -425,6 +465,7 @@ pub struct AppState {
     ach_filter: AchievementFilter,
     ach_selected: usize,
     ach_reset_arm: Option<Instant>,
+    settings_reset_arm: Option<Instant>,
     developer_mode: Option<bool>,
     undo: Option<String>,
     message: String,
@@ -617,6 +658,7 @@ impl AppState {
             page: Page::Home,
             focus: PLAY,
             down: None,
+            drag: None,
             hover: None,
             pointer: None,
             mode: InputMode::Pointer,
@@ -653,6 +695,7 @@ impl AppState {
             ach_filter: AchievementFilter::All,
             ach_selected: 0,
             ach_reset_arm: None,
+            settings_reset_arm: None,
             developer_mode: developer_mode(),
             undo: None,
             message: String::new(),
@@ -1264,6 +1307,33 @@ impl AppState {
             Ok(())
         })
     }
+    pub(crate) fn settings_reset_armed(&self) -> bool {
+        self.settings_reset_arm
+            .is_some_and(|until| Instant::now() < until)
+    }
+    /// Every setting as on the first start, with its setup pages. What is not
+    /// a choice stays: where the game is, whether its `larp.exe` may be a
+    /// custom one, and where its shader cache is and what it was built for.
+    fn reset_settings(&mut self) -> Result<()> {
+        self.save_now("All settings reset", |cfg| {
+            let old = std::mem::take(&mut cfg.meta);
+            let custom = cfg.launcher.allow_custom_binary;
+            *cfg = LmbConfig::default();
+            cfg.launcher.allow_custom_binary = custom;
+            cfg.meta = MetaConfig {
+                schema_version: cfg.meta.schema_version,
+                profile: std::mem::take(&mut cfg.meta.profile),
+                console: std::mem::take(&mut cfg.meta.console),
+                setup_done: false,
+                ..old
+            };
+            Ok(())
+        })?;
+        let undo = self.undo.take();
+        self.goto(Page::Setup(1));
+        self.toast("All settings reset".into(), undo);
+        Ok(())
+    }
     fn preset(&mut self, i: usize) -> Result<()> {
         let preset = self.presets.get(i).context("Preset unavailable")?.clone();
         self.apply_template(&preset)
@@ -1508,8 +1578,13 @@ impl AppState {
                 let current = current.parse::<i64>().unwrap_or(min).clamp(min, max);
                 let value = match fraction {
                     Some(f) => {
-                        min + ((max - min) as f64 * f64::from(f) / step as f64).round() as i64
-                            * step
+                        let stride = slider_stride(min, max, step);
+                        if f >= 1. {
+                            max
+                        } else {
+                            min + ((max - min) as f64 * f64::from(f) / stride as f64).round() as i64
+                                * stride
+                        }
                     }
                     None => current + i64::from(dir) * step,
                 }
@@ -1519,6 +1594,9 @@ impl AppState {
                 } else {
                     value
                 };
+                if fraction.is_some() && value.to_string() == row.value(&self.settings) {
+                    return Ok(()); // held where it is
+                }
                 self.set_row(i, &value.to_string())
             }
             Kind::Text => {
@@ -1610,6 +1688,7 @@ impl AppState {
         self.scroll = 0.;
         self.springs.remove(&902);
         self.down = None;
+        self.drag = None;
         self.mask = 0;
         self.focus = match page {
             Page::Home | Page::Setup(3) => PLAY,
@@ -1788,7 +1867,10 @@ impl AppState {
             self.mod_delete_arm = None;
         }
         self.background_jobs();
-        if !self.external && self.pending.is_some_and(|due| Instant::now() >= due) {
+        if !self.external
+            && self.drag.is_none()
+            && self.pending.is_some_and(|due| Instant::now() >= due)
+        {
             self.flush()?;
         }
         if let Some(action) = self.poll_launch()? {
@@ -2645,6 +2727,9 @@ impl AppState {
         if id != ACH_RESET {
             self.ach_reset_arm = None;
         }
+        if id != SETTINGS_RESET {
+            self.settings_reset_arm = None;
+        }
         if !(ROW..TITLE).contains(&id) && !self.external {
             self.flush()?;
         }
@@ -2795,6 +2880,19 @@ impl AppState {
                     self.ach_reset_arm = Some(Instant::now() + Duration::from_secs(5));
                     self.toast(
                         "Click Reset again within 5s to confirm (backup saved)".into(),
+                        None,
+                    );
+                }
+            }
+            SETTINGS_RESET => {
+                self.require_settings_writer()?;
+                if self.settings_reset_armed() {
+                    self.settings_reset_arm = None;
+                    self.reset_settings()?;
+                } else {
+                    self.settings_reset_arm = Some(Instant::now() + Duration::from_secs(5));
+                    self.toast(
+                        "Click again within 5s to reset all settings (snapshot saved)".into(),
                         None,
                     );
                 }
@@ -3376,6 +3474,8 @@ impl AppState {
                 self.reload_cfg();
                 if id != UNDO {
                     self.snapshots = store::list_snapshots(&root)?;
+                } else if matches!(self.page, Setup(_)) && self.cfg.meta.setup_done {
+                    self.goto(Home); // a reset taken back
                 }
                 self.toast("Settings restored".into(), restored)
             }
@@ -3559,7 +3659,8 @@ impl AppState {
             }
             self.hover = None
         } else {
-            self.down = None
+            self.down = None;
+            self.drag = None
         }
     }
     pub fn prepare_close(&mut self) {
@@ -3692,6 +3793,45 @@ impl AppState {
             None => false,
         }
     }
+    /// Takes hold of a slider at `x`: by its knob, which then stays under the
+    /// mouse as it was taken, or elsewhere on its track, where the knob goes.
+    fn grab(&mut self, id: u32, track: Rect, x: f32) -> Result<()> {
+        let row = (id - ROW) as usize;
+        let Kind::Slider { min, max, .. } = ROWS[row].kind else {
+            return Ok(());
+        };
+        if self.launch.is_some() || !self.enabled(row) {
+            return Ok(());
+        }
+        let scale = track.w / (TRACK_W + 2. * TRACK_GRAB);
+        let (left, width) = (track.x + TRACK_GRAB * scale, TRACK_W * scale);
+        let value = ROWS[row]
+            .value(&self.settings)
+            .parse()
+            .unwrap_or(min)
+            .clamp(min, max);
+        let knob = left + width * (value - min) as f32 / (max - min).max(1) as f32;
+        let on_knob = (x - knob).abs() <= TRACK_GRAB * scale;
+        self.drag = Some(Drag {
+            row,
+            left,
+            width,
+            off: if on_knob { x - knob } else { 0. },
+        });
+        if on_knob { Ok(()) } else { self.slide(x) }
+    }
+    /// Moves the slider that is held to `x`.
+    fn slide(&mut self, x: f32) -> Result<()> {
+        let Some(d) = self.drag else {
+            return Ok(());
+        };
+        let share = ((x - d.off - d.left) / d.width).clamp(0., 1.);
+        let done = self.activate(ROW + d.row as u32, 1, Some(share));
+        if done.is_err() {
+            self.drag = None;
+        }
+        done.map(|_| ())
+    }
     pub fn input(&mut self, input: Input) -> Result<Action> {
         if let Input::DropFiles(paths) = input {
             let (presets, paths): (Vec<_>, Vec<_>) = paths
@@ -3730,6 +3870,21 @@ impl AppState {
             self.hover = None;
             self.mode = mode;
         }
+        if let Some(d) = self.drag {
+            match input {
+                Input::Move(x, _) => {
+                    self.slide(x)?;
+                    return Ok(Action::None);
+                }
+                Input::Up(x, _) => {
+                    let done = self.slide(x);
+                    (self.drag, self.down) = (None, None);
+                    self.focus = ROW + d.row as u32;
+                    return done.map(|()| Action::None);
+                }
+                _ => self.drag = None,
+            }
+        }
         let hit = |x, y| self.hits.test(x, y, self.displayed, self.mask);
         if let Input::Down(x, y) | Input::Up(x, y) = input {
             self.hover = hit(x, y).map(|h| h.node);
@@ -3745,7 +3900,14 @@ impl AppState {
                 return Ok(Action::None);
             }
             Input::Down(x, y) => {
-                self.down = hit(x, y).map(|h| (h.node, h.part));
+                let h = hit(x, y);
+                self.down = h.map(|h| (h.node, h.part));
+                if let Some(h) = h.filter(|h| h.part == Part::SliderTrack) {
+                    self.commit_edits(false)?;
+                    self.search_focused = false;
+                    self.focus = h.node;
+                    self.grab(h.node, h.rect, x)?;
+                }
                 return Ok(Action::None);
             }
             Input::Up(x, y) => {
@@ -3781,12 +3943,16 @@ impl AppState {
                     }
                     return self.input(Input::Key(if h.part == Part::StepLeft { 37 } else { 39 }));
                 }
-                return self.activate(
-                    h.node,
-                    if h.part == Part::StepLeft { -1 } else { 1 },
-                    (h.part == Part::SliderTrack)
-                        .then(|| ((x - h.rect.x) / h.rect.w).clamp(0., 1.)),
-                );
+                let mut dir = if h.part == Part::StepLeft { -1 } else { 1 };
+                if let Some(row) = h.node.checked_sub(ROW).and_then(|i| ROWS.get(i as usize))
+                    && let Kind::Slider { min, max, step, .. } = row.kind
+                {
+                    if !matches!(h.part, Part::StepLeft | Part::StepRight) {
+                        return Ok(Action::None); // beside its track and arrows
+                    }
+                    dir *= (slider_arrow(min, max, step) / step) as i32;
+                }
+                return self.activate(h.node, dir, None);
             }
             Input::Search => {
                 if self.launch.is_none()
@@ -3928,6 +4094,10 @@ impl AppState {
             }
             if self.page == Page::Mods && self.mod_delete_arm.take().is_some() {
                 self.toast("Delete canceled".into(), None);
+                return Ok(Action::None);
+            }
+            if self.page == Page::Snapshots && self.settings_reset_arm.take().is_some() {
+                self.toast("Reset canceled".into(), None);
                 return Ok(Action::None);
             }
             if self.page == Page::Achievements && self.ach_reset_arm.take().is_some() {

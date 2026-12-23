@@ -32,7 +32,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Interface, w},
+    core::{HSTRING, Interface, PCWSTR, w},
 };
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -492,6 +492,8 @@ impl Surface {
                 lpszClassName: class,
                 lpfnWndProc: Some(proc),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
+                // The program's own icon (`1 ICON` of build.rs), where it has one.
+                hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
