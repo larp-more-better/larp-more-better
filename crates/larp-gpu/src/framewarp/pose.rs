@@ -287,6 +287,16 @@ impl MouseHistory {
     }
 }
 
+impl Input {
+    /// Seconds from the title's turn of the camera drawn with this input to
+    /// `now_us`: the stick has gone on turning for that long. The input itself
+    /// is sampled where the frame is recorded, most of a frame later.
+    fn since_look(&self, now_us: u64) -> Option<f64> {
+        let before = self.time_us.checked_sub(self.look_us)?;
+        (self.look_us != 0 && before < 100_000).then(|| now_us.saturating_sub(self.look_us) as f64 / 1e6)
+    }
+}
+
 // Pose conditioning adapted from tomk134/vodka-fw via vodka@0f331e0
 // (GPL-3.0-or-later).
 pub(super) struct Conditioning {
@@ -515,6 +525,7 @@ impl Motion {
         if late_elapsed > 0.120 {
             return out;
         }
+        let since_look = b.input.since_look(now.time_us).unwrap_or(late_elapsed);
         let elapsed = (late_us + (1.0 - t) * interval) / 1e6;
         // Validate each stamp's anchor against its own capture timestamp so
         // 30-45 FPS frames do not falsely invalidate `a`'s anchor (`#109`).
@@ -570,7 +581,7 @@ impl Motion {
             let fade = slow_fade(mouse_speed);
             (mouse_bridge, mouse_lead.map(|axis| axis * fade))
         } else {
-            let stick = stick_lead(now.stick, b.input.stick, self.omega, late_elapsed);
+            let stick = stick_lead(now.stick, b.input.stick, self.omega, since_look);
             if stick != [0.0; 2] {
                 ([(1.0 - t) * view_delta[0], (1.0 - t) * view_delta[1]], stick)
             } else {
@@ -582,7 +593,7 @@ impl Motion {
             b.input,
             now.time_us,
             frame_seconds,
-            late_elapsed,
+            since_look,
             lead,
             limit,
             kept,
@@ -741,6 +752,15 @@ impl Default for Prediction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stick_leads_from_the_turn_of_the_camera() {
+        let input = |time_us, look_us| Input { time_us, look_us, ..Input::default() };
+        assert_eq!(input(50_000, 30_000).since_look(55_000), Some(0.025));
+        assert_eq!(input(50_000, 0).since_look(55_000), None); // the title was never asked
+        assert_eq!(input(50_000, 51_000).since_look(55_000), None); // the next frame's
+        assert_eq!(input(250_000, 30_000).since_look(255_000), None); // a menu's
+    }
 
     #[test]
     fn slow_turn_fade_is_zero_below_one_degree_per_second() {
@@ -909,6 +929,7 @@ mod tests {
                 anchor: a_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: 100_000,
                 gameplay: true,
                 first_person: false,
@@ -924,6 +945,7 @@ mod tests {
                 anchor: b_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: 133_000,
                 gameplay: true,
                 first_person: false,
@@ -945,6 +967,7 @@ mod tests {
                 anchor: b_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: 133_000 + (step as u64) * 11_000,
                 gameplay: true,
                 first_person: false,
@@ -977,6 +1000,7 @@ mod tests {
                 anchor: a_anchor,
                 stick: [0.85, 0.0],
                 stick_age_us: 2_000,
+                look_us: 0,
                 time_us: 100_000,
                 gameplay: true,
                 first_person: false,
@@ -992,6 +1016,7 @@ mod tests {
                 anchor: b_anchor,
                 stick: [0.85, 0.0],
                 stick_age_us: 2_000,
+                look_us: 0,
                 time_us: 133_333,
                 gameplay: true,
                 first_person: false,
@@ -1014,6 +1039,7 @@ mod tests {
                 anchor: now_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: now_t,
                 gameplay: true,
                 first_person: false,
@@ -1041,6 +1067,7 @@ mod tests {
                 anchor: MouseAnchor::default(),
                 stick: [0.85, 0.0],
                 stick_age_us: 1_500,
+                look_us: 0,
                 time_us: 150_000 + u64::from(step) * 11_000,
                 gameplay: true,
                 first_person: false,
@@ -1072,6 +1099,7 @@ mod tests {
                 anchor: a_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: 100_000,
                 gameplay: true,
                 first_person: false,
@@ -1087,6 +1115,7 @@ mod tests {
                 anchor: b_anchor,
                 stick: [0.0, 0.0],
                 stick_age_us: 0,
+                look_us: 0,
                 time_us: 133_000,
                 gameplay: true,
                 first_person: false,
@@ -1104,6 +1133,7 @@ mod tests {
             anchor: b_anchor,
             stick: [0.0, 0.0],
             stick_age_us: 0,
+            look_us: 0,
             time_us: 165_000,
             gameplay: true,
             first_person: false,
@@ -1211,6 +1241,7 @@ mod tests {
                         input: Input {
                             stick: [0.85, 0.0],
                             stick_age_us: 1_500,
+                            look_us: 0,
                             time_us: t_a,
                             gameplay: true,
                             ..Input::default()
@@ -1221,6 +1252,7 @@ mod tests {
                         input: Input {
                             stick: [0.85, 0.0],
                             stick_age_us: 1_500,
+                            look_us: 0,
                             time_us: t_b,
                             gameplay: true,
                             ..Input::default()
@@ -1235,6 +1267,7 @@ mod tests {
                         let now = Input {
                             stick: [0.85, 0.0],
                             stick_age_us: 1_500,
+                            look_us: 0,
                             time_us: now_us,
                             gameplay: true,
                             ..Input::default()

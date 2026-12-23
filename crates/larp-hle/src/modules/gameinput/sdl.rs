@@ -749,6 +749,7 @@ impl Thread<'_> {
                 lock(&self.shared.rumble)[slot] = None;
                 snapshot[slot] = None;
             }
+            host::ps_slot(slot, id.unwrap_or(u64::MAX));
             let Some(id) = id else { continue };
             let Some((_, state)) = connected.iter().find(|(pad, _)| *pad == id) else {
                 continue;
@@ -780,6 +781,9 @@ impl Thread<'_> {
                 continue;
             };
             let raw = Raw::read(&self.api, pad.gamepad, pad.kind, pad.touch_counts);
+            if larp_gpu::framewarp::wanted() {
+                super::publish_stick(slot, Some(&raw.state()));
+            }
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);

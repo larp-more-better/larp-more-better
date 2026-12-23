@@ -2157,7 +2157,8 @@ mod host {
         }
     }
 
-    fn ps_slot(slot: usize, id: u64) {
+    /// Notes whose reports [`late_hid`] publishes for the slot; `u64::MAX`: none's.
+    pub(super) fn ps_slot(slot: usize, id: u64) {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
             ACTIVITY.gone(slot);
             if larp_gpu::framewarp::wanted() { super::LIVE_STICK[slot].1.store(0, Ordering::Release); }

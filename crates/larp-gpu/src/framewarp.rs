@@ -238,6 +238,8 @@ pub struct Input {
     pub anchor: MouseAnchor,
     pub stick: [f64; 2],
     pub stick_age_us: u64,
+    /// When the title last turned its camera by the player's input; 0: not known.
+    pub look_us: u64,
     pub gameplay: bool,
     pub first_person: bool,
     pub vehicle: bool,

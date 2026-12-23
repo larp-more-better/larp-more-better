@@ -370,6 +370,7 @@ fn warp_input() -> larp_gpu::framewarp::Input {
     larp_gpu::framewarp::Input {
         time_us, mouse_us, mouse: [x, y], mouse_phase: phase, anchor: TICK_ANCHOR.read(),
         stick, stick_age_us: crate::modules::gameinput::late_stick_age(stick_us),
+        look_us: LAST_LOOK_US.load(Ordering::Relaxed),
         gameplay, first_person: crate::firstperson::on(),
         vehicle: gameplay && crate::vehicle::seat() != crate::vehicle::Seat::None,
     }
