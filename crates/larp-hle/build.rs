@@ -384,13 +384,23 @@ fn archive(objects: &[PathBuf], lib: &Path) {
     assert!(status.success(), "libopus: {archiver} failed");
 }
 
+/// A path as it is usually written. Windows gives a canonical one with the
+/// prefix `\\?\`, in which `/` is no separator: clang then finds no header
+/// that is included with one ("x86/celt_lpc_sse.h").
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
+        _ => path,
+    }
+}
+
 fn build_opus(compiler: Compiler, out_dir: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("third-party")
         .join("opus-1.5.2");
-    let root = root.canonicalize().unwrap_or(root);
+    let root = root.canonicalize().map_or(root, plain_path);
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),
