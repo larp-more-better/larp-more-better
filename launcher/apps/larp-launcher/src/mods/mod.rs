@@ -4,6 +4,7 @@
 //! and crash-safe Clean Session proxy stashing.
 
 pub mod inventory;
+pub mod menyoo;
 pub mod pe;
 pub mod router;
 pub mod vise;
@@ -86,6 +87,68 @@ impl ViseStatus {
     }
 }
 
+/// What Menyoo's package can install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MenyooKind {
+    Trainer,
+    Online,
+    Both,
+}
+
+impl MenyooKind {
+    pub const ALL: [Self; 3] = [Self::Trainer, Self::Online, Self::Both];
+
+    /// Menyoo's own name for it, as in `install_mode.txt` and the package's `bins\\` folders.
+    pub fn mode(self) -> &'static str {
+        match self {
+            Self::Trainer => "trainer",
+            Self::Online => "online",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn from_mode(mode: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.mode().eq_ignore_ascii_case(mode))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trainer => "Trainer (offline)",
+            Self::Online => "Online Co-Op",
+            Self::Both => "Both",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenyooStatus {
+    pub installed: bool,
+    pub enabled: bool,
+    pub version: String,
+    pub kind: Option<MenyooKind>,
+    pub chaos_pack: bool,
+    /// The key that opens the menu, as its config has it now.
+    pub open_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenyooReleaseInfo {
+    pub version: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_sha256: Option<String>,
+    pub checksums_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenyooResult {
+    pub version: String,
+    pub kind: MenyooKind,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViseReleaseInfo {
     pub tag: String,
@@ -123,6 +186,17 @@ pub struct ModEntry {
     pub shadowed_by: Option<String>,
     pub dual_copy: bool,
     pub is_dir: bool,
+}
+
+impl ModEntry {
+    /// The name to show; `name` is the file name that toggling and deleting work with.
+    pub fn title(&self) -> &str {
+        if self.loader == inventory::MENYOO {
+            inventory::MENYOO
+        } else {
+            &self.name
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +244,8 @@ pub struct ModConflict {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModInventory {
+    pub menyoo: MenyooStatus,
+    pub menyoo_rollback: Option<String>,
     pub vise: ViseStatus,
     pub vise_menu_enabled: Option<bool>,
     pub vise_rollback_version: Option<String>,

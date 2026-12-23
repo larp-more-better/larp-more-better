@@ -1492,6 +1492,12 @@ fn is_protected_user_path(rel: &Path) -> bool {
             || child == "scripts"
             || child == "mods"
             || child.starts_with("dxgi.dll")
+            || child.starts_with("version.dll")
+            || child == "dxgi_chain.dll"
+            || child == "optiscaler.dll"
+            || child.starts_with("menyoo")
+            || child == "update-menyoo.cmd"
+            || child == "uninstall-menyoo.cmd"
             || child.starts_with("d3d12.dll")
             || child.starts_with("reshade")
             || child == "reshade-presets"
@@ -3147,6 +3153,9 @@ mod tests {
             "bin/ReShade.ini",
             "bin/reshade-presets/custom.ini",
             "bin/hdr-larp.addon64",
+            "bin/menyooStuff/menyooConfig.ini",
+            "bin/Menyoo-Backup-1797881345/menyooConfig.ini",
+            "bin/Uninstall-Menyoo.cmd",
             "achievements.json",
             "achievements.txt",
             "achievements-catalog.tsv",

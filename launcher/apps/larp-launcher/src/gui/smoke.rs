@@ -523,6 +523,124 @@ fn mods_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
 }
 
 #[test]
+fn menyoo_card_asks_before_it_acts() -> Result<()> {
+    use mods::{MenyooKind, MenyooStatus};
+    let dir = tempfile::tempdir()?;
+    let mut a = fixture(dir.path(), None, dir.path().join("art"))?;
+    let shots = std::env::var_os("LARP_MODS_SHOTS").map(PathBuf::from);
+    a.goto(Page::Mods);
+    ensure!(a.focus == MENYOO_MAIN && a.releases_job.is_none());
+    let check = |a: &mut AppState, name: &str| -> Result<()> {
+        for (w, h) in [(1280, 800), (1024, 680)] {
+            a.paint(OutputSpec::new(w, h, 1))?;
+            a.soft_publish();
+            if let Some(out) = shots.as_ref().filter(|_| w == 1280) {
+                larp_ui::soft::write_png(&a.software(), &out.join(format!("{name}.png")))?;
+            }
+            for hit in a
+                .hits
+                .iter()
+                .filter(|x| x.part != Part::Label && x.slot & a.mask != 0)
+            {
+                let (cx, cy) = (hit.rect.x + hit.rect.w * 0.5, hit.rect.y + hit.rect.h * 0.5);
+                // A row half scrolled out of the list is not covered, only cut.
+                if !hit.clip.contains(cx, cy) {
+                    continue;
+                }
+                let got = a.hits.test(cx, cy, a.displayed, a.mask);
+                ensure!(
+                    got.is_some_and(|g| g.node == hit.node && g.part == hit.part),
+                    "{name}: covered hit {} at {w}x{h}",
+                    hit.node
+                );
+            }
+        }
+        Ok(())
+    };
+    check(&mut a, "1_not_installed")?;
+    a.activate(MENYOO_MAIN, 1, None)?;
+    ensure!(a.task.is_none(), "Install must ask for the type first");
+    a.activate(MENYOO_CHAOS, 1, None)?;
+    ensure!(matches!(
+        a.menyoo_step,
+        Some(MenyooStep::Choose { chaos: true, .. })
+    ));
+    check(&mut a, "2_choose")?;
+    a.activate(MENYOO_CANCEL, 1, None)?;
+    ensure!(a.menyoo_step.is_none() && a.task.is_none());
+
+    a.mod_inv.menyoo = MenyooStatus {
+        installed: true,
+        enabled: true,
+        version: "4.3.2".into(),
+        kind: Some(MenyooKind::Trainer),
+        chaos_pack: false,
+        open_key: "Insert".into(),
+    };
+    a.mod_inv.menyoo_rollback = Some("4.3.1".into());
+    a.mod_inv.vise = mods::ViseStatus::Active {
+        version: "0.8.0".into(),
+    };
+    a.mod_inv.vise_menu_enabled = Some(true);
+    for (i, name) in ["dxgi.dll", "vise-menu.asi", "b.asi", "c.asi", "d.asi"]
+        .iter()
+        .enumerate()
+    {
+        a.mod_inv.mods.push(mods::ModEntry {
+            id: name.to_string(),
+            name: name.to_string(),
+            kind: mods::ModKind::Trainer,
+            enabled: true,
+            path: name.into(),
+            display_dir: "bin\\".into(),
+            loader: if i == 0 {
+                mods::inventory::MENYOO
+            } else {
+                "VISE Core"
+            }
+            .into(),
+            size_bytes: 9_748_992,
+            file_count: 1,
+            description: if i == 0 {
+                "dxgi.dll · Menyoo in-game menu"
+            } else {
+                "Plugin"
+            }
+            .into(),
+            sha256_prefix: None,
+            protected: false,
+            shadowed_by: None,
+            dual_copy: false,
+            is_dir: false,
+        });
+    }
+    let latest = |version: &str| {
+        Some(mods::MenyooReleaseInfo {
+            version: version.into(),
+            asset_name: String::new(),
+            asset_url: String::new(),
+            asset_sha256: None,
+            checksums_url: String::new(),
+        })
+    };
+    a.menyoo_latest = latest("4.3.2");
+    ensure!(a.menyoo_update().is_none());
+    check(&mut a, "3_installed")?;
+    a.menyoo_latest = latest("4.3.10");
+    check(&mut a, "4_update")?;
+    a.activate(MENYOO_MAIN, 1, None)?;
+    ensure!(a.menyoo_step == Some(MenyooStep::Update) && a.task.is_none());
+    check(&mut a, "5_update_confirm")?;
+    a.input(Input::Key(27))?;
+    ensure!(a.menyoo_step.is_none() && a.page == Page::Mods);
+    a.activate(MENYOO_TYPE, 1, None)?;
+    check(&mut a, "6_change_type")?;
+    a.activate(MENYOO_UNINSTALL, 1, None)?;
+    ensure!(a.task.is_none(), "Uninstall must ask first");
+    check(&mut a, "7_uninstall")
+}
+
+#[test]
 fn achievements_page_smoke_1280_and_1024_has_zero_covered_hits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

@@ -178,6 +178,16 @@ const MFG_INSTALL: u32 = 2058;
 const MFG_REMOVE: u32 = 2059;
 const HEALTH_ROW: u32 = 2060;
 const MFG_DOWNLOAD: u32 = 2080;
+const MENYOO_MAIN: u32 = 2082;
+const MENYOO_ZIP: u32 = 2083;
+const MENYOO_TYPE: u32 = 2084;
+const MENYOO_ROLLBACK: u32 = 2085;
+const MENYOO_UNINSTALL: u32 = 2086;
+const MENYOO_SWITCH: u32 = 2087;
+const MENYOO_CHAOS: u32 = 2088;
+const MENYOO_CONFIRM: u32 = 2089;
+const MENYOO_CANCEL: u32 = 2090;
+const MENYOO_KIND: u32 = 2091;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
@@ -242,6 +252,7 @@ pub enum Action {
     PickCache,
     PickSave,
     PickModFiles,
+    PickMenyooZip,
     PickViseZip,
     PickPresetImport,
     PickMfgUnlocker,
@@ -333,6 +344,10 @@ enum Job {
     OldCache(u64),
     Imported(saves::ImportResult),
     Backup(Option<PathBuf>),
+    MenyooInstalled(mods::MenyooResult),
+    MenyooChecked(mods::MenyooReleaseInfo),
+    MenyooRolledBack(String),
+    MenyooUninstalled(PathBuf),
     ViseInstalled(mods::ViseInstallResult),
     ViseChecked(mods::ViseReleaseInfo),
     ViseRolledBack(String),
@@ -340,6 +355,24 @@ enum Job {
     MfgDownloaded(mfg_unlocker::DownloadedUnlocker),
     AchievementsImported(achievements::ImportResult),
 }
+/// Where the Menyoo package comes from once its type is chosen.
+#[derive(Clone, Debug, PartialEq)]
+enum MenyooSource {
+    Latest,
+    SameVersion,
+    Zip(PathBuf),
+}
+/// A question open on the Menyoo card.
+#[derive(Clone, Debug, PartialEq)]
+enum MenyooStep {
+    Choose { source: MenyooSource, chaos: bool },
+    Update,
+    Uninstall,
+}
+type ModReleases = (
+    Result<mods::MenyooReleaseInfo>,
+    Result<mods::ViseReleaseInfo>,
+);
 struct Task {
     worker: std::thread::JoinHandle<Result<Job>>,
     label: &'static str,
@@ -461,6 +494,10 @@ pub struct AppState {
     mod_selected: usize,
     mod_delete_arm: Option<(String, Instant)>,
     vise_latest: Option<mods::ViseReleaseInfo>,
+    menyoo_latest: Option<mods::MenyooReleaseInfo>,
+    menyoo_step: Option<MenyooStep>,
+    releases_job: Option<std::thread::JoinHandle<ModReleases>>,
+    releases_checked: Option<Instant>,
     achievements: achievements::AchievementsSnapshot,
     ach_filter: AchievementFilter,
     ach_selected: usize,
@@ -691,6 +728,10 @@ impl AppState {
             mod_selected: 0,
             mod_delete_arm: None,
             vise_latest: None,
+            menyoo_latest: None,
+            menyoo_step: None,
+            releases_job: None,
+            releases_checked: None,
             achievements: achievements::AchievementsSnapshot::default(),
             ach_filter: AchievementFilter::All,
             ach_selected: 0,
@@ -1708,8 +1749,10 @@ impl AppState {
             | Page::PreLaunch => self.first_row(),
             Page::Mods => {
                 self.mod_delete_arm = None;
+                self.menyoo_step = None;
                 self.refresh_mods();
-                MOD_VISE_INSTALL
+                self.check_mod_releases();
+                MENYOO_MAIN
             }
             Page::Tools => {
                 self.refresh_cache_size();
@@ -1785,6 +1828,163 @@ impl AppState {
         });
         Ok(())
     }
+    /// Look for new Menyoo and VISE versions when the Mods page opens, at most every half hour.
+    /// It only tells; installing always needs a click.
+    fn check_mod_releases(&mut self) {
+        let recent = self
+            .releases_checked
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1800));
+        if self.smoke || recent || self.releases_job.is_some() || !self.writable() {
+            return;
+        }
+        self.releases_checked = Some(Instant::now());
+        let http = self.http.clone();
+        let vise_url = self.cfg.mods.vise_release_url.clone();
+        self.releases_job = std::thread::Builder::new()
+            .spawn(move || {
+                (
+                    mods::menyoo::check_latest(&*http),
+                    mods::vise::check_latest_vise(&vise_url, &*http),
+                )
+            })
+            .ok();
+    }
+    fn poll_mod_releases(&mut self) {
+        if !self.releases_job.as_ref().is_some_and(|j| j.is_finished()) {
+            return;
+        }
+        let Ok((menyoo, vise)) = self.releases_job.take().unwrap().join() else {
+            return;
+        };
+        match menyoo {
+            Ok(info) => self.menyoo_latest = Some(info),
+            Err(e) => self.log(&format!("Menyoo update check failed: {e:#}")),
+        }
+        match vise {
+            Ok(info) => self.vise_latest = Some(info),
+            Err(e) => self.log(&format!("VISE update check failed: {e:#}")),
+        }
+    }
+    /// The newer Menyoo version, if one is known.
+    pub(crate) fn menyoo_update(&self) -> Option<&str> {
+        let latest = &self.menyoo_latest.as_ref()?.version;
+        let now = &self.mod_inv.menyoo;
+        (now.installed && mods::menyoo::is_newer(latest, &now.version)).then_some(latest)
+    }
+    fn ask_menyoo(&mut self, step: MenyooStep) {
+        self.focus = match step {
+            MenyooStep::Choose { .. } => MENYOO_KIND,
+            _ => MENYOO_CANCEL,
+        };
+        self.menyoo_step = Some(step);
+    }
+    fn choose_menyoo(&mut self, source: MenyooSource) {
+        let chaos = self.mod_inv.menyoo.chaos_pack;
+        self.ask_menyoo(MenyooStep::Choose { source, chaos });
+    }
+    fn install_menyoo(&mut self, source: MenyooSource, choice: mods::menyoo::Choice) -> Result<()> {
+        ensure!(self.writable(), "Read only");
+        launch::ensure_idle(&self.root)?;
+        let root = self.root.clone();
+        let http = self.http.clone();
+        let version = self.mod_inv.menyoo.version.clone();
+        self.start("Installing Menyoo", move |p| {
+            launch::ensure_idle(&root)?;
+            let online = |version| mods::menyoo::install_online(&root, version, choice, &*http, &p);
+            Ok(Job::MenyooInstalled(match &source {
+                MenyooSource::Latest => online(None)?,
+                MenyooSource::SameVersion => online(Some(version.as_str()))?,
+                MenyooSource::Zip(path) => mods::menyoo::install_zip(&root, path, choice)?,
+            }))
+        })
+    }
+    /// A Menyoo ZIP from the file picker or dropped on the window: ask for the type first.
+    pub fn open_menyoo_zip(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(self.writable(), "Read only");
+        ensure!(
+            mods::menyoo::is_menyoo_zip(&path),
+            "Not a complete Menyoo package; choose Menyoo-DX12-v…-Windows-x64.zip"
+        );
+        self.choose_menyoo(MenyooSource::Zip(path));
+        Ok(())
+    }
+    fn menyoo_action(&mut self, id: u32) -> Result<Action> {
+        ensure!(self.writable(), "Read only");
+        ensure!(self.task.is_none(), "Wait for the current operation");
+        let root = self.root.clone();
+        let now = self.mod_inv.menyoo.clone();
+        match id {
+            MENYOO_MAIN if !now.installed => self.choose_menyoo(MenyooSource::Latest),
+            MENYOO_MAIN if self.menyoo_update().is_some() => self.ask_menyoo(MenyooStep::Update),
+            MENYOO_MAIN => {
+                let http = self.http.clone();
+                self.start("Checking Menyoo release", move |_| {
+                    Ok(Job::MenyooChecked(mods::menyoo::check_latest(&*http)?))
+                })?;
+            }
+            MENYOO_ZIP => return Ok(Action::PickMenyooZip),
+            MENYOO_TYPE => self.choose_menyoo(MenyooSource::SameVersion),
+            MENYOO_CHAOS => {
+                if let Some(MenyooStep::Choose { chaos, .. }) = &mut self.menyoo_step {
+                    *chaos = !*chaos;
+                }
+            }
+            MENYOO_CANCEL => {
+                self.menyoo_step = None;
+                self.focus = MENYOO_MAIN;
+            }
+            MENYOO_KIND..=2093 => {
+                let kind = mods::MenyooKind::ALL[(id - MENYOO_KIND) as usize];
+                if let Some(MenyooStep::Choose { source, chaos }) = self.menyoo_step.take() {
+                    self.focus = MENYOO_MAIN;
+                    let chaos_pack = chaos && kind != mods::MenyooKind::Online;
+                    self.install_menyoo(source, mods::menyoo::Choice { kind, chaos_pack })?;
+                }
+            }
+            MENYOO_CONFIRM => {
+                self.focus = MENYOO_MAIN;
+                match self.menyoo_step.take() {
+                    // An unknown type cannot be kept, so it is asked for.
+                    Some(MenyooStep::Update) => match now.kind {
+                        Some(kind) => self.install_menyoo(
+                            MenyooSource::Latest,
+                            mods::menyoo::Choice {
+                                kind,
+                                chaos_pack: now.chaos_pack,
+                            },
+                        )?,
+                        None => self.choose_menyoo(MenyooSource::Latest),
+                    },
+                    Some(MenyooStep::Uninstall) => {
+                        launch::ensure_idle(&root)?;
+                        self.start("Uninstalling Menyoo", move |_| {
+                            launch::ensure_idle(&root)?;
+                            Ok(Job::MenyooUninstalled(mods::menyoo::uninstall(&root)?))
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            MENYOO_ROLLBACK => {
+                launch::ensure_idle(&root)?;
+                self.start("Rolling back Menyoo", move |_| {
+                    launch::ensure_idle(&root)?;
+                    Ok(Job::MenyooRolledBack(mods::menyoo::rollback(&root)?))
+                })?;
+            }
+            MENYOO_UNINSTALL => self.ask_menyoo(MenyooStep::Uninstall),
+            MENYOO_SWITCH => {
+                launch::ensure_idle(&root)?;
+                let on = mods::menyoo::toggle(&root, !now.enabled)?;
+                self.refresh_mods();
+                self.recheck();
+                let state = if on { "enabled" } else { "disabled" };
+                self.toast(format!("Menyoo {state}"), None);
+            }
+            _ => {}
+        }
+        Ok(Action::None)
+    }
     fn background_jobs(&mut self) {
         if self.probe.as_ref().is_some_and(|p| p.is_finished()) {
             match self
@@ -1804,6 +2004,7 @@ impl AppState {
             self.start_health();
         }
         self.poll_catalog_carry();
+        self.poll_mod_releases();
         if self.health_job.as_ref().is_some_and(|j| j.is_finished()) {
             match self.health_job.take().unwrap().join() {
                 Ok(Ok(report)) => self.health = Some(report),
@@ -2056,6 +2257,45 @@ impl AppState {
                     },
                     None,
                 )
+            }
+            Job::MenyooInstalled(res) => {
+                self.refresh_mods();
+                self.recheck();
+                let off = if res.enabled {
+                    ""
+                } else {
+                    " · still switched off"
+                };
+                self.toast(
+                    format!(
+                        "Menyoo v{} installed · {}{off}",
+                        res.version,
+                        res.kind.label()
+                    ),
+                    None,
+                );
+            }
+            Job::MenyooChecked(info) => {
+                self.menyoo_latest = Some(info);
+                let msg = match self.menyoo_update() {
+                    Some(v) => format!("Menyoo v{v} available — click Update to install"),
+                    None => format!("Menyoo is up to date (v{})", self.mod_inv.menyoo.version),
+                };
+                self.toast(msg, None);
+            }
+            Job::MenyooRolledBack(ver) => {
+                self.refresh_mods();
+                self.recheck();
+                self.toast(format!("Menyoo v{ver} is back"), None);
+            }
+            Job::MenyooUninstalled(backup) => {
+                self.refresh_mods();
+                self.recheck();
+                let name = backup.file_name().unwrap_or_default().to_string_lossy();
+                self.toast(
+                    format!("Menyoo uninstalled · settings kept in bin\\{name}"),
+                    None,
+                );
             }
             Job::ViseInstalled(res) => {
                 self.refresh_mods();
@@ -2518,6 +2758,11 @@ impl AppState {
     pub fn import_mods(&mut self, paths: Vec<PathBuf>) -> Result<()> {
         ensure!(self.writable(), "Read only");
         ensure!(!paths.is_empty(), "No files selected");
+        if let [path] = paths.as_slice()
+            && mods::menyoo::is_menyoo_zip(path)
+        {
+            return self.open_menyoo_zip(path.clone());
+        }
         let root = self.root.clone();
         let cfg = self.cfg.clone();
         self.start("Importing mods", move |_| {
@@ -2936,6 +3181,7 @@ impl AppState {
                     },
                 )?;
             }
+            MENYOO_MAIN..=2093 => return self.menyoo_action(id),
             MOD_VISE_INSTALL => {
                 ensure!(self.writable(), "Read only");
                 let http = self.http.clone();
@@ -4090,6 +4336,10 @@ impl AppState {
                 self.settings_search.clear();
                 self.scroll = 0.;
                 self.focus = self.first_row();
+                return Ok(Action::None);
+            }
+            if self.page == Page::Mods && self.menyoo_step.take().is_some() {
+                self.focus = MENYOO_MAIN;
                 return Ok(Action::None);
             }
             if self.page == Page::Mods && self.mod_delete_arm.take().is_some() {

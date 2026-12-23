@@ -9,7 +9,9 @@ use super::{
 };
 use larp_launcher::mods::{ConflictSeverity, ModKind, ViseStatus};
 
-pub(crate) const MODS_LIST_TOP: f32 = 340.;
+/// Height the Menyoo card adds above everything else in the left column.
+const MENYOO_CARD: f32 = 122.;
+pub(crate) const MODS_LIST_TOP: f32 = 340. + MENYOO_CARD;
 pub(crate) const MODS_LIST_BOTTOM: f32 = 746.;
 pub(crate) const MODS_ROW_H: f32 = 64.;
 pub(crate) const MODS_ROW_STRIDE: f32 = 70.;
@@ -85,12 +87,135 @@ impl AppState {
     }
 
     pub(crate) fn paint_mods(&mut self, p: &mut Painter, x: f32, y: f32) {
-        self.paint_vise_card(p, x, y);
-        self.paint_mods_action_bar(p, x, y);
-        self.paint_mods_filters(p, x, y);
+        self.paint_menyoo_card(p, x, y);
+        self.paint_vise_card(p, x, y + MENYOO_CARD);
+        self.paint_mods_action_bar(p, x, y + MENYOO_CARD);
+        self.paint_mods_filters(p, x, y + MENYOO_CARD);
         self.paint_mods_list(p, x, y);
         self.paint_mods_sidebar(p, x, y);
         self.paint_mods_footer(p, x, y);
+    }
+
+    fn paint_menyoo_card(&mut self, p: &mut Painter, x: f32, y: f32) {
+        let r = Rect::new(x + LIST_X, y + 92., LIST_W, MENYOO_CARD - 10.);
+        boxy(p, r, PANEL.with_alpha(238));
+        label(p, "Menyoo DX12", r.x + 18., r.y + 30., 20., WHITE);
+
+        let now = self.mod_inv.menyoo.clone();
+        let version = if now.version.is_empty() {
+            "installed".to_string()
+        } else {
+            format!("v{}", now.version)
+        };
+        let (badge, color) = match (now.installed, now.enabled) {
+            (false, _) => ("Not Installed".to_string(), AMBER),
+            (true, true) => (format!("Active {version}"), CYAN),
+            (true, false) => (format!("Off {version}"), SUB),
+        };
+        let bw = (p.measure(&badge, ty(16.5), false) + 24.).min(220.);
+        let br = Rect::new(r.right() - bw - 16., r.y + 10., bw, 28.);
+        p.rect(br, color.alpha(0.22), 14.);
+        p.text_center(&badge, br.x + bw * 0.5, br.y + 20., ty(16.5), color);
+
+        let step = self.menyoo_step.clone();
+        let update = self.menyoo_update().map(str::to_owned);
+        let kind = now.kind.map_or("Unknown type", |k| k.label());
+        let (text, text_color) = match &step {
+            Some(MenyooStep::Choose { source, .. }) => {
+                let from = match source {
+                    MenyooSource::Latest => "the latest version from GitHub".to_string(),
+                    MenyooSource::SameVersion => format!("{version} from GitHub"),
+                    MenyooSource::Zip(path) => path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+                (format!("Choose what to install · {from}"), CYAN)
+            }
+            Some(MenyooStep::Update) => (
+                format!(
+                    "{version} to v{} · settings stay, the DLL is replaced (Rollback keeps yours)",
+                    update.as_deref().unwrap_or("latest")
+                ),
+                AMBER,
+            ),
+            Some(MenyooStep::Uninstall) => (
+                "Remove Menyoo? Settings and saves move to bin\\Menyoo-Backup-…".to_string(),
+                AMBER,
+            ),
+            None if !now.installed => (
+                "DirectX 12 trainer, overlay and co-op menu · offline, online or both.".to_string(),
+                SUB,
+            ),
+            None => {
+                let open = format!("{} or RB + D-Pad Down opens it in-game", now.open_key);
+                match &update {
+                    Some(v) => (format!("Update available: v{v} · {open}"), CYAN),
+                    None if now.chaos_pack => (format!("{kind} + Chaos & Fun Pack · {open}"), SUB),
+                    None => (format!("{kind} · {open}"), SUB),
+                }
+            }
+        };
+        let text = fit(p, &text, r.w - 36., 16.5);
+        label(p, &text, r.x + 18., r.y + 54., 16.5, text_color);
+
+        let mut row: Vec<(u32, f32, String, bool)> = Vec::new();
+        match &step {
+            Some(MenyooStep::Choose { source, .. }) => {
+                for (i, k) in larp_launcher::mods::MenyooKind::ALL.into_iter().enumerate() {
+                    let current = now.kind == Some(k) && *source == MenyooSource::SameVersion;
+                    let w = [156., 134., 74.][i];
+                    row.push((MENYOO_KIND + i as u32, w, k.label().into(), current));
+                }
+                row.push((MENYOO_CANCEL, 84., "Cancel".into(), false));
+            }
+            Some(MenyooStep::Update) => {
+                row.push((MENYOO_CONFIRM, 130., "Update now".into(), true));
+                row.push((MENYOO_CANCEL, 84., "Cancel".into(), false));
+            }
+            Some(MenyooStep::Uninstall) => {
+                row.push((MENYOO_CONFIRM, 130., "Uninstall".into(), true));
+                row.push((MENYOO_CANCEL, 84., "Cancel".into(), false));
+            }
+            None => {
+                let main = match (&update, now.installed) {
+                    (_, false) => "Install Menyoo".to_string(),
+                    (Some(v), _) => format!("Update v{v}"),
+                    (None, _) => "Check".to_string(),
+                };
+                row.push((MENYOO_MAIN, 146., main, !now.installed || update.is_some()));
+                if now.installed {
+                    row.push((MENYOO_TYPE, 122., "Change type".into(), false));
+                }
+                row.push((MENYOO_ZIP, 118., "Import ZIP…".into(), false));
+                if let Some(v) = &self.mod_inv.menyoo_rollback {
+                    row.push((MENYOO_ROLLBACK, 146., format!("Rollback v{v}"), false));
+                }
+                if now.installed {
+                    row.push((MENYOO_UNINSTALL, 96., "Uninstall".into(), false));
+                }
+            }
+        }
+        let mut bx = r.x + 18.;
+        for (id, w, text, active) in row {
+            self.button(p, id, Rect::new(bx, r.y + 66., w, 34.), &text, active);
+            bx += w + 8.;
+        }
+        let switch = match &step {
+            Some(MenyooStep::Choose { chaos, .. }) => {
+                Some((MENYOO_CHAOS, 226., "Chaos & Fun Pack", *chaos))
+            }
+            None if now.installed => Some((MENYOO_SWITCH, 62., "", now.enabled)),
+            _ => None,
+        };
+        if let Some((id, w, text, on)) = switch {
+            let sr = Rect::new(r.right() - 14. - w, r.y + 67., w, 32.);
+            label(p, text, sr.x, sr.y + 22., 16.5, WHITE);
+            self.toggle(p, id, sr.right() - 58., sr.y + 1., on);
+            p.hit(id, Part::Toggle, sr);
+            self.mark(p, id, sr);
+        }
     }
 
     fn paint_vise_card(&mut self, p: &mut Painter, x: f32, y: f32) {
@@ -413,7 +538,7 @@ impl AppState {
         );
 
         let alpha = if entry.enabled { 1.0 } else { 0.52 };
-        let name_fit = fit(p, &entry.name, 304., 17.);
+        let name_fit = fit(p, entry.title(), 304., 17.);
         label(p, &name_fit, r.x + 16., r.y + 27., 17., WHITE.alpha(alpha));
 
         // Colored kind pill
@@ -455,7 +580,8 @@ impl AppState {
             false,
         );
 
-        if !entry.protected {
+        // Menyoo is more than its DLL: it is removed from its own card.
+        if !entry.protected && entry.loader != larp_launcher::mods::inventory::MENYOO {
             let armed = self.mod_delete_armed_for(&entry.id);
             self.button(
                 p,
@@ -594,7 +720,7 @@ impl AppState {
             let ir = Rect::new(x + SIDE_X, cursor_y, SIDE_W, rem_h);
             boxy(p, ir, PANEL.with_alpha(238));
             if let Some(sel) = self.mod_inv.mods.get(self.mod_selected).cloned() {
-                let name_fit = fit(p, &sel.name, SIDE_W - 36., 18.);
+                let name_fit = fit(p, sel.title(), SIDE_W - 36., 18.);
                 label(p, &name_fit, ir.x + 18., ir.y + 32., 18., WHITE);
                 let meta = format!(
                     "{} · {} · {}",

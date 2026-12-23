@@ -4,8 +4,8 @@
 use super::{
     ConflictFix, ConflictKind, ConflictSeverity, ModConflict, ModEntry, ModInventory, ModKind,
     ViseStatus, bin_dir, bin_mods, bin_plugins, bin_reshade_presets, bin_scripts, bin_stream,
-    clean_stash_dir, ensure_mods_dirs, local_appdata_mods, measure_path, move_no_replace, pe,
-    remove_path_safe, root_mods, safe_name, sha256_prefix_12, vise,
+    clean_stash_dir, ensure_mods_dirs, local_appdata_mods, measure_path, menyoo, move_no_replace,
+    pe, remove_path_safe, root_mods, safe_name, sha256_prefix_12, vise,
 };
 use crate::{atomic, clean, inside, no_link};
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +18,9 @@ use std::{
 };
 
 pub const CLEAN_STASH_PROXIES: &[&str] = &["dxgi.dll", "d3d12.dll", "winmm.dll"];
+
+/// Loader and title of Menyoo's DLL in the list.
+pub const MENYOO: &str = "Menyoo DX12";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CleanStashManifest {
@@ -449,17 +452,26 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
             }
             let (size_bytes, file_count) = measure_path(&p);
             let sha = sha256_prefix_12(&p);
+            let is_menyoo = menyoo::is_menyoo_dll(&p);
             mods.push(ModEntry {
                 id: format!("bin\\{proxy}"),
                 name: proxy.into(),
-                kind: ModKind::ProxyDll,
+                kind: if is_menyoo {
+                    ModKind::Trainer
+                } else {
+                    ModKind::ProxyDll
+                },
                 enabled,
                 path: p,
                 display_dir: "bin\\".into(),
-                loader: "DLL Proxy".into(),
+                loader: if is_menyoo { MENYOO } else { "DLL Proxy" }.into(),
                 size_bytes,
                 file_count,
-                description: describe_known_mod(proxy, ModKind::ProxyDll, identity),
+                description: if is_menyoo {
+                    format!("{proxy} · Menyoo in-game menu")
+                } else {
+                    describe_known_mod(proxy, ModKind::ProxyDll, identity)
+                },
                 sha256_prefix: sha,
                 protected: false,
                 shadowed_by: None,
@@ -729,6 +741,7 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
     // 7. NeedsVise: scripts / plugins / stream assets installed while VISE is missing or paused
     let has_vise_dependent = mods.iter().any(|m| {
         m.enabled
+            && m.loader != MENYOO // the game loads it itself
             && matches!(
                 m.kind,
                 ModKind::LuauScript | ModKind::StreamAsset | ModKind::AsiPlugin | ModKind::Trainer
@@ -749,7 +762,7 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
             detail: if paused {
                 "Turn VISE back ON to load your installed scripts, plugins, and stream assets.".into()
             } else {
-                "Install VISE from the top card to activate your .luau scripts, .asi plugins, and stream overrides.".into()
+                "Install VISE from its card to activate your .luau scripts, .asi plugins, and stream overrides.".into()
             },
             fix_label: paused.then(|| "Enable VISE".into()),
             fix: paused.then_some(ConflictFix::EnableVise),
@@ -779,6 +792,8 @@ pub fn scan(root: &Path, cfg: &LmbConfig, local_app_data: Option<&Path>) -> ModI
     }
 
     ModInventory {
+        menyoo: menyoo::status(root),
+        menyoo_rollback: menyoo::rollback_available(root),
         vise: vise_status,
         vise_menu_enabled,
         vise_rollback_version,
@@ -854,6 +869,10 @@ pub fn remove_mod(root: &Path, entry: &ModEntry) -> Result<()> {
     ensure!(
         !entry.protected,
         "Protected VISE core file cannot be removed individually"
+    );
+    ensure!(
+        entry.loader != MENYOO,
+        "Use Uninstall on the Menyoo card, so its settings are kept"
     );
     let lower = entry.name.to_ascii_lowercase();
     ensure!(

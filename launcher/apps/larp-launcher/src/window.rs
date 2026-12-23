@@ -873,6 +873,17 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
                     a.import_mods(files)?;
                 }
             }
+            Action::PickMenyooZip => {
+                let filters = [COMDLG_FILTERSPEC {
+                    pszName: w!("Menyoo DX12 (.zip)"),
+                    pszSpec: w!("*.zip"),
+                }];
+                let files = pick_files(hwnd, w!("Select Menyoo-DX12 .zip"), false, &filters)
+                    .context("Could not open Menyoo archive picker")?;
+                if let Some(zip_path) = files.into_iter().next() {
+                    a.open_menyoo_zip(zip_path)?;
+                }
+            }
             Action::PickViseZip => {
                 let filters = [COMDLG_FILTERSPEC {
                     pszName: w!("VISE Runner Bundle (.zip)"),
