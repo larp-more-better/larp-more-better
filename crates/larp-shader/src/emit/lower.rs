@@ -16279,6 +16279,7 @@ impl<'a> Lower<'a> {
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
+                let r = self.raw_weight(inst, r)?;
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {

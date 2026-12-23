@@ -9,6 +9,7 @@ pub const RR_RAW: [u64; 5] = [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL];
 pub(super) const RR_RAW_TAG: u64 = 0x5252_5f52_4157_0001;
 pub(in crate::emit) const PROBES: u64 = 0x2dc3_64df_5d32_78b8;
 pub(in crate::emit) const THIN_PROBES: u64 = 0x940c_2635_dc13_12f4;
+pub(in crate::emit) const LIGHT_IN_TIME: u64 = 0x34fb_51b8_a031_2e82;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RrRaw {
@@ -68,6 +69,23 @@ pub(in crate::emit) fn reserve(hash: u64) -> Option<Reserve> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Averaged {
+    pub flags: (usize, u8),
+    pub compare: usize,
+    pub sign: usize,
+    pub weight: (usize, u8),
+}
+
+pub(in crate::emit) fn averaged(hash: u64) -> Option<Averaged> {
+    (hash == LIGHT_IN_TIME).then_some(Averaged {
+        flags: (0x11f8, 20),
+        compare: 0x1200,
+        sign: 0x13b0,
+        weight: (0x15bc, 34),
+    })
+}
+
 impl Default for RrRaw {
     fn default() -> Self {
         Self { keep: 0x444 }
@@ -87,7 +105,7 @@ pub(in crate::emit) fn with_rr_raw<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
 }
 
 pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
-    if reserve(hash).is_some() {
+    if reserve(hash).is_some() || averaged(hash).is_some() {
         return RrRaw::light().then_some(RrRaw { keep: 0 });
     }
     RR_RAW_SCOPE
@@ -165,8 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_probe_programs_join_the_raw_edits_with_the_light() {
-        for hash in [PROBES, THIN_PROBES] {
+    fn only_the_reserve_light_programs_join_the_raw_edits_with_the_light() {
+        for hash in [PROBES, THIN_PROBES, LIGHT_IN_TIME] {
             assert!(!rr_raw(hash));
             for asked in [false, true] {
                 crate::with_translation_setting(&LIGHT_ASKED, Some(asked), || {

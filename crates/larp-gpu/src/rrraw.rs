@@ -34,7 +34,7 @@ const RAYS: Slot = (1, 136);
 const SAMPLES: Slot = (1, 48);
 const MATERIAL: Slot = (1, 96);
 const OUTPUTS: [Slot; 2] = [(1, 120), (1, 136)];
-const RESERVE: Slot = (1, 88);
+const RESERVE: Slot = (1, 192);
 const CLASS: Slot = (1, 56);
 const SURFACE: Slot = (0, 448);
 const WETNESS: Slot = (0, 744);
@@ -543,7 +543,7 @@ fn light_picture(frame: BootFrame, extent: [u32; 2]) -> Result<ID3D12Resource, &
 
 fn keep_light(list: &HostList, frame: BootFrame, lookup: Lookup<'_>) -> Result<(), &'static str> {
     let extent = live_render()?;
-    let light = input(lookup, RESERVE, "the reserve light is not bound")?;
+    let (light, _) = output(list, lookup, RESERVE, false)?;
     energy::check_texture(light.resource(), extent, DXGI_FORMAT_R11G11B10_FLOAT)?;
     let picture = light_picture(frame, extent)?;
     copy_to_stable(list, &light.copy, &picture, extent, DXGI_FORMAT_R11G11B10_FLOAT)?;

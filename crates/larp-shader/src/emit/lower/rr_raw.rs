@@ -38,7 +38,7 @@ impl Sites {
         }
         let expected = match self.hash {
             MATERIAL => 0xff,
-            OPAQUE => 7,
+            OPAQUE | LIGHT_IN_TIME => 7,
             WATER | WATER_SSR | CULL => 3,
             PROBES | THIN_PROBES => 1,
             _ => 0,
@@ -220,6 +220,41 @@ impl Lower<'_> {
         Ok(m.bin(c, Bin::Add, u, half))
     }
 
+    fn raw_reflects(&mut self, flags: (usize, u8), kinds: u32) -> Result<V, Why> {
+        let flags = self.raw_read(flags.0, Reg::V(flags.1))?;
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let (kinds, zero) = (m.i32(kinds), m.i32(0));
+        let kind = m.bin(c, Bin::And, flags, kinds);
+        Ok(m.cmp(c, pred::NE, kind, zero))
+    }
+
+    fn raw_sign(&mut self, light: Averaged) -> Result<V, Why> {
+        let own = self.raw_reflects(light.flags, 4)?;
+        self.raw.seen |= 2;
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let [minus, plus] = [-1.0f32, 1.0].map(|sign| m.i32(sign.to_bits()));
+        Ok(m.select(c, own, minus, plus))
+    }
+
+    pub(super) fn raw_weight(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if !self.raw.applies(inst) {
+            return Ok(r);
+        }
+        let Some(light) = averaged(self.raw.hash).filter(|light| inst.machine.offset == light.weight.0) else {
+            return Ok(r);
+        };
+        if inst.name() != "v_mul_legacy_f32" {
+            return Err("raw reflection history weight");
+        }
+        let own = self.raw_reflects(light.flags, 4)?;
+        let kept = self.raw_read(light.weight.0, Reg::V(light.weight.1))?;
+        let kept = self.as_float(kept);
+        self.raw.seen |= 4;
+        Ok(self.s.m.select(self.cur, own, r, kept))
+    }
+
     pub(super) fn raw_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
         if !self.raw.applies(inst) {
             return Ok(r);
@@ -250,6 +285,15 @@ impl Lower<'_> {
             let class = m.bin(c, Bin::And, flags, shaded);
             return Ok(m.cmp(c, pred::EQ, class, zero));
         }
+        if let Some(light) = averaged(self.raw.hash)
+            && inst.machine.offset == light.compare
+        {
+            if inst.name() != "v_cmp_eq_u32" {
+                return Err("raw reflection history compare");
+            }
+            self.raw.seen |= 1;
+            return self.raw_reflects(light.flags, 7);
+        }
         Ok(r)
     }
 
@@ -270,6 +314,11 @@ impl Lower<'_> {
     pub(super) fn raw_tag(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
         if !self.raw.applies(inst) {
             return Ok(r);
+        }
+        if let Some(light) = averaged(self.raw.hash)
+            && inst.machine.offset == light.sign
+        {
+            return self.raw_sign(light);
         }
         if self.raw.hash != CULL || inst.machine.offset != 0xb94 || inst.name() != "v_cndmask_b32" {
             return Ok(r);
@@ -490,7 +539,8 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
             return;
         }
-        let sites: [(u64, &'static [usize]); 7] = [
+        let sites: [(u64, &'static [usize]); 8] = [
+            (LIGHT_IN_TIME, &[0x1200, 0x13b0, 0x15bc]),
             (PROBES, &[0x1ff4]),
             (THIN_PROBES, &[0x2cd4]),
             (OPAQUE, &[0x1930, 0x1ab8, 0x1abc]),

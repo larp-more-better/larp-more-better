@@ -1285,10 +1285,9 @@ float3 reserve_around(int2 p, float s2, float out_mul) {
             int2 at = p + int2(ex, ey);
             if (any(at < 0) || at.x >= int(width) || at.y >= int(height))
                 continue;
-            uint kind = pixel_class[uint2(at)].y & 7u;
-            if (kind == 0u)
+            if ((pixel_class[uint2(at)].y & 7u) == 0u)
                 continue;
-            float3 light = (kind & 4u) != 0u ? samples[uint2(at)].rgb / out_mul : reserve[uint2(at)].rgb;
+            float3 light = reserve[uint2(at)].rgb / out_mul;
             light = isfinite(light) ? max(light, 0.0) : 0.0;
             sum += light / (1.0 + s2 * dot(light, LUMA));
             count += 1.0;
@@ -2295,7 +2294,7 @@ pub(super) mod tests {
             extent,
             DXGI_FORMAT_R11G11B10_FLOAT,
             4,
-            &bytes_u32(row.map(|s| r11g11b10_power(if gi(&s) { 9 } else { s.light }))),
+            &bytes_u32(row.map(|s| r11g11b10_power(if gi(&s) { s.light } else { s.light + 1 }))),
             READ,
             false,
         );
