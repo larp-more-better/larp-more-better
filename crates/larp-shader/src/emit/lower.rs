@@ -9495,9 +9495,9 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes. Without `exchange` or `halves`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -23158,6 +23158,86 @@ pub(super) mod int_image_load_tests {
     #[test]
     fn a_permlane_only_wave64_program_keeps_64_lane_waves_on_a_host_of_64_lane_waves() {
         assert_eq!(permlane_only_wave_size(false), Some(64));
+    }
+
+    fn lowered_wave64_cs(body: &[u32], host_wave32: bool) -> super::Lowered {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        super::TEST_HOST_WAVE32.set(was);
+        lowered
+    }
+
+    #[test]
+    fn wave64_dpp16_row_mask_uses_console_lane_in_halves_mode() {
+        // Use v2 (constant, never reading v0 thread ID) so console_lane() is the only caller
+        // that can request wave_base()/direct_flat() in halves mode:
+        //   v_mov_b32 v2, 1
+        //   v_mov_b32 v1, 2
+        //   v_mov_b32_dpp v1, v2 row_mirror(0x140) row_mask:0xC bank_mask:0xF
+        let dpp_word0 = vop1(0x001, 1, 0xFA);
+        let dpp_word1 = (0xFu32 << 28) | (0xCu32 << 24) | (0x140u32 << 8) | 2;
+        let body = [
+            vop1(0x001, 2, 0x81),
+            vop1(0x001, 1, 0x82),
+            dpp_word0,
+            dpp_word1,
+        ];
+        let lowered = lowered_wave64_cs(&body, true);
+        assert_eq!(lowered.wave_size, Some(32));
+        let names = dxil_names(&lowered.dxil);
+        assert!(
+            names.iter().any(|n| n == "lds" || n == "dx.op.flattenedThreadIdInGroup.i32"),
+            "wave64 DPP16 row_mask in halves mode must compute 0..63 console lane via wave_base/direct_flat, not bare 0..31 waveGetLaneIndex: {names:?}"
+        );
     }
 
     #[test]
