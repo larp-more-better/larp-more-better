@@ -232,12 +232,36 @@ fn a_lone_start_while_playing_passes_immediately_and_select_replays_after_window
     assert_eq!(g.game_buttons(2.00, VIEW), 0, "Select waits up to 80 ms for Start");
     assert_eq!(g.game_buttons(2.05, VIEW), 0);
     assert_eq!(g.game_buttons(2.10, VIEW), VIEW, "Select is handed back once the 80 ms window passes");
-    assert_eq!(g.game_buttons(2.20, 0), 0);
+    assert_eq!(g.game_buttons(2.25, 0), 0);
 
     assert_eq!(g.game_buttons(3.00, VIEW), 0);
     assert_eq!(g.game_buttons(3.04, 0), VIEW, "a quick Select tap is replayed immediately on release");
-    assert_eq!(g.game_buttons(3.10, 0), 0, "and is not left held");
+    assert_eq!(g.game_buttons(3.10, 0), VIEW, "and stays long enough for the next title frame");
+    assert_eq!(g.game_buttons(3.15, 0), 0, "and is not left held");
     assert!(!g.open());
+}
+
+#[test]
+fn a_select_tap_of_any_length_reaches_a_30fps_reader_exactly_once() {
+    const POLL_MS: u32 = 2;
+    const FRAME_MS: u32 = 33;
+    for held_ms in [10, 40, 78, 82, 90, 120, 250] {
+        for phase_ms in (0..FRAME_MS).step_by(3) {
+            let mut g = Game::new(GamePauseState::Playing, true);
+            let mut frames = Vec::new();
+            for ms in (0..600).step_by(POLL_MS as usize) {
+                let down = (100..100 + held_ms).contains(&ms);
+                let seen = g.game_buttons(f64::from(ms) / 1000.0, if down { VIEW } else { 0 });
+                if ms % FRAME_MS / POLL_MS == phase_ms / POLL_MS {
+                    frames.push(seen == VIEW);
+                }
+            }
+            let presses = frames.windows(2).filter(|pair| !pair[0] && pair[1]).count();
+            assert_eq!(presses, 1, "held for {held_ms} ms, frames from {phase_ms} ms");
+            assert_eq!(frames.last(), Some(&false), "held for {held_ms} ms: let go in the end");
+            assert!(!g.open());
+        }
+    }
 }
 
 #[test]
@@ -307,12 +331,12 @@ fn a_second_pad_dropping_out_keeps_the_first_pads_select_waiting_and_then_delive
     assert_eq!(g.poll_pads(1.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0), "Select waits for a possible Start");
     assert_eq!(g.poll_pads(1.04, &[Some(VIEW), None], &[]).0[0], Some(0), "pad 1 leaving does not drop it");
     assert_eq!(g.poll_pads(1.10, &[Some(VIEW), None], &[]).0[0], Some(VIEW), "pad 0 gets its Select");
-    assert_eq!(g.poll_pads(1.15, &[Some(0), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(1.25, &[Some(0), None], &[]).0[0], Some(0));
 
     assert_eq!(g.poll_pads(2.00, &[Some(VIEW), Some(0)], &[]).0[0], Some(0));
     assert_eq!(g.poll_pads(2.02, &[Some(VIEW), None], &[]).0[0], Some(0));
     assert_eq!(g.poll_pads(2.05, &[Some(0), None], &[]).0[0], Some(VIEW), "a tap is replayed to the pad that made it");
-    assert_eq!(g.poll_pads(2.10, &[Some(0), None], &[]).0[0], Some(0));
+    assert_eq!(g.poll_pads(2.20, &[Some(0), None], &[]).0[0], Some(0));
     assert!(!g.open());
 }
 
