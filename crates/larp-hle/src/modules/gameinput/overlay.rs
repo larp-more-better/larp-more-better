@@ -15,6 +15,7 @@ pub(super) fn shift_held(keys: &[KeyState]) -> bool {
 const TAB: u8 = 0x09;
 const F10: u8 = 0x79;
 const CHORD: u32 = MENU | VIEW;
+const REPLAY_S: f64 = 0.1;
 const BUTTONS: [(u32, PadButton); 12] = [
     // Route Select (VIEW) before Start (MENU) so simultaneous Start+Select on the
     // same poll defers Select and immediately reclaims it when Start arrives.
@@ -84,6 +85,7 @@ pub(super) struct Bridge {
     present: [bool; PADS],
     masked: [u32; PADS],
     replay: [u32; PADS],
+    replay_until: [f64; PADS],
     owner: Option<usize>,
     sticks: [(f32, f32); PADS],
     pause: Option<GamePauseState>,
@@ -104,6 +106,7 @@ impl Default for Bridge {
             present: [false; PADS],
             masked: [0; PADS],
             replay: [0; PADS],
+            replay_until: [0.0; PADS],
             owner: None,
             sticks: [(0.0, 0.0); PADS],
             pause: None,
@@ -189,7 +192,7 @@ impl Bridge {
             return;
         }
         let ticked = router.tick();
-        self.replayed(&ticked);
+        self.replayed(&ticked, router.now());
         for slot in 0..PADS {
             self.pad(router, slot, pads[slot].as_mut());
         }
@@ -235,13 +238,14 @@ impl Bridge {
         keys.retain(|k| !self.masked_keys[usize::from(k.virtual_key)]);
     }
 
-    fn replayed(&mut self, replays: &Replays) {
+    fn replayed(&mut self, replays: &Replays, now: f64) {
         let Some(owner) = self.owner else {
             return;
         };
         for r in replays.as_slice() {
             let bit = bit_of(r.button);
             self.replay[owner] |= bit;
+            self.replay_until[owner] = now + REPLAY_S;
             self.masked[owner] &= !bit;
         }
     }
@@ -271,7 +275,10 @@ impl Bridge {
         }
         self.pads[slot] = pad.buttons;
         self.sticks[slot] = stick;
-        pad.buttons = (pad.buttons & !self.masked[slot]) | std::mem::take(&mut self.replay[slot]);
+        if router.now() > self.replay_until[slot] {
+            self.replay[slot] = 0;
+        }
+        pad.buttons = (pad.buttons & !self.masked[slot]) | self.replay[slot];
         if self.owner == Some(slot) && self.pads[slot] & routed == 0 && self.masked[slot] == 0 && !stick_past(stick, STICK_DEADZONE) {
             self.owner = None;
         }
@@ -292,7 +299,7 @@ impl Bridge {
             let Some(routed) = router.route(ev) else {
                 continue;
             };
-            self.replayed(&routed.replays);
+            self.replayed(&routed.replays, router.now());
             if !down {
                 self.masked[slot] &= !bit;
             } else if routed.verdict != Verdict::Pass {
