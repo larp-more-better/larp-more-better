@@ -92,6 +92,9 @@ impl Opt {
             .and_then(|i| self.def.choices.get(i))
             .map_or(self.def.when, |c| self.def.when_for_choice(c.text));
         match base {
+            _ if matches!(self.def.target, Target::HudPlacement) && larp_gpu::hud_layout::virtual_hud() => {
+                When::Start("the interface is laid out for it when the game starts")
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -2403,6 +2406,7 @@ mod tests {
         let res = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         for (name, expected) in [
             ("3840x1600", (3840, 1600)),
+            ("3840x1080", (3840, 1080)),
             ("2560x1080", (2560, 1080)),
             ("2560x1600", (2560, 1600)),
             ("1920x1200", (1920, 1200)),

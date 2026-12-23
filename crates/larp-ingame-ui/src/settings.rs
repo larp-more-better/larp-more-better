@@ -509,7 +509,6 @@ impl SettingId {
         match self {
             Self::RrPreset => Some("rr_preset"),
             Self::Exposure => Some("exposure"),
-            Self::HudPlacement => Some("hud_placement"),
             Self::HudScale => Some("hud_scale"),
             Self::VramLimit => Some("vram_limit"),
             Self::NvapiCvv => Some("nvapi_cvv"),
@@ -970,14 +969,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "100% is the game's standard strength.",
         ],
     },
-    game_row!(
-        HudPlacement,
-        OverlayHud,
-        Choice,
-        "HUD Placement",
-        "Moves the radar to the edges of an ultrawide screen.",
-        "Centered keeps the original placement."
-    ),
+    SettingSpec {
+        id: SettingId::HudPlacement,
+        label: "HUD Placement",
+        home: Tab::OverlayHud,
+        advanced: false,
+        when: When::Start,
+        control: Control::Choice,
+        options: &["Centered", "Screen Edges"],
+        default: 0,
+        blurb: [
+            "Spreads the HUD, minimap and menus over an ultrawide screen.",
+            "Centered keeps them in the 16:9 middle.",
+        ],
+    },
     game_row!(
         HudScale,
         OverlayHud,
@@ -1177,7 +1182,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Start,
         control: Control::Choice,
-        options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
+        options: &["Match monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "3840x1080", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"],
         default: 0,
         blurb: ["Sets the title display size at startup.", "Match monitor uses the launcher display size."],
     },

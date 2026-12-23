@@ -248,7 +248,7 @@ registry! {
         MotionBlurLimit, "graphics", "motion_blur_limit", "Motion blur limit", Live, Quality, floats(&[4.0, 8.0, 12.0, 16.0, 24.0, 32.0]), "16", block(0x570, F32);
     }
     DisplayHdr / Standard / Both {
-        Resolution, "display", "resolution", "Resolution", Restart, UserPersonal, Kind::Enum(&[c("match_monitor", -1.0), output_size("5120x2160", 5120, 2160), output_size("3840x2160", 3840, 2160), output_size("5120x1440", 5120, 1440), output_size("3840x1600", 3840, 1600), output_size("3440x1440", 3440, 1440), output_size("2560x1600", 2560, 1600), output_size("2560x1440", 2560, 1440), output_size("2560x1080", 2560, 1080), output_size("1920x1200", 1920, 1200), output_size("1920x1080", 1920, 1080), output_size("1664x936", 1664, 936), output_size("1280x720", 1280, 720)]), "match_monitor", block(0x654, BlockKind::Resolution);
+        Resolution, "display", "resolution", "Resolution", Restart, UserPersonal, Kind::Enum(&[c("match_monitor", -1.0), output_size("5120x2160", 5120, 2160), output_size("3840x2160", 3840, 2160), output_size("5120x1440", 5120, 1440), output_size("3840x1600", 3840, 1600), output_size("3440x1440", 3440, 1440), output_size("3840x1080", 3840, 1080), output_size("2560x1600", 2560, 1600), output_size("2560x1440", 2560, 1440), output_size("2560x1080", 2560, 1080), output_size("1920x1200", 1920, 1200), output_size("1920x1080", 1920, 1080), output_size("1664x936", 1664, 936), output_size("1280x720", 1280, 720)]), "match_monitor", block(0x654, BlockKind::Resolution);
         WindowMode, "display", "window_mode", "Window mode", Live, UserPersonal, choices!("borderless", "fullscreen", "windowed"), "borderless", Engine("LARP_DISPLAY_MODE");
         FramePacing, "display", "frame_pacing", "Frame pacing", Restart, UserPersonal, choices!("manual", "auto_vrr"), "manual", Engine("LARP_FRAME_PACING");
         FrameRate, "display", "frame_rate", "Frame rate cap", Live, UserPersonal, int(0, 1000, 1, "fps"), "0", block(0x660, U32);
@@ -284,6 +284,7 @@ registry! {
         DsTouchpadMap, "controls", "ds_touchpad_map", "DualSense touchpad map", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_TOUCHPAD_MAP");
     }
     OverlayHud / Standard / Both {
+        HudPlacement, "ui", "hud_placement", "HUD placement", Restart, UserPersonal, choices!("centered", "screen edges"), "centered", Engine("LARP_HUD_PLACEMENT");
         PerfOverlay, "ui", "perf_overlay", "Performance HUD", Live, UserPersonal, choices!("off", "mini", "medium"), "mini", Engine("LARP_PERF_OVERLAY");
         PerfOverlayStyle, "ui", "perf_overlay_style", "FPS monitor style", Live, UserPersonal, choices!("modern", "classic"), "modern", Engine("LARP_PERF_OVERLAY_STYLE");
         PanelCorner, "ui", "panel_corner", "HUD corner", Live, UserPersonal, choices!("top-left", "top-center", "top-right", "bottom-left", "bottom-right"), "top-right", Engine("LARP_PANEL_CORNER");

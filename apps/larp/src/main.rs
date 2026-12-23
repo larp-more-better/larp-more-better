@@ -5,15 +5,20 @@
 
 mod advisor;
 mod agility;
+mod arcade;
+mod arcade_intro;
+mod arcade_sight;
 mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod credits_movie;
 mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
 mod host_name;
+mod hud_center;
 mod hud_virtual;
 mod inspect;
 mod jobpool;
@@ -40,6 +45,7 @@ mod thread_policy;
 mod title_opt;
 mod tupdate_trace;
 mod translate;
+mod ui_shape;
 mod vehfree;
 mod vehlock;
 mod weather;

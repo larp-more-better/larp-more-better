@@ -100,11 +100,14 @@ pub fn selected_edges() -> bool {
     EDGES.load(Ordering::Relaxed)
 }
 
-/// Read the choices fixed for this run before title initialization.
+/// Read the choices fixed for this run before title initialization. The
+/// stage is always as wide as the output: "centered" is made by the title's
+/// own layout on it (`apps/larp` `hud_center`), so that backgrounds, fades
+/// and the map still fill the screen.
 pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     virtual_size(
         output,
-        EDGES.load(Ordering::Relaxed),
+        true,
         f32::from_bits(SCALE.load(Ordering::Relaxed)),
     )
 }

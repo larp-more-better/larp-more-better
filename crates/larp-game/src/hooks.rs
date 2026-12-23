@@ -2169,6 +2169,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         // `vmovlps [rip + 0x7facd8a], xmm0` (0x1914946).
         after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
+        // `vmovlps` -> `vmovss` there: the bars' height is stored, the width
+        // of those at the sides stays 0 as the title starts it.
+        sides: Load {
+            rva: 0x191_4946,
+            old: &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07],
+            new: &[0xc5, 0xfa, 0x11, 0x05, 0x8a, 0xcd, 0xfa, 0x07],
+        },
     }),
     aim_vignette: Some(AimVignette {
         guards: [
@@ -2429,6 +2436,10 @@ pub struct Letterbox {
     pub before: (usize, &'static [u8]),
     pub patch: Load,
     pub after: (usize, &'static [u8]),
+    /// In place of `patch`: takes just the bars at the sides away. The title
+    /// frames cutscenes and its idle camera 2:1, so a wider screen gets them
+    /// besides those at the top and bottom.
+    pub sides: Load,
 }
 
 /// Darker edge vignette when aiming or moving fast (`apps/larp` `hooks::aim_vignette`,
@@ -2762,6 +2773,8 @@ mod tests {
         assert_eq!(lb.patch.old.len(), 4);
         assert!(lb.before.0 + lb.before.1.len() <= lb.patch.rva);
         assert_eq!(lb.patch.rva + lb.patch.old.len(), lb.after.0);
+        assert_eq!((lb.sides.rva, lb.sides.old), lb.after);
+        assert_eq!(lb.sides.old.len(), lb.sides.new.len());
     }
 
     #[test]

@@ -114,6 +114,9 @@ fn about(key: &str) -> &'static str {
         "rt_gi_ultra" => {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
         }
+        "hud_placement" => {
+            "For ultrawide screens. Centered keeps the HUD, minimap and menus in the 16:9 middle; Screen Edges spreads them over the whole width. No effect on a 16:9 screen."
+        }
         _ => "",
     }
 }

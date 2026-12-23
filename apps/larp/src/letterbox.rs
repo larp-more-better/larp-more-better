@@ -5,12 +5,17 @@
 //! `title+0x1914942` with `vxorps xmm0, xmm2, xmm2` zeroes the cutscene
 //! letterbox bar height before `vmovlps` stores it at `title+0x1914946`.
 //!
+//! On an ultrawide output the title adds bars at the sides to those at the
+//! top and bottom (it frames cutscenes and its idle camera 2:1). By default
+//! only the ones at the sides go: the top and bottom ones stay as the title
+//! has them, across the whole width, like those in the opening credits' film.
+//!
 //! Activation (`LARP_NO_LETTERBOX` or alias `LARP_ULTRAWIDE_LETTERBOX`):
-//! - Unset / `auto` (default): automatically enabled when the configured display
+//! - Unset / `auto` (default): the side bars go when the configured display
 //!   output is wider than 16:9 (e.g. 21:9 `2560x1080` / `3440x1440` /
 //!   `3840x1600`, 32:9 `5120x1440`).
-//! - `1` / `on` / `true` / `yes` / `always`: always enabled (even on 16:9).
-//! - `0` / `off` / `false` / `no`: always disabled.
+//! - `1` / `on` / `true` / `yes` / `always`: no bars at all (even on 16:9).
+//! - `0` / `off` / `false` / `no`: all bars as the title has them.
 
 use larp_game::hooks::Letterbox;
 
@@ -58,6 +63,15 @@ fn should_apply(mode: Mode, output_resolution: Option<(u32, u32)>) -> bool {
         Mode::Always => true,
         Mode::Off => false,
         Mode::Auto => output_resolution.is_some_and(|(w, h)| is_ultrawide_aspect(w, h)),
+    }
+}
+
+/// The change to make for `mode`: in place of the whole one, for `auto`, that
+/// of the side bars alone, checked against the same code.
+fn for_mode(mode: Mode, lb: Letterbox) -> Letterbox {
+    match mode {
+        Mode::Auto => Letterbox { patch: lb.sides, after: (lb.patch.rva, lb.patch.old), ..lb },
+        Mode::Always | Mode::Off => lb,
     }
 }
 
@@ -122,6 +136,7 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
         tracing::debug!("letterbox: no patch entry for this build");
         return;
     };
+    let lb = for_mode(mode, lb);
 
     let result = verify_and_patch(
         lb,
@@ -146,7 +161,8 @@ pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
                 _ => "enabled".to_owned(),
             };
             tracing::info!(
-                "letterbox: cutscene letterbox bars removed at title+{:#x} ({reason})",
+                "letterbox: cutscene bars {} at title+{:#x} ({reason})",
+                if mode == Mode::Auto { "kept at the top and bottom, removed at the sides" } else { "removed" },
                 lb.patch.rva
             );
         }
@@ -231,6 +247,22 @@ mod tests {
         );
         assert_eq!(res, Ok(()));
         assert_eq!(applied, vec![(lb.patch.rva, lb.patch.new.to_vec())]);
+
+        // By default the bars' height is still computed and stored.
+        let sides = for_mode(Mode::Auto, lb);
+        let mut applied = Vec::new();
+        let res = verify_and_patch(
+            sides,
+            image_size,
+            |rva, len| Some(buf[rva - base_rva..rva - base_rva + len].to_vec()),
+            |rva, old, new| {
+                assert_eq!(&buf[rva - base_rva..][..old.len()], old);
+                applied.push((rva, new.to_vec()));
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(applied, vec![(lb.after.0, lb.sides.new.to_vec())]);
 
         // Corrupting `after` must prevent writing the patch.
         buf[lb.after.0 - base_rva] ^= 0xFF;

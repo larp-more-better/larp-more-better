@@ -221,6 +221,7 @@ extern "system" fn flipping() -> u64 {
     // Simulation-to-render handoff before RAGE's T_render wait: closes Reflex
     // SimulationEnd (1) early and publishes the tick's frame number to T_render.
     larp_hle::reflex::frame_built();
+    crate::arcade_intro::frame();
     if !heapfeed::on() {
         return original();
     }
