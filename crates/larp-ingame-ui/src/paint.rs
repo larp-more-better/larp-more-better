@@ -1222,7 +1222,8 @@ fn hud_details(v: &View) -> ([Line<128>; 3], usize) {
         rows[len] = timing;
         len += 1;
     }
-    rows[len] = Line::format(format_args!("{upscaler}  |  {}", fg.as_str()));
+    let neural = if status.neural { "  |  DLSS 5" } else { "" };
+    rows[len] = Line::format(format_args!("{upscaler}{neural}  |  {}", fg.as_str()));
     len += 1;
     (rows, len)
 }
@@ -1247,7 +1248,7 @@ fn chip(p: &mut Painter, x: f32, y: f32, label: &str, fill: Option<Rgba>) -> f32
 
 struct Chips {
     fg: Line<24>,
-    items: [(&'static str, Option<Rgba>); 3],
+    items: [(&'static str, Option<Rgba>); 4],
     len: usize,
 }
 
@@ -1264,7 +1265,7 @@ fn chips(s: &PerfStatus) -> Chips {
     };
     let mut out = Chips {
         fg,
-        items: [("", None); 3],
+        items: [("", None); 4],
         len: 0,
     };
     let mut push = |label: &'static str, c: Rgba| {
@@ -1273,6 +1274,9 @@ fn chips(s: &PerfStatus) -> Chips {
     };
     if !s.upscaler.is_empty() {
         push(s.upscaler, vd::ACCENT_CYAN);
+    }
+    if s.neural {
+        push("DLSS 5", vd::STATUS_SUCCESS);
     }
     if s.rt {
         push("RT", vd::STATUS_EXPERIMENTAL);
@@ -2849,6 +2853,8 @@ mod tests {
         assert_eq!(lines[0], "1% low  50->200 FPS");
         assert_eq!(lines[1], "CPU  3.4 ms");
         assert!(lines[2].starts_with("DLSS  |  Skodar 4"), "got: {}", lines[2]);
+        v.status.neural = true;
+        assert!(hud_details(&v).0[2].as_str().starts_with("DLSS  |  DLSS 5  |  Skodar 4"));
         assert!(lines.iter().all(|l| !l.contains("VRAM")), "no duplicate VRAM in details: {lines:?}");
         assert!(lines.iter().all(|l| !l.contains("GPU  -")), "no dead GPU - in details: {lines:?}");
 
@@ -3150,6 +3156,15 @@ mod tests {
             );
         }
         assert!(spark_range(35.0) > 35.0);
+
+        let labels = |s: &PerfStatus| chips(s).items.map(|(label, _)| label);
+        assert_eq!(labels(&v.status), ["DLSS RR", "RT", "HDR", ""]);
+        v.status.neural = true;
+        assert_eq!(labels(&v.status), ["DLSS RR", "DLSS 5", "RT", "HDR"]);
+        v.status.fg_name = "Streamline";
+        packet.reset(OutputSpec::new(1920, 1080, 1), 3);
+        let mut p = Painter::new(&mut packet, &mut text);
+        assert!(chips_width(&mut p, &chips(&v.status)) <= card.w - 36.0, "every chip fits the card");
 
         v.status.fg = FgHealth::Off;
         v.stats = mini_stats(60.0, 16.7);

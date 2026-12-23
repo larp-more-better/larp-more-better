@@ -451,17 +451,17 @@ pub(crate) struct Frame {
     pub depth_inverted: bool,
 }
 
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx, frame: &Frame) {
-    let Some(s) = settings() else { return };
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx, frame: &Frame) -> bool {
+    let Some(s) = settings() else { return false };
     if GIVEN_UP.get().is_some() {
-        return;
+        return false;
     }
     if ngx_dir().is_none() {
         give_up(format!(
             "{DLL_NAME} not found (expected in LARP_DLSS_NR_PATH, LARP_DLSS_NR_DIR, bin\\dlssnr\\{}, bin\\dlssnr, LARP_DLSS_PATH or bin\\dlss)",
             probed_builds(s).join(", bin\\dlssnr\\")
         ));
-        return;
+        return false;
     }
     if frame.output.is_null()
         || frame.depth.is_null()
@@ -469,20 +469,20 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
         || frame.render[0] == 0
         || frame.render[1] == 0
     {
-        return;
+        return false;
     }
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else { return false };
     // SAFETY: device health query.
     if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
-        return;
+        return false;
     }
     // SAFETY: host texture of the title's output, alive through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&frame.output) }) else { return };
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&frame.output) }) else { return false };
     // SAFETY: live D3D12 resource.
     let desc = unsafe { output.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
     if size[0] == 0 || size[1] == 0 {
-        return;
+        return false;
     }
     let raw = list.list.as_raw();
     let cached = MADE
@@ -499,7 +499,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
             list.foreign(|| make(ngx, s, raw, size))
         };
         state.after_foreign(list);
-        let Some(made) = made else { return };
+        let Some(made) = made else { return false };
         let made = Arc::new(made);
         let old = MADE.lock().unwrap_or_else(|e| e.into_inner()).replace(made.clone());
         if let Some(old) = old {
@@ -507,7 +507,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
         }
         made
     };
-    let Some(copy) = copy_for(&host.device, &desc) else { return };
+    let Some(copy) = copy_for(&host.device, &desc) else { return false };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: borrowed pointer not released by D3D12_TEXTURE_COPY_LOCATION.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -587,9 +587,45 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, ngx: &Ngx,
                 "DLSS 5 neural rendering: first frame evaluated"
             );
         }
+        true
     } else {
         give_up(format!("evaluation failed ({})", result_text(result)));
+        false
     }
+}
+
+/// Frames in a row that got the model's picture, and when the last frame was.
+static ROW: AtomicU32 = AtomicU32::new(0);
+static ROW_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Without a frame for this long, the row is over.
+const STOPPED_MS: u64 = 250;
+
+/// Tells the overlay's DLSS 5 badge whether this frame got the model's picture.
+pub(crate) fn note(got: bool) {
+    let now = crate::keptagain::now_ms();
+    let gap = now.saturating_sub(ROW_AT.swap(now, Relaxed));
+    ROW.store(next_row(ROW.load(Relaxed), gap, got), Relaxed);
+}
+
+fn next_row(row: u32, gap_ms: u64, got: bool) -> u32 {
+    match got {
+        true if gap_ms < STOPPED_MS => row.saturating_add(1),
+        true => 1,
+        false => 0,
+    }
+}
+
+/// True while the frames on screen carry the model's work. It follows the frames
+/// themselves, not the setting: a skipped frame, a stop (menu, load, upscaler off)
+/// or an intensity of 0 ends it.
+pub(crate) fn active() -> bool {
+    let age = crate::keptagain::now_ms().saturating_sub(ROW_AT.load(Relaxed));
+    settings().is_some_and(|s| shows(ROW.load(Relaxed), age, live(0, s.intensity)))
+}
+
+fn shows(row: u32, age_ms: u64, intensity: f32) -> bool {
+    row >= 8 && age_ms < STOPPED_MS && intensity > 0.0
 }
 
 /// Retires any cached DLSS 5 feature and scratch copy once in-flight
@@ -804,6 +840,20 @@ mod tests {
         std::fs::write(compat.join(DLL_NAME), b"stub").unwrap();
         assert_eq!(find_dll_dir(None, None, Some(&nested_bin), &["standard"]), Some(compat));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_badge_needs_frames_in_a_row_that_are_recent_and_changed() {
+        assert!(shows(8, 0, 1.0) && shows(u32::MAX, STOPPED_MS - 1, 0.01));
+        assert!(!shows(7, 0, 1.0), "just begun");
+        assert!(!shows(500, STOPPED_MS, 1.0), "stopped");
+        assert!(!shows(500, 0, 0.0), "the model's work is not shown");
+        assert_eq!(next_row(500, 28, true), 501);
+        assert_eq!(next_row(500, 28, false), 0, "a skipped frame");
+        assert_eq!(next_row(500, STOPPED_MS, true), 1, "a stop begins a new row");
+        note(false);
+        assert_eq!(ROW.load(Relaxed), 0);
+        assert!(!active(), "the setting is off here");
     }
 
     #[test]

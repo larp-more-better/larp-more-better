@@ -1054,6 +1054,7 @@ impl Ingame {
             fg_factor,
             fg_name,
             upscaler,
+            neural: crate::nr::active(),
             rt: crate::bvh::hooked(),
             hdr,
             reflex_cap_fps: crate::pacing::last_reflex_cap_fps(),

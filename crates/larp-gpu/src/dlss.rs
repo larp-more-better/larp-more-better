@@ -4078,7 +4078,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             }
             code = FFX_OK;
             if crate::nr::on() {
-                crate::nr::record(
+                let got = crate::nr::record(
                     list,
                     state,
                     ngx,
@@ -4094,6 +4094,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                         depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                     },
                 );
+                crate::nr::note(got);
             }
             crate::sharpen::record(list, state, sharpened);
             if crate::mv_flicker::enabled() {

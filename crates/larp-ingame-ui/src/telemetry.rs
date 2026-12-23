@@ -58,6 +58,8 @@ pub struct PerfStatus {
     pub fg_factor: u8,
     pub fg_name: &'static str,
     pub upscaler: &'static str,
+    /// DLSS 5 neural rendering is in the frames on screen, not just switched on.
+    pub neural: bool,
     pub rt: bool,
     pub hdr: bool,
     pub reflex_cap_fps: u16,
@@ -75,6 +77,7 @@ impl Default for PerfStatus {
             fg_factor: 1,
             fg_name: "",
             upscaler: "",
+            neural: false,
             rt: false,
             hdr: false,
             reflex_cap_fps: 0,
