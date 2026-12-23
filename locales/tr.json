@@ -414,7 +414,7 @@
         "setting.tree_tessellation_enabled.label": "Ağaç mozaiklemesi",
         "setting.upscaler.about": "Görüntü ölçekleyici: oyunun kendi ölçekleyicisi yerine NVIDIA DLSS veya AMD FSR (destekleniyorsa FSR 4, yoksa FSR 3.1).",
         "setting.upscaler.label": "Ölçekleyici",
-        "setting.upscaler_cable_aa.about": "Havai kabloların kalınlığını ve minimum opaklığını ölçekleyiciye göre ayarlayarak düşük işleme ölçeklerinde kaybolmalarını önler.",
+        "setting.upscaler_cable_aa.about": "Kablo kenar yumuşatmasını çıktı ölçeğine göre ayarlar ve kısmi kaplamayı korurken yinelenen tram desenlerini dağıtır. Boost, ölçeklendirme açıkken uzak kabloları güçlendirir. Kapalıyken oyun değişmez.",
         "setting.upscaler_cable_aa.label": "Kablo kenar yumuşatma",
         "setting.upscaler_mode.about": "DLSS/FSR açıkken işleme ölçeği: kalite 0,667, dengeli 0,58, performans 0,5, ultra perf. 0,333.",
         "setting.upscaler_mode.label": "Ölçekleyici modu",

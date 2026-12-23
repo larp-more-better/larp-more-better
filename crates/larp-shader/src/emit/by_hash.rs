@@ -2498,16 +2498,20 @@ mod shadow_classifier_tests {
 
     #[test]
     fn cable_aa_table_matches_four_main_camera_shaders() {
-        for hash in [
-            0xec396a1835040cda,
-            0x38ad582f523fd7cf,
-            0xf973921e76cf2587,
-            0x29fd13ee162eb134,
+        for (hash, offsets) in [
+            (0xec396a1835040cda, (0x3a8, 0x568, 0x704)),
+            (0x38ad582f523fd7cf, (0x3a8, 0x568, 0x704)),
+            (0xf973921e76cf2587, (0x55c, 0x710, 0x8b4)),
+            (0x29fd13ee162eb134, (0x55c, 0x710, 0x8b4)),
         ] {
-            assert!(lowering_of(hash).cable_aa.is_some(), "missing cable_aa for {hash:016x}");
+            let ca = lowering_of(hash).cable_aa.expect("main-camera cable mesh");
+            assert_eq!((ca.mul_cur, ca.mul_prev, ca.mul_cov), offsets, "{hash:016x}");
         }
         assert!(lowering_of(0xb9bfdb9b00dedfe8).cable_aa.is_none());
         assert!(lowering_of(0xb43838907d50bbb1).cable_aa.is_none());
+        for hash in [0x9634f40f4b7a835f, 0x5d6edd4d0692a3ef, 0xed0f585b4040d09d, 0x4d29a14e8cb81d10] {
+            assert!(lowering_of(hash).cable_aa_dither.is_none(), "forward/prepass {hash:016x}");
+        }
         for hash in [0xd42a2d8a9d2c954a, 0xff25dd14b2e3c94b] {
             assert_eq!(lowering_of(hash).cable_aa_dither, Some(0x98), "missing cable_aa_dither for {hash:016x}");
         }

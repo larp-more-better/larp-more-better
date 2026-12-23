@@ -363,9 +363,12 @@ pub const USER_PROMO_DELTAS_WIDE: u32 = 0x10c;
 /// bits of the upscaler-aware cable AA multiplier (`output_height / render_height`
 /// when an external upscaler scales below native, else `1.0`).
 pub const USER_CABLE_AA_SCALE: u32 = 0x10d;
-/// `RootType::Other` code of a user-data dword the host sets: IEEE-754 `f32`
-/// bits of the stochastic IGN dither scale (`0.0..=1.0`) for deferred cable
-/// pixel shaders (`1.0` keeps the title's original checkerboard dither).
+/// `RootType::Other` code of a user-data dword for deferred cable pixel shaders.
+/// Carries IEEE-754 `f32` bits for the rotated threshold multiplier:
+/// `0.0` (`0`) keeps the title's original IGN threshold bit-for-bit (`off`),
+/// `1.0` uses the unbiased 2x4 rank-rotated threshold (`on`), and
+/// `(0.0, 1.0)` applies gentle scale-adaptive compression on top of the
+/// rotated threshold (`boost`).
 pub const USER_CABLE_AA_DITHER: u32 = 0x10e;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.

@@ -111,8 +111,11 @@ static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(0);
 static ASKED_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 static TAKEN_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 
-/// Upscaler-aware cable anti-aliasing toggle (default on).
-static CABLE_AA: AtomicBool = AtomicBool::new(true);
+/// Upscaler-aware cable anti-aliasing mode (`0` = off, `1` = on, `2` = boost).
+pub const CABLE_AA_OFF: u8 = 0;
+pub const CABLE_AA_ON: u8 = 1;
+pub const CABLE_AA_BOOST: u8 = 2;
+static CABLE_AA: AtomicU8 = AtomicU8::new(CABLE_AA_ON);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -337,51 +340,58 @@ pub fn ask_scale(scale: f64) {
     }
 }
 
-/// Enables or disables upscaler-aware cable anti-aliasing; takes effect
-/// immediately on the next frame draw.
-pub fn ask_cable_aa(enabled: bool) {
-    let prev = CABLE_AA.swap(enabled, Relaxed);
-    if prev != enabled {
-        tracing::info!(enabled, "cable_aa: toggled live");
+/// Sets upscaler-aware cable anti-aliasing mode (`0` = off, `1` = on, `2` = boost);
+/// takes effect immediately on the next frame draw.
+pub fn ask_cable_aa(mode: u8) {
+    let mode = mode.min(CABLE_AA_BOOST);
+    let prev = CABLE_AA.swap(mode, Relaxed);
+    if prev != mode {
+        tracing::info!(mode, "cable_aa: mode changed live");
     }
 }
 
-fn cable_aa_factors(enabled: bool, inv_scale: f32) -> (f32, f32) {
-    if !enabled {
-        return (1.0, 1.0);
+fn cable_aa_factors(mode: u8, inv_scale: f32) -> (f32, f32) {
+    if mode == CABLE_AA_OFF {
+        return (1.0, 0.0);
     }
-    let scale = if inv_scale.is_finite() && inv_scale > 1.001 { inv_scale } else { 1.0 };
-    // Native cable thickness with upscaler-aware coverage/skirt + suppressed
-    // 50% IGN checkerboard on foreground/midground wires while preserving
-    // natural distance fade below 0.50 alpha.
-    (scale, 0.50)
+    // Both frames' skirts and the projected radius use the same pixel units.
+    // On (`1.0`) keeps exact unbiased partial coverage; Boost gently compresses
+    // the rotated threshold only when upscaling below native to close subpixel
+    // gaps on distant wires without fattening native output.
+    let scale = if inv_scale.is_finite() { inv_scale.clamp(1.0, 4.0) } else { 1.0 };
+    let dither = if mode == CABLE_AA_BOOST {
+        (1.0 / (1.0 + 0.54 * (scale - 1.0).max(0.0))).clamp(0.55, 1.0)
+    } else {
+        1.0
+    };
+    (scale, dither)
 }
 
-/// Live `(scale_bits, dither_bits)` injected via `USER_CABLE_AA_*` root
+fn cable_aa_ratio(render_h: u32, output_h: u32, fallback: f32) -> f32 {
+    if render_h != 0 && output_h != 0 {
+        output_h as f32 / render_h as f32
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback.recip()
+    } else {
+        1.0
+    }
+}
+
+/// Live `(scale_bits, dither_scale_bits)` injected via `USER_CABLE_AA_*` root
 /// constants into main-camera cable mesh and deferred pixel shaders.
 pub(crate) fn cable_aa_words() -> (u32, u32) {
-    let enabled = CABLE_AA.load(Relaxed);
+    let mode = CABLE_AA.load(Relaxed);
     let (rh, oh, inv_scale) = if !on() {
         (0, 0, 1.0)
     } else {
         let rh = SIZES[1].load(Relaxed);
         let oh = SIZES[3].load(Relaxed);
-        let inv = if rh > 0 && oh > rh {
-            (oh as f32 / rh as f32).clamp(1.0, 4.0)
-        } else {
-            let s = current_render_scale();
-            if s.is_finite() && s > 0.0 && s < 1.0 {
-                (1.0 / s).clamp(1.0, 4.0)
-            } else {
-                1.0
-            }
-        };
-        (rh, oh, inv)
+        (rh, oh, cable_aa_ratio(rh, oh, current_render_scale()))
     };
-    let (scale, dither) = cable_aa_factors(enabled, inv_scale);
+    let (scale, dither) = cable_aa_factors(mode, inv_scale);
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
-        tracing::info!(enabled, render_h = rh, output_h = oh, inv_scale, scale, dither, "cable_aa: first cable draw bound");
+        tracing::info!(mode, render_h = rh, output_h = oh, inv_scale, scale, dither, "cable_aa: first cable draw bound");
     }
     (scale.to_bits(), dither.to_bits())
 }
@@ -759,10 +769,10 @@ pub fn resetting() {
     BOOT_RESET_PENDING.store(false, Relaxed);
     let asked = asked_for();
     let next_upscaler = upscaler_of(asked);
-    if next_upscaler == OWN {
-        for s in &SIZES {
-            s.store(0, Relaxed);
-        }
+    // A cable draw can precede the first dispatch at the new size. Never
+    // apply the previous mode's measured ratio to the new frame.
+    for s in &SIZES {
+        s.store(0, Relaxed);
     }
     if crate::rrraw::state::boot_mode() && next_upscaler != DLSS_RR {
         crate::host::fail(format_args!("Beer RR raw lost its DLSS RR backend at frame reset"));
@@ -4668,6 +4678,9 @@ fn bind_rr_guide_params(
 }
 
 #[cfg(test)]
+mod cable_aa_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         GRID, History, MAX_TILES, jitter_phase_count_with, lit_scale, parse_jitter_32,
@@ -4892,15 +4905,25 @@ mod tests {
 
     #[test]
     fn cable_aa_factors_match_upscaler_modes_and_ratios() {
-        use super::cable_aa_factors;
-        for inv in [1.0, 1.0005, f32::NAN, f32::INFINITY] {
-            assert_eq!(cable_aa_factors(false, inv), (1.0, 1.0));
-            assert_eq!(cable_aa_factors(true, inv), (1.0, 0.50));
+        use super::{CABLE_AA_BOOST, CABLE_AA_OFF, CABLE_AA_ON, cable_aa_factors, cable_aa_ratio};
+        for inv in [0.0, 1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(cable_aa_factors(CABLE_AA_OFF, inv), (1.0, 0.0));
+            assert_eq!(cable_aa_factors(CABLE_AA_ON, inv), (1.0, 1.0));
+            assert_eq!(cable_aa_factors(CABLE_AA_BOOST, inv), (1.0, 1.0));
         }
         for inv in [1.5_f32, 1.724, 2.0, 3.0] {
-            assert_eq!(cable_aa_factors(false, inv), (1.0, 1.0));
-            assert_eq!(cable_aa_factors(true, inv), (inv, 0.50));
+            assert_eq!(cable_aa_factors(CABLE_AA_OFF, inv), (1.0, 0.0));
+            assert_eq!(cable_aa_factors(CABLE_AA_ON, inv), (inv, 1.0));
+            let (s, d) = cable_aa_factors(CABLE_AA_BOOST, inv);
+            assert_eq!(s, inv);
+            assert!((0.55..1.0).contains(&d), "inv={inv} d={d}");
         }
+        assert!(cable_aa_factors(CABLE_AA_BOOST, 2.0).1 < cable_aa_factors(CABLE_AA_BOOST, 1.5).1);
+        assert_eq!(cable_aa_factors(CABLE_AA_BOOST, 3.0).1, 0.55);
+        assert_eq!(cable_aa_ratio(1440, 1440, 0.5), 1.0);
+        assert_eq!(cable_aa_ratio(832, 1440, 0.58), 1440.0 / 832.0);
+        assert_eq!(cable_aa_ratio(0, 0, 0.5), 2.0);
+        assert_eq!(cable_aa_ratio(0, 0, f32::NAN), 1.0);
     }
 
     #[test]

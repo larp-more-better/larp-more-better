@@ -1836,14 +1836,15 @@ fn apply_live_or_reset_setting(
             Err(err) => SettingResult::bad(key, raw, err),
         },
         CoreId::CableAa => {
-            let on = match parse_bool_checked(&lower, key, raw) {
-                Ok(b) => b,
-                Err(res) => return res,
+            let pick = match lower.as_str() {
+                "off" | "0" | "false" | "no" => "off",
+                "on" | "1" | "true" | "yes" => "on",
+                "boost" | "2" => "boost",
+                _ => return SettingResult::bad(key, raw, format!("invalid cable_aa: {raw:?}")),
             };
-            let pick = if on { "on" } else { "off" };
             match apply_opt_setting(s, def, "upscaler_cable_aa", Some(pick), persist) {
                 Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
-                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or_else(|| Some(bool_str(on)))),
+                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or_else(|| Some(pick.to_owned()))),
                 Err(err) => SettingResult::bad(key, raw, err),
             }
         }

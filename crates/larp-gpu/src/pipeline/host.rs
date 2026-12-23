@@ -582,7 +582,7 @@ pub(crate) enum UserDataStep {
     QuadMask { index: u32 },
     /// `RootType::Other(USER_CABLE_AA_SCALE)`: upscaler-aware cable AA scale.
     CableAaScale { index: u32 },
-    /// `RootType::Other(USER_CABLE_AA_DITHER)`: deferred cable IGN dither scale.
+    /// `RootType::Other(USER_CABLE_AA_DITHER)`: deferred cable rotated-threshold scale (`0.0` = off, `1.0` = on, `< 1.0` = boost).
     CableAaDither { index: u32 },
     /// `RootType::Other(USER_MEMORY_BASE)`: host base index of title-memory directory.
     MemoryBase { index: u32 },

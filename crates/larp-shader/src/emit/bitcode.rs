@@ -1043,6 +1043,37 @@ impl Module {
         args.get(n).copied()
     }
     #[cfg(test)]
+    /// Evaluate a straight-line scalar expression with the input phis supplied as bits.
+    /// Used to test the actual emitted cable threshold over many pixels without a GPU.
+    pub(super) fn eval_scalar(&self, output: V, values: &mut Vec<u32>) -> u32 {
+        let V::Inst(last) = output else { panic!("expected an instruction") };
+        for inst in &self.insts[values.len()..=last as usize] {
+            let read = |v| match v {
+                V::Inst(i) => values[i as usize],
+                _ => self.float_bits(v).unwrap_or_else(|| self.int_value(v).unwrap() as u32),
+            };
+            let float = |v| f32::from_bits(read(v));
+            let fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+            let bits = match inst.op {
+                Op::Bin(Bin::Mul, a, b, _) if fp => (float(a) * float(b)).to_bits(),
+                Op::Bin(Bin::Add, a, b, _) if fp => (float(a) + float(b)).to_bits(),
+                Op::Bin(Bin::Mul, a, b, _) => read(a).wrapping_mul(read(b)),
+                Op::Bin(Bin::Add, a, b, _) => read(a).wrapping_add(read(b)),
+                Op::Bin(Bin::LShr, a, b, _) => read(a) >> read(b),
+                Op::Bin(Bin::Xor, a, b, _) => read(a) ^ read(b),
+                Op::Bin(Bin::And, a, b, _) => read(a) & read(b),
+                Op::Cast(Cast::FpToUi, a) => float(a) as u32,
+                Op::Cast(Cast::UiToFp, a) => (read(a) as f32).to_bits(),
+                Op::Cast(Cast::Bitcast, a) => read(a),
+                Op::Cmp(pred::NE, a, b) => u32::from(read(a) != read(b)),
+                Op::Select(c, t, f) => read(if read(c) != 0 { t } else { f }),
+                _ => panic!("unsupported scalar operation {:?}", inst.op),
+            };
+            values.push(bits);
+        }
+        values[last as usize]
+    }
+    #[cfg(test)]
     pub(crate) fn offset_given(&self, v: V, given: &dyn Fn(V) -> Option<u32>) -> Option<u32> {
         if let Some(value) = given(v) {
             return Some(value);
