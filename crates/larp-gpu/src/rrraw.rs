@@ -34,6 +34,7 @@ const RAYS: Slot = (1, 136);
 const SAMPLES: Slot = (1, 48);
 const MATERIAL: Slot = (1, 96);
 const OUTPUTS: [Slot; 2] = [(1, 120), (1, 136)];
+const CULL_RAYS: Slot = (1, 72);
 const RESERVE: Slot = (1, 192);
 const CLASS: Slot = (1, 56);
 const SURFACE: Slot = (0, 448);
@@ -105,9 +106,53 @@ struct BootLight {
     written: Option<u64>,
 }
 
+struct PrepassRays<T> {
+    generation: u64,
+    rays: Arc<T>,
+    grid: [u32; 2],
+    unmatched: Option<&'static str>,
+}
+
+struct OpaqueRays<T> {
+    prepass: Option<PrepassRays<T>>,
+    culled: bool,
+}
+
+impl<T> OpaqueRays<T> {
+    const NONE: Self = Self { prepass: None, culled: false };
+
+    fn traced(&mut self, prepass: PrepassRays<T>) {
+        self.culled &= self.prepass.replace(prepass).is_none();
+    }
+
+    fn for_cull(&mut self, generation: u64, bound: Result<&Arc<T>, &'static str>) -> Option<PrepassRays<T>> {
+        let prepass = self.prepass.as_mut().filter(|prepass| prepass.generation == generation)?;
+        prepass.unmatched = match bound {
+            Ok(bound) if Arc::ptr_eq(&prepass.rays, bound) => {
+                self.culled = true;
+                return self.prepass.take();
+            }
+            Ok(_) => Some("the culled ray words are not the ones of the prepass"),
+            Err(why) => Some(why),
+        };
+        None
+    }
+
+    fn for_resolve(&mut self, generation: u64) -> Result<Option<PrepassRays<T>>, &'static str> {
+        if self.culled {
+            return Ok(None);
+        }
+        let ours = self.prepass.as_ref().filter(|prepass| prepass.generation == generation);
+        if let Some(why) = ours.and_then(|prepass| prepass.unmatched) {
+            return Err(why);
+        }
+        Ok(self.prepass.take_if(|prepass| prepass.generation == generation))
+    }
+}
+
 struct Seen {
     rays: PerToken<Result<Arc<HostTexture>, &'static str>>,
-    boot_prepass_rays: Option<(BootFrame, Arc<HostTexture>, [u32; 2])>,
+    boot_opaque_rays: OpaqueRays<HostTexture>,
     boot_rays: Option<(u64, [u32; 2], ID3D12Resource)>,
     boot_light: Option<BootLight>,
     boot_views: Vec<BootView>,
@@ -116,14 +161,6 @@ struct Seen {
 }
 
 impl Seen {
-    fn take_boot_prepass_rays(&mut self, frame: BootFrame) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
-        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| *pending == frame) {
-            self.boot_prepass_rays.take()
-        } else {
-            None
-        }
-    }
-
     fn fresh_light(&self, frame: BootFrame, extent: [u32; 2]) -> Option<ID3D12Resource> {
         let light = self.boot_light.as_ref()?;
         let age = frame.sequence.abs_diff(light.written?);
@@ -134,7 +171,7 @@ impl Seen {
 
 static SEEN: Mutex<Seen> = Mutex::new(Seen {
     rays: PerToken::new(),
-    boot_prepass_rays: None,
+    boot_opaque_rays: OpaqueRays::NONE,
     boot_rays: None,
     boot_light: None,
     boot_views: Vec::new(),
@@ -725,13 +762,13 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             return false;
         }
         Role::Cull => {
-            let pending = seen().take_boot_prepass_rays(frame);
-            if let Some((_, rays, grid)) = pending {
-                let save = || {
-                    let target = boot_rays(frame, grid)?;
-                    copy_to_stable(list, &rays, &target, grid, DXGI_FORMAT_R32_UINT)
-                };
-                match save() {
+            let bound = input(lookup, CULL_RAYS, "the culled ray words are not bound");
+            let culled = bound.as_ref().map(|bound| &bound.copy).map_err(|why| *why);
+            let prepass = seen().boot_opaque_rays.for_cull(frame.generation, culled);
+            if let Some(PrepassRays { rays, grid, .. }) = prepass {
+                let saved = boot_rays(frame, grid)
+                    .and_then(|target| copy_to_stable(list, &rays, &target, grid, DXGI_FORMAT_R32_UINT));
+                match saved {
                     Ok(()) => state::boot_producer(list, frame, Producer::Rays),
                     Err(why) => {
                         blocked(why);
@@ -781,7 +818,7 @@ fn remember_boot_prepass(frame: BootFrame, render: [u32; 2], lookup: Lookup<'_>)
     let grid = trace_grid(render);
     let rays = input(lookup, RAYS, "the opaque ray words are unavailable")?;
     // Cull rewrites the ray words in place. Keep the source until that dispatch.
-    seen().boot_prepass_rays = Some((frame, rays.copy, grid));
+    seen().boot_opaque_rays.traced(PrepassRays { generation: frame.generation, rays: rays.copy, grid, unmatched: None });
     Ok(())
 }
 
@@ -934,8 +971,8 @@ fn boot_opaque_rays(
     extent: [u32; 2],
 ) -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), &'static str> {
     hit::list2(&list.list)?;
-    let pending = seen().take_boot_prepass_rays(frame);
-    if let Some((_, rays, _)) = pending {
+    let prepass = seen().boot_opaque_rays.for_resolve(frame.generation)?;
+    if let Some(PrepassRays { rays, .. }) = prepass {
         require_own(&rays)?;
         state::boot_producer(list, frame, Producer::Rays);
         Ok((rays.texture.clone(), Some(rays)))
@@ -1656,7 +1693,7 @@ pub(crate) fn clear() {
     guides::clear();
     let mut seen = seen();
     seen.rays.clear();
-    seen.boot_prepass_rays = None;
+    seen.boot_opaque_rays = OpaqueRays::NONE;
     seen.boot_rays = None;
     seen.boot_light = None;
     seen.boot_views.clear();
@@ -1668,6 +1705,59 @@ pub(crate) fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opaque_words(generation: u64) -> PrepassRays<&'static str> {
+        static WORDS: std::sync::LazyLock<Arc<&str>> = std::sync::LazyLock::new(|| Arc::new("opaque"));
+        PrepassRays { generation, rays: WORDS.clone(), grid: [4, 4], unmatched: None }
+    }
+
+    fn words_of(prepass: Option<PrepassRays<&'static str>>) -> Option<&'static str> {
+        prepass.map(|prepass| *prepass.rays)
+    }
+
+    #[test]
+    fn rrraw_the_opaque_cull_takes_the_prepass_rays_whatever_was_recorded_since() {
+        let [opaque, water] = [opaque_words(1).rays, Arc::new("water")];
+        let mut rays = OpaqueRays::NONE;
+        for _ in 0..2 {
+            rays.traced(opaque_words(1));
+            assert_eq!(words_of(rays.for_cull(1, Ok(&water))), None);
+            assert_eq!(words_of(rays.for_cull(2, Ok(&opaque))), None);
+            assert_eq!(words_of(rays.for_cull(1, Ok(&opaque))), Some("opaque"));
+            assert_eq!(rays.for_resolve(1).map(words_of), Ok(None));
+        }
+        rays.traced(opaque_words(1));
+        assert_eq!(words_of(rays.for_cull(1, Ok(&water))), None);
+        assert_eq!(rays.for_resolve(1).map(words_of), Ok(None));
+        assert_eq!(words_of(rays.for_cull(1, Ok(&opaque))), Some("opaque"));
+    }
+
+    #[test]
+    fn rrraw_the_resolve_takes_the_prepass_rays_no_cull_takes() {
+        let opaque = opaque_words(1).rays;
+        let mut rays = OpaqueRays::NONE;
+        rays.traced(opaque_words(1));
+        assert_eq!(rays.for_resolve(2).map(words_of), Ok(None));
+        assert_eq!(rays.for_resolve(1).map(words_of), Ok(Some("opaque")));
+        assert_eq!(rays.for_resolve(1).map(words_of), Ok(None));
+
+        rays.traced(opaque_words(1));
+        assert_eq!(words_of(rays.for_cull(1, Ok(&opaque))), Some("opaque"));
+        for left_to_the_cull in [None, Some("opaque")] {
+            rays.traced(opaque_words(1));
+            assert_eq!(rays.for_resolve(1).map(words_of), Ok(left_to_the_cull));
+        }
+
+        let other = "the culled ray words are not the ones of the prepass";
+        for (culled, why) in [(Ok(&Arc::new("water")), other), (Err("not bound"), "not bound")] {
+            rays.traced(opaque_words(1));
+            assert_eq!(words_of(rays.for_cull(1, culled)), None);
+            assert_eq!(rays.for_resolve(1).map(words_of), Err(why));
+        }
+        assert_eq!(words_of(rays.for_cull(1, Ok(&opaque))), Some("opaque"));
+        rays.traced(opaque_words(1));
+        assert_eq!(rays.for_resolve(1).map(words_of), Ok(None));
+    }
 
     #[test]
     fn rrraw_resolve_output_accepts_uav_layouts_and_refuses_srv_layouts_and_counters() {
@@ -1816,7 +1906,7 @@ mod tests {
     }
 
     #[test]
-    fn rrraw_boot_copies_once_after_cull_and_resolve_uses_live_rays_if_cull_is_skipped() {
+    fn rrraw_boot_copies_once_after_the_cull_of_the_prepass_rays_and_resolve_uses_live_rays_if_cull_is_skipped() {
         const CASE: &str = "LARP_TEST_RR_RAW_BOOT_RAYS";
         if std::env::var_os(CASE).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1836,34 +1926,40 @@ mod tests {
         let memory = Memory::zeroed(1 << 16, 1 << 16).unwrap();
         let producer = texture_at_address_for_test(memory.address(), DXGI_FORMAT_R32_UINT.0 as u32, 4, grid);
         let source = crate::resource::host_copy(producer).unwrap();
-        let lookup = |table, word| ((table, word) == RAYS).then_some(View::Unordered(producer as usize, 0, None));
+        let lookup = |table, word| {
+            [RAYS, CULL_RAYS].contains(&(table, word)).then_some(View::Unordered(producer as usize, 0, None))
+        };
         let frame = BootFrame { generation: state::boot_generation(), sequence: 1, id: 1, token: Token::STOCK };
         let next = BootFrame { sequence: 2, id: 2, ..frame };
         let host = crate::host::host().unwrap();
 
-        remember_boot_prepass(frame, render, &lookup).unwrap();
-        assert!(seen().boot_rays.is_none(), "Prepass keeps only the pending title source");
         let other = host.new_list().unwrap();
-        assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
-        assert!(other.untouched(), "Cull on another frame leaves the pending source alone");
-
-        let cull = host.new_list().unwrap();
-        assert!(!boot_dispatched(&cull, frame, Role::Cull, &forbidden));
-        assert!(!cull.untouched(), "the matching Cull records the copy");
-        assert!(seen().boot_prepass_rays.is_none());
-        let (snapshot, title) = boot_opaque_rays(&cull, frame, render).unwrap();
-        assert_ne!(snapshot, source.texture);
-        assert!(title.is_none());
-        assert!(!boot_dispatched(&other, frame, Role::Cull, &forbidden));
-        assert!(other.untouched(), "the second Cull records no work");
-
-        remember_boot_prepass(next, render, &lookup).unwrap();
+        remember_boot_prepass(frame, render, &lookup).unwrap();
         let (live, title) = boot_opaque_rays(&other, next, render).unwrap();
         assert_eq!(live, source.texture);
         assert!(Arc::ptr_eq(&title.unwrap(), &source));
-        assert!(seen().boot_prepass_rays.is_none(), "Resolve consumes the pending source");
-        assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
+        assert!(!boot_dispatched(&other, next, Role::Cull, &lookup));
         assert!(other.untouched(), "Resolve avoids a snapshot when Cull was skipped");
+
+        remember_boot_prepass(frame, render, &lookup).unwrap();
+        assert!(seen().boot_rays.is_none(), "Prepass keeps only the pending title source");
+        assert!(!boot_dispatched(&other, frame, Role::Cull, &|_, _| None));
+        assert!(other.untouched(), "Cull of another surface leaves the pending source alone");
+
+        let cull = host.new_list().unwrap();
+        assert!(!boot_dispatched(&cull, next, Role::Cull, &lookup));
+        assert!(!cull.untouched(), "the matching Cull records the copy, with a present before it or not");
+        let (snapshot, title) = boot_opaque_rays(&cull, next, render).unwrap();
+        assert_ne!(snapshot, source.texture);
+        assert!(title.is_none());
+        assert!(!boot_dispatched(&other, next, Role::Cull, &lookup));
+        assert!(other.untouched(), "the second Cull records no work");
+
+        remember_boot_prepass(next, render, &lookup).unwrap();
+        let (early, title) = boot_opaque_rays(&other, next, render).unwrap();
+        assert_eq!(early, snapshot, "Resolve leaves the pending source to the Cull still to come");
+        assert!(title.is_none());
+        assert!(seen().boot_opaque_rays.prepass.is_some());
         cull.close();
         other.close();
         release_paging_test_texture(producer);
