@@ -89,7 +89,8 @@ pub fn mount_at(letter: char, root: &Path) {
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    let minimum = if wide.starts_with(&VERBATIM) { VERBATIM.len() + 3 } else { 3 };
+    while wide.len() > minimum && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
         wide.pop();
     }
     wide
@@ -102,43 +103,31 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
-fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
-    let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
-    } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
-    }
-    push_tail(&mut out, tail);
-    out
-}
+/// Maximum NUL scan, in code units for wide paths or bytes for ANSI.
+const PATH_CAP: usize = 32_768;
 
+/// Normalize only the virtual tail, never popping part of the mount root.
+/// Use the output itself as the component stack, including for short paths.
+/// Adapted from Selene0623, VODKA #4044 (GPL-3.0-or-later).
 fn push_tail(out: &mut Vec<u16>, tail: &[u16]) {
     let backslash = u16::from(b'\\');
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
+    let root = out.len();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => {
+                let keep = out[root..].iter().rposition(|&c| c == backslash).unwrap_or(0);
+                out.truncate(root + keep);
+            }
+            _ => {
+                if !out.last().is_some_and(|c| SEPARATORS.contains(c)) {
+                    out.push(backslash);
+                }
+                out.extend_from_slice(part);
+            }
         }
-    }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
     }
 }
 
@@ -159,17 +148,28 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let letter = u16::from(letter.to_ascii_uppercase());
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
-    let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
+    Some(mounted_path(prefix, root, &rest[2..]))
+}
+
+fn mounted_path(prefix: &[u16], root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let join = !root.last().is_some_and(|c| SEPARATORS.contains(c))
+        && !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let verbatim = !prefix.is_empty() || root.len() + usize::from(join) + tail.len() >= LONG;
+    let mut out = Vec::with_capacity(root.len() + tail.len() + 10);
+    if !verbatim || root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
+    } else {
+        out.extend_from_slice(&VERBATIM);
+        if let Some(unc) = root.strip_prefix(&[u16::from(b'\\'); 2][..]) {
+            out.extend("UNC\\".encode_utf16());
+            out.extend_from_slice(unc);
+        } else {
+            out.extend_from_slice(root);
+        }
     }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
     push_tail(&mut out, tail);
     out.push(0);
-    Some(out)
+    out
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else
@@ -186,7 +186,6 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    const PATH_CAP: usize = 32_768;
     // SAFETY: the title passes a NUL-terminated path.
     let path_slice = unsafe {
         let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
@@ -216,7 +215,13 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         return None;
     }
     // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let bytes = unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
@@ -542,6 +547,44 @@ pub extern "system" fn GetDiskFreeSpaceExW(
     )
 }
 
+/// Extracts a volume root (`X:\` or `\\server\share\`) from a translated host
+/// path, stripping a leading `\\?\` or `\\?\UNC\` verbatim prefix first so
+/// long Proton/Linux `Z:\` and UNC paths work with `GetDiskFreeSpaceW`.
+fn volume_root(host: &[u16]) -> Option<Vec<u16>> {
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16,
+        b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16,
+    ];
+    let backslash = u16::from(b'\\');
+    let body = host.strip_suffix(&[0]).unwrap_or(host);
+    let unc = body.strip_prefix(&VERBATIM_UNC).or_else(|| {
+        (!body.starts_with(&VERBATIM))
+            .then(|| body.strip_prefix(&[backslash, backslash][..]))
+            .flatten()
+    });
+    if let Some(unc) = unc {
+        let mut parts = unc.split(|c| SEPARATORS.contains(c));
+        let server = parts.next().filter(|p| !p.is_empty())?;
+        let share = parts.next().filter(|p| !p.is_empty())?;
+        let mut out = Vec::with_capacity(server.len() + share.len() + 5);
+        out.extend_from_slice(&[backslash, backslash]);
+        out.extend_from_slice(server);
+        out.push(backslash);
+        out.extend_from_slice(share);
+        out.push(backslash);
+        out.push(0);
+        return Some(out);
+    }
+    let rest = body.strip_prefix(&VERBATIM).unwrap_or(body);
+    if let [letter, colon, sep, ..] = *rest
+        && colon == u16::from(b':')
+        && SEPARATORS.contains(&sep)
+    {
+        return Some(vec![letter, colon, backslash, 0]);
+    }
+    None
+}
+
 /// Wants a volume root: a virtual drive answers for the host volume its
 /// folder is on.
 pub extern "system" fn GetDiskFreeSpaceW(
@@ -553,11 +596,9 @@ pub extern "system" fn GetDiskFreeSpaceW(
 ) -> i32 {
     let mut p = wide(root);
     if let Some(host) = &mut p.1
-        && let [letter, colon, sep, ..] = host[..]
-        && colon == u16::from(b':')
-        && SEPARATORS.contains(&sep)
+        && let Some(vol) = volume_root(host)
     {
-        *host = vec![letter, colon, sep, 0];
+        *host = vol;
     }
     host!("kernel32.dll", "GetDiskFreeSpaceW": extern "system" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32)(
         p.ptr(),
@@ -2085,6 +2126,13 @@ mod tests {
         String::from_utf16(&out).expect("UTF-16")
     }
 
+    fn check_path(root: &str, prefix: &[u16], tail: &str, expected: &str) {
+        let root = root_wide(Path::new(root));
+        let tail: Vec<_> = tail.encode_utf16().collect();
+        let actual = mounted_path(prefix, &root, &tail);
+        assert_eq!(String::from_utf16(&actual).unwrap(), format!("{expected}\0"));
+    }
+
     #[test]
     fn a_tail_never_climbs_above_the_mount_root() {
         let letter = b'X';
@@ -2097,9 +2145,73 @@ mod tests {
         assert_eq!(host("X:\\..\\.."), root_text);
         assert_eq!(host("X:\\a\\..\\"), root_text);
         assert_eq!(host("X:/a/./b"), format!("{root_text}\\a\\b"));
+        assert_eq!(host("X:/a/./b/"), format!("{root_text}\\a\\b"));
         assert_eq!(host("X:"), root_text, "bare X: is the root");
         let long = format!("X:\\{}", vec!["d"; 200].join("\\"));
         assert!(host(&long).ends_with("\\d"));
         drives().retain(|(l, _)| *l != u16::from(letter));
+    }
+
+    #[test]
+    fn drive_root_supplies_its_own_separator_without_doubling() {
+        for tail in [r"\dir/name", "/dir/name", "dir/name"] {
+            check_path(r"Z:\", &VERBATIM, tail, r"\\?\Z:\dir\name");
+            check_path(r"Z:\", &[], tail, r"Z:\dir\name");
+        }
+        check_path(r"Z:\", &VERBATIM, "", r"\\?\Z:\");
+        check_path(r"Z:\", &[], "", r"Z:\");
+        check_path(r"\\?\Z:\", &VERBATIM, "/../", r"\\?\Z:\");
+        for tail in [r"\name", "name"] {
+            check_path(r"Z:\game", &VERBATIM, tail, r"\\?\Z:\game\name");
+            check_path(r"Z:\game", &[], tail, r"Z:\game\name");
+        }
+        check_path(r"Z:\game", &[], "", r"Z:\game");
+    }
+
+    #[test]
+    fn unc_and_long_paths_normalize_the_same_tail_once() {
+        let root = r"\\server\share\game";
+        check_path(root, &[], r"..\a/./b/", r"\\server\share\game\a\b");
+        check_path(root, &VERBATIM, r"..\a/./b/", r"\\?\UNC\server\share\game\a\b");
+        let long = format!("{}../../last/", "a/../".repeat(60));
+        check_path(root, &[], &long, r"\\?\UNC\server\share\game\last");
+        check_path(r"\\?\UNC\server\share\game", &VERBATIM, &long, r"\\?\UNC\server\share\game\last");
+        check_path(r"Z:\", &[], &long, r"\\?\Z:\last");
+    }
+
+    #[test]
+    fn overlong_paths_are_passed_through() {
+        let letter = b'Q';
+        let root = root_wide(Path::new("C:\\mount\\root"));
+        drives().push((u16::from(letter), root));
+        let mut wide_path: Vec<u16> = "Q:\\".encode_utf16().collect();
+        wide_path.resize(PATH_CAP, u16::from(b'a'));
+        wide_path.push(0);
+        assert_eq!(super::wide(wide_path.as_ptr()).ptr(), wide_path.as_ptr());
+        let mut ansi = b"Q:\\".to_vec();
+        ansi.resize(PATH_CAP, b'a');
+        ansi.push(0);
+        let got_narrow = narrow(ansi.as_ptr().cast());
+        drives().retain(|(l, _)| *l != u16::from(letter));
+        assert_eq!(got_narrow, None);
+    }
+
+    #[test]
+    fn volume_root_strips_verbatim_prefix_for_disk_free_space() {
+        let nul = |s: &str| {
+            let mut v = wide(s);
+            v.push(0);
+            v
+        };
+        let long_proton = nul(r"\\?\Z:\home\deck\.local\share\Steam\steamapps\common\Game");
+        assert_eq!(volume_root(&long_proton), Some(nul(r"Z:\")));
+        let short = nul(r"Z:\games\Title");
+        assert_eq!(volume_root(&short), Some(nul(r"Z:\")));
+        let verbatim_unc = nul(r"\\?\UNC\server\share\game");
+        assert_eq!(volume_root(&verbatim_unc), Some(nul(r"\\server\share\")));
+        let plain_unc = nul(r"\\server\share\game");
+        assert_eq!(volume_root(&plain_unc), Some(nul(r"\\server\share\")));
+        let bad_unc = nul(r"\\?\UNC\server");
+        assert_eq!(volume_root(&bad_unc), None);
     }
 }
