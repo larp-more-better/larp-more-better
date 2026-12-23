@@ -4132,6 +4132,11 @@ pub(crate) fn present(
     ours
 }
 
+/// Whether [`present`] may show the frame itself: a generator is asked for, runs or is armed, or Frame Warp is on.
+pub(crate) fn may_present() -> bool {
+    asked() != 0 || generated_each() != 0 || native_armed() || framewarp::wanted()
+}
+
 pub(crate) fn flush_carried(host: &Host, swap_chain: &IDXGISwapChain3) {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
@@ -4183,7 +4188,7 @@ fn present_frame(
     }
     let warp_wanted = framewarp::wanted();
     // Do NOT return early while native FG is armed (`native_armed()`, e.g. paused on Map Screen).
-    if asked() == 0 && generated_each() == 0 && !native_armed() && !warp_wanted {
+    if !may_present() {
         clean_idle_inputs();
         return false;
     }

@@ -23874,6 +23874,8 @@ impl Host {
         if streamline || xefg {
             crate::dlssfg::flush_carried(self, &p.swap_chain);
         }
+        let nr = if streamline || xefg { None } else { self.nr_ahead(p, shown) };
+        let shown = nr.as_deref().unwrap_or(shown);
         if !streamline
             && !xefg
             && crate::dlssfg::present(
@@ -23908,7 +23910,41 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg))
+        self.present_plain(p, shown, &over, frame, (whole, shots), (streamline, xefg), nr.is_some())
+    }
+
+    /// DLSS 5's picture of a frame that our frame generation or Frame Warp may show itself, on a list of its own:
+    /// [`Host::present_plain`], whose list carries it otherwise, does not run then.
+    fn nr_ahead(&self, p: &mut Presenter, shown: &crate::resource::HostTexture) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+        if !crate::nrpresent::asked() || !crate::dlssfg::may_present() {
+            return None;
+        }
+        let i = self.free_ahead(p)?;
+        let list = &p.ahead[i].0;
+        list.reset();
+        list.mark_work();
+        let picture = crate::nrpresent::present(self, list, shown, [p.width, p.height], p.format, i);
+        list.close();
+        let picture = picture?;
+        let flown = self.execute_own(list);
+        if flown == 0 {
+            return None;
+        }
+        p.ahead[i].1 = flown;
+        // A copy without the interface was taken before the model ran: against its picture, all of it is interface.
+        crate::hudless::presented(&shown.texture);
+        Some(picture)
+    }
+
+    /// A list of [`Presenter::ahead`] whose last flight has finished, or a new one.
+    fn free_ahead(&self, p: &mut Presenter) -> Option<usize> {
+        let finished = FINISHED.load(Ordering::Acquire);
+        p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+            let list = self.new_list().ok()?;
+            list.close();
+            p.ahead.push((list, 0));
+            Some(p.ahead.len() - 1)
+        })
     }
 
     #[inline(never)]
@@ -23920,6 +23956,7 @@ impl Host {
         frame: u64,
         (whole, shots): (bool, crate::hdrshot::Reads),
         (streamline, xefg): (bool, bool),
+        nr_done: bool,
     ) -> Option<bool> {
         let texture = &shown.texture;
         let (width, height, format) = (p.width, p.height, p.format);
@@ -23953,12 +23990,7 @@ impl Host {
             let slot = if late() && !shots.now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
-                    list.close();
-                    p.ahead.push((list, 0));
-                    Some(p.ahead.len() - 1)
-                })
+                self.free_ahead(p)
             } else {
                 None
             };
@@ -23971,7 +24003,11 @@ impl Host {
             let list = &copy.list;
             // DLSS 5 neural rendering at the present, on the title's finished
             // HDR10/SDR picture, before frame generation and presentation.
-            let nr_enhanced = crate::nrpresent::present(self, copy, shown, [width, height], format, slot.unwrap_or(3));
+            let nr_enhanced = if nr_done {
+                None
+            } else {
+                crate::nrpresent::present(self, copy, shown, [width, height], format, slot.unwrap_or(3))
+            };
             let shown = nr_enhanced.as_deref().unwrap_or(shown);
             let texture = &shown.texture;
             // Its card time under its own name; it goes with the
