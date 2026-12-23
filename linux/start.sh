@@ -267,7 +267,10 @@ fi
 
 export GAMEID=${GAMEID:-umu-default}
 export PROTONPATH=$proton WINEPREFIX=$(absolute_path "$prefix")
+export PROTON_ENABLE_NVAPI=${PROTON_ENABLE_NVAPI:-1}
 export PROTON_NVIDIA_NVCUDA=${PROTON_NVIDIA_NVCUDA:-1}
+export DXVK_ENABLE_NVAPI=${DXVK_ENABLE_NVAPI:-1}
+export LARP_AGILITY=${LARP_AGILITY:-0}
 export LARP_GAME_DIR="$(windows_path "$game_dir")"
 export LARP_DATA_DIR="$(windows_path "$(absolute_path "$data")")"
 export LARP_CACHE_DIR="$(windows_path "$(absolute_path "$cache")")"
@@ -275,6 +278,7 @@ export LARP_LOG_FILE="$(windows_path "$(absolute_path "$cache")/last-run.log")"
 export LARP_STREAMLINE_DIR="$(windows_path "$root/bin/streamline")"
 export LARP_DLSS_PATH="$(windows_path "$root/bin/dlss")"
 export LARP_FSR_PATH="$(windows_path "$root/bin/fsr")"
+export LARP_XESS_PATH="$(windows_path "$root/bin/xess")"
 export LARP_MFG_UNLOCKER=$mfg
 if [[ $mfg == 1 ]]; then
     export LARP_MFG_UNLOCKER_DLL="$(windows_path "$(absolute_path "$mfg_dll")")"
@@ -284,7 +288,7 @@ else
     unset LARP_MFG_UNLOCKER_DLL
 fi
 if [[ $heap_prompt == 0 ]]; then export LARP_SKIP_NV_PROFILE_PROMPT=1; else unset LARP_SKIP_NV_PROFILE_PROMPT LARP_ALLOW_LOW_NV_HEAP; fi
-gpu=${LMB_GPU-NVIDIA GeForce RTX 3080}
+gpu=${LMB_GPU:-}
 if [[ -n $gpu ]]; then export VKD3D_FILTER_DEVICE_NAME=$gpu; else unset VKD3D_FILTER_DEVICE_NAME; fi
 for path in "$root" "$game_dir" "$(absolute_path "$prefix")" "$(absolute_path "$data")" "$(absolute_path "$cache")" "$(dirname -- "$(absolute_path "$config")")" "$(dirname -- "$(absolute_path "$mfg_dll")")"; do
     case $path in /home/*|/usr/*|/tmp/*) continue ;; esac

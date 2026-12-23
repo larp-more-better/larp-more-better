@@ -81,11 +81,20 @@ The maintainer of this fork reports that, in their tests with this LarpMoreBette
 | `LMB_CACHE` | Cache and latest log | `~/.cache/larp-more-better` |
 | `LMB_CONFIG` | LarpMoreBetter configuration | `lmb.toml` in the package root |
 | `LMB_CONSOLE` | `series-s` or `series-x` profile | `series-s` |
-| `LMB_GPU` | Vulkan device name filter | `NVIDIA GeForce RTX 3080` |
+| `LMB_GPU` | Optional Vulkan device name filter | Unset, allowing the driver to select a device |
 | `LMB_MFG` | Automatically enable, disable with `0`, or enable with `1` the MFG Unlocker | `auto` |
 | `LMB_MFG_DLL` | MFG Unlocker DLL path | `bin/mfg/MFGUnlocker.dll` |
 | `LMB_FG_MULTIPLIER` | Frame generation multiplier from `2x` to `6x` | `2x` |
 | `LMB_NV_HEAP_PROMPT` | Show the Windows-only NVIDIA memory dialog | `0` |
+| `PROTON_ENABLE_NVAPI` | Enable NVAPI in Proton | `1` |
+| `PROTON_NVIDIA_NVCUDA` | Enable NVIDIA CUDA support in Proton | `1` |
+| `DXVK_ENABLE_NVAPI` | Enable NVAPI support in DXVK | `1` |
+| `LARP_XESS_PATH` | XeSS runtime folder | `bin/xess` |
+| `LARP_AGILITY` | Use the bundled Agility SDK when set to a nonzero value | `0` under Proton |
+
+The device filter is unset by default so systems with other NVIDIA cards, AMD GPUs, or integrated graphics are not hidden by a model-specific filter. Set `LMB_GPU` only when you need to choose a particular Vulkan device.
+
+`LARP_AGILITY=0` selects the system D3D12 runtime for the stock v0.8.1 package under Proton. The default may change when [PR #692](https://github.com/larp-more-better/larp-more-better/pull/692) is merged. Until [PR #467](https://github.com/larp-more-better/larp-more-better/pull/467) is merged, this script also skips the Windows-only NVIDIA heap prompt by default. `--heap-prompt` opts back into that prompt, while `--allow-low-heap` allows startup with a low NVIDIA shader heap.
 
 ## Files and logs
 
