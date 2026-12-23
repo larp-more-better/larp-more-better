@@ -5345,6 +5345,20 @@ fn fg_reprojection(view: &View, earlier: Option<&View>, reset: bool) -> [[[f32; 
     }
 }
 
+/// The frame last submitted, left for [`for_streamline`] later on the same present.
+pub(crate) fn for_late_warp() -> Option<framewarp::late::Frame> {
+    let guard = held(&SUBMITTED);
+    let inputs = guard.as_ref()?.as_ref()?;
+    let view = View::of(inputs.camera.as_ref()?, inputs)?;
+    Some(framewarp::late::Frame {
+        drawn: framewarp::Stamp { view, input: inputs.late_input? },
+        depth: inputs.copies.depth.clone(),
+        render: inputs.render,
+        inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+    })
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Always consumes the submitted frame even
 /// while generation is off so stale inputs do not leak across toggles.

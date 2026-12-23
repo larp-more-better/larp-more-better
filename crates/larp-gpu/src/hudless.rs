@@ -560,13 +560,14 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
     None
 }
 
-pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> u64 {
+/// Keeps `from`, in `COPY_SOURCE`, as the colour without the interface of the present of `shown`.
+pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource, from: &ID3D12Resource) -> u64 {
     if !wanted() {
         return 0;
     }
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     let Some(copy) = hudless_texture(shown, id) else { return 0 };
-    unsafe { list.list.CopyResource(copy.as_ref(), shown) };
+    unsafe { list.list.CopyResource(copy.as_ref(), from) };
     list.hold(Box::new(copy.clone()));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);

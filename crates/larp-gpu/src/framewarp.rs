@@ -1,4 +1,6 @@
 //! Late-latched camera reprojection on the host-paced swap chain.
+mod field;
+pub(crate) mod late;
 mod ngx;
 mod pose;
 
@@ -269,6 +271,8 @@ fn max_degrees() -> f64 {
 }
 
 static TELEMETRY: AtomicU64 = AtomicU64::new(0);
+static WARPED: AtomicU64 = AtomicU64::new(0);
+static NOT_WARPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn idle() {
     TELEMETRY.store(0, Relaxed);
@@ -285,6 +289,7 @@ fn report(ngx: bool, prediction: &pose::Prediction) {
     let age = prediction.aim_us.min(u64::from(u32::MAX));
     let angle = (prediction.degrees * 1_000.0).round() as u64;
     TELEMETRY.store((age << 32) | (angle << 2) | active, Relaxed);
+    if active == 0 { &NOT_WARPED[prediction.why as usize] } else { &WARPED }.fetch_add(1, Relaxed);
     static TRACE: OnceLock<bool> = OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("LARP_FRAME_WARP_TRACE").is_some_and(|v| v == "1")) {
         tracing::debug!(
@@ -299,6 +304,17 @@ fn report(ngx: bool, prediction: &pose::Prediction) {
             "frame warp present"
         );
     }
+}
+
+/// For the once-a-second frame generation line: the last warp and how many
+/// presents were warped or left alone since the last call.
+pub(crate) fn telemetry() -> Option<String> {
+    let status = status()?;
+    let [still, no_gameplay, cut, late] = NOT_WARPED.each_ref().map(|n| n.swap(0, Relaxed));
+    Some(format!(
+        "{status} | warped {} | still {still}, no gameplay {no_gameplay}, cut {cut}, late {late}",
+        WARPED.swap(0, Relaxed)
+    ))
 }
 
 pub(crate) fn status() -> Option<String> {
@@ -630,6 +646,8 @@ pub(crate) struct Context {
     parallax: Option<Parallax>,
     reservoir_ready: bool,
     pose: pose::Conditioning,
+    /// The last warp of a title frame: target to source and back; `None` when it was left alone.
+    turn: Option<[[[f32; 4]; 4]; 2]>,
     ngx: Option<ngx::NgxLatewarpBackend>,
 }
 
@@ -698,6 +716,7 @@ impl Context {
             parallax: None,
             reservoir_ready: false,
             pose: pose::Conditioning::default(),
+            turn: None,
             ngx: ngx_dir().and_then(|_| ngx::NgxLatewarpBackend::new(size, output_format)),
         })
     }
@@ -962,6 +981,7 @@ impl Context {
         inverted: bool,
         back: Option<&ID3D12Resource>,
     ) -> Option<Output<'_>> {
+        self.turn = None;
         let current = self.frame?;
         let prediction = sample().map_or_else(pose::Prediction::default, |now| {
             motion.predict(now, fraction, inverted, self.size, &mut self.pose, generated.is_none())
@@ -971,6 +991,7 @@ impl Context {
             return None;
         }
         let slot = self.reserve(fence[0], fence[1], &prediction.matrices)?;
+        self.turn = prediction.active.then(|| [prediction.matrices[0], prediction.matrices[1]]);
         let bare = &self.bare[current];
         let source = generated.unwrap_or(bare);
         let mut flags = u32::from(inverted) * INVERTED;
