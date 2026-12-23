@@ -809,7 +809,6 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::CableAa => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
-            "2" | "boost" => Some(2.0),
             _ => None,
         },
         Target::Exposure => match text.trim() {
@@ -1100,7 +1099,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RrScale => larp_gpu::dlss::ask_rr_scale(value),
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
-        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(1.0).round() as u8),
+        Target::CableAa => larp_gpu::dlss::ask_cable_aa(value.unwrap_or(1.0) >= 0.5),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -3303,9 +3302,6 @@ mod tests {
             ("1", 1.0),
             ("TRUE", 1.0),
             ("yes", 1.0),
-            ("boost", 2.0),
-            (" BOOST ", 2.0),
-            ("2", 2.0),
         ] {
             assert_eq!(env_value(def, raw), Some(expected), "raw={raw:?}");
         }

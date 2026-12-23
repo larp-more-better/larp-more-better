@@ -679,23 +679,11 @@ pub(super) struct Lowering {
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
     pub decal_guarded_reciprocals: &'static [usize],
-    /// [`CABLE_AA`]: upscaler-aware Phone-Wire AA hook offsets.
-    pub cable_aa: Option<CableAa>,
-    /// [`CABLE_AA_DITHER`]: instruction offset of deferred cable IGN dither `v_fract_f32`.
-    pub cable_aa_dither: Option<usize>,
+    /// [`CABLE_AA`]: offset of the `v_mul_legacy_f32` that scales a cable's coverage.
+    pub cable_aa: Option<usize>,
 }
 
-/// Instruction byte offsets of a main-camera cable mesh shader's Phone-Wire AA
-/// pixel-scale multiplies (`v_mul_legacy_f32`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CableAa {
-    pub mul_cur: usize,
-    pub mul_prev: usize,
-    pub mul_cov: usize,
-}
-
-const CABLE_AA: &[(u64, CableAa)] = include!("by_hash/cable_aa.rs");
-const CABLE_AA_DITHER: &[(u64, usize)] = include!("by_hash/cable_aa_dither.rs");
+const CABLE_AA: &[(u64, usize)] = include!("by_hash/cable_aa.rs");
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -727,7 +715,6 @@ fn lowering_of(h: u64) -> Lowering {
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         cable_aa: CABLE_AA.iter().find(|e| e.0 == h).map(|e| e.1),
-        cable_aa_dither: CABLE_AA_DITHER.iter().find(|e| e.0 == h).map(|e| e.1),
     }
 }
 
@@ -753,7 +740,6 @@ thread_local! {
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
             cable_aa: None,
-            cable_aa_dither: None,
         }) };
 }
 
@@ -1041,7 +1027,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 40, 41, 42];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 40, 41];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1219,7 +1205,6 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             decal_finite_math,
             decal_guarded_reciprocals,
             cable_aa,
-            cable_aa_dither,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1272,14 +1257,8 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
                 f.u64(at as u64);
             }
         }
-        if let Some(ca) = cable_aa {
+        if let Some(off) = cable_aa {
             f.u64(41);
-            f.usize(ca.mul_cur);
-            f.usize(ca.mul_prev);
-            f.usize(ca.mul_cov);
-        }
-        if let Some(off) = cable_aa_dither {
-            f.u64(42);
             f.usize(off);
         }
         any = true;
@@ -1828,7 +1807,6 @@ mod tests {
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("CABLE_AA", CABLE_AA.iter().map(|e| e.0).collect()),
-            ("CABLE_AA_DITHER", CABLE_AA_DITHER.iter().map(|e| e.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = crate::det::HashSet::default();
@@ -2497,23 +2475,23 @@ mod shadow_classifier_tests {
     }
 
     #[test]
-    fn cable_aa_table_matches_four_main_camera_shaders() {
-        for (hash, offsets) in [
-            (0xec396a1835040cda, (0x3a8, 0x568, 0x704)),
-            (0x38ad582f523fd7cf, (0x3a8, 0x568, 0x704)),
-            (0xf973921e76cf2587, (0x55c, 0x710, 0x8b4)),
-            (0x29fd13ee162eb134, (0x55c, 0x710, 0x8b4)),
+    fn cable_aa_scales_the_coverage_of_the_four_main_camera_meshes_alone() {
+        // Not 0x3a8/0x568 and 0x55c/0x710, which make the strip's width: its unit does not
+        // follow the render height.
+        for (hash, coverage) in [
+            (0xec396a1835040cda, 0x704),
+            (0x38ad582f523fd7cf, 0x704),
+            (0xf973921e76cf2587, 0x8b4),
+            (0x29fd13ee162eb134, 0x8b4),
         ] {
-            let ca = lowering_of(hash).cable_aa.expect("main-camera cable mesh");
-            assert_eq!((ca.mul_cur, ca.mul_prev, ca.mul_cov), offsets, "{hash:016x}");
+            assert_eq!(lowering_of(hash).cable_aa, Some(coverage), "{hash:016x}");
         }
-        assert!(lowering_of(0xb9bfdb9b00dedfe8).cable_aa.is_none());
-        assert!(lowering_of(0xb43838907d50bbb1).cable_aa.is_none());
-        for hash in [0x9634f40f4b7a835f, 0x5d6edd4d0692a3ef, 0xed0f585b4040d09d, 0x4d29a14e8cb81d10] {
-            assert!(lowering_of(hash).cable_aa_dither.is_none(), "forward/prepass {hash:016x}");
-        }
-        for hash in [0xd42a2d8a9d2c954a, 0xff25dd14b2e3c94b] {
-            assert_eq!(lowering_of(hash).cable_aa_dither, Some(0x98), "missing cable_aa_dither for {hash:016x}");
+        // The mirror and shadow meshes, then the pixel programs, whose dither stays the title's.
+        for hash in [
+            0xb9bfdb9b00dedfe8, 0xb43838907d50bbb1, 0x9634f40f4b7a835f, 0x5d6edd4d0692a3ef,
+            0xed0f585b4040d09d, 0x4d29a14e8cb81d10, 0xd42a2d8a9d2c954a, 0xff25dd14b2e3c94b,
+        ] {
+            assert_eq!(lowering_of(hash).cable_aa, None, "{hash:016x}");
         }
     }
 

@@ -16277,17 +16277,10 @@ impl<'a> Lower<'a> {
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => {
                         let m = self.legacy_mul(inst, a, bb, guard);
-                        if super::by_hash::current_lowering().cable_aa.is_some_and(|ca| {
-                            let off = inst.machine.offset;
-                            off == ca.mul_cur || off == ca.mul_prev || off == ca.mul_cov
-                        }) {
-                            let w = self.host_word(
-                                RootType::Other(super::shader::USER_CABLE_AA_SCALE),
-                                0,
-                                0,
-                            );
-                            let k = self.as_float(w);
-                            self.s.m.bin(c, Bin::Mul, m, k)
+                        if super::by_hash::current_lowering().cable_aa == Some(inst.machine.offset) {
+                            let word = self.host_word(RootType::Other(super::shader::USER_CABLE_AA_SCALE), 0, 0);
+                            let scale = self.as_float(word);
+                            self.s.m.bin(c, Bin::Mul, m, scale)
                         } else {
                             m
                         }
@@ -16570,17 +16563,7 @@ impl<'a> Lower<'a> {
                 };
                 let mut r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
-                    22 => {
-                        let fr = self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF));
-                        if super::by_hash::current_lowering()
-                            .cable_aa_dither
-                            .is_some_and(|off| inst.machine.offset == off)
-                        {
-                            self.cable_aa_dither(fr)
-                        } else {
-                            fr
-                        }
-                    }
+                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
                 if self.decal_finite_math >= 1 && matches!(op, 24 | 25) {
@@ -20252,8 +20235,11 @@ impl<'a> Lower<'a> {
         self.as_int(result)
     }
 
-    /// Integer render pixel coordinates from the pixel shader's own SV_Position.
-    fn render_pixel_position(&mut self) -> Option<[V; 2]> {
+    /// The earlier PQ blit used triangular output dither when the native dither was disabled.
+    fn pq_dither(&mut self) -> Option<(V, V, [V; 2])> {
+        let site = self.hdr_sites.blit?;
+        let native = self.i32_of(site.dither_flag?).ok()?;
+        let mode = self.i32_of(site.mode).ok()?;
         let id = self.s.inputs.iter().position(|e| e.kind == 3 && e.cols >= 2)?;
         let mut position = [self.s.m.i32(0); 2];
         for (col, value) in position.iter_mut().enumerate() {
@@ -20261,23 +20247,6 @@ impl<'a> Lower<'a> {
             let input = if self.s.m.type_of(input) == self.s.t.f32 { input } else { self.as_float(input) };
             *value = self.s.m.cast(self.cur, Cast::FpToUi, input, self.s.t.i32);
         }
-        Some(position)
-    }
-
-    fn cable_aa_dither(&mut self, fr: V) -> V {
-        let Some([x, y]) = self.render_pixel_position() else {
-            return fr;
-        };
-        let word = self.host_word(RootType::Other(super::shader::USER_CABLE_AA_DITHER), 0, 0);
-        cable_aa_threshold(&mut self.s, self.cur, fr, x, y, word)
-    }
-
-    /// The earlier PQ blit used triangular output dither when the native dither was disabled.
-    fn pq_dither(&mut self) -> Option<(V, V, [V; 2])> {
-        let site = self.hdr_sites.blit?;
-        let native = self.i32_of(site.dither_flag?).ok()?;
-        let mode = self.i32_of(site.mode).ok()?;
-        let position = self.render_pixel_position()?;
         let c = self.cur;
         let h = self.s.layer_constants_handle();
         let row = self.s.m.i32(6);
@@ -20308,7 +20277,15 @@ impl<'a> Lower<'a> {
         let seed = self.s.m.bin(c, Bin::Add, x, y);
         let hash = |me: &mut Self, channel: u8| {
             let v = int(me, Bin::Add, seed, u32::from(channel) * 26699);
-            let v = pcg_hash(&mut me.s, c, v);
+            let v = int(me, Bin::Mul, v, 747796405);
+            let v = int(me, Bin::Add, v, 2891336453);
+            let shift = int(me, Bin::LShr, v, 28);
+            let shift = int(me, Bin::Add, shift, 4);
+            let shifted = me.s.m.bin(c, Bin::LShr, v, shift);
+            let v = me.s.m.bin(c, Bin::Xor, shifted, v);
+            let v = int(me, Bin::Mul, v, 277803737);
+            let shifted = int(me, Bin::LShr, v, 22);
+            let v = me.s.m.bin(c, Bin::Xor, shifted, v);
             let f = me.s.m.cast(c, Cast::UiToFp, v, me.s.t.f32);
             let inv = me.s.m.f32((1.0f32 / 4294967296.0).to_bits());
             me.s.m.bin(c, Bin::Mul, f, inv)
@@ -22270,193 +22247,6 @@ impl<'a> Lower<'a> {
                 _ => return next,
             }
         }
-    }
-}
-
-/// PCG output permutation and seed advance using wrapping u32 arithmetic.
-fn pcg_hash(s: &mut Shader, c: usize, seed: V) -> V {
-    let int = |s: &mut Shader, op, a, k| {
-        let k = s.m.i32(k);
-        s.m.bin(c, op, a, k)
-    };
-    let v = int(s, Bin::Mul, seed, 747796405);
-    let v = int(s, Bin::Add, v, 2891336453);
-    let shift = int(s, Bin::LShr, v, 28);
-    let shift = int(s, Bin::Add, shift, 4);
-    let shifted = s.m.bin(c, Bin::LShr, v, shift);
-    let v = s.m.bin(c, Bin::Xor, shifted, v);
-    let v = int(s, Bin::Mul, v, 277803737);
-    let shifted = int(s, Bin::LShr, v, 22);
-    s.m.bin(c, Bin::Xor, shifted, v)
-}
-
-fn cable_aa_threshold(s: &mut Shader, c: usize, fr: V, x: V, y: V, dither_word: V) -> V {
-    // Keep IGN's horizontal spacing within a pair, then break its two-column repeat.
-    let one = s.m.i32(1);
-    let two = s.m.i32(2);
-    let three = s.m.i32(3);
-    let row = s.m.bin(c, Bin::And, y, three);
-    let x = s.m.bin(c, Bin::LShr, x, one);
-    let y = s.m.bin(c, Bin::LShr, y, two);
-    let x_stride = s.m.i32(1973);
-    let y_stride = s.m.i32(9277);
-    let x = s.m.bin(c, Bin::Mul, x, x_stride);
-    let y = s.m.bin(c, Bin::Mul, y, y_stride);
-    let seed = s.m.bin(c, Bin::Add, x, y);
-    let hash = pcg_hash(s, c, seed);
-
-    // Rotate the IGN ranks modulo 2^23 by a fixed phase per 2x4 render pixel block.
-    // A cyclic shift permutes uniform ranks, preserving the temporal input.
-    const RANK_BITS: u32 = 23;
-    const BINS: u32 = 1 << RANK_BITS;
-    let phase_shift = s.m.i32(32 - RANK_BITS);
-    let phase = s.m.bin(c, Bin::LShr, hash, phase_shift);
-    // The vertical increment at 0x7c..0x98 is 0.00583715 * 52.982918
-    // except at inner fract wraps. Bring it to 1/4 turn within the block
-    // so opposite rows nearly complement each other at half coverage.
-    const ROW_DELTA: f32 = (0.25 - 0.00583715 * 52.982918) * BINS as f32;
-    let delta = s.m.i32(ROW_DELTA.round() as i32 as u32);
-    let offset = s.m.bin(c, Bin::Mul, row, delta);
-    let phase = s.m.bin(c, Bin::Add, phase, offset);
-    let bins = s.m.f32((BINS as f32).to_bits());
-    let scaled = s.m.bin(c, Bin::Mul, fr, bins);
-    let rank = s.m.cast(c, Cast::FpToUi, scaled, s.t.i32);
-    let rank = s.m.bin(c, Bin::Add, rank, phase);
-    let mask = s.m.i32(BINS - 1);
-    let rank = s.m.bin(c, Bin::And, rank, mask);
-    let rank = s.m.cast(c, Cast::UiToFp, rank, s.t.f32);
-    // Exactly representable bin midpoints keep thresholds strictly inside (0, 1).
-    let half = s.m.f32(0.5f32.to_bits());
-    let midpoint = s.m.bin(c, Bin::Add, rank, half);
-    let inv_bins = s.m.f32((1.0 / BINS as f32).to_bits());
-    let threshold = s.m.bin(c, Bin::Mul, midpoint, inv_bins);
-    // `dither_word` holds f32 bits: 0.0 = Off (stock fr), 1.0 = On (unbiased),
-    // (0.0, 1.0) = Boost (gentle compression on top of the rotated rank).
-    let dither_scale = s.m.cast(c, Cast::Bitcast, dither_word, s.t.f32);
-    let threshold = s.m.bin(c, Bin::Mul, threshold, dither_scale);
-
-    let zero = s.m.i32(0);
-    let enabled = s.m.cmp(c, pred::NE, dither_word, zero);
-    s.m.select(c, enabled, threshold, fr)
-}
-
-#[cfg(test)]
-mod cable_aa_tests {
-    use super::{Shader, cable_aa_threshold};
-
-    fn threshold() -> impl FnMut(f32, u32, u32, f32) -> f32 {
-        let mut s = Shader::new(true);
-        let c = s.entry;
-        let [fr, x, y, word] = [s.t.f32, s.t.i32, s.t.i32, s.t.i32].map(|ty| s.m.phi(c, ty));
-        let out = cable_aa_threshold(&mut s, c, fr, x, y, word);
-        let mut values = Vec::new();
-        move |noise, x, y, dither_scale| {
-            values.clear();
-            values.extend([noise.to_bits(), x, y, dither_scale.to_bits()]);
-            f32::from_bits(s.m.eval_scalar(out, &mut values))
-        }
-    }
-
-    // Deferred PS 0x54..0x98. Assume the phase word increments once per frame.
-    fn ign(x: u32, y: u32, frame: u32) -> f32 {
-        let coord = |i| 5.588238_f32.mul_add(((frame + 9) & 63) as f32, i as f32 + 0.5);
-        let dot = 0.06711056_f32.mul_add(coord(x), 0.00583715 * coord(y));
-        (52.982918_f32 * dot.fract()).fract()
-    }
-
-    #[test]
-    fn cable_aa_preserves_alpha_and_stock_threshold_when_disabled() {
-        let mut threshold = threshold();
-        for (x, y) in [(0, 0), (1919, 1079), (2559, 1439), (3439, 1439), (3839, 2159)] {
-            let mut histogram = [0; 256];
-            for i in 0..4096 {
-                let u = i as f32 / 4096.0;
-                let t = threshold(u, x, y, 1.0);
-                assert!(t > 0.0 && t < 1.0);
-                histogram[(t * 256.0) as usize] += 1;
-                assert_eq!(threshold(u, x, y, 0.0).to_bits(), u.to_bits());
-                let tb = threshold(u, x, y, 0.65);
-                assert!(tb > 0.0 && tb < 0.65);
-                assert_eq!(tb.to_bits(), (t * 0.65_f32).to_bits());
-            }
-            // All 257 alpha thresholds, including zero and one.
-            assert_eq!(histogram, [16; 256]);
-            let top = f32::from_bits(0x3f7f_ffff);
-            assert_eq!(threshold(top, x, y, 0.0), top);
-        }
-    }
-
-    #[test]
-    fn cable_aa_breaks_spatial_repeats_without_biasing_the_noise_distribution() {
-        let mut threshold = threshold();
-        let mut repeats = [0_i32; 2];
-        let mut histogram = [0_u32; 64];
-        // Cover many different blocks. Repeating a small crop over more
-        // frames doesn't change the phase difference of neighboring blocks.
-        for frame in [0, 16, 32, 48] {
-            for y in 0..128 {
-                let mut prev = [0; 2];
-                for x in 0..256 {
-                    let u = ign(x, y, frame);
-                    let t = threshold(u, x, y, 1.0);
-                    histogram[(64.0 * t) as usize] += 1;
-                    let sign = |v| if v <= 0.5 { 1 } else { -1 };
-                    if x >= 2 {
-                        repeats[0] += sign(u) * sign(ign(x - 2, y, frame));
-                        repeats[1] += sign(t) * prev[x as usize % 2];
-                    }
-                    prev[x as usize % 2] = sign(t);
-                }
-            }
-        }
-        let pairs = 4 * 128 * 254;
-        assert!(repeats[0] > pairs / 2 && repeats[1].abs() < pairs / 20, "{repeats:?}");
-        let mut kept = 0;
-        for (i, n) in histogram.into_iter().enumerate() {
-            kept += n;
-            assert!(kept.abs_diff((i as u32 + 1) * 2048) < 600);
-        }
-    }
-
-    #[test]
-    fn cable_aa_converges_over_the_title_phase_cycle() {
-        let mut threshold = threshold();
-        let mut error = [0.0_f64; 2];
-        for y in 0..16 {
-            for x in 0..32 {
-                let mut hits = 0;
-                for frame in 0..64 {
-                    hits += u32::from(threshold(ign(x, y, frame), x, y, 1.0) <= 0.5);
-                    if frame == 3 || frame == 63 {
-                        error[usize::from(frame == 63)] += (f64::from(hits) / f64::from(frame + 1) - 0.5).powi(2);
-                    }
-                }
-            }
-        }
-        assert!(error[1] < error[0] && (error[1] / 512.0).sqrt() < 0.025, "{error:?}");
-    }
-
-    #[test]
-    fn cable_aa_reduces_local_checkerboard_contrast_vs_stock() {
-        let mut threshold = threshold();
-        let mut parity = [0_i64; 2];
-        // Compare the checkerboard component of the same 16x16 patches.
-        for block in 0..64 {
-            let mut sum = [0_i64; 2];
-            for y in 0..16 {
-                for x in block * 16..block * 16 + 16 {
-                    let u = ign(x, y, block);
-                    for (i, noise) in [u, threshold(u, x, y, 1.0)].into_iter().enumerate() {
-                        let hit = noise <= 0.5;
-                        sum[i] += if hit == ((x + y) % 2 == 0) { 1 } else { -1 };
-                    }
-                }
-            }
-            for i in 0..2 {
-                parity[i] += sum[i] * sum[i];
-            }
-        }
-        assert!(parity[1] * 2 < parity[0], "{parity:?}");
     }
 }
 

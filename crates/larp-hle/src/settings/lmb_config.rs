@@ -3998,6 +3998,20 @@ frame_rate = 90
     }
 
     #[test]
+    fn a_saved_cable_aa_switch_is_kept_and_an_unreadable_one_is_left_at_the_default() {
+        let def = super::super::SETTINGS.iter().find(|def| def.key == "upscaler_cable_aa").unwrap();
+        let read = |value: &str| {
+            let text = format!("[graphics]\ncable_aa = {value}\n");
+            let chosen = super::super::parse(def, &game(&text)["upscaler_cable_aa"]).flatten();
+            (menu_var(&planned(&text, false), "LARP_CABLE_AA"), chosen.map(|i| def.choices[i].text))
+        };
+        for (value, name) in [("false", "off"), ("\"off\"", "off"), ("true", "on"), ("\"on\"", "on")] {
+            assert_eq!(read(value), (Some(name.to_owned()), Some(name)), "{value}");
+        }
+        assert_eq!(read("\"boost\""), (None, None));
+    }
+
+    #[test]
     fn a_sparse_file_starts_exactly_like_one_that_spells_out_every_registry_default() {
         let full = every_registry_default();
         for bench in [false, true] {

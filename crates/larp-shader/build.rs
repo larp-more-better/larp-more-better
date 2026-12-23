@@ -108,7 +108,6 @@ const DATA_SOURCES: &[&str] = &[
     "emit/by_hash/batched_lane_reads.rs",
     "emit/by_hash/bounded_scalar_reads.rs",
     "emit/by_hash/cable_aa.rs",
-    "emit/by_hash/cable_aa_dither.rs",
     "emit/by_hash/cascades_alpha_cb.rs",
     "emit/by_hash/chosen_samplers.rs",
     "emit/by_hash/code.rs",

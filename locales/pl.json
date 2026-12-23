@@ -413,7 +413,7 @@
         "setting.tree_tessellation_enabled.label": "Teselacja drzew",
         "setting.upscaler.about": "Co skaluje obraz: NVIDIA DLSS, AMD FSR (FSR 4 na kartach AMD, które go obsługują, w przeciwnym razie FSR 3.1) lub DittoSR (jego folder dittosr obok larp.exe albo LARP_DITTOSR_PATH), zamiast własnego skalera gry, który renderuje w dwóch trzecich rozmiaru wyjściowego (wył.).",
         "setting.upscaler.label": "Skaler obrazu",
-        "setting.upscaler_cable_aa.about": "Dopasowuje wygładzanie kabli do skali wyjściowej i rozbija powtarzające się wzory ditheringu, zachowując częściowe pokrycie. Boost wzmacnia odległe przewody przy skalowaniu. Po wyłączeniu gra działa bez zmian.",
+        "setting.upscaler_cable_aa.about": "Przy skalowaniu cienkie przewody napowietrzne pozostają tak wyraźne jak w rozdzielczości natywnej, bez pogrubiania. Po wyłączeniu gra działa bez zmian.",
         "setting.upscaler_cable_aa.label": "Wygładzanie przewodów",
         "setting.upscaler_mode.about": "Rozmiar renderowania, gdy skaluje DLSS, FSR lub DittoSR, każdy bok jako część boku wyjścia: natywna 1 (samo wygładzanie krawędzi), ultra jakość 0,77, jakość 0,667, zrównoważony 0,58, wydajność 0,5, ultra wydajność 0,333, zaokrąglone do najbliższej wielokrotności 16 pikseli.",
         "setting.upscaler_mode.label": "Tryb skalera",

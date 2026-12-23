@@ -115,7 +115,7 @@ fn about(key: &str) -> &'static str {
             "Higher-quality ray-traced indirect light, the bounce lighting in shade and interiors. Costs GPU time and video memory, so it suits high-end cards."
         }
         "cable_aa" => {
-            "On adjusts cable anti-aliasing to output scale and breaks up repeating dither patterns without thickening. Boost adds scale-adaptive survival for distant wires at low render scales."
+            "Keeps thin overhead power and phone cables as solid as at native resolution when upscaling, without making them thicker. Off leaves the game unchanged."
         }
         _ => "",
     }

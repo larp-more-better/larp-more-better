@@ -361,7 +361,7 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::CableAa => Link::Opt {
             key: "upscaler_cable_aa",
-            picks: &["off", "on", "boost"],
+            picks: &["off", "on"],
         },
     }
 }

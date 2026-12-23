@@ -1759,7 +1759,7 @@ fn apply_live_or_reset_setting(
             }
         }
 
-        // ---- 36 Live settings ----
+        // ---- 37 Live settings ----
         CoreId::LatencyMode => {
             if let Err(err) = check_ui_lock(s, UiSettingId::Reflex, def) {
                 return SettingResult::bad(key, raw, err);
@@ -1836,15 +1836,14 @@ fn apply_live_or_reset_setting(
             Err(err) => SettingResult::bad(key, raw, err),
         },
         CoreId::CableAa => {
-            let pick = match lower.as_str() {
-                "off" | "0" | "false" | "no" => "off",
-                "on" | "1" | "true" | "yes" => "on",
-                "boost" | "2" => "boost",
-                _ => return SettingResult::bad(key, raw, format!("invalid cable_aa: {raw:?}")),
+            let on = match parse_bool_checked(&lower, key, raw) {
+                Ok(b) => b,
+                Err(res) => return res,
             };
+            let pick = if on { "on" } else { "off" };
             match apply_opt_setting(s, def, "upscaler_cable_aa", Some(pick), persist) {
                 Ok((ApplyStatus::Start, eff)) => SettingResult::start(key, raw, eff),
-                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or_else(|| Some(pick.to_owned()))),
+                Ok((status, eff)) => SettingResult::ok(key, raw, status, eff.or_else(|| Some(bool_str(on)))),
                 Err(err) => SettingResult::bad(key, raw, err),
             }
         }
@@ -2564,8 +2563,8 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 107);
-        assert_eq!(live_count, 36);
+        assert_eq!(REGISTRY.len(), 108);
+        assert_eq!(live_count, 37);
         assert_eq!(reset_count, 10);
         assert_eq!(restart_count, 61);
 

@@ -416,7 +416,7 @@
         "setting.tree_tessellation_enabled.label": "樹木曲面細分",
         "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 則用 FSR 4，否則 FSR 3.1），取代遊戲內建超分（關閉）。",
         "setting.upscaler.label": "超解析度",
-        "setting.upscaler_cable_aa.about": "依據輸出比例調整電線反鋸齒，打散重複的抖動圖樣，同時保留部分覆蓋效果。Boost 模式會在超分時強化遠處電線的連貫性。關閉後遊戲維持原樣。",
+        "setting.upscaler_cable_aa.about": "超分時讓細小的架空電線保持與原生解析度相同的連貫度，且不會變粗。關閉後遊戲維持原樣。",
         "setting.upscaler_cable_aa.label": "電線反鋸齒",
         "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算圖比例：品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。",
         "setting.upscaler_mode.label": "超分模式",

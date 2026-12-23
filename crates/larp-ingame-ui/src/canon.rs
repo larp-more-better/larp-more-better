@@ -171,7 +171,7 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::RawTimecycleQuality => Some(&Canon { section: "raw_block", key: "timecycle_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawManualMipBias => Some(&Canon { section: "raw_block", key: "manual_mip_bias", tokens: &["", "-2", "-1", "-0.5", "0", "0.5", "1"] }),
         SettingId::MotionBlurScale => Some(&Canon { section: "graphics", key: "motion_blur_scale", tokens: &["0.25", "0.5", "0.75", "1", "1.5", "2"] }),
-        SettingId::CableAa => Some(&Canon { section: "graphics", key: "cable_aa", tokens: &["off", "on", "boost"] }),
+        SettingId::CableAa => Some(&Canon { section: "graphics", key: "cable_aa", tokens: &["off", "on"] }),
         SettingId::RrRaw => Some(&Canon { section: "graphics", key: "rr_raw", tokens: &["off", "on"] }),
         SettingId::GraphicsPreset => Some(&Canon { section: "meta", key: "profile", tokens: &["custom", "ps5_pro", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "", "", "", ""] }),
         _ => None,
