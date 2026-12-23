@@ -40,6 +40,7 @@ impl Sites {
             MATERIAL => 0xff,
             OPAQUE => 7,
             WATER | WATER_SSR | CULL => 3,
+            PROBES | THIN_PROBES => 1,
             _ => 0,
         };
         if self.seen != expected {
@@ -234,6 +235,20 @@ impl Lower<'_> {
             let one = self.s.m.f32(1.0f32.to_bits());
             self.raw.seen |= 1 << site;
             return Ok(self.s.m.cmp(self.cur, pred::OGE, term, one));
+        }
+        if let Some(light) = reserve(self.raw.hash)
+            && inst.machine.offset == light.compare
+        {
+            if inst.name() != "v_cmpx_eq_u32" {
+                return Err("raw reflection light compare");
+            }
+            let flags = self.raw_read(light.flags.0, Reg::V(light.flags.1))?;
+            self.raw.seen |= 1;
+            let c = self.cur;
+            let m = &mut self.s.m;
+            let (shaded, zero) = (m.i32(7), m.i32(0));
+            let class = m.bin(c, Bin::And, flags, shaded);
+            return Ok(m.cmp(c, pred::EQ, class, zero));
         }
         Ok(r)
     }
@@ -475,7 +490,9 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
             return;
         }
-        let sites: [(u64, &'static [usize]); 5] = [
+        let sites: [(u64, &'static [usize]); 7] = [
+            (PROBES, &[0x1ff4]),
+            (THIN_PROBES, &[0x2cd4]),
             (OPAQUE, &[0x1930, 0x1ab8, 0x1abc]),
             (WATER, &[0x6e8, 0x6ec]),
             (WATER_SSR, &[0x818, 0x81c]),
@@ -493,8 +510,10 @@ mod tests {
                     let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
                     let stock = translate(&bytes).unwrap();
                     let restored = |list| {
-                        crate::with_translation_setting(&RESTORE, list, || {
-                            translate_rr_raw(&bytes, RrRaw { keep: 0x744 })
+                        crate::with_translation_setting(&LIGHT_ASKED, Some(true), || {
+                            crate::with_translation_setting(&RESTORE, list, || {
+                                translate_rr_raw(&bytes, RrRaw { keep: 0x744 })
+                            })
                         })
                     };
                     let same = |s: &crate::emit::HostShader| s.dxil == stock.dxil;

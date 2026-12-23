@@ -38,7 +38,7 @@ fn role_supported(role: Option<state::Role>, on_wine: bool) -> bool {
     match role {
         // vkd3d-proton predicates dispatches but can execute a predicated copy.
         Some(Prepass | Cull) => !on_wine,
-        Some(Resolve | Sibling | Water | Alpha) => true,
+        Some(Resolve | Sibling | Water | Alpha | Light) => true,
         _ => false,
     }
 }

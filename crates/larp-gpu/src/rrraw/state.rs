@@ -36,6 +36,7 @@ pub const WATER_RESOLVE: u64 = 0x441c_0b39_40dd_fa2d;
 pub const ALPHA_RESOLVE: u64 = 0x1069_ceb5_74bc_92ca;
 pub const SSR_VARIANT: u64 = 0x7168_dd78_1ca7_efb9;
 pub const COMPUTE_TRACE: u64 = 0x6338_1c32_50b2_87fa;
+pub const LIGHT_IN_TIME: u64 = 0x34fb_51b8_a031_2e82;
 pub const SPATIAL_FILTER: u64 = 0xff6f_df23_ce0b_9048;
 pub const STOCK_ONLY: [u64; 6] = [
     0x7188_3e40_620a_567a,
@@ -59,6 +60,7 @@ pub enum Role {
     ComputeTrace,
     ComputeForm,
     Sibling,
+    Light,
 }
 
 /// The stock-only list after `+hash` and `-hash` amendments separated by commas; a bare hash adds.
@@ -94,6 +96,7 @@ pub fn role_in(program: u64, stock_only: &[u64]) -> Option<Role> {
         SSR_VARIANT => Some(Role::SsrVariant),
         COMPUTE_TRACE => Some(Role::ComputeTrace),
         SPATIAL_FILTER => Some(Role::ComputeForm),
+        LIGHT_IN_TIME => Some(Role::Light),
         other if PROGRAMS.contains(&other) => Some(Role::Sibling),
         _ => None,
     }
@@ -1988,6 +1991,15 @@ fn boot_knobs() -> Knobs {
     })
 }
 
+pub(crate) fn even() -> bool {
+    static EVEN: OnceLock<bool> = OnceLock::new();
+    *EVEN.get_or_init(|| larp_shader::emit::RrRaw::kept_on(std::env::var("LARP_RR_RAW_EVEN").ok().as_deref()))
+}
+
+pub(crate) fn light() -> bool {
+    even() && larp_shader::emit::RrRaw::light()
+}
+
 /// The keep mask this boot starts with (`LARP_RR_RAW_KEEP`, else the default).
 pub fn boot_keep() -> u16 {
     boot_knobs().keep
@@ -2791,8 +2803,9 @@ mod tests {
                     exposure: bind(exposure.clone(), read_layout, false),
                     outputs: [output(pooled_output)?, output(false)?],
                     scales: ConstantSlice::Cpu([0; 8]),
-                    frame: ConstantSlice::Cpu([0; super::super::FRAME_BYTES]),
+                    frame: ConstantSlice::Cpu([0; energy::FRAME_BYTES]),
                     extent,
+                    light: None,
                 })
             });
             assert_eq!(result, if pooled { Err(SHARED_BINDING) } else { Ok(()) });
@@ -3559,6 +3572,7 @@ mod tests {
     fn rr_raw_stock_only_list_is_data_amended_without_a_code_change() {
         assert_eq!(role_in(COMPUTE_TRACE, &STOCK_ONLY), Some(Role::ComputeTrace));
         assert_eq!(role_in(SPATIAL_FILTER, &STOCK_ONLY), Some(Role::ComputeForm));
+        assert_eq!(role_in(LIGHT_IN_TIME, &STOCK_ONLY), Some(Role::Light));
         assert_eq!(role_in(0x7188_3e40_620a_567a, &STOCK_ONLY), Some(Role::StockOnly));
         assert_eq!(role_in(SSR_VARIANT, &STOCK_ONLY), Some(Role::SsrVariant));
         assert_eq!(role_in(OPAQUE, &STOCK_ONLY), Some(Role::Prepass));

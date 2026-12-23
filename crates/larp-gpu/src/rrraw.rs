@@ -34,6 +34,16 @@ const RAYS: Slot = (1, 136);
 const SAMPLES: Slot = (1, 48);
 const MATERIAL: Slot = (1, 96);
 const OUTPUTS: [Slot; 2] = [(1, 120), (1, 136)];
+const RESERVE: Slot = (1, 88);
+const CLASS: Slot = (1, 56);
+const SURFACE: Slot = (0, 448);
+const WETNESS: Slot = (0, 744);
+const SHINE: Slot = (0, 664);
+const EYE: Slot = (1, 8);
+const FAR_AT: usize = 12;
+const EYE_AT: usize = 16;
+const EYE_BYTES: usize = EYE_AT + 9 * 4;
+const LIGHT_AGE: u64 = 8;
 const LAYER_SAMPLES: Slot = (1, 72);
 const LAYER_OWNERS: Slot = (1, 40);
 // The layer shaders select separate linear and packed store paths (320 and
@@ -88,10 +98,18 @@ impl BootView {
     }
 }
 
+struct BootLight {
+    generation: u64,
+    extent: [u32; 2],
+    picture: ID3D12Resource,
+    written: Option<u64>,
+}
+
 struct Seen {
     rays: PerToken<Result<Arc<HostTexture>, &'static str>>,
     boot_prepass_rays: Option<(BootFrame, Arc<HostTexture>, [u32; 2])>,
     boot_rays: Option<(u64, [u32; 2], ID3D12Resource)>,
+    boot_light: Option<BootLight>,
     boot_views: Vec<BootView>,
     traces: Vec<Traced>,
     readbacks: Vec<energy::WordReadback>,
@@ -105,12 +123,20 @@ impl Seen {
             None
         }
     }
+
+    fn fresh_light(&self, frame: BootFrame, extent: [u32; 2]) -> Option<ID3D12Resource> {
+        let light = self.boot_light.as_ref()?;
+        let age = frame.sequence.abs_diff(light.written?);
+        (light.generation == frame.generation && light.extent == extent && age <= LIGHT_AGE)
+            .then(|| light.picture.clone())
+    }
 }
 
 static SEEN: Mutex<Seen> = Mutex::new(Seen {
     rays: PerToken::new(),
     boot_prepass_rays: None,
     boot_rays: None,
+    boot_light: None,
     boot_views: Vec::new(),
     traces: Vec::new(),
     readbacks: Vec::new(),
@@ -494,6 +520,57 @@ fn boot_rays(frame: BootFrame, extent: [u32; 2]) -> Result<ID3D12Resource, &'sta
     Ok(rays)
 }
 
+fn light_picture(frame: BootFrame, extent: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
+    let mut seen = seen();
+    if frame.generation != state::boot_generation() {
+        return Err("the reserve light belongs to a retired render generation");
+    }
+    if let Some(light) = &seen.boot_light
+        && light.generation == frame.generation
+        && light.extent == extent
+    {
+        return Ok(light.picture.clone());
+    }
+    let picture = stable_texture(extent, DXGI_FORMAT_R11G11B10_FLOAT)?;
+    seen.boot_light = Some(BootLight {
+        generation: frame.generation,
+        extent,
+        picture: picture.clone(),
+        written: None,
+    });
+    Ok(picture)
+}
+
+fn keep_light(list: &HostList, frame: BootFrame, lookup: Lookup<'_>) -> Result<(), &'static str> {
+    let extent = live_render()?;
+    let light = input(lookup, RESERVE, "the reserve light is not bound")?;
+    energy::check_texture(light.resource(), extent, DXGI_FORMAT_R11G11B10_FLOAT)?;
+    let picture = light_picture(frame, extent)?;
+    copy_to_stable(list, &light.copy, &picture, extent, DXGI_FORMAT_R11G11B10_FLOAT)?;
+    if let Some(light) = seen().boot_light.as_mut().filter(|light| light.picture == picture) {
+        light.written = Some(frame.sequence);
+    }
+    Ok(())
+}
+
+fn light_said(outcome: Result<(), &'static str>) {
+    static MIXED: AtomicBool = AtomicBool::new(false);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    match outcome {
+        Ok(()) => {
+            if !MIXED.swap(true, Relaxed) {
+                tracing::info!("LARP_RR_RAW_LIGHT mixed=1");
+            }
+        }
+        Err(why) => {
+            let n = MISSED.fetch_add(1, Relaxed) + 1;
+            if said(n) {
+                tracing::warn!("LARP_RR_RAW_LIGHT mixed=0 n={n} why=\"{why}\"");
+            }
+        }
+    }
+}
+
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
@@ -607,7 +684,7 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
         return boot_dispatched(list, frame, role, lookup);
     }
     match role {
-        Role::Sibling | Role::Cull => false,
+        Role::Sibling | Role::Cull | Role::Light => false,
         Role::Prepass => {
             rays_seen(lookup);
             false
@@ -673,6 +750,14 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             boot_trace(list, frame, lookup, COMPUTE_TRACE, None);
             return false;
         }
+        Role::Light => {
+            if state::light()
+                && let Err(why) = keep_light(list, frame, lookup)
+            {
+                light_said(Err(why));
+            }
+            return false;
+        }
         Role::Sibling | Role::ComputeForm => return false,
         Role::StockOnly | Role::SsrVariant => {
             // Some stock programs run for secondary views. The primary energy/hit stamps
@@ -719,8 +804,104 @@ struct Opaque {
     exposure: Bound,
     outputs: [Bound; 2],
     scales: ConstantSlice<8>,
-    frame: ConstantSlice<FRAME_BYTES>,
+    frame: ConstantSlice<{ energy::FRAME_BYTES }>,
     extent: [u32; 2],
+    light: Option<ReserveLight>,
+}
+
+struct ReserveLight {
+    picture: ID3D12Resource,
+    class: Bound,
+    surface: Bound,
+    wetness: Bound,
+    shine: Bound,
+    depth: Bound,
+    eye: [[f32; 3]; 3],
+    far: f32,
+    turn: u32,
+}
+
+impl ReserveLight {
+    fn planes(&self) -> [(&Arc<HostTexture>, u32); 5] {
+        [
+            (&self.class.copy, 1),
+            (&self.surface.copy, 1),
+            (&self.wetness.copy, 0),
+            (&self.shine.copy, 0),
+            (&self.depth.copy, 0),
+        ]
+    }
+
+    fn energy(&self) -> energy::Light<'_> {
+        fn seen(bound: &Bound) -> energy::TitleView<'_> {
+            energy::TitleView { resource: bound.resource(), srv: bound.srv() }
+        }
+        fn stencil(bound: &Bound) -> energy::TitleView<'_> {
+            let format = unsafe { bound.resource().GetDesc() }.Format;
+            energy::TitleView { resource: bound.resource(), srv: stencil_srv(format) }
+        }
+        energy::Light {
+            reserve: &self.picture,
+            class: stencil(&self.class),
+            surface: stencil(&self.surface),
+            wetness: seen(&self.wetness),
+            shine: seen(&self.shine),
+            depth: seen(&self.depth),
+            eye: self.eye,
+            far: self.far,
+            turn: self.turn,
+        }
+    }
+}
+
+fn stencil_srv(format: DXGI_FORMAT) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let format = match format {
+        DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        _ => return None,
+    };
+    Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
+        },
+    })
+}
+
+fn eye_rays(bytes: &[u8; EYE_BYTES]) -> [[f32; 3]; 3] {
+    std::array::from_fn(|axis| std::array::from_fn(|term| float(bytes, EYE_AT + (axis * 3 + term) * 4)))
+}
+
+fn reserve_light(
+    list: &HostList,
+    lookup: Lookup<'_>,
+    frame: BootFrame,
+    extent: [u32; 2],
+) -> Result<ReserveLight, &'static str> {
+    let picture = seen().fresh_light(frame, extent).ok_or("the reserve light of this frame was not seen")?;
+    let eye = constants::<EYE_BYTES>(lookup(EYE.0, EYE.1)).ok_or("the view rays are unreadable")?;
+    let light = ReserveLight {
+        picture,
+        class: input(lookup, CLASS, "the reflection classes are not bound")?,
+        surface: input(lookup, SURFACE, "the surface kinds are not bound")?,
+        wetness: input(lookup, WETNESS, "the surface wetness is not bound")?,
+        shine: input(lookup, SHINE, "the surface reflectance is not bound")?,
+        depth: input(lookup, DEPTH, "the opaque depth is not bound")?,
+        eye: eye_rays(&eye),
+        far: float(&eye, FAR_AT) + 1.0,
+        turn: frame.sequence as u32,
+    };
+    let unsettled = light.planes().into_iter().any(|(copy, plane)| {
+        list.guide_layout_of_now(copy, subresource_of(copy, plane)) == Some(crate::barriers::LAYOUT_UNDEFINED)
+    });
+    if unsettled { Err("a reserve light input has no defined layout") } else { Ok(light) }
+}
+
+fn subresource_of(copy: &HostTexture, plane: u32) -> u32 {
+    let [mips, slices, _] = copy.shape();
+    plane * mips * slices
 }
 
 fn opaque(list: &HostList, lookup: Lookup<'_>, token: Token, boot: Option<BootFrame>) -> Result<Opaque, &'static str> {
@@ -739,7 +920,12 @@ fn opaque(list: &HostList, lookup: Lookup<'_>, token: Token, boot: Option<BootFr
         .ok_or("the energy scale constants have no usable backing")?;
     let frame = resolve_gpu_constant_slice(list, lookup(FRAME.0, FRAME.1))
         .ok_or("the frame constants have no usable backing")?;
-    Ok(Opaque { samples, rays, title_rays, material, exposure, outputs, scales, frame, extent })
+    let light = boot.filter(|_| state::light()).and_then(|boot| {
+        let light = reserve_light(list, lookup, boot, extent);
+        light_said(light.as_ref().map(|_| ()).map_err(|&why| why));
+        light.ok()
+    });
+    Ok(Opaque { samples, rays, title_rays, material, exposure, outputs, scales, frame, extent, light })
 }
 
 fn boot_opaque_rays(
@@ -774,21 +960,30 @@ fn readable<'a, 'tex>(
     list: &'a HostList,
     reads: impl IntoIterator<Item = &'tex Arc<HostTexture>>,
 ) -> Result<Readable<'a>, &'static str> {
+    readable_planes(list, reads.into_iter().map(|copy| (copy, 0)))
+}
+
+fn readable_planes<'a, 'tex>(
+    list: &'a HostList,
+    reads: impl IntoIterator<Item = (&'tex Arc<HostTexture>, u32)>,
+) -> Result<Readable<'a>, &'static str> {
     crate::barriers::flush(list);
-    let mut done: Vec<*const HostTexture> = Vec::new();
+    let mut done: Vec<(*const HostTexture, u32)> = Vec::new();
     let (mut to, mut back) = (Vec::new(), Vec::new());
-    for copy in reads {
-        if done.contains(&Arc::as_ptr(copy)) {
+    for (copy, plane) in reads {
+        let part = subresource_of(copy, plane);
+        if done.contains(&(Arc::as_ptr(copy), part)) {
             continue;
         }
-        done.push(Arc::as_ptr(copy));
-        match list.guide_layout_of_now(copy, 0) {
+        done.push((Arc::as_ptr(copy), part));
+        match list.guide_layout_of_now(copy, part) {
             None => {}
             Some(crate::barriers::LAYOUT_UNDEFINED) => return Err("a raw reflection input has no defined layout"),
             Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => {}
             Some(layout) => {
+                let part = [part, 0, 0, 0, 0, 0];
                 let [enter, leave] =
-                    crate::barriers::around(&copy.texture, [0; 6], layout, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::around(&copy.texture, part, layout, crate::barriers::ACCESS_SHADER_RESOURCE);
                 to.push(enter);
                 back.push(leave);
             }
@@ -803,7 +998,8 @@ fn readable<'a, 'tex>(
 
 fn record_energy(list: &HostList, token: Token, opaque: &Opaque, boot: Option<BootFrame>) -> Result<(), &'static str> {
     let reads = [&opaque.samples.copy, &opaque.material.copy, &opaque.exposure.copy];
-    let _readable = readable(list, reads.into_iter().chain(&opaque.title_rays))?;
+    let reads = reads.into_iter().chain(&opaque.title_rays).map(|copy| (copy, 0));
+    let _readable = readable_planes(list, reads.chain(opaque.light.iter().flat_map(ReserveLight::planes)))?;
     let fault = state::fault();
     let ray_grid = trace_grid(opaque.extent);
     let readback = energy::record(
@@ -816,15 +1012,17 @@ fn record_energy(list: &HostList, token: Token, opaque: &Opaque, boot: Option<Bo
             material_srv: opaque.material.srv(),
             exposure: opaque.exposure.resource(),
             exposure_srv: opaque.exposure.srv(),
+            light: opaque.light.as_ref().map(ReserveLight::energy),
         },
         [opaque.outputs[0].target(), opaque.outputs[1].target()],
         opaque.extent,
         energy::Params {
             scales: opaque.scales.energy([0, 4]),
-            frame: opaque.frame.energy([0x190, 0x90, 0x74]),
+            frame: opaque.frame.energy(energy::FRAME_AT),
             keep_mask: token.knobs.keep,
             force_unit_factor: unit_factor(fault),
             tint: tint(fault),
+            even: state::even(),
         },
         state::words_asked().then(|| u64::from(token.serial)),
     )?;
@@ -1460,6 +1658,7 @@ pub(crate) fn clear() {
     seen.rays.clear();
     seen.boot_prepass_rays = None;
     seen.boot_rays = None;
+    seen.boot_light = None;
     seen.boot_views.clear();
     seen.traces.clear();
     seen.readbacks.clear();
@@ -1841,6 +2040,24 @@ mod tests {
         assert_eq!((unit_factor(None).to_bits(), tint(None).to_bits()), (0.0f32.to_bits(), 1.0f32.to_bits()));
         assert_eq!((unit_factor(Some(Fault::Tint)), tint(Some(Fault::Energy))), (0.0, 1.0));
         assert_eq!((unit_factor(Some(Fault::Energy)), tint(Some(Fault::Tint))), (1.0, 1.3), "the control: each fault moves its own value");
+    }
+
+    #[test]
+    fn rr_raw_reserve_light_reads_the_stencil_plane_and_the_view_rays() {
+        for (own, seen) in [
+            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+            (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+        ] {
+            let view = stencil_srv(own).unwrap();
+            assert_eq!(view.Format, seen);
+            assert_eq!(unsafe { view.Anonymous.Texture2D }.PlaneSlice, 1);
+        }
+        assert!(stencil_srv(DXGI_FORMAT_R8G8_UINT).is_none());
+        let mut bytes = [0u8; EYE_BYTES];
+        for (at, chunk) in bytes[EYE_AT..].chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&(at as f32).to_le_bytes());
+        }
+        assert_eq!(eye_rays(&bytes), [[0.0, 1.0, 2.0], [3.0, 4.0, 5.0], [6.0, 7.0, 8.0]]);
     }
 
     #[test]

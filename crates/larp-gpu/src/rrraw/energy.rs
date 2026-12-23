@@ -25,14 +25,43 @@ pub(crate) struct Inputs<'a> {
     pub material_srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
     pub exposure: &'a ID3D12Resource,
     pub exposure_srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    pub light: Option<Light<'a>>,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct TitleView<'a> {
+    pub resource: &'a ID3D12Resource,
+    pub srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Light<'a> {
+    pub reserve: &'a ID3D12Resource,
+    pub class: TitleView<'a>,
+    pub surface: TitleView<'a>,
+    pub wetness: TitleView<'a>,
+    pub shine: TitleView<'a>,
+    pub depth: TitleView<'a>,
+    pub eye: [[f32; 3]; 3],
+    pub far: f32,
+    pub turn: u32,
+}
+
+pub(crate) const FRAME_AT: [usize; 19] = [
+    0x190, 0x90, 0x74, 0xc0, 0xc4, 0xc8, 0xcc, 0x100, 0x104, 0x108, 0x10c, 0x130, 0x134, 0x138,
+    0x13c, 0x2e0, 0x2e4, 0x2e8, 0x2ec,
+];
+pub(crate) const FRAME_BYTES: usize = 0x2f0;
+const READS: usize = 12;
+const WORDS: usize = 40;
 
 pub(crate) struct Params<'a> {
     pub scales: Constants<'a, [f32; 2]>,
-    pub frame: Constants<'a, [f32; 3]>,
+    pub frame: Constants<'a, [f32; FRAME_AT.len()]>,
     pub keep_mask: u16,
     pub force_unit_factor: f32,
     pub tint: f32,
+    pub even: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -41,9 +70,9 @@ pub(crate) struct PackedTarget<'a> {
     pub format: DXGI_FORMAT,
 }
 
-const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+const ROOT: &str = "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=12), UAV(u0, numDescriptors=2))";
 
-const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, numDescriptors=12), UAV(u0, numDescriptors=3))";
 
 pub(super) const PACKING: &str = r#"
 uint pack_title_rgb9e5(float3 color) {
@@ -128,9 +157,9 @@ pub(crate) fn record(
 pub(crate) struct Plan<'a> {
     pass: &'static ComputePass,
     slot: DescriptorSlot,
-    reads: [ReadView<'a>; 6],
+    reads: [ReadView<'a>; READS],
     writes: [WriteView<'a>; 2],
-    words: [u32; 12],
+    words: [u32; WORDS],
     groups: [u32; 2],
     counts: Option<(u64, WordBuffers)>,
 }
@@ -227,7 +256,7 @@ fn bindings<'a>(
     targets: [PackedTarget<'a>; 2],
     extent: [u32; 2],
     settings: Params<'a>,
-) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 12]), &'static str> {
+) -> Result<([ReadView<'a>; READS], [WriteView<'a>; 2], [u32; WORDS]), &'static str> {
     let blend = settings.force_unit_factor;
     if !(0.0..=1.0).contains(&blend) {
         return Err("raw reflection unit-factor blend must be finite and in 0.0..=1.0");
@@ -252,9 +281,12 @@ fn bindings<'a>(
         | (u32::from(opaque_code == 7) << 3)
         | tint
         | (u32::from(targets[0].resource != targets[1].resource) << 5)
-        | (u32::from(blend == 1.0) << 6);
+        | (u32::from(blend == 1.0) << 6)
+        | (u32::from(settings.even) << 7)
+        | (u32::from(settings.even && inputs.light.is_some()) << 31);
     let ([in_scale, out_scale], scales) = params(settings.scales, 8)?;
-    let ([s1, s2, taps], frame) = params(settings.frame, 0x194)?;
+    let ([s1, s2, taps, curves @ ..], frame) = params(settings.frame, FRAME_BYTES as u32)?;
+    let [reserve, class, surface, wetness, shine, depth] = light_views(inputs.light, extent)?;
     let reads = [
         ReadView::texture(inputs.samples, DXGI_FORMAT_R11G11B10_FLOAT),
         ReadView::texture(inputs.rays, DXGI_FORMAT_R32_UINT),
@@ -262,8 +294,15 @@ fn bindings<'a>(
         exposure,
         scales,
         frame,
+        reserve,
+        class,
+        surface,
+        wetness,
+        shine,
+        depth,
     ];
-    let words = [
+    let mut words = [0; WORDS];
+    words[..12].copy_from_slice(&[
         flags,
         in_scale,
         out_scale,
@@ -280,12 +319,60 @@ fn bindings<'a>(
         extent[0],
         extent[1],
         u32::from(half),
-    ];
+    ]);
+    if let Some(light) = inputs.light {
+        for (row, axis) in words[12..24].chunks_exact_mut(4).zip(light.eye) {
+            row[..3].copy_from_slice(&axis.map(f32::to_bits));
+        }
+        words[15] = light.far.to_bits();
+        words[19] = light.turn;
+    }
+    words[24..].copy_from_slice(&curves);
     Ok((reads, outputs, words))
 }
 
+fn plane_view(
+    view: TitleView<'_>,
+    extent: [u32; 2],
+) -> Result<ReadView<'_>, &'static str> {
+    let Some(srv) = view.srv else {
+        return title_view(view.resource, extent, None);
+    };
+    texture_desc(view.resource, extent)?;
+    Ok(ReadView::Texture(Some(view.resource), srv))
+}
+
+fn light_views(
+    light: Option<Light<'_>>,
+    extent: [u32; 2],
+) -> Result<[ReadView<'_>; 6], &'static str> {
+    let Some(light) = light else {
+        return Ok([
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R8G8_UINT,
+            DXGI_FORMAT_R8G8_UINT,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R32_FLOAT,
+        ]
+        .map(|format| ReadView::optional_texture(None, format)));
+    };
+    if !light.eye.iter().flatten().chain([&light.far]).all(|x| x.is_finite()) {
+        return Err("raw reflection view rays are not finite");
+    }
+    check_texture(light.reserve, extent, DXGI_FORMAT_R11G11B10_FLOAT)?;
+    Ok([
+        ReadView::texture(light.reserve, DXGI_FORMAT_R11G11B10_FLOAT),
+        plane_view(light.class, extent)?,
+        plane_view(light.surface, extent)?,
+        title_view(light.wetness.resource, extent, light.wetness.srv)?,
+        title_view(light.shine.resource, extent, light.shine.srv)?,
+        title_view(light.depth.resource, extent, light.depth.srv)?,
+    ])
+}
+
 const SLOTS: usize = 256;
-const STRIDE: usize = 12;
+const STRIDE: usize = 16;
 pub(super) const GUIDES_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
@@ -1033,6 +1120,13 @@ cbuffer Set : register(b0) {
     uint width;
     uint height;
     uint half_rays;
+    float4 eye_x;
+    float4 eye_y;
+    float4 eye_z;
+    float4 cpu_wet_curves;
+    float4 cpu_rough_curves;
+    float4 cpu_dry_curves;
+    float4 cpu_ramps;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> rays : register(t1);
@@ -1040,6 +1134,12 @@ Texture2D<float4> material : register(t2);
 Texture2D<float4> exposure : register(t3);
 ByteAddressBuffer scales_buf : register(t4);
 ByteAddressBuffer frame_buf : register(t5);
+Texture2D<float4> reserve : register(t6);
+Texture2D<uint2> pixel_class : register(t7);
+Texture2D<uint2> surface : register(t8);
+Texture2D<float4> wetness : register(t9);
+Texture2D<float4> shine : register(t10);
+Texture2D<float4> depth : register(t11);
 RWTexture2D<uint> lit : register(u0);
 RWTexture2D<uint> second_lit : register(u1);
 #ifdef RR_COUNT_WORDS
@@ -1050,6 +1150,7 @@ groupshared uint counts_by_row[16];
 static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 
 groupshared float2 tile_yr[1024];
+groupshared float tile_scale[1024];
 groupshared uint tile_n[1024];
 groupshared float w2_tile[576];
 groupshared float w1m_tile[256];
@@ -1083,12 +1184,119 @@ int3 unpack_n10(uint p) {
 }
 
 static const int NORMAL_DOT_MIN = 235009;
+static const float POLISHED = 0.0625;
+static const float ROUGH = 0.125;
+static const float SPREAD = 2.0;
+
+float ray_scale(uint word) {
+    if ((word & 0x80000000u) == 0u) return 1.0;
+    uint tag = (word >> 24u) & 3u;
+    return (flags & 4u) != 0u
+        ? exp2(float(4u - tag))
+        : ((flags & 8u) != 0u ? (4.0 / float(tag + 1u)) : inv_rate);
+}
 
 #ifdef RR_BLEND_UNIT
 float blend_factor(float factor) {
     return factor * (1.0 - unit_factor_blend) + unit_factor_blend;
 }
 #endif
+
+float4 frame_row(float4 cpu, uint at) {
+    return (flags & 2u) != 0u ? asfloat(frame_buf.Load4(at)) : cpu;
+}
+
+struct Curves {
+    float2 facing;
+    float2 rougher;
+    float2 ramp;
+};
+
+float share_at(Curves curves, float towards, float rough) {
+    float grazing = saturate((towards + rough) * curves.facing.x + curves.facing.y);
+    grazing *= saturate(rough * curves.ramp.x + curves.ramp.y);
+    return max(saturate(rough * curves.rougher.x + curves.rougher.y), grazing);
+}
+
+float3 eye_ray(int2 p) {
+    float2 ndc = (float2(p) + 0.5) / float2(width, height) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float3 at = float3(ndc, 1.0);
+    return float3(dot(eye_x.xyz, at), dot(eye_y.xyz, at), dot(eye_z.xyz, at));
+}
+
+float3 normal_at(uint2 p) {
+    uint3 b = uint3(saturate(material[p].rgb) * 255.0 + 0.5);
+    return decode_normal(b.r | (b.g << 8) | (b.b << 16));
+}
+
+static const uint NEAR_TAPS = 16u;
+static const float NEAR_REACH = 0.0096;
+
+float reserve_share(int2 p, float rough) {
+    float3 normal = normal_at(uint2(p));
+    float3 ray = eye_ray(p);
+    float towards = -dot(normalize(ray), normal);
+    uint kind = surface[uint2(p)].y;
+    bool thin = (kind & 8u) != 0u;
+    uint lobe = (pixel_class[uint2(p)].y >> 4u) & 7u;
+    bool wet = lobe == 3u;
+    if (wet && 1.0 - wetness[uint2(p)].a < 0.5)
+        rough = saturate(0.909090877 * (rough + 0.1));
+    float4 facing_curves = frame_row(wet ? cpu_wet_curves : cpu_dry_curves, wet ? 0xc0u : 0x130u);
+    float4 rough_curves = frame_row(cpu_rough_curves, 0x100u);
+    float4 ramps = frame_row(cpu_ramps, 0x2e0u);
+    Curves curves;
+    curves.facing = thin ? facing_curves.xy : facing_curves.zw;
+    curves.rougher = thin ? rough_curves.xy : rough_curves.zw;
+    curves.ramp = (kind & 7u) == 2u ? ramps.zw : ramps.xy;
+    float own = share_at(curves, towards, rough);
+    float3 shone = shine[uint2(p)].rgb;
+    shone *= shone;
+    shone *= 2.0 - shone;
+    float metal = saturate(2.70270276 * (max(shone.r, max(shone.g, shone.b)) - 0.08));
+    if (lobe != 0u || metal >= 1.0)
+        return own;
+    float here = eye_x.w - depth[uint2(p)].r;
+    float side = dot(normal, ray);
+    float2 moved = float2(p) + 5.58823824 * float(asuint(eye_y.w) & 7u);
+    float turn = 6.28318548 * frac(52.9829178 * frac(dot(moved, float2(0.0671105608, 0.00583714992))));
+    float3 sum = float3(own, own >= 0.95 ? 1.0 : 0.0, 1.0);
+    [loop]
+    for (uint i = 0u; i < NEAR_TAPS; ++i) {
+        float reach = NEAR_REACH * float(height) * sqrt((float(i) + 0.5) / float(NEAR_TAPS));
+        float angle = turn + float(i) * 2.39996314;
+        int2 at = clamp(p + int2(round(reach * float2(cos(angle), sin(angle)))), int2(0, 0), int2(width, height) - 1);
+        uint near = pixel_class[uint2(at)].y;
+        float there = eye_x.w - depth[uint2(at)].r;
+        bool aligned = abs(there * side - here * dot(normal, eye_ray(at))) <= 0.02 * abs(here * side);
+        if ((near & 7u) != 0u && (near & 0x70u) == 0u && aligned && dot(normal_at(uint2(at)), normal) >= 0.9) {
+            float other = share_at(curves, towards, material[uint2(at)].a);
+            sum += float3(other, other >= 0.95 ? 1.0 : 0.0, 1.0);
+        }
+    }
+    return lerp(lerp(sum.x / sum.z, 1.0, saturate(2.0 * sum.y / sum.z)), own, metal);
+}
+
+float3 reserve_around(int2 p, float s2, float out_mul) {
+    float3 sum = 0.0;
+    float count = 0.0;
+    for (int ey = -1; ey <= 1; ++ey) {
+        for (int ex = -1; ex <= 1; ++ex) {
+            int2 at = p + int2(ex, ey);
+            if (any(at < 0) || at.x >= int(width) || at.y >= int(height))
+                continue;
+            uint kind = pixel_class[uint2(at)].y & 7u;
+            if (kind == 0u)
+                continue;
+            float3 light = (kind & 4u) != 0u ? samples[uint2(at)].rgb / out_mul : reserve[uint2(at)].rgb;
+            light = isfinite(light) ? max(light, 0.0) : 0.0;
+            sum += light / (1.0 + s2 * dot(light, LUMA));
+            count += 1.0;
+        }
+    }
+    sum /= max(count, 1.0);
+    return sum * (out_mul / max(1.0 - s2 * dot(sum, LUMA), 1e-4));
+}
 
 void store_sample(uint2 p, float3 rgb) {
     rgb.r = (flags & 16u) != 0u ? rgb.r * tint_scale(flags) : rgb.r;
@@ -1145,6 +1353,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             int2 coord = base + int2(lx, ly);
             bool inside = coord.x >= 0 && coord.y >= 0 && coord.x < dims.x && coord.y < dims.y;
             float2 yr = float2(0.0, -1.0);
+            float scale = 1.0;
             uint npack = 0u;
             if (inside) {
                 uint word = rays[half_rays ? (uint2(coord) >> 1) : uint2(coord)];
@@ -1162,11 +1371,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
                         }
                         uint3 b = uint3(saturate(mat.rgb) * 255.0 + 0.5);
                         yr = float2(dot(c, LUMA), mat.a);
+                        scale = ray_scale(word);
                         npack = pack_n10(decode_normal(b.r | (b.g << 8) | (b.b << 16)));
                     }
                 }
             }
             tile_yr[ly * 32u + lx] = yr;
+            tile_scale[ly * 32u + lx] = scale;
             tile_n[ly * 32u + lx] = npack;
         }
     }
@@ -1189,11 +1400,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 
     bool filled = own_word != 0xffffffffu && (own_word & 0x20000000u) != 0u;
     bool valid_roughness = tile_yr[(gtid.y + 8u) * 32u + gtid.x + 8u].y >= 0.0;
-    uint tag = (own_word >> 24u) & 3u;
-    float rt_scale = (flags & 4u) != 0u
-        ? exp2(float(4u - tag))
-        : ((flags & 8u) != 0u ? (4.0 / float(tag + 1u)) : inv_rate);
-    float rate_scale = (own_word & 0x80000000u) != 0u ? rt_scale : 1.0;
+    float rate_scale = ray_scale(own_word);
     bool force_unit_factor = (flags & 64u) != 0u;
     if (tile_has_traced == 0u || !valid_params || force_unit_factor) {
         if (own_inside) {
@@ -1210,51 +1417,53 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         return;
     }
 
-    for (uint idx = tid; idx < 576u; idx += 256u) {
-        uint wy = idx / 24u;
-        uint wx = idx - wy * 24u;
-        uint lx = wx + 4u;
-        uint ly = wy + 4u;
-        float2 yr0 = tile_yr[ly * 32u + lx];
-        if (yr0.y < 0.0) {
-            w2_tile[wy * 24u + wx] = -1.0;
-            continue;
-        }
-        float y0 = yr0.x;
-        float r0 = yr0.y;
-        int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
-        float w1_0 = 1.0 / (1.0 + s1 * y0);
-        float sum_wy = w1_0 * y0;
-        float sum_w1 = w1_0;
-        uint cnt = 1u;
+    if ((flags & 128u) == 0u) {
+        for (uint idx = tid; idx < 576u; idx += 256u) {
+            uint wy = idx / 24u;
+            uint wx = idx - wy * 24u;
+            uint lx = wx + 4u;
+            uint ly = wy + 4u;
+            float2 yr0 = tile_yr[ly * 32u + lx];
+            if (yr0.y < 0.0) {
+                w2_tile[wy * 24u + wx] = -1.0;
+                continue;
+            }
+            float y0 = yr0.x;
+            float r0 = yr0.y;
+            int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
+            float w1_0 = 1.0 / (1.0 + s1 * y0);
+            float sum_wy = w1_0 * y0;
+            float sum_w1 = w1_0;
+            uint cnt = 1u;
 
-        int2 gpos = base + int2(lx, ly);
-        uint h0 = hash_u32(uint(gpos.x) * 1973u ^ uint(gpos.y) * 9277u ^ 17u);
-        uint start = h0 % 81u;
-        uint stride = 11u + 3u * ((h0 >> 8) & 15u);
+            int2 gpos = base + int2(lx, ly);
+            uint h0 = hash_u32(uint(gpos.x) * 1973u ^ uint(gpos.y) * 9277u ^ 17u);
+            uint start = h0 % 81u;
+            uint stride = 11u + 3u * ((h0 >> 8) & 15u);
 
-        for (uint step = 0u; step < 81u && cnt < group_size; ++step) {
-            uint k = (start + step * stride) % 81u;
-            if (k == 40u)
-                continue;
-            int dy = int(k / 9u) - 4;
-            int dx = int(k % 9u) - 4;
-            uint nx = uint(int(lx) + dx);
-            uint ny = uint(int(ly) + dy);
-            float2 yrn = tile_yr[ny * 32u + nx];
-            if (yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff)
-                continue;
-            if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
-                continue;
-            float w1n = 1.0 / (1.0 + s1 * yrn.x);
-            sum_wy += w1n * yrn.x;
-            sum_w1 += w1n;
-            cnt += 1u;
-        }
-        float a = sum_wy / sum_w1;
-        w2_tile[wy * 24u + wx] = 1.0 / (1.0 + s2 * a);
-        if (wx >= 4u && wx < 20u && wy >= 4u && wy < 20u) {
-            w1m_tile[(wy - 4u) * 16u + (wx - 4u)] = sum_w1 / float(cnt);
+            for (uint step = 0u; step < 81u && cnt < group_size; ++step) {
+                uint k = (start + step * stride) % 81u;
+                if (k == 40u)
+                    continue;
+                int dy = int(k / 9u) - 4;
+                int dx = int(k % 9u) - 4;
+                uint nx = uint(int(lx) + dx);
+                uint ny = uint(int(ly) + dy);
+                float2 yrn = tile_yr[ny * 32u + nx];
+                if (yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff)
+                    continue;
+                if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
+                    continue;
+                float w1n = 1.0 / (1.0 + s1 * yrn.x);
+                sum_wy += w1n * yrn.x;
+                sum_w1 += w1n;
+                cnt += 1u;
+            }
+            float a = sum_wy / sum_w1;
+            w2_tile[wy * 24u + wx] = 1.0 / (1.0 + s2 * a);
+            if (wx >= 4u && wx < 20u && wy >= 4u && wy < 20u) {
+                w1m_tile[(wy - 4u) * 16u + (wx - 4u)] = sum_w1 / float(cnt);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1273,39 +1482,78 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
 
     float y0 = yr0.x;
     float r0 = yr0.y;
-    int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
-#ifdef RR_BLEND_UNIT
-    int wr = 4;
-#else
-    int wr = int(min(win_radius, 4u));
-#endif
-    float sum_w2 = 0.0;
-    float cnt_w2 = 0.0;
-    for (int dy = -wr; dy <= wr; ++dy) {
-        for (int dx = -wr; dx <= wr; ++dx) {
-            float w2n = w2_tile[(uint(int(wy) + dy)) * 24u + (uint(int(wx) + dx))];
-            if (w2n <= 0.0)
-                continue;
-            uint nx = uint(int(lx) + dx);
-            uint ny = uint(int(ly) + dy);
-            if (abs(tile_yr[ny * 32u + nx].y - r0) > max_rough_diff)
-                continue;
-            if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
-                continue;
-            sum_w2 += w2n;
-            cnt_w2 += 1.0;
-        }
-    }
-    float w1_0 = 1.0 / (1.0 + s1 * y0);
-    float w1_m = w1m_tile[gtid.y * 16u + gtid.x];
-    float w2_0 = w2_tile[wy * 24u + wx];
-    float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
-    float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale;
-#ifdef RR_BLEND_UNIT
-    factor = blend_factor(factor);
-#endif
     float3 weighted = isfinite(own_rgb) ? max(own_rgb, 0.0) : 0.0;
-    store_sample(dtid.xy, weighted * factor);
+    float3 shown = 0.0;
+    if ((flags & 128u) == 0u) {
+        int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
+#ifdef RR_BLEND_UNIT
+        int wr = 4;
+#else
+        int wr = int(min(win_radius, 4u));
+#endif
+        float sum_w2 = 0.0;
+        float cnt_w2 = 0.0;
+        for (int dy = -wr; dy <= wr; ++dy) {
+            for (int dx = -wr; dx <= wr; ++dx) {
+                float w2n = w2_tile[(uint(int(wy) + dy)) * 24u + (uint(int(wx) + dx))];
+                if (w2n <= 0.0)
+                    continue;
+                uint nx = uint(int(lx) + dx);
+                uint ny = uint(int(ly) + dy);
+                if (abs(tile_yr[ny * 32u + nx].y - r0) > max_rough_diff)
+                    continue;
+                if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
+                    continue;
+                sum_w2 += w2n;
+                cnt_w2 += 1.0;
+            }
+        }
+        float w1_0 = 1.0 / (1.0 + s1 * y0);
+        float w1_m = w1m_tile[gtid.y * 16u + gtid.x];
+        float w2_0 = w2_tile[wy * 24u + wx];
+        float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
+        float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale;
+#ifdef RR_BLEND_UNIT
+        factor = blend_factor(factor);
+#endif
+        shown = weighted * factor;
+    } else {
+        float3 mean = 0.0;
+        float2 close = 0.0;
+        float3 around = 0.0;
+        for (int ey = -2; ey <= 2; ++ey) {
+            for (int ex = -2; ex <= 2; ++ex) {
+                uint near = uint(int(ly) + ey) * 32u + uint(int(lx) + ex);
+                float2 yrn = tile_yr[near];
+                if (yrn.y < 0.0)
+                    continue;
+                float tame = tile_scale[near] / (1.0 + s2 * tile_scale[near] * yrn.x);
+                if (ex != 0 || ey != 0) {
+                    float seen = tame * yrn.x;
+                    around += float3(seen, seen * seen, 1.0);
+                }
+                if (max(abs(ex), abs(ey)) < 2) {
+                    float3 ray = samples[uint2(int2(dtid.xy) + int2(ex, ey))].rgb;
+                    mean += (isfinite(ray) ? max(ray, 0.0) : 0.0) * tame;
+                    close += float2(yrn.y, 1.0);
+                }
+            }
+        }
+        mean /= close.y;
+        float share = saturate((max(r0, close.x / close.y) - POLISHED) / (ROUGH - POLISHED));
+        float3 alone = weighted * (rate_scale / (1.0 + s2 * rate_scale * y0));
+        if (around.z > 0.0) {
+            around /= around.z;
+            float limit = around.x + SPREAD * sqrt(max(around.y - around.x * around.x, 0.0));
+            alone *= min(1.0, limit / max(dot(alone, LUMA), 1e-9));
+        }
+        float3 mixed = lerp(alone, mean, share);
+        shown = mixed * (out_mul / max(1.0 - s2 * dot(mixed, LUMA), 1e-4));
+        float held = (flags & 0x80000000u) != 0u ? reserve_share(int2(dtid.xy), r0) : 0.0;
+        if (held > 0.0)
+            shown = lerp(shown, reserve_around(int2(dtid.xy), s2, out_mul), held);
+    }
+    store_sample(dtid.xy, shown);
 }
 "#;
 
@@ -1513,7 +1761,7 @@ pub(super) mod tests {
                     state,
                 )]);
             }
-            self.uploads.push(buffer);
+            self.uploads.extend([buffer, texture.clone()]);
             texture
         }
 
@@ -1675,6 +1923,21 @@ pub(super) mod tests {
     const SENTINEL: u32 = 0xdeadbeef;
     const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
+    fn plain(frame: [f32; 3]) -> [f32; FRAME_AT.len()] {
+        std::array::from_fn(|at| frame.get(at).copied().unwrap_or(0.0))
+    }
+
+    fn settings<'a>(frame: [f32; 3], force_unit_factor: f32, even: bool) -> Params<'a> {
+        Params {
+            scales: Constants::Cpu([1.0, 1.0]),
+            frame: Constants::Cpu(plain(frame)),
+            keep_mask: 0x444,
+            force_unit_factor,
+            tint: 1.0,
+            even,
+        }
+    }
+
     impl EnergyTextures {
         fn make(f: &mut Fixture, exponents: &[u32], rays: &[u32], roughness: &[f32]) -> Self {
             let extent = [exponents.len() as u32, 1];
@@ -1740,17 +2003,7 @@ pub(super) mod tests {
             frame: [f32; 3],
             force_unit_factor: f32,
         ) {
-            self.dispatch_with(
-                f,
-                pass,
-                Params {
-                    scales: Constants::Cpu([1.0, 1.0]),
-                    frame: Constants::Cpu(frame),
-                    keep_mask: 0x444,
-                    force_unit_factor,
-                    tint: 1.0,
-                },
-            );
+            self.dispatch_with(f, pass, settings(frame, force_unit_factor, false));
         }
 
         fn inputs(&self) -> Inputs<'_> {
@@ -1762,6 +2015,7 @@ pub(super) mod tests {
                 material_srv: None,
                 exposure: &self.exposure,
                 exposure_srv: None,
+                light: None,
             }
         }
 
@@ -1784,7 +2038,7 @@ pub(super) mod tests {
         }
     }
 
-    fn red(word: u32) -> f32 {
+    pub(crate) fn red(word: u32) -> f32 {
         (word & 0x1ff) as f32 * 2.0f32.powi((word >> 27) as i32 - 24)
     }
 
@@ -1880,6 +2134,348 @@ pub(super) mod tests {
         assert!((mean(&oracle) - mean(&two_stage(&original, frame[0], 0.0, 3))).abs() > 0.01);
     }
 
+    fn evened(values: &[f32], roughness: &[f32], s2: f32) -> Vec<f32> {
+        let tame = |y: f32| y / (1.0 + s2 * y);
+        let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len() as f32;
+        (0..values.len())
+            .map(|x| {
+                let close = x.saturating_sub(1)..(x + 2).min(values.len());
+                let mixed = mean(
+                    &values[close.clone()]
+                        .iter()
+                        .copied()
+                        .map(tame)
+                        .collect::<Vec<_>>(),
+                );
+                let around: Vec<_> = (x.saturating_sub(2)..(x + 3).min(values.len()))
+                    .filter(|&near| near != x)
+                    .map(|near| tame(values[near]))
+                    .collect();
+                let middle = mean(&around);
+                let squares = mean(&around.iter().map(|y| y * y).collect::<Vec<_>>());
+                let limit = middle + 2.0 * (squares - middle * middle).max(0.0).sqrt();
+                let alone = tame(values[x]).min(limit);
+                let rough = roughness[x].max(mean(&roughness[close]));
+                let share = ((rough - 0.0625) / 0.0625).clamp(0.0, 1.0);
+                let shown = alone + (mixed - alone) * share;
+                shown / (1.0 - s2 * shown)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rrraw_energy_evens_rough_rays_and_tames_lone_polished_ones() {
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let powers = [0, 0, 3, 0, 0, 0, 3, 3, 0];
+        let frame = [0.7, 0.2, 2.0];
+        let rays = [0x80000000; 9];
+        let mut show = |roughness: [f32; 9], even| {
+            let fixture = EnergyTextures::make(&mut f, &powers, &rays, &roughness);
+            fixture.dispatch_with(&mut f, &pass, settings(frame, 0.0, even));
+            (roughness, fixture.read(&f), fixture)
+        };
+        let glint = std::array::from_fn(|x| if x == 2 { 0.0 } else { 0.5 });
+        let shown = [
+            show([0.5; 9], true),
+            show([0.0; 9], true),
+            show([0.09375; 9], true),
+            show(glint, true),
+            show([0.0; 9], false),
+        ];
+        f.run();
+
+        let original = powers.map(|n| (1u32 << n) as f32);
+        let [rough, polished, between, glint, stock] =
+            shown.each_ref().map(|(roughness, [first, second], _)| {
+                let words = first.u32_words();
+                assert_eq!(second.u32_words(), words);
+                (words, evened(&original, roughness, frame[1]))
+            });
+        let agrees = |(words, expected): &(Vec<u32>, Vec<f32>)| {
+            words.iter().zip(expected).all(|(&word, y)| {
+                let unit = 2.0f32.powi((word >> 27) as i32 - 24);
+                (red(word) - y).abs() <= unit
+            })
+        };
+        for shown in [&rough, &polished, &between, &glint] {
+            let pixels: Vec<_> = shown.0.iter().copied().map(red).collect();
+            assert!(agrees(shown), "GPU {pixels:?}, oracle {:?}", shown.1);
+        }
+        assert!(!agrees(&stock));
+        let polished: Vec<_> = polished.0.iter().copied().map(red).collect();
+        assert_eq!(polished[2], 1.0);
+        assert!(polished[6] > 6.0 && polished[7] > 6.0);
+        assert!(red(rough.0[2]) < 3.0);
+        assert_eq!(glint.0[2], rough.0[2]);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Surface {
+        rough: f32,
+        kind: u8,
+        class: u8,
+        dry: u8,
+        light: u32,
+    }
+
+    const LIGHT_CURVES: [f32; 16] = [
+        0.5, -0.25, 0.25, 0.125, 10.0, -3.0, 5.0, -1.25, 1.0, -1.0, 0.5, -0.25, 40.0, -2.0, 20.0,
+        -4.0,
+    ];
+    const LIGHT_EYE: [[f32; 3]; 3] = [[0.2, 0.1, -0.6], [0.05, 0.2, 0.1], [0.1, 0.0, -0.8]];
+
+    fn share_of(surface: Surface, x: usize, width: usize) -> f32 {
+        let unit = |v: [f32; 3]| {
+            let length = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.map(|x| x / length)
+        };
+        let [ox, oy] = [3071.0f32, 2047.0].map(|n| n * 2.0 / 4095.0 - 1.0);
+        let normal = unit([ox, oy, 1.0 - ox.abs() - oy.abs()]);
+        let at = [(x as f32 + 0.5) / width as f32 * 2.0 - 1.0, 0.0, 1.0];
+        let ray = unit(LIGHT_EYE.map(|axis| (0..3).map(|i| axis[i] * at[i]).sum()));
+        let facing = -(0..3).map(|i| ray[i] * normal[i]).sum::<f32>();
+        let wet = (surface.class >> 4) & 7 == 3;
+        let rough = if wet && 1.0 - f32::from(surface.dry) / 255.0 < 0.5 {
+            ((surface.rough + 0.1) / 1.1).min(1.0)
+        } else {
+            surface.rough
+        };
+        let line = |x: f32, at: usize| (x * LIGHT_CURVES[at] + LIGHT_CURVES[at + 1]).clamp(0.0, 1.0);
+        let half = if surface.kind & 8 != 0 { 0 } else { 2 };
+        let ramp = if surface.kind & 7 == 2 { 14 } else { 12 };
+        let grazing = line(rough + facing, if wet { half } else { 8 + half }) * line(rough, ramp);
+        line(rough, 4 + half).max(grazing)
+    }
+
+    #[test]
+    fn rrraw_energy_gives_way_to_the_reserve_light_by_the_titles_own_share() {
+        let surface = |rough, kind, class, dry, light| Surface {
+            rough,
+            kind,
+            class,
+            dry,
+            light,
+        };
+        let row = [
+            surface(0.04, 0, 1, 0, 1),
+            surface(0.055, 0, 2, 0, 1),
+            surface(0.2, 0, 1, 0, 2),
+            surface(0.2, 8, 3, 0, 1),
+            surface(0.215, 2, 1, 0, 0),
+            surface(0.33, 8, 1, 0, 3),
+            surface(0.5, 0, 4, 0, 5),
+            surface(0.28, 0, 1, 0, 1),
+            surface(0.1, 8, 0x31, 0, 1),
+            surface(0.1, 8, 0x31, 255, 1),
+            surface(0.1, 0, 0x31, 255, 2),
+            surface(0.02, 8, 0x31, 255, 1),
+            surface(0.4, 0, 0, 0, 6),
+            surface(0.3, 0, 1, 0, 1),
+        ];
+        let extent = [row.len() as u32, 1];
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let gi = |s: &Surface| s.class & 4 != 0;
+        let traced = |s: &Surface| s.class & 7 != 0 && !gi(s);
+        let powers = row.map(|s| if gi(&s) { s.light } else { 0 });
+        let rays = row.map(|s| if traced(&s) { 0x80000000 } else { u32::MAX });
+        let fixture = EnergyTextures::make(&mut f, &powers, &rays, &row.map(|s| s.rough));
+        let pair = |f: &mut Fixture, of: &dyn Fn(&Surface) -> u8| {
+            let bytes: Vec<u8> = row.iter().flat_map(|s| [0, of(s)]).collect();
+            f.texture(extent, DXGI_FORMAT_R8G8_UINT, 2, &bytes, READ, false)
+        };
+        let class = pair(&mut f, &|s| s.class);
+        let surface = pair(&mut f, &|s| s.kind);
+        let wet: Vec<u8> = row.iter().flat_map(|s| [0, 0, 0, s.dry]).collect();
+        let wetness = f.texture(extent, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &wet, READ, false);
+        let shine = f.texture(extent, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &[255; 14 * 4], READ, false);
+        let depth = f.texture(extent, DXGI_FORMAT_R32_FLOAT, 4, &[0; 14 * 4], READ, false);
+        let reserve = f.texture(
+            extent,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            4,
+            &bytes_u32(row.map(|s| r11g11b10_power(if gi(&s) { 9 } else { s.light }))),
+            READ,
+            false,
+        );
+        let (scales, s2) = ([1.0, 2.0], 0.2);
+        let mut frame = plain([0.7, s2, 2.0]);
+        frame[3..].copy_from_slice(&LIGHT_CURVES);
+        let card = f.buffer(D3D12_HEAP_TYPE_UPLOAD, 0x400, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut words = [0u32; FRAME_BYTES / 4];
+        for (at, value) in FRAME_AT.into_iter().zip(frame) {
+            words[at / 4] = value.to_bits();
+        }
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            card.Map(0, None, Some(&mut mapped)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), mapped.cast::<u32>().add(4), words.len());
+            card.Unmap(0, None);
+        }
+        let mut shown = Vec::new();
+        for (on_card, lit) in [(false, true), (true, true), (true, false)] {
+            let frame = if on_card {
+                Constants::Gpu(BufferSlice {
+                    resource: &card,
+                    offset: 16,
+                    size: FRAME_BYTES as u32,
+                })
+            } else {
+                Constants::Cpu(frame)
+            };
+            let mut inputs = fixture.inputs();
+            let view = |resource| TitleView {
+                resource,
+                srv: None,
+            };
+            inputs.light = lit.then_some(Light {
+                reserve: &reserve,
+                class: view(&class),
+                surface: view(&surface),
+                wetness: view(&wetness),
+                shine: view(&shine),
+                depth: view(&depth),
+                eye: LIGHT_EYE,
+                far: 1.0,
+                turn: 0,
+            });
+            let params = Params {
+                scales: Constants::Cpu(scales),
+                frame,
+                keep_mask: 0x444,
+                force_unit_factor: 0.0,
+                tint: 1.0,
+                even: true,
+            };
+            let targets = fixture.targets.each_ref().map(packed);
+            let (reads, writes, words) = bindings(inputs, targets, extent, params).unwrap();
+            f.dispatch(&pass, &reads, &writes, &words, [1, 1], OutputState::Uav);
+            shown.push(f.read(&fixture.targets[0], 4, UAV));
+        }
+        f.run();
+
+        let power = |n: u32| (1u32 << n) as f32;
+        let tame = |y: f32| y / (1.0 + s2 * y);
+        let expected = |lit: bool| -> Vec<Option<f32>> {
+            (0..row.len())
+                .map(|x| {
+                    let held = if lit { share_of(row[x], x, row.len()) } else { 0.0 };
+                    let near = &row[x.saturating_sub(1)..(x + 2).min(row.len())];
+                    let lights: Vec<_> = near
+                        .iter()
+                        .filter(|s| s.class & 7 != 0)
+                        .map(|s| tame(power(s.light) / if gi(s) { 2.0 } else { 1.0 }))
+                        .collect();
+                    let mean = lights.iter().sum::<f32>() / lights.len().max(1) as f32;
+                    let light = mean / (1.0 - s2 * mean);
+                    traced(&row[x]).then(|| 2.0 * (1.0 + (light - 1.0) * held))
+                })
+                .collect()
+        };
+        let agrees = |shown: &Readback, expected: &[Option<f32>]| {
+            shown.u32_words().into_iter().zip(expected).all(|(word, y)| {
+                let unit = 2.0f32.powi((word >> 27) as i32 - 24);
+                y.is_none_or(|y| (red(word) - y).abs() <= unit * 1.5)
+            })
+        };
+        let pixels = |shown: &Readback| shown.u32_words().into_iter().map(red).collect::<Vec<_>>();
+        for shown in &shown[..2] {
+            assert!(agrees(shown, &expected(true)), "GPU {:?}, oracle {:?}", pixels(shown), expected(true));
+        }
+        assert!(agrees(&shown[2], &expected(false)), "GPU {:?}", pixels(&shown[2]));
+        assert!(!agrees(&shown[2], &expected(true)));
+        let shares: Vec<_> = (0..row.len()).map(|x| share_of(row[x], x, row.len())).collect();
+        assert_eq!(shares[0], 0.0);
+        assert!(shares.iter().filter(|share| (0.01..0.99).contains(*share)).count() >= 8, "{shares:?}");
+        assert_eq!(pixels(&shown[0])[6], 32.0);
+    }
+
+    #[test]
+    fn rrraw_energy_lets_a_matte_surface_choose_by_its_neighbourhood() {
+        const SIDE: usize = 257;
+        const MIDDLE: usize = SIDE * SIDE / 2;
+        let extent = [SIDE as u32; 2];
+        let mut f = Fixture::new();
+        let pass = f.pass(ROOT, PACKING, SOURCE);
+        let mut cases = Vec::new();
+        for (shine, apart, around, middle) in [
+            (40u8, false, 0.5f32, 0.0f32),
+            (255, false, 0.5, 0.0),
+            (40, true, 0.5, 0.0),
+            (40, false, 0.0, 0.0),
+            (40, false, 0.35, 0.35),
+        ] {
+            let lone = |at: usize| at == MIDDLE;
+            let roughness = |at: usize| if lone(at) { middle } else { around };
+            let gi = |at: usize| roughness(at) >= 0.4;
+            let mut words = |bytes_at: &dyn Fn(usize) -> [u8; 4], format| {
+                let bytes: Vec<u8> = (0..SIDE * SIDE).flat_map(bytes_at).collect();
+                f.texture(extent, format, 4, &bytes, READ, false)
+            };
+            let light = |power| r11g11b10_power(power).to_le_bytes();
+            let samples = words(&|at| light(if gi(at) { 4 } else { 0 }), DXGI_FORMAT_R11G11B10_FLOAT);
+            let reserve = words(&|_| light(4), DXGI_FORMAT_R11G11B10_FLOAT);
+            let rough = |at| (roughness(at) * 255.0) as u8;
+            let material = words(&|at| [255, 247, 127, rough(at)], DXGI_FORMAT_R8G8B8A8_UNORM);
+            let glare = words(&|_| [shine; 4], DXGI_FORMAT_R8G8B8A8_UNORM);
+            let far = |at: usize| if apart && !lone(at) { 0.5f32 } else { 0.25 };
+            let depth = words(&|at| far(at).to_le_bytes(), DXGI_FORMAT_R32_FLOAT);
+            let rays = words(&|at| if gi(at) { u32::MAX } else { 0x8000_0000 }.to_le_bytes(), DXGI_FORMAT_R32_UINT);
+            let outputs = [0; 2].map(|_| {
+                f.texture(extent, DXGI_FORMAT_R32_UINT, 4, &[0; SIDE * SIDE * 4], UAV, true)
+            });
+            let pair: Vec<u8> = (0..SIDE * SIDE).flat_map(|at| [0, if gi(at) { 4 } else { 1 }]).collect();
+            let class = f.texture(extent, DXGI_FORMAT_R8G8_UINT, 2, &pair, READ, false);
+            let kind = f.texture(extent, DXGI_FORMAT_R8G8_UINT, 2, &[0; SIDE * SIDE * 2], READ, false);
+            let exposure = f.texture([1, 1], DXGI_FORMAT_R32_FLOAT, 4, &1f32.to_le_bytes(), READ, false);
+            let view = |resource| TitleView { resource, srv: None };
+            let mut frame = plain([0.7, 0.2, 2.0]);
+            frame[3..].copy_from_slice(&[1.0, -1.0, 1.0, -1.0, 10.0, -3.0, 10.0, -3.0, 1.0, -1.0, 1.0, -1.0, 40.0, -2.0, 20.0, -4.0]);
+            let inputs = Inputs {
+                samples: &samples,
+                ray_grid: extent,
+                rays: &rays,
+                material: &material,
+                material_srv: None,
+                exposure: &exposure,
+                exposure_srv: None,
+                light: Some(Light {
+                    reserve: &reserve,
+                    class: view(&class),
+                    surface: view(&kind),
+                    wetness: view(&glare),
+                    shine: view(&glare),
+                    depth: view(&depth),
+                    eye: [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 0.0]],
+                    far: 1.0,
+                    turn: 3,
+                }),
+            };
+            let params = Params {
+                scales: Constants::Cpu([1.0, 1.0]),
+                frame: Constants::Cpu(frame),
+                keep_mask: 0x444,
+                force_unit_factor: 0.0,
+                tint: 1.0,
+                even: true,
+            };
+            let targets = outputs.each_ref().map(packed);
+            let (reads, writes, words) = bindings(inputs, targets, extent, params).unwrap();
+            f.dispatch(&pass, &reads, &writes, &words, [(SIDE as u32).div_ceil(16); 2], OutputState::Uav);
+            cases.push(f.read(&outputs[0], 4, UAV));
+        }
+        f.run();
+        let shown = cases.iter().map(|case| red(case.u32_words()[MIDDLE])).collect::<Vec<_>>();
+        let near = |shown: f32, wanted: f32| (shown - wanted).abs() <= wanted * 0.02;
+        assert!(near(shown[0], 16.0), "a lone smooth grain of a matte surface: {shown:?}");
+        assert!(near(shown[1], 1.0), "a lone smooth grain of metal: {shown:?}");
+        assert!(near(shown[2], 1.0), "neighbours of another surface: {shown:?}");
+        assert!(near(shown[3], 1.0), "a smooth surface: {shown:?}");
+        let own = 10.0 * 89.0 / 255.0 - 3.0;
+        assert!(near(shown[4], 1.0 + 15.0 * own), "an even glossy surface keeps the title's own share: {shown:?}");
+    }
+
     #[test]
     fn rrraw_energy_blends_toward_unit_factor() {
         let host = crate::host::host().unwrap();
@@ -1895,10 +2491,11 @@ pub(super) mod tests {
         let fixture = EnergyTextures::make(&mut f, &[0], &[0x80000000], &[0.5]);
         let params = |force_unit_factor, fallback| Params {
             scales: Constants::Cpu([1.0, 2.0]),
-            frame: Constants::Cpu([0.7, if fallback { 0.0 } else { 0.2 }, 2.0]),
+            frame: Constants::Cpu(plain([0.7, if fallback { 0.0 } else { 0.2 }, 2.0])),
             keep_mask: if fallback { 0x442 } else { 0x444 },
             force_unit_factor,
             tint: 1.0,
+            even: false,
         };
         for invalid in [f32::NAN, f32::INFINITY, -0.25, 1.25] {
             assert_eq!(
@@ -1952,10 +2549,11 @@ pub(super) mod tests {
         let fixture = EnergyTextures::make(&mut f, &[0], &[0x80000000], &[0.5]);
         let params = |tint| Params {
             scales: Constants::Cpu([1.0, 1.0]),
-            frame: Constants::Cpu([0.7, 0.2, 2.0]),
+            frame: Constants::Cpu(plain([0.7, 0.2, 2.0])),
             keep_mask: 0x444,
             force_unit_factor: 0.0,
             tint,
+            even: false,
         };
         for invalid in [f32::NAN, f32::NEG_INFINITY, 0.99, 1.31] {
             assert_eq!(
@@ -2135,10 +2733,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(packed_outputs([invalid, targets[1]], textures.extent).is_err());
         let settings = Params {
             scales: Constants::Cpu([1.0, 1.0]),
-            frame: Constants::Cpu([0.7, 0.2, 2.0]),
+            frame: Constants::Cpu(plain([0.7, 0.2, 2.0])),
             keep_mask: 0x444,
             force_unit_factor: 0.0,
             tint: 1.0,
+            even: false,
         };
         let inputs = Inputs {
             samples: &textures.samples,
@@ -2148,6 +2747,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             material_srv: None,
             exposure: &textures.exposure,
             exposure_srv: None,
+            light: None,
         };
         let (reads, [first, second], words) =
             bindings(inputs, targets, textures.extent, settings).unwrap();
@@ -2204,13 +2804,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             material_srv: None,
             exposure: &textures.exposure,
             exposure_srv: None,
+            light: None,
         };
         let params = || Params {
             scales: Constants::Cpu([1.0, 1.0]),
-            frame: Constants::Cpu([0.7, 0.0, 2.0]),
+            frame: Constants::Cpu(plain([0.7, 0.0, 2.0])),
             keep_mask: 1,
             force_unit_factor: 0.0,
             tint: 1.0,
+            even: false,
         };
         let targets = textures.targets.each_ref().map(packed);
         let run = |f: &mut Fixture, grid| {
@@ -2259,12 +2861,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             ReadView::Raw(None),
             ReadView::Raw(None),
         ];
+        let reads = reads.into_iter().chain(light_views(None, [1, 1]).unwrap()).collect::<Vec<_>>();
         let writes = packed_outputs(textures.targets.each_ref().map(packed), [1, 1]).unwrap();
         f.dispatch(
             &correct,
             &reads,
             &writes,
-            &[0; 12],
+            &[0; WORDS],
             [1, 1],
             OutputState::Uav,
         );
@@ -2273,7 +2876,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             &swapped,
             &reads,
             &writes,
-            &[0; 12],
+            &[0; WORDS],
             [1, 1],
             OutputState::Uav,
         );

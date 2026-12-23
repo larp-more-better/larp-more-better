@@ -7,10 +7,65 @@ pub(in crate::emit) const CULL: u64 = 0x03e3_e267_83a5_799b;
 pub(in crate::emit) const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
 pub const RR_RAW: [u64; 5] = [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL];
 pub(super) const RR_RAW_TAG: u64 = 0x5252_5f52_4157_0001;
+pub(in crate::emit) const PROBES: u64 = 0x2dc3_64df_5d32_78b8;
+pub(in crate::emit) const THIN_PROBES: u64 = 0x940c_2635_dc13_12f4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RrRaw {
     pub keep: u16,
+}
+
+impl RrRaw {
+    pub fn light() -> bool {
+        #[cfg(test)]
+        if let Some(asked) = LIGHT_ASKED.get() {
+            return asked;
+        }
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let read = |name| std::env::var(name).ok();
+            light_asked(
+                read("LARP_RR_RAW").as_deref(),
+                read("LARP_RR_RAW_LIGHT").as_deref(),
+            )
+        })
+    }
+
+    pub fn kept_on(asked: Option<&str>) -> bool {
+        let off = |asked: &str| ["0", "off", "false", "no"].iter().any(|no| asked.eq_ignore_ascii_case(no));
+        !asked.map(str::trim).is_some_and(off)
+    }
+}
+
+fn light_asked(raw: Option<&str>, light: Option<&str>) -> bool {
+    let raw = raw.map(str::trim);
+    let raw = raw == Some("1") || raw.is_some_and(|raw| raw.eq_ignore_ascii_case("arm"));
+    raw && RrRaw::kept_on(light)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::emit) static LIGHT_ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Reserve {
+    pub compare: usize,
+    pub flags: (usize, u8),
+}
+
+pub(in crate::emit) fn reserve(hash: u64) -> Option<Reserve> {
+    Some(match hash {
+        PROBES => Reserve {
+            compare: 0x1ff4,
+            flags: (0x1f98, 16),
+        },
+        THIN_PROBES => Reserve {
+            compare: 0x2cd4,
+            flags: (0x2c74, 12),
+        },
+        _ => return None,
+    })
 }
 
 impl Default for RrRaw {
@@ -32,6 +87,9 @@ pub(in crate::emit) fn with_rr_raw<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
 }
 
 pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
+    if reserve(hash).is_some() {
+        return RrRaw::light().then_some(RrRaw { keep: 0 });
+    }
     RR_RAW_SCOPE
         .get()
         .filter(|_| rr_raw(hash))
@@ -85,4 +143,39 @@ pub(in crate::emit) fn prepass(hash: u64) -> Option<Prepass> {
         },
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reserve_light_follows_the_raw_switch() {
+        for raw in [Some("1"), Some(" arm "), Some("ARM")] {
+            for light in [None, Some("mix"), Some("1")] {
+                assert!(light_asked(raw, light), "{raw:?} {light:?}");
+            }
+            for light in [Some("0"), Some(" off "), Some("OFF"), Some("false"), Some("No")] {
+                assert!(!light_asked(raw, light), "{raw:?} {light:?}");
+            }
+        }
+        for raw in [None, Some("0"), Some("off")] {
+            assert!(!light_asked(raw, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_probe_programs_join_the_raw_edits_with_the_light() {
+        for hash in [PROBES, THIN_PROBES] {
+            assert!(!rr_raw(hash));
+            for asked in [false, true] {
+                crate::with_translation_setting(&LIGHT_ASKED, Some(asked), || {
+                    assert_eq!(scoped_rr_raw(hash).is_some(), asked);
+                    let mut feed = Feed(blake3::Hasher::new());
+                    assert_eq!(feed_rr_raw(hash, &mut feed), asked);
+                    assert_eq!(scoped_rr_raw(OPAQUE), None);
+                });
+            }
+        }
+    }
 }
