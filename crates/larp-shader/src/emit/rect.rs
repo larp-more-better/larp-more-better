@@ -135,11 +135,41 @@ pub fn inspect_ps_for_rect(ps_dxil: Option<&[u8]>) -> Result<PsRectInfo, ShaderE
         .collect();
     flat_outputs.sort();
     flat_outputs.dedup();
-    let non_sv_inputs = wanted
-        .iter()
-        .filter(|e| e.kind == 0 && e.usage != 0)
-        .map(|e| (e.name.to_ascii_uppercase(), e.index, e.usage << e.col))
-        .collect();
+    let non_sv_inputs = match ps.part(FourCC::ISG1) {
+        Some(part) => {
+            use crate::dxbc::u32_at;
+            let data = part.data;
+            let count = u32_at(data, 0)? as usize;
+            let base = u32_at(data, 4)? as usize;
+            let mut inputs = Vec::new();
+            for i in 0..count {
+                let at = base + 32 * i;
+                if u32_at(data, at + 12)? != 0 {
+                    continue;
+                }
+                let rw = *data
+                    .get(at + 25)
+                    .ok_or(ShaderError::Malformed("signature row out of bounds"))?;
+                if rw == 0 {
+                    continue;
+                }
+                let name_at = u32_at(data, at + 4)? as usize;
+                let name = data
+                    .get(name_at..)
+                    .and_then(|s| s.split(|&b| b == 0).next())
+                    .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
+                inputs.push((
+                    String::from_utf8_lossy(name).to_ascii_uppercase(),
+                    u32_at(data, at + 8)?,
+                    rw,
+                ));
+            }
+            inputs.sort();
+            inputs.dedup();
+            inputs
+        }
+        None => Vec::new(),
+    };
     Ok(PsRectInfo {
         flat_outputs,
         wants_prim_id,
@@ -2476,4 +2506,84 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn inspect_ps_reads_isg1_non_sv_inputs_and_rejects_missing_coverage() {
+        let vs_dxil = build_hw_synth_vs().finish();
+        let ps_ok = build_hw_synth_ps(false);
+        let info = inspect_ps_for_rect(Some(&ps_ok)).expect("inspect ps_ok");
+        assert!(
+            info.non_sv_inputs.iter().any(|(n, i, m)| n == "TEXCOORD" && *i == 0 && (*m & 0x3) == 0x3),
+            "expected TEXCOORD0 in non_sv_inputs, got {:?}",
+            info.non_sv_inputs
+        );
+        assert!(
+            info.non_sv_inputs.iter().any(|(n, i, m)| n == "TEXCOORD" && *i == 1 && (*m & 0x1) == 0x1),
+            "expected TEXCOORD1 in non_sv_inputs, got {:?}",
+            info.non_sv_inputs
+        );
+        assert!(vs_dxil_zero_gs_eligible(&vs_dxil, Some(&ps_ok), RectTransform::MeshShader));
+        assert!(vs_dxil_zero_gs_eligible(&vs_dxil, Some(&ps_ok), RectTransform::ExpandTriangles));
+
+        // Build a PS requiring an extra non-SV input (COLOR5) not output by build_hw_synth_vs().
+        let mut s = Shader::new(true);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let void = s.t.void;
+        let undef = s.m.undef(s.t.i32);
+        s.inputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "COLOR".into(),
+            index: 5,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        let c0 = s.m.i32(0);
+        let c1 = s.m.i32(1);
+        for lane in 0u8..4 {
+            let l8 = s.m.i8(lane);
+            let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[c1, c0, l8, undef]);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[c0, c0, l8, v]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let ps_missing = s.finish();
+
+        let miss_info = inspect_ps_for_rect(Some(&ps_missing)).expect("inspect ps_missing");
+        assert!(
+            miss_info.non_sv_inputs.iter().any(|(n, i, m)| n == "COLOR" && *i == 5 && *m == 0xF),
+            "expected COLOR5 in non_sv_inputs, got {:?}",
+            miss_info.non_sv_inputs
+        );
+        assert!(!vs_dxil_zero_gs_eligible(&vs_dxil, Some(&ps_missing), RectTransform::MeshShader));
+        assert!(!vs_dxil_zero_gs_eligible(&vs_dxil, Some(&ps_missing), RectTransform::ExpandTriangles));
+    }
+
 }
