@@ -821,9 +821,9 @@ pub(crate) struct State {
     byte_views: ByteViewsCache,
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables whose stage strips shifts or must materialize byte views,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// keyed by `(built_chunk, built_offset, table_plan_ptr, viewed_records_hash)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize, u64), (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     transient_tables: Option<Box<TransientTables>>,
@@ -10567,7 +10567,7 @@ impl State {
         }
         let single_table_stage = plan.tables.len() == 1;
         let use_provenance = crate::perf_flags::store_provenance();
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut last_own_cache_key: Option<(usize, u64, usize, u64)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let writes = TableWrites::from_plan(table_plan, use_provenance);
@@ -10709,7 +10709,27 @@ impl State {
                 && !viewed.iter().any(|&(k, kind)| writes.at(k, kind) == Some(true))
                 && picks.is_empty()
                 && reach as usize <= len)
-                .then_some((b_chunk, b_offset, table_plan_ptr));
+                .then(|| {
+                    // An entry's word names its bytes' place, not their length or stride:
+                    // include each viewed entry's index and raw record words in the cache key.
+                    let mut hash = 0u64;
+                    let mix = |h: u64, w: u64| (h.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    for &(k, _) in &viewed {
+                        hash = mix(hash, u64::from(k));
+                        if let Some(words) = built
+                            .at
+                            .get(k as usize)
+                            .and_then(|&pos| usize::from(pos).checked_sub(1))
+                            .and_then(|idx| built.records.get(idx).copied())
+                            .flatten()
+                        {
+                            for word in words {
+                                hash = mix(hash, word);
+                            }
+                        }
+                    }
+                    (b_chunk, b_offset, table_plan_ptr, hash)
+                });
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 SCRATCH_VIEWED.with(|v| *v.borrow_mut() = viewed);
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: b_chunk, offset: b_offset, gpu: b_gpu, room: b_room });
