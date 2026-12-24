@@ -443,7 +443,7 @@ fn hardware_adapter_vendors() -> Vec<u32> {
             idx += 1;
             if let Ok(desc) = adapter.GetDesc1() {
                 if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
-                    vendors.push(desc.VendorId);
+                    vendors.push(crate::host::adapter_desc_vendor(&desc));
                 }
             }
         }

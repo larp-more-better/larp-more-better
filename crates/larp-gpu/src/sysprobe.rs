@@ -82,11 +82,12 @@ fn largest_adapter(factory: &IDXGIFactory1) -> Option<(u32, u64, Option<NvidiaGe
         }
         let vram = desc.DedicatedVideoMemory as u64;
         if best.as_ref().is_none_or(|(_, most, _, _)| vram > *most) {
-            let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
+            let vendor = crate::host::adapter_desc_vendor(&desc);
+            let nvidia_gen = (vendor == 0x10DE).then(|| {
                 let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
                 classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
             });
-            best = Some((desc.VendorId, vram, nvidia_gen, adapter));
+            best = Some((vendor, vram, nvidia_gen, adapter));
         }
     }
     best

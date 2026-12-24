@@ -2863,7 +2863,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let vendor_id = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let vendor_id = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| adapter_desc_vendor(&d));
         let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         let queries = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut rt).cast(), size_of_val(&rt) as u32)
@@ -3014,7 +3014,7 @@ unsafe fn create_host_device() -> windows::core::Result<(ID3D12Device, bool)> {
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let vendor = desc.as_ref().map_or(0, adapter_desc_vendor);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
@@ -24679,7 +24679,7 @@ pub fn probe_primary_gpu() -> Option<(String, u32, Option<u64>)> {
             Some((_, _, _, prev_vram)) => vram > *prev_vram,
         };
         if take {
-            best = Some((name, desc.VendorId, umd, vram));
+            best = Some((name, adapter_desc_vendor(&desc), umd, vram));
         }
     }
     best.map(|(name, vendor, umd, _)| (name, vendor, umd))
@@ -24747,7 +24747,7 @@ pub fn adapter_info() -> Option<(u32, u64)> {
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let dedicated = desc.DedicatedVideoMemory as u64;
             let dedicated = crate::cardmem::effective_dedicated_vram(dedicated);
-            return Some((desc.VendorId, dedicated));
+            return Some((adapter_desc_vendor(&desc), dedicated));
         }
     }
     crate::sysprobe::adapter_info()
@@ -24821,7 +24821,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .map(|d| d.VendorId)
+            .map(|d| adapter_desc_vendor(&d))
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
@@ -24829,7 +24829,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| adapter_desc_vendor(&d) == 0x1002)
     }
 
     /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
@@ -24837,7 +24837,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x8086)
+            .is_some_and(|d| adapter_desc_vendor(&d) == 0x8086)
     }
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
@@ -24886,7 +24886,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+            .is_some_and(|d| adapter_desc_vendor(&d) == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
     /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU
@@ -26475,6 +26475,30 @@ mod heap_held_tests {
 }
 
 const AMD_VENDOR_ID: u32 = 0x1002;
+const NVIDIA_VENDOR_ID: u32 = 0x10de;
+
+/// Resolves DXGI `VendorId` when DXVK under Wine/Proton spoofs an NVIDIA adapter
+/// as AMD (`0x1002`, e.g. `dxgi.hideNvidiaGpu`) while preserving `"NVIDIA"` in
+/// the adapter description. Native Windows (`on_wine == false`) passes through
+/// unchanged.
+pub(crate) fn resolve_vendor_id(vendor_id: u32, description: &str, wine: bool) -> u32 {
+    if wine && vendor_id == AMD_VENDOR_ID && description.to_ascii_lowercase().contains("nvidia") {
+        NVIDIA_VENDOR_ID
+    } else {
+        vendor_id
+    }
+}
+
+/// Returns the effective PCI vendor ID for `desc`, resolving DXVK-spoofed NVIDIA
+/// adapters under Wine/Proton while leaving native Windows untouched.
+pub(crate) fn adapter_desc_vendor(desc: &DXGI_ADAPTER_DESC1) -> u32 {
+    if !on_wine() || desc.VendorId != AMD_VENDOR_ID {
+        return desc.VendorId;
+    }
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len]);
+    resolve_vendor_id(desc.VendorId, &name, true)
+}
 const AMD_DISABLE_MESH_F16_OPT: &str = "W6-MESH-F16-INTRINSIC-SRAM";
 
 /// On AMD (`vendor_id == 0x1002`), returns the updated `LARP_OPT_ACTIVE` value
@@ -29765,5 +29789,29 @@ mod taken_gap_tests {
         assert!(gap.clean(base + 0x100, 0x100));
         assert!(crate::regions::untake(base));
         assert!(gap.clean(base, 0x100));
+    }
+}
+
+#[cfg(test)]
+mod dxvk_vendor_spoof_tests {
+    use super::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID, adapter_desc_vendor, on_wine, resolve_vendor_id};
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+    #[test]
+    fn resolves_dxvk_spoofed_nvidia_adapter_under_wine_only() {
+        assert_eq!(resolve_vendor_id(AMD_VENDOR_ID, "NVIDIA GeForce RTX 4070 Ti", true), NVIDIA_VENDOR_ID);
+        assert_eq!(resolve_vendor_id(AMD_VENDOR_ID, "nvidia rtx 3080", true), NVIDIA_VENDOR_ID);
+        assert_eq!(resolve_vendor_id(AMD_VENDOR_ID, "NVIDIA GeForce RTX 4070 Ti", false), AMD_VENDOR_ID);
+        assert_eq!(resolve_vendor_id(NVIDIA_VENDOR_ID, "NVIDIA GeForce RTX 4070 Ti", true), NVIDIA_VENDOR_ID);
+        assert_eq!(resolve_vendor_id(AMD_VENDOR_ID, "AMD Radeon RX 7900 XTX", true), AMD_VENDOR_ID);
+        assert_eq!(resolve_vendor_id(0x8086, "Intel(R) Arc(TM) B580", true), 0x8086);
+        assert_eq!(resolve_vendor_id(0x8086, "NVIDIA?", true), 0x8086);
+
+        let mut desc = DXGI_ADAPTER_DESC1 { VendorId: AMD_VENDOR_ID, ..Default::default() };
+        for (slot, unit) in desc.Description.iter_mut().zip("NVIDIA GeForce RTX 4070 Ti".encode_utf16()) {
+            *slot = unit;
+        }
+        let expected = if on_wine() { NVIDIA_VENDOR_ID } else { AMD_VENDOR_ID };
+        assert_eq!(adapter_desc_vendor(&desc), expected);
     }
 }

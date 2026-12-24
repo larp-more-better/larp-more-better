@@ -164,7 +164,7 @@ fn arch_from_desc(
     desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
     skip_flags: u32,
 ) -> Option<Arch> {
-    if (desc.Flags & skip_flags) != 0 || desc.VendorId != 0x10DE {
+    if (desc.Flags & skip_flags) != 0 || crate::host::adapter_desc_vendor(desc) != 0x10DE {
         return None;
     }
     let len = desc
@@ -274,7 +274,7 @@ pub fn set_device_adapter(luid: windows::Win32::Foundation::LUID) {
     let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
         return;
     };
-    let detected = if desc.VendorId == 0x10DE {
+    let detected = if crate::host::adapter_desc_vendor(&desc) == 0x10DE {
         let len = desc
             .Description
             .iter()
