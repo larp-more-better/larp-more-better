@@ -156,7 +156,7 @@ pub fn backend_streamline() -> bool {
         let ask = backend_ask(env.as_deref());
         let wine = crate::host::on_wine();
         let fg_asked = crate::dlssfg::asked_at_start();
-        let external_mfg = crate::mfg::external_loaded();
+        let external_mfg = crate::mfg::external_loaded() || crate::dlss::int8::fg_loaded();
         let upscaler_off = !crate::dlss::wanted();
         let dlss_generator = crate::dlssfg::dlss_generator_selected();
         let auto_eligible = ask == BackendAsk::Auto && fg_asked && dlss_generator && !wine;
@@ -557,7 +557,7 @@ fn load_and_init() -> Result<(), String> {
             let legacy_hint = if feature == abi::FEATURE_DLSS_G
                 && code == abi::RESULT_ADAPTER_NOT_SUPPORTED
                 && matches!(crate::mfg::arch(), crate::mfg::Arch::AmpereTuring)
-                && !crate::mfg::external_loaded()
+                && !(crate::mfg::external_loaded() || crate::dlss::int8::fg_loaded())
             {
                 " (RTX 20/30 lacks hardware DLSS Frame Generation; switch to FSR FG, XeSS FG, MVFG, or enable external MFG Unlocker with Streamline)"
             } else {
