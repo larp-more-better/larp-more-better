@@ -18,7 +18,7 @@ use super::super::energy::{
 };
 use super::super::hit::Camera;
 use super::super::state;
-use super::{glass, ray_views, water};
+use super::{glass, kept, ray_views, water};
 
 pub(crate) type Slot = (usize, u64);
 pub(crate) type Lookup<'a> = &'a dyn Fn(usize, u64) -> Option<View>;
@@ -448,6 +448,81 @@ impl Bias {
                 offset: *offset,
                 size: BIAS_BYTES as u32,
             }),
+        }
+    }
+}
+
+/// Whether the evaluate reads the layer's own copies of the water and glass surfaces ([`kept`]).
+/// `LARP_RR_RAW_COPIES=0` reads the title's textures, as v0.8.1 did.
+pub(crate) fn keeps_copies() -> bool {
+    static SETTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        let on = copies_asked(std::env::var("LARP_RR_RAW_COPIES").ok().as_deref());
+        tracing::info!("LARP_RR_RAW_COPIES on={on}");
+        on
+    })
+}
+
+fn copies_asked(setting: Option<&str>) -> bool {
+    !setting.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+/// Copies what the producer dispatch of `program` just read, right after it. True when a pass was
+/// recorded, and the title's compute state must be set again.
+pub(crate) fn keep(
+    list: &HostList,
+    program: u64,
+    render: [u32; 2],
+    lookup: Lookup<'_>,
+    bias: impl FnOnce() -> Option<Bias>,
+) -> bool {
+    let view = |slot| view_of(list, lookup, slot, Kind::Shader).filter(|view| !view.copy.pooled());
+    let result = match program {
+        state::WATER | state::WATER_SSR => (|| {
+            let surface = view(WATER_SURFACE).ok_or("the water surface is not bound")?;
+            let depth = view(WATER_DEPTH).ok_or("the water depth is not bound")?;
+            let bias = bias().ok_or("the roughness bias has no retained backing")?;
+            kept::water_surface(list, render, surface.resource(), depth.resource(), bias.constants())?;
+            Ok(vec![surface, depth])
+        })(),
+        state::WATER_RESOLVE | state::ALPHA_RESOLVE => (|| {
+            let water = program == state::WATER_RESOLVE;
+            let hit = view(GLASS_DISTANCE).ok_or("the resolve's ray distances are not bound")?;
+            let owners = view(GLASS_OWNERS);
+            if owners.is_none() {
+                let none = if water { &WATER_NO_OWNERS } else { &GLASS_NO_OWNERS };
+                none.fetch_add(1, Relaxed);
+            }
+            let layer = (!water).then(|| view(GLASS_LAYER).ok_or("the glass layer is not bound")).transpose()?;
+            let of = if water { kept::Layer::Water } else { kept::Layer::Glass };
+            kept::rays(list, of, render, hit.resource(), owners.as_ref().map(TitleView::resource))?;
+            if let Some(layer) = &layer {
+                kept::glass_layer(list, render, layer.resource())?;
+            }
+            Ok([Some(hit), owners, layer].into_iter().flatten().collect())
+        })(),
+        _ => return false,
+    };
+    let glass = program == state::ALPHA_RESOLVE;
+    match result {
+        Ok(read) => {
+            // The title may release what this list reads before the list is submitted.
+            for view in read {
+                list.hold(Box::new(view.copy));
+            }
+            if program != state::WATER_RESOLVE {
+                let captured = if glass { &GLASS_CAPTURED } else { &WATER_CAPTURED };
+                if captured.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!("LARP_RR_RAW_KEPT layer={} first=1", if glass { "glass" } else { "water" });
+                }
+            }
+            true
+        }
+        Err(why) => {
+            let (counter, layer) = if glass { (&GLASS_DROPPED, "glass") } else { (&WATER_DROPPED, "water") };
+            dropped(counter, layer, why);
+            // One of two passes may be in the list: the state is set again either way.
+            true
         }
     }
 }
@@ -1557,7 +1632,26 @@ mod tests {
     }
 
     #[test]
+    fn rrraw_copies_are_on_unless_switched_off() {
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(copies_asked(on), "{on:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert!(!copies_asked(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
     fn rrraw_surfaces_boot_sequence_records_the_captured_water_and_glass() {
+        surface_sequence(false);
+    }
+
+    #[test]
+    fn rrraw_kept_copies_give_the_same_guides_and_empty_after_one_evaluate() {
+        surface_sequence(true);
+    }
+
+    fn surface_sequence(copies: bool) {
         // The real chain reserves a slot in the process-wide stamp feedback ring.
         // Keep the synthetic GPU submission and its deferred hook in a child process.
         const CASE: &str = "LARP_TEST_RR_RAW_SURFACE_SEQUENCE";
@@ -1565,6 +1659,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CASE, "1")
+                .env("LARP_RR_RAW_COPIES", if copies { "1" } else { "0" })
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1644,6 +1739,13 @@ mod tests {
         let key = FrameKey::Boot { generation: frame.generation, sequence: frame.sequence };
         // Bind the producer's key before translation. Evaluate can obtain the
         // same key while the preceding present advances the submission counter.
+        assert_eq!(keeps_copies(), copies);
+        if copies {
+            kept::water_surface(&list, render, surface.resource(), water_depth.resource(), Constants::Cpu(0.0)).unwrap();
+            kept::rays(&list, kept::Layer::Water, render, water_hit.resource(), None).unwrap();
+            kept::rays(&list, kept::Layer::Glass, render, glass_hit.resource(), None).unwrap();
+            kept::glass_layer(&list, render, glass_layer.resource()).unwrap();
+        }
         let captured = translating(Some(key), None, || surface_capture_frame(Some(frame), &|_, _| {
             panic!("Beer must not read the title frame")
         }));
@@ -1720,10 +1822,24 @@ mod tests {
         let evaluated = state::BootFrame { sequence: frame.sequence + 1, ..frame };
         let trace = boot_hit_trace(evaluated, &depth, render, super::super::tests::camera()).unwrap();
         record_surface_chain(&list, &trace, &depth, &albedo, targets, [0.0; 2], token, Some(key)).unwrap();
+        // The next frame draws neither water nor glass, and its guides show neither.
+        let next = [guide(&mut f, 0), guide(&mut f, 0)];
+        let next_hit = f.texture(render, DXGI_FORMAT_R16_FLOAT, 2, &[0; 16], GUIDES_READ, true);
+        if copies {
+            let targets = super::super::Targets { specular: &next[0], normals: &next[1], hit: &next_hit };
+            let after = state::BootFrame { sequence: evaluated.sequence + 1, ..evaluated };
+            let trace = boot_hit_trace(after, &depth, render, super::super::tests::camera()).unwrap();
+            record_surface_chain(&list, &trace, &depth, &albedo, targets, [0.0; 2], token, Some(key)).unwrap();
+        }
         let upload = std::mem::replace(&mut f.list, list.list.clone());
         let read = f.read(&hit, 2, GUIDES_READ);
+        let read_next = f.read(&next_hit, 2, GUIDES_READ);
         f.run_lists(&[&upload, &f.list]);
         let distances = read.u16_words();
+        if copies {
+            // The fourth pixel has neither water nor glass: only the opaque trace's own distance.
+            assert_eq!(read_next.u16_words()[..3], [distances[3]; 3], "a surface outlived its frame");
+        }
         assert_eq!(distances[0], 0x4000, "water-only pixel");
         assert_eq!(distances[1], 0x4400, "glass-only pixel");
         assert_eq!(

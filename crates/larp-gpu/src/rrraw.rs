@@ -581,12 +581,24 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
     let Some(role) = state::role_of(program) else {
         return false;
     };
+    let mut kept = false;
     if surfaces::captures(program)
         && let Some(key) = surface_capture_frame(boot, lookup)
     {
         if indirect::condition().is_some() {
             // A zero-count indirect dispatch does not produce readable guides.
             surfaces::note_predicated_capture();
+        } else if surfaces::keeps_copies() {
+            if let Ok(render) = live_render() {
+                kept = surfaces::keep(list, program, render, lookup, || {
+                    let (slot, dwords) = surfaces::FRAME;
+                    match resolve_gpu_constant_slice::<{ surfaces::BIAS_BYTES }>(list, lookup(slot, dwords))? {
+                        ConstantSlice::Cpu(bytes) => surfaces::Bias::of_bytes(&bytes),
+                        // Read by the copy right here: the card's own buffer is current.
+                        gpu => surfaces::Bias::of_slice(gpu.gpu()?),
+                    }
+                });
+            }
         } else {
             surfaces::note(list, key, program, lookup, || {
                 let (slot, dwords) = surfaces::FRAME;
@@ -604,9 +616,9 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
         }
     }
     if let Some(frame) = boot {
-        return boot_dispatched(list, frame, role, lookup);
+        return boot_dispatched(list, frame, role, lookup) || kept;
     }
-    match role {
+    let recorded = match role {
         Role::Sibling | Role::Cull => false,
         Role::Prepass => {
             rays_seen(lookup);
@@ -634,7 +646,8 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
             }
             false
         }
-    }
+    };
+    recorded || kept
 }
 
 fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup<'_>) -> bool {
@@ -1391,6 +1404,14 @@ pub(crate) fn record_surface_chain(
 ) -> Result<(), &'static str> {
     let render = trace.view.render;
     let surface_guides = token.raw && token.knobs.guides;
+    if surface_guides && surfaces::keeps_copies() {
+        let kept = guides::kept::current(render);
+        let inputs = ChainInputs { water: kept.water(depth), glass: kept.glass(depth, diffuse_albedo), motion: None };
+        let (water, glass) = (inputs.water.is_some(), inputs.glass.is_some());
+        record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs)?;
+        surfaces::note_recorded(water, glass);
+        return kept.used(list);
+    }
     let held = key.filter(|_| surface_guides).map(surfaces::take_for_eval).unwrap_or_default();
     let policy = if surface_guides { surfaces::GuidePolicy::Surfaces } else { surfaces::GuidePolicy::Off };
     let mut layers = held.layers(list, surfaces::Scene { depth, render, grid: trace.grid, diffuse_albedo, policy });

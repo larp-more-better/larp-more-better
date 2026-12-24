@@ -11,7 +11,7 @@ use super::super::energy::{
     texture_desc, validate_slice,
 };
 use super::super::hit::Camera;
-use super::{SURFACE, Targets, ray_views, view_words};
+use super::{SURFACE, Targets, kept, ray_views, view_words};
 
 pub(crate) const BIAS_AT: u32 = 0x264;
 const ROOT: &str = "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
@@ -69,16 +69,23 @@ pub(crate) fn plan<'a>(
             (ReadView::Raw(Some(slice)), BIAS_AT, 1)
         }
     };
+    // The layer's own copy holds the roughness bias beside the depth.
+    let surface_depth = texture_desc(inputs.surface_depth, render)?;
+    let (surface_depth, own) = if surface_depth.Format == kept::DEPTH {
+        (ReadView::texture(inputs.surface_depth, kept::DEPTH), 4)
+    } else {
+        (depth_view(inputs.surface_depth, render)?, 0)
+    };
     let words = words(
         camera,
         render,
         inputs.grid,
         bias_bits,
-        gpu_bias | (u32::from(inputs.owners.is_some()) << 1),
+        gpu_bias | (u32::from(inputs.owners.is_some()) << 1) | own,
     );
     let reads = [
         ReadView::texture(inputs.surface, DXGI_FORMAT_R8G8B8A8_UNORM),
-        depth_view(inputs.surface_depth, render)?,
+        surface_depth,
         depth_view(inputs.scene_depth, render)?,
         distance,
         owners,
@@ -122,7 +129,7 @@ cbuffer Constants : register(b0) {
     uint2 grid;
 };
 Texture2D<float4> water_in : register(t0);
-Texture2D<float> water_depth_in : register(t1);
+Texture2D<float2> water_depth_in : register(t1);
 Texture2D<float> depth_in : register(t2);
 Texture2D<float2> water_hit_in : register(t3);
 Texture2D<uint> water_owner_in : register(t4);
@@ -146,12 +153,13 @@ bool water_traced(uint2 p) {
 void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
     float4 water = water_in[id.xy];
-    float water_depth = water_depth_in[id.xy];
+    float water_depth = water_depth_in[id.xy].x;
     if (!water_surface(water) || !(water_depth > 0.0) || water_depth < depth_in[id.xy] * 0.999) return;
 
     uint3 b = uint3(round(saturate(water.rgb) * 255.0));
     float3 n = unpack_normal(b.x | (b.y << 8u) | (b.z << 16u), false);
     float bias = asfloat((flags & 1u) != 0u ? frame_in.Load(rough_bias_bits) : rough_bias_bits);
+    if ((flags & 4u) != 0u) bias = water_depth_in[id.xy].y;
     bias = isfinite(bias) ? bias : 0.0;
     uint mask = uint(round(saturate(water.a) * 255.0)) & 63u;
     float roughness = saturate(float(mask) / 63.0 + bias);

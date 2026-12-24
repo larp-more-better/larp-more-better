@@ -7,6 +7,7 @@ use super::energy::{GUIDES_READ, ReadView, WriteView, check_extent, check_textur
 use super::hit::Camera;
 
 pub(crate) mod glass;
+pub(crate) mod kept;
 pub(crate) mod specular_motion;
 pub(crate) mod surfaces;
 pub(crate) mod water;
@@ -145,6 +146,7 @@ fn record_layers(
 
 pub(crate) fn clear() {
     glass::clear();
+    kept::clear();
     specular_motion::clear();
 }
 
@@ -195,6 +197,10 @@ impl Target {
 
     fn clear(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    fn held(&self) -> Option<([u32; 2], ID3D12Resource)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn acquire(
