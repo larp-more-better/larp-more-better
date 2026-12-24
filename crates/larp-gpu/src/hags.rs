@@ -18,11 +18,23 @@ pub(crate) enum Hags {
     Off,
     SetOn,
     Windows11Default,
+    Wine,
 }
 
 impl Hags {
     pub(crate) fn of(adapter: LUID) -> Self {
+        if crate::host::on_wine() {
+            return Hags::Wine;
+        }
         resolve(running_on(adapter), crate::tdr::dword("HwSchMode"), windows_build())
+    }
+
+    pub(crate) fn fallback() -> Self {
+        if crate::host::on_wine() {
+            Hags::Wine
+        } else {
+            Hags::Off
+        }
     }
 
     pub(crate) fn disabled_hint(self) -> &'static str {
@@ -42,12 +54,19 @@ impl Hags {
                 " (Windows' graphics settings have Hardware-accelerated GPU scheduling on; restart Windows if it \
                  was just turned on)"
             }
+            Hags::Wine => {
+                " (running under Wine/Proton; Windows Hardware-accelerated GPU scheduling does not apply — \
+                 verify the Linux NVIDIA driver, DXVK-NVAPI, and Streamline DLLs)"
+            }
         }
     }
 }
 
 /// Whether Windows is set to run hardware-accelerated GPU scheduling, read before any device exists.
 pub fn scheduling_requested() -> bool {
+    if crate::host::on_wine() {
+        return true;
+    }
     matches!(resolve(None, crate::tdr::dword("HwSchMode"), windows_build()), Hags::SetOn | Hags::Windows11Default)
 }
 
@@ -153,7 +172,8 @@ mod tests {
     fn the_hint_names_the_state_windows_is_in() {
         assert!(Hags::Off.disabled_hint().contains("turn on"));
         assert!(Hags::AwaitingRestart.disabled_hint().contains("after Windows restarts"));
-        for running in [Hags::Running, Hags::SetOn, Hags::Windows11Default, Hags::AwaitingRestart] {
+        assert!(Hags::Wine.disabled_hint().contains("Wine/Proton"));
+        for running in [Hags::Running, Hags::SetOn, Hags::Windows11Default, Hags::AwaitingRestart, Hags::Wine] {
             assert!(!running.disabled_hint().contains("turn on"), "{running:?}");
         }
     }

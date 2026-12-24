@@ -820,7 +820,7 @@ fn adapters_by_output() -> Vec<Adapter> {
 pub(crate) fn unsupported_hint(code: i32, adapter: Option<LUID>) -> &'static str {
     match (code, adapter) {
         (abi::RESULT_OS_DISABLED_HWS, Some(luid)) => crate::hags::Hags::of(luid).disabled_hint(),
-        (abi::RESULT_OS_DISABLED_HWS, None) => crate::hags::Hags::Off.disabled_hint(),
+        (abi::RESULT_OS_DISABLED_HWS, None) => crate::hags::Hags::fallback().disabled_hint(),
         (abi::RESULT_DRIVER_OUT_OF_DATE, _) => " (update the NVIDIA driver)",
         _ => "",
     }
@@ -871,7 +871,7 @@ mod adapter_tests {
     fn the_hint_for_disabled_scheduling_comes_from_windows_not_a_fixed_string() {
         assert_eq!(unsupported_hint(abi::RESULT_DRIVER_OUT_OF_DATE, None), " (update the NVIDIA driver)");
         assert_eq!(unsupported_hint(abi::RESULT_ADAPTER_NOT_SUPPORTED, None), "");
-        assert_eq!(unsupported_hint(abi::RESULT_OS_DISABLED_HWS, None), crate::hags::Hags::Off.disabled_hint());
+        assert_eq!(unsupported_hint(abi::RESULT_OS_DISABLED_HWS, None), crate::hags::Hags::fallback().disabled_hint());
         let missing = LUID { LowPart: u32::MAX, HighPart: i32::MAX };
         assert!(!unsupported_hint(abi::RESULT_OS_DISABLED_HWS, Some(missing)).is_empty());
     }
