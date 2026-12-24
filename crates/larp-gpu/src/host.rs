@@ -2886,6 +2886,7 @@ fn create() -> windows::core::Result<Host> {
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_intel(vendor_id == Some(0x8086));
         if is_amd {
             if let Some(updated) = amd_default_opt_active(vendor_id, std::env::var("LARP_OPT_ACTIVE").ok().as_deref()) {
                 // SAFETY: called during host device init before shader translation or
@@ -3256,6 +3257,8 @@ pub(crate) struct HostList {
     /// True once any GPU work command (draw, dispatch, copy, clear, resolve,
     /// query, RT build, or barrier) has been recorded since the list was opened.
     has_gpu_work: std::sync::atomic::AtomicBool,
+    /// Work recorded since the list was opened, in the units of `crate::arc::list_cut`.
+    units: std::sync::atomic::AtomicU32,
     /// A full compute UAV ordering with no subsequent use of GPU resources.
     pub(crate) store_prov_compute_uav_clean: std::sync::atomic::AtomicBool,
     #[cfg(feature = "diagnostics")]
@@ -11182,6 +11185,7 @@ impl Host {
                 list7,
                 list9,
                 has_gpu_work: std::sync::atomic::AtomicBool::new(false),
+                units: std::sync::atomic::AtomicU32::new(0),
                 store_prov_compute_uav_clean: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 depth_twin_census: DepthTwinCensus::default(),
@@ -17522,6 +17526,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_gpu_work.store(false, Ordering::Relaxed);
+        self.units.store(0, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.store_prov_compute_uav_clean.store(false, Ordering::Relaxed);
         self.has_pending_barriers.store(false, Ordering::Relaxed);
@@ -18476,6 +18481,18 @@ impl HostList {
         self.hudless.swap(0, Ordering::Relaxed)
     }
 
+    /// Counts recorded work; one thread records a list at a time.
+    #[inline]
+    pub(crate) fn add_units(&self, n: u32) {
+        self.units.store(self.units.load(Ordering::Relaxed) + n, Ordering::Relaxed);
+    }
+
+    /// Whether the list has recorded all it should hold (`crate::arc::list_cut`).
+    pub(crate) fn full(&self) -> bool {
+        let most = crate::arc::list_cut();
+        most != 0 && self.units.load(Ordering::Relaxed) >= most
+    }
+
     /// Marks that a GPU work command (draw, dispatch, copy, clear, resolve,
     /// query, RT build, or barrier) has been recorded on this list.
     #[inline]
@@ -18499,6 +18516,7 @@ impl HostList {
     #[inline]
     fn mark_gpu_work(&self, preserves_contents: impl FnOnce() -> bool) {
         self.has_gpu_work.store(true, Ordering::Relaxed);
+        self.add_units(1);
         #[cfg(feature = "diagnostics")]
         if depth_twin_stats() && !preserves_contents() {
             self.depth_twin_census.generation.fetch_add(1, Ordering::Relaxed);

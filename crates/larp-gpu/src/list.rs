@@ -1122,6 +1122,24 @@ fn note_rect_wave_hazard(this: This) {
     list.rect_wave_dirty = true;
 }
 
+/// Before a draw or dispatch of `units`: a title list whose host list is full goes on in
+/// a new one (`crate::arc::list_cut`). The parts run in order, in one submission.
+#[inline]
+fn cut_if_full(this: This, units: u32) {
+    if crate::arc::list_cut() == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists while recording on its owner thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.as_deref().is_some_and(crate::host::HostList::full) {
+        seal_rect_wave(this);
+        cut_for_rect_wave(list);
+    }
+    if let Some(host) = list.host.as_deref() {
+        host.add_units(units);
+    }
+}
+
 /// Cuts the current host list into `list.earlier` with all pending barriers
 /// flushed and draw-state heap passes settled so a subsequent batched zero-GS
 /// rect pre-pass runs strictly after all earlier producers/barriers and before
@@ -3912,6 +3930,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::cut_if_full(this, crate::arc::DRAW_UNITS);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -3920,12 +3939,14 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::note_rect_wave_hazard(this);
         super::count_dispatch();
+        super::cut_if_full(this, crate::arc::DRAW_UNITS);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::note_rect_wave_hazard(this);
         super::count_dispatch();
+        super::cut_if_full(this, crate::arc::DRAW_UNITS);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -3937,6 +3958,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
+        super::cut_if_full(this, crate::arc::MESH_UNITS);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -3957,6 +3979,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
+        super::cut_if_full(this, crate::arc::MESH_UNITS);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -3969,6 +3992,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        super::cut_if_full(this, crate::arc::DRAW_UNITS);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -4014,8 +4038,10 @@ extern "system" fn execute_indirect(
     {
         const DRAW: u32 = 0;
         const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        cut_if_full(this, if kind == MESH { crate::arc::MESH_UNITS } else { crate::arc::DRAW_UNITS });
         let use_wave = if kind == DISPATCH {
             note_rect_wave_hazard(this);
             false
