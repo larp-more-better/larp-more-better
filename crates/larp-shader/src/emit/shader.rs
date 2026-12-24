@@ -199,6 +199,11 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
 
+/// Set in the dword of a [`super::HostShader::half_views`] place that the shader reaches by
+/// raw accesses alone, atomics among them: the host shows it a raw view of the bytes where
+/// the title's view is a typed one of a 32-bit format.
+pub const RAW_PLACE: u32 = 1 << 31;
+
 /// Mask for the host view-heap slot in a [`SLOT_TABLES`] word (bits 0..=28;
 /// bits 29..=30 carry the raw-view alignment shift and bit 31 is [`BYTES_IN_HEAP`]).
 pub const TABLE_SLOT_MASK: u32 = 0x1fff_ffff;

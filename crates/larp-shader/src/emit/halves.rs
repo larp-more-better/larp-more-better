@@ -177,6 +177,47 @@ impl<'a> Lower<'a> {
         halves
     }
 
+    /// The table places of 4-byte unordered views the program runs atomics through: those it
+    /// reaches by raw accesses alone, and those it also reaches by format (the view is typed
+    /// then). A raw atomic through a typed view is not defined in D3D12, and Intel's driver
+    /// takes the view's element count for bytes: three quarters of a `RWBuffer<uint>` are out
+    /// of its reach (the exposure histogram's bins from 64 on, lights' tile masks).
+    pub(super) fn places_of_atomics(&self) -> [BTreeSet<(u8, u32)>; 2] {
+        let (mut atomics, mut typed) = (BTreeSet::new(), BTreeSet::new());
+        let mut picked = HashSet::default();
+        for d in &self.x.res.descriptors {
+            if d.role == Role::Sampler {
+                continue;
+            }
+            let Some(inst) = self.x.p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1)) else {
+                continue;
+            };
+            let name = inst.name();
+            for leaf in d.source.leaves() {
+                if let Source::Loaded { load, .. } = leaf
+                    && let Some(a) = self.scalar.get(load)
+                    && a.dynamic.is_some()
+                    && let Some(rp) = self.x.native.layout.get(a.param)
+                    && rp.root == RootType::Table
+                {
+                    picked.insert(rp.slot);
+                }
+                let Some(place) = self.table_place(leaf) else { continue };
+                if name.starts_with("buffer_atomic_")
+                    && self.used_kind(leaf).is_some_and(|u| u.kind == crate::ResourceType::Uav && u.stride == 4)
+                {
+                    atomics.insert(place);
+                } else if name.starts_with("buffer_") && name.contains("_format_") {
+                    typed.insert(place);
+                }
+            }
+        }
+        let (typed, mut raw): (BTreeSet<_>, BTreeSet<_>) = atomics.into_iter().partition(|p| typed.contains(p));
+        // (The list's entry serves the program's picks at run time too.)
+        raw.retain(|p| !picked.contains(&p.0));
+        [raw, typed]
+    }
+
     /// The place `src`, read by `inst`, moves halves through, if it is one
     /// of [`Self::places_read_as_halves`] and `inst` moves halves.
     pub(super) fn half_place(&self, src: &Source, inst: &Inst) -> Option<(u8, u32)> {

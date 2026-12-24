@@ -937,6 +937,8 @@ struct Lower<'a> {
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
+    /// [`Self::places_of_atomics`], where [`table_atomics`] is on.
+    atomic_places: [std::collections::BTreeSet<(u8, u32)>; 2],
     samplers: Vec<[u32; 4]>,
     unlisted_sampler: bool,
     promo_plan: BTreeMap<(u8, u16), super::PromoCbv>,
@@ -4525,6 +4527,30 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is Intel's; see [`set_host_intel`].
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is Intel's (`VendorId == 0x8086`).
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is Intel's ([`set_host_intel`]).
+pub fn host_is_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether atomics reach the typed views of tables as D3D12 defines them
+/// (`Lower::places_of_atomics`). `LARP_TABLE_ATOMICS=0|1` overrides. The behaviour of Intel's
+/// driver was found by MaxiMaster3557 (larp #2246).
+pub fn table_atomics() -> bool {
+    match std::env::var("LARP_TABLE_ATOMICS").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => host_is_intel(),
+    }
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -6351,6 +6377,7 @@ impl<'a> Lower<'a> {
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
             halves_only: Default::default(),
+            atomic_places: Default::default(),
             samplers: Vec::new(),
             unlisted_sampler: false,
             promo_plan,
@@ -6977,6 +7004,9 @@ impl<'a> Lower<'a> {
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        if table_atomics() {
+            self.atomic_places = self.places_of_atomics();
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -14528,6 +14558,7 @@ impl<'a> Lower<'a> {
                     )
                     && self.static_view_eligible.keys.contains(&sv_key)
                     && !self.half_views.contains(&(table_slot, u32::from(entry_idx) * 8))
+                    && !self.atomic_places[0].contains(&(table_slot, u32::from(entry_idx) * 8))
                 {
                     let shape = (props.0 & 0xff) as u8;
                     let uav = (props.0 & 0x1000) != 0;
@@ -15260,6 +15291,7 @@ impl<'a> Lower<'a> {
                     )
                     && self.static_view_eligible.keys.contains(&sv_key)
                     && !self.half_views.contains(&(table_slot, u32::from(entry_idx) * 8))
+                    && !self.atomic_places[0].contains(&(table_slot, u32::from(entry_idx) * 8))
                     && self.static_view_assigned.get(&sv_key).is_none_or(|&(p, _)| p == (11, 0))
                 {
                     self.note_slot(src);
@@ -20842,8 +20874,17 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            let place = self.table_place(src);
+            if let Some((slot, dword)) = place.filter(|p| self.atomic_places[0].contains(p)) {
+                self.half_views.insert((slot, dword | super::shader::RAW_PLACE));
+            }
             let (h, coords) = match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
+                None if place.is_some_and(|p| self.atomic_places[1].contains(&p)) => {
+                    let two = self.s.m.i32(2);
+                    let element = self.s.m.bin(c, Bin::LShr, off, two);
+                    (self.handle(site, src, false, (10 | u, 0x105))?, [element, iu, iu])
+                }
                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
