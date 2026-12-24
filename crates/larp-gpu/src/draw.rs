@@ -14545,7 +14545,8 @@ fn half_twins(
 ) -> Vec<(u32, View, View)> {
     let mut twins = Vec::new();
     for &dword in halves {
-        let k = dword / 8;
+        let raw = dword & larp_shader::emit::RAW_PLACE != 0;
+        let k = (dword & !larp_shader::emit::RAW_PLACE) / 8;
         let handle = table + u64::from(k) * 32;
         // (An entry past the heap's end has no record: the list names the null slot.)
         let view = if heap.index(handle).is_none() {
@@ -14557,7 +14558,12 @@ fn half_twins(
         } else {
             crate::descriptor::view(handle)
         };
-        if let Some(twin) = crate::halves::looked(view.as_ref())
+        let twin = if raw {
+            view.as_ref().and_then(crate::halves::raw_twin)
+        } else {
+            crate::halves::looked(view.as_ref())
+        };
+        if let Some(twin) = twin
             && let Some(view) = view
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
         {

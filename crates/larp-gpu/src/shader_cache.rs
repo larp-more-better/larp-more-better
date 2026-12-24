@@ -284,6 +284,7 @@ pub fn host_profile() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_nvidia_windows()),
             u8::from(larp_shader::emit::host_blackwell()),
             u8::from(larp_shader::emit::host_is_amd()),
+            u8::from(larp_shader::emit::host_is_intel()),
             u8::from(larp_shader::emit::host_native_16bit()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::bvh_fences_enabled()),

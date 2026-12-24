@@ -64,6 +64,26 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     Some(view)
 }
 
+/// `view`, an unordered typed buffer view of a 32-bit format, as a raw view of the same
+/// bytes, for a program whose every access at the place is raw
+/// (`larp_shader::emit::RAW_PLACE`). `None` for every other view.
+pub(crate) fn raw_twin(view: &View) -> Option<View> {
+    // R32_FLOAT, R32_UINT, R32_SINT; the flags' word of an unordered buffer view.
+    const FLAGS: usize = 8;
+    if !matches!(buffer_format(view)?, 41..=43) {
+        return None;
+    }
+    let mut view = view.clone();
+    let desc = match &mut view {
+        View::Unordered(_, _, Some(desc)) => &mut std::sync::Arc::make_mut(desc)[..],
+        View::Placed(true, _, desc) => &mut std::sync::Arc::make_mut(desc)[..],
+        _ => return None,
+    };
+    desc[0] = 39; // R32_TYPELESS
+    desc[FLAGS] = 1; // D3D12_BUFFER_UAV_FLAG_RAW
+    Some(view)
+}
+
 /// What a half place's view is, counted by [`looked`]: a 16-bit unsigned
 /// view (used as it is), a view with an unsigned twin, or another view
 /// (none at the place, or not a typed buffer view, or of another format:
@@ -190,4 +210,91 @@ pub(crate) fn report(frames: f64) {
         if formats.is_empty() { "none".into() } else { formats.join(", ") },
         at(N::Unhandled),
     );
+}
+
+#[cfg(test)]
+mod raw_view_tests {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::s;
+
+    /// Every element of a `RWBuffer<uint>` of 256 takes one atomic add, through a raw handle:
+    /// over the typed view the title makes, and over the raw view shown in its place.
+    #[test]
+    fn raw_atomics_reach_every_element_through_a_raw_view() {
+        use crate::hostmem::Pool;
+        let Some(host) = crate::host::host() else { return };
+        const N: u32 = 256;
+        const SOURCE: &str = "RWByteAddressBuffer b : register(u0); [numthreads(64,1,1)]
+            void main(uint3 t : SV_DispatchThreadID) { b.InterlockedAdd(4 * t.x, t.x + 1); }";
+        let run = |raw: bool| -> usize {
+            let bytes = u64::from(N) * 4;
+            let buffer = host.uav_buffer(Pool::ReadBack, bytes).unwrap();
+            let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
+            // SAFETY: live objects of one device; the descriptions live through the calls.
+            unsafe {
+                let range = D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                };
+                let param = D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                };
+                let root = crate::host::root_signature_from_params(&host.device, &[param]).unwrap();
+                let mut code: Option<ID3DBlob> = None;
+                D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("t"), None, None, s!("main"), s!("cs_5_0"), 0, 0, &mut code, None)
+                    .unwrap();
+                let code = code.unwrap();
+                let pso: ID3D12PipelineState = host
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let mut words = [42u32, 1, 0, 0, N, 0, 0, 0, 0, 0];
+                if raw {
+                    (words[0], words[8]) = (39, 1);
+                }
+                let desc: D3D12_UNORDERED_ACCESS_VIEW_DESC = std::mem::transmute(words);
+                host.device.CreateUnorderedAccessView(&buffer, None::<&ID3D12Resource>, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+                let list = host.new_list().unwrap();
+                list.mark_work();
+                let l = &list.list;
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                l.Dispatch(N / 64, 1, 1);
+                crate::barriers::sync_wait(&list);
+                l.CopyBufferRegion(&back, 0, &buffer, 0, bytes);
+                list.close();
+                host.execute(&[&list]);
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let words = std::slice::from_raw_parts(data.cast::<u32>(), N as usize).to_vec();
+                back.Unmap(0, None);
+                words.iter().enumerate().filter(|&(i, &w)| w == i as u32 + 1).count()
+            }
+        };
+        let (typed, raw) = (run(false), run(true));
+        eprintln!("elements reached: {typed} of {N} through the typed view, {raw} through the raw one");
+        assert_eq!(raw, N as usize);
+    }
 }
