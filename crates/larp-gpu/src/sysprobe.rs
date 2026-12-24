@@ -69,24 +69,87 @@ fn factory() -> Option<IDXGIFactory1> {
 }
 
 fn largest_adapter(factory: &IDXGIFactory1) -> Option<(u32, u64, Option<NvidiaGen>, IDXGIAdapter1)> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_REMOTE, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+    };
+
+    // Try high-performance GPU enumeration first (selects discrete dGPU over iGPU)
+    let mut maybe_factory6 = None;
+    let create_result = unsafe { CreateDXGIFactory2::<windows::Win32::Graphics::Dxgi::IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) };
+    if create_result.is_ok() {
+        maybe_factory6 = Some(create_result.unwrap());
+    }
+
+    if let Some(factory6) = maybe_factory6 {
+        let mut idx = 0u32;
+        loop {
+            let adapter_result = unsafe {
+                factory6.EnumAdapterByGpuPreference::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(
+                    idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            };
+            match adapter_result {
+                Ok(adapter) => {
+                    idx += 1;
+                    let desc_result = unsafe { adapter.GetDesc1() };
+                    match desc_result {
+                        Ok(desc) => {
+                            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                                continue;
+                            }
+                            let vram = desc.DedicatedVideoMemory as u64;
+                            let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
+                                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                                classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
+                            });
+                            // If we got a discrete NVIDIA adapter, use it immediately (don't fall back to iGPU)
+                            if desc.VendorId == 0x10DE {
+                                return Some((desc.VendorId, vram, nvidia_gen, adapter));
+                            }
+                        }
+                        Err(_) => {
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    break;
+                }
+            }
+        }
+        // If no NVIDIA adapter found via high-performance enumeration, fall through to original logic
+    }
+    // Fall back to the original largest-adapter scan for non-DXGI1.6 factories
+    // or when DXGIFactory6 is not available
     let mut best: Option<(u32, u64, Option<NvidiaGen>, IDXGIAdapter1)> = None;
     for idx in 0.. {
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
-            break;
-        };
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-            continue;
-        };
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-            continue;
-        }
-        let vram = desc.DedicatedVideoMemory as u64;
-        if best.as_ref().is_none_or(|(_, most, _, _)| vram > *most) {
-            let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
-                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-                classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
-            });
-            best = Some((desc.VendorId, vram, nvidia_gen, adapter));
+        let adapter_result = unsafe { factory.EnumAdapters1(idx) };
+        match adapter_result {
+            Ok(adapter) => {
+                let desc_result = unsafe { adapter.GetDesc1() };
+                match desc_result {
+                    Ok(desc) => {
+                        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                            continue;
+                        }
+                        let vram = desc.DedicatedVideoMemory as u64;
+                        if best.as_ref().is_none_or(|(_, most, _, _)| vram > *most) {
+                            let nvidia_gen = (desc.VendorId == 0x10DE).then(|| {
+                                let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                                classify_nvidia_gen(&String::from_utf16_lossy(&desc.Description[..len]))
+                            });
+                            best = Some((desc.VendorId, vram, nvidia_gen, adapter));
+                        }
+                    }
+                    Err(_) => {
+                        continue;
+                    }
+                }
+            }
+            Err(_) => {
+                break;
+            }
         }
     }
     best
