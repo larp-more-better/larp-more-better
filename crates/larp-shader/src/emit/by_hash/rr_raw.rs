@@ -18,6 +18,7 @@ pub struct RrRaw {
 
 impl RrRaw {
     pub const SETTLED: Self = Self { keep: 0x1000 };
+    pub const SETTLED_STRONG: Self = Self { keep: 0x3000 };
 
     pub fn settles(hash: u64) -> bool {
         averaged(hash).is_some() && Self::light()
@@ -25,6 +26,10 @@ impl RrRaw {
 
     pub(in crate::emit) fn settled(self) -> bool {
         self.keep & Self::SETTLED.keep != 0
+    }
+
+    pub(in crate::emit) fn settled_strong(self) -> bool {
+        self.keep & Self::SETTLED_STRONG.keep == Self::SETTLED_STRONG.keep
     }
 
     pub fn light() -> bool {
@@ -85,6 +90,7 @@ pub(in crate::emit) struct Averaged {
     pub compare: usize,
     pub sign: usize,
     pub weight: (usize, u8),
+    pub translucent: (usize, u8),
     pub darkness: [(usize, u8); 2],
 }
 
@@ -94,6 +100,7 @@ pub(in crate::emit) fn averaged(hash: u64) -> Option<Averaged> {
         compare: 0x1200,
         sign: 0x13b0,
         weight: (0x15bc, 34),
+        translucent: (0x1a0c, 34),
         darkness: [(0x102c, 35), (0x1098, 24)],
     })
 }
@@ -121,8 +128,8 @@ pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
         return RrRaw::light().then_some(RrRaw { keep: 0 });
     }
     if averaged(hash).is_some() {
-        let settled = RR_RAW_SCOPE.get().is_some_and(RrRaw::settled);
-        return RrRaw::light().then_some(if settled { RrRaw::SETTLED } else { RrRaw { keep: 0 } });
+        let settled = RR_RAW_SCOPE.get().map_or(0, |raw| raw.keep & RrRaw::SETTLED_STRONG.keep);
+        return RrRaw::light().then_some(RrRaw { keep: settled });
     }
     RR_RAW_SCOPE
         .get()
@@ -212,18 +219,21 @@ mod tests {
                     assert_eq!(RrRaw::settles(hash), averages && asked, "{hash:016x} {asked}");
                     let base = digest(hash);
                     let default = with_rr_raw(RrRaw::default(), || digest(hash));
-                    let settled = with_rr_raw(RrRaw::SETTLED, || digest(hash));
+                    let [settled, strong] =
+                        [RrRaw::SETTLED, RrRaw::SETTLED_STRONG].map(|raw| with_rr_raw(raw, || digest(hash)));
                     if averages {
                         assert_eq!(default, base, "{asked}");
-                        assert_eq!(settled != base, asked);
+                        assert_eq!([settled != base, strong != base, strong != settled], [asked; 3]);
                     }
                 }
-                with_rr_raw(RrRaw::SETTLED, || {
-                    assert_eq!(scoped_rr_raw(LIGHT_IN_TIME), asked.then_some(RrRaw::SETTLED));
-                    for hash in [PROBES, THIN_PROBES] {
-                        assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: 0 }), "{hash:016x}");
-                    }
-                });
+                for level in [RrRaw::SETTLED, RrRaw::SETTLED_STRONG] {
+                    with_rr_raw(level, || {
+                        assert_eq!(scoped_rr_raw(LIGHT_IN_TIME), asked.then_some(level));
+                        for hash in [PROBES, THIN_PROBES] {
+                            assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: 0 }), "{hash:016x}");
+                        }
+                    });
+                }
                 assert_eq!(scoped_rr_raw(LIGHT_IN_TIME), asked.then_some(RrRaw { keep: 0 }));
             });
         }

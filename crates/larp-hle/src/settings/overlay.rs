@@ -247,7 +247,10 @@ fn link(id: SettingId) -> Link {
         | SettingId::FrameWarpWithFg
         | SettingId::WaterDisturberOrder => Link::Canon,
         SettingId::GraphicsPreset => Link::Template,
-        SettingId::RawTweaks | SettingId::SettledLight => Link::Session,
+        SettingId::SettledLight => Link::Kept {
+            key: "light_settle", var: Some("LARP_RR_SETTLE"), values: &larp_gpu::rrraw::Settle::NAMES, takes: Takes::Now,
+        },
+        SettingId::RawTweaks => Link::Session,
         SettingId::RawAmbientLightingQuality
         | SettingId::RawDesiredFps
         | SettingId::RawGlobalIlluminationQuality
@@ -761,6 +764,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
                 SettingId::DsHaptics => crate::modules::gameinput::set_haptics(v == value::ON),
                 SettingId::DepthOfField => super::set_dof_enabled(v == value::ON),
                 SettingId::RainFix => super::set_rain_fix_enabled(v == value::ON),
+                SettingId::SettledLight => larp_gpu::rrraw::settle(larp_gpu::rrraw::Settle::parse(Some(kept))),
                 SettingId::TouchpadMap => crate::modules::gameinput::set_touchpad_map(v == value::ON),
                 SettingId::PadFirstPerson => crate::modules::gameinput::set_pad_first_person(v as u8),
                 SettingId::Vignette if vignette_live() => larp_gpu::tonemap::set_vignette_off(v == value::OFF),
@@ -832,12 +836,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
             Ok(Takes::Start)
         }
         Link::Session => {
-            let on = v == value::ON;
-            if id == SettingId::SettledLight {
-                larp_gpu::rrraw::settle(on);
-            } else {
-                s.store.raw_tweaks = on;
-            }
+            s.store.raw_tweaks = v == value::ON;
             Ok(Takes::Now)
         }
         Link::Template => {
@@ -946,7 +945,6 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
         )),
         Link::Achievements => Some(u16::from(crate::achievements::config().enabled)),
         Link::Canon => shown_canon(s, id),
-        Link::Session if id == SettingId::SettledLight => Some(u16::from(larp_gpu::rrraw::settled())),
         Link::Session => Some(u16::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { key, var, values, .. } => {
@@ -1093,6 +1091,7 @@ fn env_alias<'a>(key: &str, kept: &'a str) -> &'a str {
         "perf_overlay_style" => super::lmb_config::perf_overlay_style_choice(kept).unwrap_or(kept),
         "panel_corner" => super::lmb_config::panel_corner_choice(kept).unwrap_or(kept),
         "sharpen_mode" => super::lmb_config::sharpen_mode_choice(kept).unwrap_or(kept),
+        "light_settle" => larp_gpu::rrraw::Settle::parse(Some(kept)).name(),
         "display_mode" if kept.eq_ignore_ascii_case("exclusive") => "fullscreen",
         DLSS_PRESET => super::lmb_config::dlss_preset_choice(kept).unwrap_or(kept),
         _ => kept,

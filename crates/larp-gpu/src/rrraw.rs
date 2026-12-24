@@ -14,7 +14,7 @@ use crate::object::This;
 use crate::resource::HostTexture;
 use guides::surfaces;
 use state::{BootFrame, Fault, HostPass, PerToken, Producer, Role, Sight, Taint, Token};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -182,16 +182,39 @@ static PREPARED: AtomicBool = AtomicBool::new(false);
 static EVAL_RAW: AtomicBool = AtomicBool::new(false);
 static OTHER_VIEWS: AtomicU64 = AtomicU64::new(0);
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
-static SETTLED: AtomicBool = AtomicBool::new(false);
+static SETTLED: AtomicU8 = AtomicU8::new(Settle::Off as u8);
 
-pub fn settle(on: bool) {
-    if SETTLED.swap(on, Relaxed) != on {
-        tracing::info!("LARP_RR_SETTLE asked={}", u8::from(on));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Settle {
+    Off,
+    Normal,
+    Strong,
+}
+
+impl Settle {
+    pub const NAMES: [&'static str; 3] = ["off", "normal", "strong"];
+
+    pub fn parse(asked: Option<&str>) -> Self {
+        match asked.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => Self::Off,
+            "normal" | "1" => Self::Normal,
+            _ => Self::Strong,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
     }
 }
 
-pub fn settled() -> bool {
-    SETTLED.load(Relaxed)
+pub fn settle(level: Settle) {
+    if SETTLED.swap(level as u8, Relaxed) != level as u8 {
+        tracing::info!("LARP_RR_SETTLE asked={}", level.name());
+    }
+}
+
+pub fn settled() -> Settle {
+    [Settle::Off, Settle::Normal, Settle::Strong][usize::from(SETTLED.load(Relaxed))]
 }
 
 fn seen() -> MutexGuard<'static, Seen> {

@@ -1699,6 +1699,9 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
     if let Some(mode) = doc.get_str("graphics", "sharpen_mode").as_deref().and_then(sharpen_mode_choice) {
         out.insert("sharpen_mode".to_owned(), mode.to_owned());
     }
+    if let Some(level) = doc.get_str("graphics", "light_settle") {
+        out.insert("light_settle".to_owned(), larp_gpu::rrraw::Settle::parse(Some(&level)).name().to_owned());
+    }
     if let Some(rt) = doc.get_str("graphics", "rt_ultra") {
         let rt = rt.trim().to_ascii_lowercase();
         if !rt.is_empty() && rt != "off" {
@@ -1874,6 +1877,10 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
         "sharpen_mode" => {
             let mode = to.and_then(sharpen_mode_choice).unwrap_or("cas");
             doc.set("graphics", "sharpen_mode", LmbValue::Str(mode.to_owned()));
+        }
+        "light_settle" => {
+            let level = larp_gpu::rrraw::Settle::parse(to);
+            doc.set("graphics", key, LmbValue::Str(level.name().to_owned()));
         }
         "dlss_nr" => doc.set("graphics", "dlss_nr", LmbValue::Bool(to.and_then(parse_tolerant_bool).unwrap_or(false))),
         "depth_of_field" => doc.set("graphics", "depth_of_field", LmbValue::Bool(to.and_then(parse_tolerant_bool).unwrap_or(true))),
@@ -3916,6 +3923,22 @@ vignette = true
         let float_plan = build_startup_plan(&float_doc, false);
         let val = float_plan.menu_vars.iter().rev().find(|(n, _)| *n == "LARP_DS_SPEAKER_GAIN_DB").map(|(_, v)| v.as_str());
         assert_eq!(val, Some("12"));
+    }
+
+    #[test]
+    fn the_dark_corner_fix_keeps_its_level_and_starts_strong() {
+        use larp_gpu::rrraw::Settle;
+        let mut doc = LmbDocument::new();
+        assert_eq!(read_menu_values(&doc).get("light_settle"), None);
+        for (to, saved) in [(Some("off"), "off"), (Some("normal"), "normal"), (Some("strong"), "strong"), (None, "strong")] {
+            set_menu_value(&mut doc, "light_settle", to);
+            let again = LmbDocument::parse(&doc.serialize());
+            assert_eq!(again.get_str("graphics", "light_settle").as_deref(), Some(saved));
+            assert_eq!(read_menu_values(&again).get("light_settle").map(String::as_str), Some(saved));
+        }
+        for (asked, level) in [(None, Settle::Strong), (Some(" OFF "), Settle::Off), (Some("0"), Settle::Off), (Some("1"), Settle::Normal), (Some("?"), Settle::Strong)] {
+            assert_eq!(Settle::parse(asked), level, "{asked:?}");
+        }
     }
 
     #[test]

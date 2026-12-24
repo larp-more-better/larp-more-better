@@ -3094,41 +3094,46 @@ impl RawSibling {
 pub(crate) struct SettledSibling {
     device: ID3D12Device,
     name: RawName,
-    made: std::sync::OnceLock<Option<ID3D12PipelineState>>,
+    made: [std::sync::OnceLock<Option<ID3D12PipelineState>>; 2],
 }
 
 impl SettledSibling {
     fn new(device: &ID3D12Device, name: RawName) -> Self {
-        Self { device: device.clone(), name, made: std::sync::OnceLock::new() }
+        Self { device: device.clone(), name, made: Default::default() }
     }
 
     #[inline]
     fn bound(&self, stage: Option<&Stage>, root: &ID3D12RootSignature) -> Option<&ID3D12PipelineState> {
-        if !crate::rrraw::settled() || super::blobs::is_cached_only() {
+        use crate::rrraw::Settle;
+        let level = crate::rrraw::settled();
+        if level == Settle::Off || super::blobs::is_cached_only() {
             return None;
         }
-        self.made.get_or_init(|| settled_sibling(stage?, &self.device, root, &self.name)).as_ref()
+        let made = &self.made[usize::from(level == Settle::Strong)];
+        made.get_or_init(|| settled_sibling(stage?, level, &self.device, root, &self.name)).as_ref()
     }
 }
 
 fn settled_sibling(
     stage: &Stage,
+    level: crate::rrraw::Settle,
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     name: &dyn Fn(&[u8]) -> String,
 ) -> Option<ID3D12PipelineState> {
-    let hash = &stage.shader.hash;
+    let (hash, kind) = (&stage.shader.hash, level.name());
     let made = raw_variant_fits(stage).and_then(|()| {
-        let variant = stage.shader.settled_translated().ok_or(crate::rrraw::state::Refusal::NoDxil)?;
-        raw_variant_pso(stage, &variant, device, root, name, "settled")
+        let strong = level == crate::rrraw::Settle::Strong;
+        let variant = stage.shader.settled_translated(strong).ok_or(crate::rrraw::state::Refusal::NoDxil)?;
+        raw_variant_pso(stage, &variant, device, root, name, &format!("settled {kind}"))
     });
     match made {
         Ok(pso) => {
-            tracing::info!("LARP_RR_SETTLE_PSO program={hash} result=ok");
+            tracing::info!("LARP_RR_SETTLE_PSO program={hash} level={kind} result=ok");
             Some(pso)
         }
         Err(refusal) => {
-            tracing::warn!("LARP_RR_SETTLE_PSO program={hash} result={refusal}");
+            tracing::warn!("LARP_RR_SETTLE_PSO program={hash} level={kind} result={refusal}");
             None
         }
     }
@@ -4205,6 +4210,7 @@ mod rr_strip_hardware {
 #[cfg(test)]
 mod settled_hardware {
     use super::*;
+    use crate::rrraw::Settle;
     use windows::core::Interface;
 
     #[test]
@@ -4228,12 +4234,14 @@ mod settled_hardware {
         assert!(matches!(average.sibling, Some(Sibling::Settled(_))));
         assert!(probes.sibling.is_none());
         assert_eq!([bound(&average), bound(&probes)], own);
-        crate::rrraw::settle(true);
-        let settled = bound(&average);
-        assert_ne!(settled, own[0]);
-        assert_eq!([bound(&average), bound(&probes)], [settled, own[1]]);
-        crate::rrraw::settle(false);
-        assert_eq!([bound(&average), bound(&probes)], own);
+        let at = |level| {
+            crate::rrraw::settle(level);
+            assert_eq!(bound(&probes), own[1], "{level:?}");
+            bound(&average)
+        };
+        let [normal, strong] = [Settle::Normal, Settle::Strong].map(at);
+        assert!(normal != own[0] && strong != own[0] && normal != strong);
+        assert_eq!([Settle::Normal, Settle::Strong, Settle::Off].map(at), [normal, strong, own[0]]);
         unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
     }
 }

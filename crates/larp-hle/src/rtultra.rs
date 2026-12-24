@@ -13,6 +13,7 @@
 //! - **Live denoiser preset (`LARP_RT_ULTRA=auto|crisp|max|raw|rr|off`):** off when unset (always-on
 //!   Q3/SR_DESTROY crash guards remain active); `auto`/`crisp`/`max`/`raw`/`rr` opt into tuning.
 
+use larp_gpu::rrraw::Settle;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}};
 
@@ -289,7 +290,7 @@ static STOCK_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static TUNING: AtomicBool = AtomicBool::new(false);
 static WROTE: AtomicU32 = AtomicU32::new(0);
-static STEADY: AtomicBool = AtomicBool::new(false);
+static STEADY: AtomicU8 = AtomicU8::new(Settle::Off as u8);
 static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
 
@@ -657,8 +658,15 @@ fn tune_for_mode(m: u32) -> (u32, Tune) {
     }
 }
 
-fn with_stock_light_memory(t: Tune) -> Tune {
-    Tune { screen_hyst: RR_LIGHT.screen_hyst, screen_weight: RR_LIGHT.screen_weight, hyst: RR_LIGHT.hyst, ..t }
+const EVEN_RESPONSE: f32 = 1.0;
+
+fn with_settled_light(t: Tune, level: Settle) -> Tune {
+    let screen_weight = match level {
+        Settle::Off => return t,
+        Settle::Normal => RR_LIGHT.screen_weight,
+        Settle::Strong => EVEN_RESPONSE,
+    };
+    Tune { screen_hyst: RR_LIGHT.screen_hyst, screen_weight, hyst: RR_LIGHT.hyst, ..t }
 }
 
 /// Resolves the active per-frame denoiser preset:
@@ -868,10 +876,11 @@ pub fn frame() {
     }
     match effective_tune(mode(), explicit_mode_configured(), rr_denoiser(), larp_gpu::dlss::rr_denoising()) {
         Some((which, t)) => {
-            let steady = larp_gpu::rrraw::settled();
-            unsafe { apply_tune(base, if steady { with_stock_light_memory(t) } else { t }) };
-            if STEADY.swap(steady, Relaxed) != steady {
-                tracing::info!("LARP_RR_SETTLE_LIGHT stock_memory={}", u8::from(steady));
+            let level = larp_gpu::rrraw::settled();
+            let t = with_settled_light(t, level);
+            unsafe { apply_tune(base, t) };
+            if STEADY.swap(level as u8, Relaxed) != level as u8 {
+                tracing::info!("LARP_RR_SETTLE_LIGHT level={} response={}", level.name(), t.screen_weight);
             }
             if WROTE.swap(which, Relaxed) != which {
                 if q3_ready() {
@@ -1320,12 +1329,15 @@ mod tests {
     }
 
     #[test]
-    fn the_stock_light_memory_replaces_only_the_memory_of_a_preset() {
+    fn a_settled_light_replaces_only_the_memory_of_a_preset() {
         for preset in [CRISP, MAX, RAW] {
-            let steady = with_stock_light_memory(preset);
-            assert_eq!((steady.screen_hyst, steady.screen_weight, steady.hyst), (0.995, 8.0, [0.995, 0.95, 0.95]));
-            let Tune { screen_hyst, screen_weight, hyst, .. } = preset;
-            assert_eq!(Tune { screen_hyst, screen_weight, hyst, ..steady }, preset);
+            assert_eq!(with_settled_light(preset, Settle::Off), preset);
+            for (level, response) in [(Settle::Normal, 8.0), (Settle::Strong, 1.0)] {
+                let steady = with_settled_light(preset, level);
+                assert_eq!((steady.screen_hyst, steady.screen_weight, steady.hyst), (0.995, response, [0.995, 0.95, 0.95]));
+                let Tune { screen_hyst, screen_weight, hyst, .. } = preset;
+                assert_eq!(Tune { screen_hyst, screen_weight, hyst, ..steady }, preset);
+            }
         }
     }
 

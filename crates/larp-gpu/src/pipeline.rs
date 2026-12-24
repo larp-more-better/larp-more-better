@@ -941,11 +941,12 @@ impl Shader {
         u64::from_str_radix(&self.hash, 16).is_ok_and(larp_shader::emit::RrRaw::settles)
     }
 
-    pub(crate) fn settled_translated(&self) -> Option<Box<Translated>> {
+    pub(crate) fn settled_translated(&self, strong: bool) -> Option<Box<Translated>> {
+        use larp_shader::emit::RrRaw;
         if !self.settles() {
             return None;
         }
-        self.raw_variant(larp_shader::emit::RrRaw::SETTLED)
+        self.raw_variant(if strong { RrRaw::SETTLED_STRONG } else { RrRaw::SETTLED })
     }
 
     fn raw_variant(&self, raw: larp_shader::emit::RrRaw) -> Option<Box<Translated>> {

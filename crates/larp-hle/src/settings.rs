@@ -1522,6 +1522,8 @@ pub fn load(path: PathBuf) {
         .or(rain_fix_from_file)
         .unwrap_or(true);
     set_rain_fix_enabled(rain_fix_initial);
+    let settle = std::env::var("LARP_RR_SETTLE").ok().or_else(|| menu_value(&path, "light_settle"));
+    larp_gpu::rrraw::settle(larp_gpu::rrraw::Settle::parse(settle.as_deref()));
     if std::env::var_os("LARP_MIXED_INPUT").is_none()
         && let Some(on) = menu_value(&path, "mixed_input").as_deref().and_then(parse_dof_value)
     {

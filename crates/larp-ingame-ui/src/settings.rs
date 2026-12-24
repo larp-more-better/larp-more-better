@@ -623,6 +623,8 @@ pub mod value {
     pub const WINDOW_BORDERLESS: u16 = 0;
     pub const WINDOW_FULLSCREEN: u16 = 1;
     pub const WINDOW_WINDOWED: u16 = 2;
+    pub const SETTLE_NORMAL: u16 = 1;
+    pub const SETTLE_STRONG: u16 = 2;
     pub const SHARPEN_NIS: u16 = 0;
     pub const SHARPEN_CAS: u16 = 1;
     pub const PAD_FIRST_PERSON_OFF: u16 = 0;
@@ -950,12 +952,12 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         home: Tab::Graphics,
         advanced: false,
         when: When::Now,
-        control: Control::Toggle,
-        options: OFF_ON,
-        default: 0,
+        control: Control::Choice,
+        options: &["Off", "Normal", "Strong"],
+        default: value::SETTLE_STRONG,
         blurb: [
-            "Averages light longer in dark corners so the grain settles.",
-            "Shadows may lag behind movement. Off again after a restart.",
+            "Averages light longer so grain and slow fades settle.",
+            "Strong does the most, but shadows may lag behind movement.",
         ],
     },
     SettingSpec {
@@ -3366,9 +3368,9 @@ mod tests {
     }
 
     #[test]
-    fn the_dark_corner_fix_is_live_off_by_default_and_follows_sharpening() {
+    fn the_dark_corner_fix_is_live_strong_by_default_and_follows_sharpening() {
         let spec = SettingId::SettledLight.spec();
-        assert_eq!((spec.when, spec.control, spec.default), (When::Now, Control::Toggle, value::OFF));
+        assert_eq!((spec.when, spec.control, spec.default), (When::Now, Control::Choice, value::SETTLE_STRONG));
         assert_eq!(SettingId::SettledLight.canon(), None);
         let rows = Rows::for_tab(Tab::Graphics, false);
         assert!(rows.as_slice().windows(2).any(|rows| rows == [SettingId::Sharpening, SettingId::SettledLight]));

@@ -35,6 +35,10 @@ impl Sites {
         RrRaw { keep: self.keep }.settled()
     }
 
+    fn strong(&self) -> bool {
+        RrRaw { keep: self.keep }.settled_strong()
+    }
+
     pub(super) fn verify(&self) -> Result<(), Stop> {
         #[cfg(test)]
         if !RESTORE.get().is_empty() && self.seen == 0 {
@@ -42,6 +46,7 @@ impl Sites {
         }
         let expected = match self.hash {
             MATERIAL => 0xff,
+            LIGHT_IN_TIME if self.strong() => 0x3f,
             LIGHT_IN_TIME if self.settled() => 0x1f,
             OPAQUE | LIGHT_IN_TIME => 7,
             WATER | WATER_SSR | CULL => 3,
@@ -254,6 +259,11 @@ impl Lower<'_> {
             && let Some(cut) = light.darkness.iter().position(|cut| inst.machine.offset == cut.0)
         {
             return self.raw_whole(inst, light.darkness[cut], 8 << cut);
+        }
+        if self.raw.strong()
+            && let Some(cut) = [light.weight, light.translucent].into_iter().position(|cut| inst.machine.offset == cut.0)
+        {
+            return self.raw_whole(inst, [light.weight, light.translucent][cut], [4, 0x20][cut]);
         }
         if inst.machine.offset != light.weight.0 {
             return Ok(r);
@@ -562,9 +572,10 @@ mod tests {
             return;
         }
         let raw = RrRaw { keep: 0x744 };
-        let sites: [(u64, RrRaw, &'static [usize]); 9] = [
+        let sites: [(u64, RrRaw, &'static [usize]); 10] = [
             (LIGHT_IN_TIME, raw, &[0x1200, 0x13b0, 0x15bc]),
             (LIGHT_IN_TIME, RrRaw::SETTLED, &[0x102c, 0x1098, 0x1200, 0x13b0, 0x15bc]),
+            (LIGHT_IN_TIME, RrRaw::SETTLED_STRONG, &[0x102c, 0x1098, 0x1200, 0x13b0, 0x15bc, 0x1a0c]),
             (PROBES, raw, &[0x1ff4]),
             (THIN_PROBES, raw, &[0x2cd4]),
             (OPAQUE, raw, &[0x1930, 0x1ab8, 0x1abc]),
@@ -597,11 +608,12 @@ mod tests {
                         "unrelated edit in {h:016x}"
                     );
                     assert!(!same(&restored(&[]).unwrap()), "no change in {h:016x}");
-                    if raw == RrRaw::SETTLED {
-                        let light = crate::with_translation_setting(&LIGHT_ASKED, Some(true), || translate(&bytes)).unwrap();
-                        assert!(restored(&[]).unwrap().dxil != light.dxil, "the settled average is the light one");
-                        for cut in [&[0x102c_usize] as &'static [usize], &[0x1098]] {
-                            assert!(restored(cut).is_err(), "a cut left out passes for the settled average");
+                    if raw.settled() {
+                        let below = if raw.settled_strong() { RrRaw::SETTLED } else { RrRaw { keep: 0 } };
+                        let below = crate::with_translation_setting(&LIGHT_ASKED, Some(true), || translate_rr_raw(&bytes, below)).unwrap();
+                        assert!(restored(&[]).unwrap().dxil != below.dxil, "{raw:?} is the level below it");
+                        for cut in offsets.chunks(1) {
+                            assert!(restored(cut).is_err(), "{cut:x?} left out passes for {raw:?}");
                         }
                     }
                     if h == MATERIAL {

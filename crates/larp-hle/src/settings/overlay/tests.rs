@@ -1245,6 +1245,26 @@ fn aim_vignette_waits_for_restart_in_overlay() {
 }
 
 #[test]
+fn the_dark_corner_fix_applies_live_and_keeps_its_level() {
+    use super::{shown, timing};
+    use larp_gpu::rrraw::{Settle, settle, settled};
+    let before = settled();
+    let dir = scratch("settled-light");
+    let path = dir.join("settings.ini");
+    let mut s = fresh(path.clone());
+    assert_eq!(shown(&s, SettingId::SettledLight), Some(value::SETTLE_STRONG));
+    assert_eq!(timing(&s, SettingId::SettledLight), Takes::Now);
+    for (v, level) in [(value::OFF, Settle::Off), (value::SETTLE_NORMAL, Settle::Normal), (value::SETTLE_STRONG, Settle::Strong)] {
+        assert_eq!(change(&mut s, SettingId::SettledLight, v), Ok(Takes::Now));
+        assert_eq!((settled(), shown(&s, SettingId::SettledLight)), (level, Some(v)));
+        assert_eq!(shown(&fresh(path.clone()), SettingId::SettledLight), Some(v), "{level:?} is lost at the next start");
+    }
+    assert_eq!(apply(&mut s, SettingId::SettledLight, 3), Err(HostError::Rejected));
+    settle(before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rain_fix_applies_live_and_weather_fix_waits_for_restart_in_overlay() {
     use super::{shown, timing};
     let prev_rain = super::super::rain_fix_enabled();
@@ -1386,16 +1406,6 @@ fn raw_rows_templates_and_exports_round_trip_through_lmb_toml() {
     host.persist_setting(SettingId::RawTweaks, value::ON).unwrap();
     assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
     assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "Raw Engine Tweaks is never saved");
-
-    assert_eq!(host.timing(SettingId::SettledLight), Takes::Now);
-    assert_eq!(host.current(SettingId::SettledLight), Some(value::OFF));
-    for (v, on) in [(value::ON, true), (value::OFF, false)] {
-        assert_eq!(host.apply_live_setting(SettingId::SettledLight, v, Takes::Now), Ok(Takes::Now));
-        host.persist_setting(SettingId::SettledLight, v).unwrap();
-        assert_eq!((host.current(SettingId::SettledLight), larp_gpu::rrraw::settled()), (Some(v), on));
-        assert_eq!(host.current(SettingId::RawTweaks), Some(value::ON));
-    }
-    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original, "the dark corner fix is never saved");
 
     assert_eq!(host.timing(SettingId::GraphicsPreset), Takes::Start);
     assert_eq!(host.apply_live_setting(SettingId::GraphicsPreset, SERIES_X, Takes::Now), Ok(Takes::Start));
