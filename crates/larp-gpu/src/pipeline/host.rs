@@ -809,7 +809,7 @@ impl Plan {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
-                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                let mut halves: Vec<u32> = half_dwords.iter().map(|d| (d & !larp_shader::emit::RAW_PLACE) / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
                 TablePlan {
