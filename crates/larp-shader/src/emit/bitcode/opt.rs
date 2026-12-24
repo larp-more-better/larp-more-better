@@ -138,6 +138,16 @@ pub(crate) struct OptContext {
     pub total_lds_dwords: u32,
 }
 
+impl OptContext {
+    /// The lanes every wave of this program surely has room for: its `WaveSize`, or what the
+    /// host promises where it names none (`emit::unsized_wave_lanes`).
+    pub(crate) fn guaranteed_wave(&self) -> u32 {
+        self.wave_size
+            .unwrap_or_else(crate::emit::unsized_wave_lanes)
+            .min(self.host_wave.max(32))
+    }
+}
+
 fn licm_cbuf() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {

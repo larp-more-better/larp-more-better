@@ -454,7 +454,7 @@ impl Module {
             .threads
             .map(|t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
             .unwrap_or(0);
-        let guaranteed_wave = ctx.wave_size.unwrap_or(32).min(ctx.host_wave.max(32));
+        let guaranteed_wave = ctx.guaranteed_wave();
         let single_wave_group =
             ctx.is_compute && threads_total > 0 && threads_total <= guaranteed_wave;
 
@@ -837,7 +837,7 @@ impl Module {
             .threads
             .map(|t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
             .unwrap_or(0);
-        let guaranteed_wave = ctx.wave_size.unwrap_or(32).min(ctx.host_wave.max(32));
+        let guaranteed_wave = ctx.guaranteed_wave();
         let single_wave_group = threads_total > 0 && threads_total <= guaranteed_wave;
 
         let mut removed = vec![false; self.insts.len()];
@@ -1739,7 +1739,7 @@ impl Module {
         // Exact known full-wave mask when every lane in the wave is active:
         // only when host wave size is unambiguously known and divides group size.
         let full_wave_dwords: Option<(u32, u32)> = if ctx.is_compute && threads_total > 0 {
-            if (ctx.wave_size == Some(32) || (ctx.wave_size.is_none() && ctx.host_wave == 32))
+            if (ctx.wave_size == Some(32) || (ctx.wave_size.is_none() && ctx.host_wave == 32 && ctx.guaranteed_wave() == 32))
                 && threads_total.is_multiple_of(32)
             {
                 Some((u32::MAX, 0))

@@ -41,7 +41,7 @@ impl Scope {
             .threads
             .map(|t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
             .unwrap_or(0);
-        let wave = ctx.wave_size.unwrap_or(32).min(ctx.host_wave.max(32));
+        let wave = ctx.guaranteed_wave();
         Self {
             host_tables: true,
             wave_is_group: ctx.is_compute && threads > 0 && threads <= wave,
