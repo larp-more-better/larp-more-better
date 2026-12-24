@@ -11,11 +11,12 @@ use super::super::energy::{
     texture_desc,
 };
 use super::super::hit::Camera;
+use super::kept::Stamps;
 use super::{SURFACE, Target, Targets, ray_views, view_words};
 
 pub(super) const REFLECTOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
-const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=4))";
-const ROOT_ALBEDO: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=4), UAV(u0, numDescriptors=5))";
+const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=4))";
+const ROOT_ALBEDO: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static PASS_ALBEDO: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 static REFLECTOR: Target = Target::new();
@@ -27,6 +28,7 @@ pub(crate) struct Inputs<'a> {
     pub owners: Option<&'a ID3D12Resource>,
     pub grid: [u32; 2],
     pub diffuse_albedo: &'a ID3D12Resource,
+    pub stamps: Option<Stamps<'a>>,
 }
 
 fn albedo_enabled(value: Option<&str>) -> bool {
@@ -77,8 +79,8 @@ pub(crate) fn output(render: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
 }
 
 pub(crate) enum Plan<'a> {
-    Plain(Prepared<'a, 4, 4, 20>),
-    Albedo(Prepared<'a, 4, 5, 20>),
+    Plain(Prepared<'a, 6, 4, 20>),
+    Albedo(Prepared<'a, 6, 5, 20>),
 }
 
 impl Plan<'_> {
@@ -101,7 +103,7 @@ pub(crate) fn plan_into<'a>(
 }
 
 struct Bindings<'a> {
-    reads: [ReadView<'a>; 4],
+    reads: [ReadView<'a>; 6],
     guides: [WriteView<'a>; 3],
     albedo: Option<WriteView<'a>>,
     words: [u32; 20],
@@ -155,13 +157,25 @@ fn bindings<'a>(
             )
         })
         .transpose()?;
+    let [stamp, clock] = match inputs.stamps {
+        Some(stamps) => [stamps.stamp, stamps.clock].map(ReadView::Stamp),
+        None => [ReadView::Raw(None), ReadView::Raw(None)],
+    };
     let reads = [
         ReadView::texture(inputs.layer, DXGI_FORMAT_R32G32_UINT),
         depth,
         distance,
         owners,
+        stamp,
+        clock,
     ];
-    let words = words(camera, render, inputs.grid, inputs.owners.is_some());
+    let words = words(
+        camera,
+        render,
+        inputs.grid,
+        inputs.owners.is_some(),
+        inputs.stamps.is_some(),
+    );
     Ok(Bindings {
         reads,
         guides,
@@ -171,11 +185,17 @@ fn bindings<'a>(
     })
 }
 
-fn words(camera: &Camera, render: [u32; 2], grid: [u32; 2], owners: bool) -> [u32; 20] {
+fn words(
+    camera: &Camera,
+    render: [u32; 2],
+    grid: [u32; 2],
+    owners: bool,
+    stamped: bool,
+) -> [u32; 20] {
     let mut words = [0; 20];
     words[..4].copy_from_slice(&[render[0], render[1], grid[0], grid[1]]);
     words[4..16].copy_from_slice(&view_words(camera));
-    words[16] = u32::from(owners);
+    words[16..18].copy_from_slice(&[owners, stamped].map(u32::from));
     words
 }
 
@@ -190,11 +210,14 @@ cbuffer Constants : register(b0) {
     float3 back;
     float unused;
     uint has_owners;
+    uint stamped;
 };
 Texture2D<uint2> layer_in : register(t0);
 Texture2D<float> depth_in : register(t1);
 Texture2D<float2> distance_in : register(t2);
 Texture2D<uint> owners_in : register(t3);
+ByteAddressBuffer stamp_in : register(t4);
+ByteAddressBuffer clock_in : register(t5);
 RWTexture2D<float4> specular_out : register(u0);
 RWTexture2D<float4> normals_out : register(u1);
 RWTexture2D<float> hit_out : register(u2);
@@ -221,6 +244,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float glass_depth = asfloat(layer.y);
     float scene_depth = depth_in[id.xy];
     reflector_out[id.xy] = scene_depth;
+    if (stamped != 0u && stamp_in.Load(0) != clock_in.Load(0)) return;
     if (!glass_surface(layer) || glass_depth < scene_depth * 0.999) return;
 
     float3 n = unpack_normal(layer.x, false);
@@ -356,6 +380,8 @@ mod tests {
             depth_view(&depth, size).unwrap(),
             distance_view,
             owners_view,
+            ReadView::Raw(None),
+            ReadView::Raw(None),
         ];
         let writes = [
             spec,
@@ -363,7 +389,7 @@ mod tests {
             hit_view,
             WriteView::texture(&reflector, size, REFLECTOR_FORMAT).unwrap(),
         ];
-        let constants = words(&camera(), size, size, true);
+        let constants = words(&camera(), size, size, true, false);
         f.dispatch(
             &pass,
             &reads,
@@ -467,6 +493,7 @@ mod tests {
             owners: None,
             grid: size,
             diffuse_albedo: &diffuse_albedo,
+            stamps: None,
         };
         let targets = Targets {
             specular: &specular,
