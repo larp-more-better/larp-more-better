@@ -4525,6 +4525,56 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is Intel's; see [`set_host_intel`].
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is Intel's (`VendorId == 0x8086`).
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is Intel's ([`set_host_intel`]).
+pub fn host_is_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The host GPU's `WaveLaneCountMin`: 32 on NVIDIA and AMD, 16 on Intel Xe2 (8 on Xe-HPG).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The lanes a wave surely has room for in a compute program that names no `WaveSize`: at most
+/// 32, fewer where the host may choose narrower waves (Intel). A group that fits in 32 lanes is
+/// several waves there, and its barriers have work to do.
+pub fn unsized_wave_lanes() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_MIN_WAVE.get() {
+        return lanes;
+    }
+    match HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 32,
+        lanes => lanes.min(32),
+    }
+}
+
+/// The wave size asked for on Intel for compute programs that need none: 32, the console's own
+/// (`LARP_INTEL_WAVE=16` for the narrow one, `0`: the driver picks). Left to the driver, one
+/// program of the title ran at one of two speeds, about 2 to 1, from one run to the next on
+/// an Arc B580.
+pub fn intel_wave() -> Option<u32> {
+    if !host_is_intel() {
+        return None;
+    }
+    match std::env::var("LARP_INTEL_WAVE").ok().as_deref().map(str::trim) {
+        Some("16") => Some(16),
+        Some("0" | "off" | "false") => None,
+        _ => Some(32),
+    }
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
@@ -4576,6 +4626,7 @@ thread_local! {
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HOST_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(super) static SHIFTED_RAW_PROBE: std::cell::RefCell<Option<ShiftedRawProbe>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -6209,6 +6260,8 @@ impl<'a> Lower<'a> {
                 // doubles VGPR occupancy when the shader uses no LDS or was already Wave32
                 // on console (`R10 fd58300`).
                 s.wave_size = Some(32);
+            } else if let Some(lanes) = intel_wave() {
+                s.wave_size = Some(lanes);
             }
             if wave == 32 && x.native.wave64 {
                 s.flatten_1d = nvidia_lanes() && (cs.threads[1] > 1 || cs.threads[2] > 1);

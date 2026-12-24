@@ -288,3 +288,23 @@ fn amd_compute_barrier_uav_exchange_marks_uav_globally_coherent() {
     assert!(non_amd_k.contains(&0x100b) && !non_amd_k.contains(&0x500b), "{non_amd_k:?}");
     assert!(amd_k.contains(&0x500b), "{amd_k:?}");
 }
+
+fn small_group(wave_size: Option<u32>) -> super::bitcode::opt::OptContext {
+    super::bitcode::opt::OptContext {
+        is_compute: true,
+        threads: Some([8, 4, 1]),
+        wave_size,
+        host_wave: 32,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_unsized_wave_is_no_wider_than_the_host_promises() {
+    for (host_min, lanes) in [(32, 32), (16, 16), (8, 8)] {
+        lower::TEST_HOST_MIN_WAVE.set(Some(host_min));
+        assert_eq!(small_group(None).guaranteed_wave(), lanes);
+        assert_eq!(small_group(Some(32)).guaranteed_wave(), 32, "a named wave size holds");
+    }
+    lower::TEST_HOST_MIN_WAVE.set(None);
+}

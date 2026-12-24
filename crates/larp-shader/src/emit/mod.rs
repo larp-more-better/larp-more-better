@@ -158,7 +158,7 @@ pub use interphigh::{
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use lower::{
     host_float_bits,
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_is_intel, host_nvidia, host_uses_wave32, set_host_amd, set_host_intel, set_host_min_wave, intel_wave, unsized_wave_lanes, set_host_max_wave,
     set_host_nvidia,
 };
 pub use rect::{
