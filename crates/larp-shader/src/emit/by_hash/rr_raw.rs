@@ -11,6 +11,32 @@ pub(in crate::emit) const PROBES: u64 = 0x2dc3_64df_5d32_78b8;
 pub(in crate::emit) const THIN_PROBES: u64 = 0x940c_2635_dc13_12f4;
 pub(in crate::emit) const LIGHT_IN_TIME: u64 = 0x34fb_51b8_a031_2e82;
 
+pub(in crate::emit) static REPEATED_DRAWS: [(u64, usize); 19] = [
+    (0x1171_43a2_78e9_a631, 0x230),
+    (0x1990_de5f_0da4_0d2e, 0x1078),
+    (0x20b2_9129_b7ef_19a1, 0x1070),
+    (0x280c_a1bc_1c66_1b09, 0x3b4),
+    (PROBES, 0x3b0),
+    (0x4ffb_e3ba_14ce_55f2, 0x3a4),
+    (0x50d8_d611_c254_e5ed, 0x3c0),
+    (0x6a6b_a6d6_4dfa_b671, 0x3c0),
+    (0x6edb_bef1_8c70_bf09, 0x448),
+    (0x6f21_79fb_967a_d15a, 0x3bc),
+    (0x6f62_5801_5564_a908, 0xd30),
+    (0x743d_2704_6a43_14fb, 0xd44),
+    (THIN_PROBES, 0x1090),
+    (0xc940_b98b_5601_d7a8, 0x1078),
+    (0xd0e2_a82c_01b3_fdf1, 0x3a8),
+    (0xd19c_3feb_e49c_9d35, 0x3c4),
+    (0xdcfe_cfae_48dc_eed5, 0xd30),
+    (0xfbfc_d5cf_080a_1ed0, 0xd00),
+    (0xfd6b_ee80_8eca_9976, 0x210),
+];
+
+pub(in crate::emit) fn repeated_draw(hash: u64) -> Option<usize> {
+    REPEATED_DRAWS.iter().find(|draw| draw.0 == hash).map(|draw| draw.1)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RrRaw {
     pub keep: u16,
@@ -19,6 +45,13 @@ pub struct RrRaw {
 impl RrRaw {
     pub const SETTLED: Self = Self { keep: 0x1000 };
     pub const SETTLED_STRONG: Self = Self { keep: 0x3000 };
+    pub const DRAW_SHIFT: u32 = 0x112;
+    pub const DRAW_LEAVES: u32 = 8;
+
+    pub fn draw_shift(cycle: u32) -> u32 {
+        let [x, y] = [0xc13f_a9a9_u32, 0x91e1_0da5].map(|step| cycle.wrapping_mul(step) >> 25);
+        y << 7 | x
+    }
 
     pub fn settles(hash: u64) -> bool {
         averaged(hash).is_some() && Self::light()
@@ -124,7 +157,7 @@ pub(in crate::emit) fn with_rr_raw<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
 }
 
 pub(in crate::emit) fn scoped_rr_raw(hash: u64) -> Option<RrRaw> {
-    if reserve(hash).is_some() {
+    if reserve(hash).is_some() || repeated_draw(hash).is_some() {
         return RrRaw::light().then_some(RrRaw { keep: 0 });
     }
     if averaged(hash).is_some() {
@@ -202,6 +235,47 @@ mod tests {
         }
         for raw in [None, Some("0"), Some("off")] {
             assert!(!light_asked(raw, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_draw_starts_where_the_title_does_and_lands_far_from_its_latest_places() {
+        assert_eq!(RrRaw::draw_shift(0), 0);
+        let place = |cycle| {
+            let shift = RrRaw::draw_shift(cycle);
+            assert!(shift < 1 << 14, "{cycle}");
+            [shift & 0x7f, shift >> 7]
+        };
+        let apart = |a: u32, b: u32| {
+            let along = a.abs_diff(b);
+            along.min(128 - along)
+        };
+        for cycle in (0..4096).chain(u32::MAX / 8 - 64..=u32::MAX / 8) {
+            let [x, y] = place(cycle);
+            for before in cycle.saturating_sub(8)..cycle {
+                let [u, v] = place(before);
+                let far = apart(x, u).max(apart(y, v));
+                assert!(far >= 16, "{before} and {cycle} are {far} texels apart");
+            }
+        }
+    }
+
+    #[test]
+    fn every_program_with_a_repeated_draw_joins_the_raw_edits_with_the_light() {
+        assert!(REPEATED_DRAWS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for (hash, at) in REPEATED_DRAWS {
+            assert_eq!(repeated_draw(hash), Some(at), "{hash:016x}");
+            assert!(!rr_raw(hash) && !RrRaw::settles(hash), "{hash:016x}");
+            for asked in [false, true] {
+                crate::with_translation_setting(&LIGHT_ASKED, Some(asked), || {
+                    assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: 0 }), "{hash:016x}");
+                    let mut feed = Feed(blake3::Hasher::new());
+                    assert_eq!(feed_rr_raw(hash, &mut feed), asked, "{hash:016x}");
+                });
+            }
+        }
+        for hash in RR_RAW.into_iter().chain([LIGHT_IN_TIME]) {
+            assert_eq!(repeated_draw(hash), None, "{hash:016x}");
         }
     }
 

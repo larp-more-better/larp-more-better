@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use larp_shader::emit::RrRaw;
 use larp_shader::emit::sites::sun_shadows::{self, RR_ON, USER_SUN_RR, USER_SUN_SEED};
+
+use crate::rrraw::Settle;
 
 struct Latch {
     rr_until: AtomicU64,
@@ -18,9 +21,12 @@ impl Latch {
     }
 
     fn word(&self, kind: u32, frame: u64, enabled: bool) -> Option<u32> {
+        let taken = enabled && frame < self.rr_until.load(Ordering::Relaxed);
+        let upscales = self.upscales.load(Ordering::Relaxed);
         match kind {
-            USER_SUN_RR => Some(if enabled && frame < self.rr_until.load(Ordering::Relaxed) { RR_ON } else { 0 }),
-            USER_SUN_SEED => Some(self.upscales.load(Ordering::Relaxed)),
+            USER_SUN_RR => Some(if taken { RR_ON } else { 0 }),
+            USER_SUN_SEED => Some(upscales),
+            RrRaw::DRAW_SHIFT => Some(if taken { RrRaw::draw_shift(upscales / RrRaw::DRAW_LEAVES) } else { 0 }),
             _ => None,
         }
     }
@@ -33,7 +39,11 @@ pub(crate) fn upscaled(by_rr: bool) {
 }
 
 pub(crate) fn word(kind: u32) -> Option<u32> {
-    LATCH.word(kind, crate::frame::current(), sun_shadows::settings().rr)
+    let enabled = match kind {
+        RrRaw::DRAW_SHIFT => crate::rrraw::settled() != Settle::Off,
+        _ => sun_shadows::settings().rr,
+    };
+    LATCH.word(kind, crate::frame::current(), enabled)
 }
 
 #[cfg(test)]
@@ -61,6 +71,23 @@ mod tests {
         l.upscaled(2, false);
         assert_eq!(l.word(USER_SUN_SEED, 2, false), Some(2));
         assert_eq!(l.word(larp_shader::emit::USER_ZERO, 2, true), None);
-        assert_eq!(l.word(USER_SUN_RR + 2, 2, true), None);
+        assert_eq!(l.word(RrRaw::DRAW_SHIFT + 1, 2, true), None);
+    }
+
+    #[test]
+    fn the_draw_moves_once_per_turn_of_the_leaves_and_only_under_rr() {
+        let l = Latch::new();
+        let shift = |frame, enabled| l.word(RrRaw::DRAW_SHIFT, frame, enabled).unwrap();
+        assert_eq!(shift(0, true), 0);
+        let mut turns = Vec::new();
+        for frame in 1..=4 * u64::from(RrRaw::DRAW_LEAVES) {
+            l.upscaled(frame, true);
+            turns.push(shift(frame, true));
+            assert_eq!(shift(frame, false), 0, "{frame}");
+        }
+        let changes: Vec<usize> = (1..turns.len()).filter(|&n| turns[n] != turns[n - 1]).collect();
+        assert_eq!(changes, [7, 15, 23, 31]);
+        l.upscaled(33, false);
+        assert_eq!(shift(33, true), 0);
     }
 }

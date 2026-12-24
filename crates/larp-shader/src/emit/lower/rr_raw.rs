@@ -49,8 +49,8 @@ impl Sites {
             LIGHT_IN_TIME if self.strong() => 0x3f,
             LIGHT_IN_TIME if self.settled() => 0x1f,
             OPAQUE | LIGHT_IN_TIME => 7,
-            WATER | WATER_SSR | CULL => 3,
-            PROBES | THIN_PROBES => 1,
+            WATER | WATER_SSR | CULL | PROBES | THIN_PROBES => 3,
+            hash if repeated_draw(hash).is_some() => 2,
             _ => 0,
         };
         if self.seen != expected {
@@ -58,6 +58,23 @@ impl Sites {
         }
         Ok(())
     }
+}
+
+enum With<W> {
+    Word(W),
+    Mask(u32),
+}
+
+fn moved_draw<W: Copy>(draw: W, shift: W, mut op: impl FnMut(Bin, W, With<W>) -> W) -> W {
+    let [x, y] = [0x7f, 0x3f80].map(|texels| {
+        let own = op(Bin::And, draw, With::Mask(texels));
+        let step = op(Bin::And, shift, With::Mask(texels));
+        let sum = op(Bin::Add, own, With::Word(step));
+        op(Bin::And, sum, With::Mask(texels))
+    });
+    let leaf = op(Bin::And, draw, With::Mask(!0x3fff));
+    let texel = op(Bin::Or, x, With::Word(y));
+    op(Bin::Or, texel, With::Word(leaf))
 }
 
 impl Lower<'_> {
@@ -100,9 +117,29 @@ impl Lower<'_> {
         }
     }
 
+    fn raw_draw(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if inst.name() != "v_or3_b32" {
+            return Err("raw reflection repeated draw");
+        }
+        let shift = self.host_word(RootType::Other(RrRaw::DRAW_SHIFT), 0, 0);
+        self.raw.seen |= 2;
+        let c = self.cur;
+        let m = &mut self.s.m;
+        Ok(moved_draw(r, shift, |op, a, b| {
+            let b = match b {
+                With::Word(word) => word,
+                With::Mask(mask) => m.i32(mask),
+            };
+            m.bin(c, op, a, b)
+        }))
+    }
+
     pub(super) fn raw_cycle(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
         if !self.raw.applies(inst) {
             return Ok(r);
+        }
+        if repeated_draw(self.raw.hash) == Some(inst.machine.offset) {
+            return self.raw_draw(inst, r);
         }
         if self.raw.hash != OPAQUE || inst.machine.offset != 0x1930 || inst.name() != "v_and_or_b32"
         {
@@ -532,6 +569,34 @@ mod tests {
     use crate::emit::{translate, translate_rr_raw, with_static_view_promo};
 
     #[test]
+    fn a_moved_draw_reads_the_same_leaf_from_the_shifted_place() {
+        let moved = |draw: u32, shift: u32| {
+            moved_draw(draw, shift, |op, a, b| {
+                let b = match b {
+                    With::Word(word) => word,
+                    With::Mask(mask) => mask,
+                };
+                match op {
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Add => a.wrapping_add(b),
+                    _ => unreachable!(),
+                }
+            })
+        };
+        for cycle in [0, 1, 2, 7, 100, 4095] {
+            let shift = RrRaw::draw_shift(cycle);
+            let (right, down) = (shift & 127, shift >> 7);
+            for leaf in 0..RrRaw::DRAW_LEAVES {
+                for (x, y) in (0..128).flat_map(|y| (0..128).map(move |x| (x, y))) {
+                    let index = |x: u32, y: u32| leaf << 14 | (y & 127) << 7 | (x & 127);
+                    assert_eq!(moved(index(x, y), shift), index(x + right, y + down), "{cycle} {leaf} {x} {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rr_raw_sites_are_inert_outside_the_scope() {
         for hash in RR_RAW {
             let _hash = crate::emit::by_hash::enter_hash(hash);
@@ -576,8 +641,8 @@ mod tests {
             (LIGHT_IN_TIME, raw, &[0x1200, 0x13b0, 0x15bc]),
             (LIGHT_IN_TIME, RrRaw::SETTLED, &[0x102c, 0x1098, 0x1200, 0x13b0, 0x15bc]),
             (LIGHT_IN_TIME, RrRaw::SETTLED_STRONG, &[0x102c, 0x1098, 0x1200, 0x13b0, 0x15bc, 0x1a0c]),
-            (PROBES, raw, &[0x1ff4]),
-            (THIN_PROBES, raw, &[0x2cd4]),
+            (PROBES, raw, &[0x3b0, 0x1ff4]),
+            (THIN_PROBES, raw, &[0x1090, 0x2cd4]),
             (OPAQUE, raw, &[0x1930, 0x1ab8, 0x1abc]),
             (WATER, raw, &[0x6e8, 0x6ec]),
             (WATER_SSR, raw, &[0x818, 0x81c]),
@@ -590,9 +655,13 @@ mod tests {
                 ],
             ),
         ];
+        let repeated = REPEATED_DRAWS
+            .iter()
+            .filter(|draw| reserve(draw.0).is_none())
+            .map(|draw| (draw.0, raw, std::slice::from_ref(&draw.1)));
         crate::with_translation_setting(&TEST_HOST_WAVE, Some(32), || {
             with_static_view_promo(true, || {
-                for (h, raw, offsets) in sites {
+                for (h, raw, offsets) in sites.into_iter().chain(repeated) {
                     let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
                     let stock = translate(&bytes).unwrap();
                     let restored = |list| {
