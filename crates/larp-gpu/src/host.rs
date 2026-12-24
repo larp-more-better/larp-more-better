@@ -2811,6 +2811,7 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             WAVE_LANE_MIN.store(o1.WaveLaneCountMin, Ordering::Relaxed);
         }
         // Shader model 6.10 (0x6A): ray queries give a triangle hit's corners, which the
@@ -2886,6 +2887,7 @@ fn create() -> windows::core::Result<Host> {
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_intel(vendor_id == Some(0x8086));
         if is_amd {
             if let Some(updated) = amd_default_opt_active(vendor_id, std::env::var("LARP_OPT_ACTIVE").ok().as_deref()) {
                 // SAFETY: called during host device init before shader translation or
