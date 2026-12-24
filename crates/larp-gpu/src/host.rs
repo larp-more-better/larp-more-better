@@ -2883,6 +2883,16 @@ fn create() -> windows::core::Result<Host> {
             }));
         // Native Windows NVIDIA: tiled shadow shaders default to lane pairs (`LARP_TILED_SHADOWS`).
         larp_shader::emit::set_host_nvidia_windows(vendor_id == Some(0x10de) && native);
+        if vendor_id == Some(INTEL_VENDOR_ID)
+            && let Some(updated) = amd_default_opt_active(vendor_id, std::env::var("LARP_OPT_ACTIVE").ok().as_deref())
+        {
+            // SAFETY: as for AMD below, before any shader is translated.
+            std::env::set_var("LARP_OPT_ACTIVE", &updated);
+            tracing::info!(
+                opt_active = %updated,
+                "host device: Intel default applied (W6-MESH-F16-INTRINSIC-SRAM=0; override with LARP_OPT_ACTIVE=W6-MESH-F16-INTRINSIC-SRAM=1)"
+            );
+        }
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
@@ -26475,15 +26485,17 @@ mod heap_held_tests {
 }
 
 const AMD_VENDOR_ID: u32 = 0x1002;
+const INTEL_VENDOR_ID: u32 = 0x8086;
 const AMD_DISABLE_MESH_F16_OPT: &str = "W6-MESH-F16-INTRINSIC-SRAM";
 
-/// On AMD (`vendor_id == 0x1002`), returns the updated `LARP_OPT_ACTIVE` value
+/// On AMD (`vendor_id == 0x1002`) and Intel (`0x8086`: surfaces lit wrong triangle by
+/// triangle on an Arc B580), returns the updated `LARP_OPT_ACTIVE` value
 /// disabling `W6-MESH-F16-INTRINSIC-SRAM` by default (fixes zeroed G-buffer normals /
 /// black vehicles and shade on RDNA2/3/4) unless an explicit boolean override is
-/// already present. Returns `None` on non-AMD GPUs so NVIDIA's `v070-a` shader
+/// already present. Returns `None` on other GPUs so NVIDIA's `v070-a` shader
 /// cache key is untouched.
 fn amd_default_opt_active(vendor_id: Option<u32>, current: Option<&str>) -> Option<String> {
-    if vendor_id != Some(AMD_VENDOR_ID) {
+    if !matches!(vendor_id, Some(AMD_VENDOR_ID | INTEL_VENDOR_ID)) {
         return None;
     }
     let raw = current.unwrap_or_default();
@@ -26561,9 +26573,13 @@ mod copy_enhanced_barrier_tests {
     const INTEL_VENDOR_ID: u32 = 0x8086;
 
     #[test]
-    fn amd_default_opt_active_disables_mesh_f16_sram_on_amd_only() {
-        // Non-AMD vendors are never touched (preserves NVIDIA v070-a shader cache).
-        for vendor in [Some(NVIDIA_VENDOR_ID), Some(INTEL_VENDOR_ID), Some(0x1414), None] {
+    fn amd_default_opt_active_disables_mesh_f16_sram_on_amd_and_intel_only() {
+        assert_eq!(
+            amd_default_opt_active(Some(INTEL_VENDOR_ID), None).as_deref(),
+            Some("W6-MESH-F16-INTRINSIC-SRAM=0")
+        );
+        // Other vendors are never touched (preserves NVIDIA v070-a shader cache).
+        for vendor in [Some(NVIDIA_VENDOR_ID), Some(0x1414), None] {
             assert_eq!(amd_default_opt_active(vendor, None), None, "{vendor:?}");
             assert_eq!(amd_default_opt_active(vendor, Some("W7-MIMALLOC-LARGEPAGES=1")), None, "{vendor:?}");
         }
