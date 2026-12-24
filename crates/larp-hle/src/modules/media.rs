@@ -102,6 +102,7 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         let hex = b
             .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok());
         match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(v)) => {
@@ -460,5 +461,17 @@ pub(crate) fn module() -> HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn percent_decode_accepts_hex_and_rejects_leading_plus() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("a%+1b%+Fb"), "a%+1b%+Fb");
+        assert_eq!(percent_decode("a%-1b"), "a%-1b");
     }
 }
