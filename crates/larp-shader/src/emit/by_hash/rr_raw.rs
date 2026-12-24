@@ -10,9 +10,10 @@ pub(super) const RR_RAW_TAG: u64 = 0x5252_5f52_4157_0001;
 pub(in crate::emit) const PROBES: u64 = 0x2dc3_64df_5d32_78b8;
 pub(in crate::emit) const THIN_PROBES: u64 = 0x940c_2635_dc13_12f4;
 pub(in crate::emit) const LIGHT_IN_TIME: u64 = 0x34fb_51b8_a031_2e82;
+pub(in crate::emit) const CONES: u64 = 0x1171_43a2_78e9_a631;
 
 pub(in crate::emit) static REPEATED_DRAWS: [(u64, usize); 19] = [
-    (0x1171_43a2_78e9_a631, 0x230),
+    (CONES, 0x230),
     (0x1990_de5f_0da4_0d2e, 0x1078),
     (0x20b2_9129_b7ef_19a1, 0x1070),
     (0x280c_a1bc_1c66_1b09, 0x3b4),
@@ -112,6 +113,84 @@ pub(in crate::emit) fn reserve(hash: u64) -> Option<Reserve> {
         THIN_PROBES => Reserve {
             compare: 0x2cd4,
             flags: (0x2c74, 12),
+        },
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Cones {
+    pub draws: [(usize, u8); 2],
+    pub sums: [(usize, u8); 4],
+    pub after: [usize; 2],
+    pub done: usize,
+}
+
+impl Cones {
+    pub const TURNS: [[f32; 2]; 3] = [[64.0, 128.0], [128.0, 64.0], [192.0, 192.0]];
+}
+
+pub(in crate::emit) fn cones(hash: u64) -> Option<Cones> {
+    (hash == CONES).then_some(Cones {
+        draws: [(0x41c, 12), (0x3b4, 13)],
+        sums: [(0x11bc, 15), (0x11d8, 17), (0x11e8, 12), (0x1208, 13)],
+        after: [0x11f4, 0x1204],
+        done: 0x1210,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Gloss {
+    pub first: usize,
+    pub probe: u8,
+    pub light: [u8; 3],
+    pub store: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Gather {
+    pub probes: [(usize, u8); 4],
+    pub weights: [(usize, u8); 4],
+    pub gloss: [Gloss; 2],
+}
+
+pub(in crate::emit) fn gather(hash: u64) -> Option<Gather> {
+    Some(match hash {
+        PROBES => Gather {
+            probes: [(0x1754, 21), (0x1908, 20), (0x1754, 19), (0x1760, 18)],
+            weights: [(0x173c, 27), (0x18e8, 25), (0x18e8, 24), (0x18f4, 23)],
+            gloss: [
+                Gloss {
+                    first: 0x2068,
+                    probe: 28,
+                    light: [11, 12, 13],
+                    store: 0x24b0,
+                },
+                Gloss {
+                    first: 0x24cc,
+                    probe: 28,
+                    light: [3, 4, 5],
+                    store: 0x27f0,
+                },
+            ],
+        },
+        THIN_PROBES => Gather {
+            probes: [(0x21c4, 30), (0x2370, 27), (0x21c4, 24), (0x21d0, 23)],
+            weights: [(0x21ac, 51), (0x2350, 31), (0x2350, 28), (0x235c, 25)],
+            gloss: [
+                Gloss {
+                    first: 0x2e70,
+                    probe: 33,
+                    light: [12, 13, 14],
+                    store: 0x31b8,
+                },
+                Gloss {
+                    first: 0x31d4,
+                    probe: 33,
+                    light: [3, 4, 5],
+                    store: 0x34f8,
+                },
+            ],
         },
         _ => return None,
     })
@@ -235,6 +314,26 @@ mod tests {
         }
         for raw in [None, Some("0"), Some("off")] {
             assert!(!light_asked(raw, None), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_repeated_cones_split_the_turn_and_the_step_evenly_for_any_draw() {
+        for own in 0..=255u32 {
+            for draw in 0..2 {
+                let mut parts: Vec<u32> = Cones::TURNS
+                    .iter()
+                    .map(|turn| (own + turn[draw] as u32) % 256)
+                    .chain([own])
+                    .collect();
+                parts.sort_unstable();
+                for pair in parts.windows(2) {
+                    assert_eq!(pair[1] - pair[0], 64, "{own} {draw} {parts:?}");
+                }
+            }
+        }
+        for (pass, turn) in Cones::TURNS.iter().enumerate() {
+            assert_eq!(turn[0], 64.0 * (pass + 1) as f32);
         }
     }
 
