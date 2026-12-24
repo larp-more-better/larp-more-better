@@ -4525,6 +4525,19 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is Intel's; see [`set_host_intel`].
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is Intel's (`VendorId == 0x8086`).
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is Intel's ([`set_host_intel`]).
+pub fn host_is_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
