@@ -417,6 +417,17 @@ fn entered(list: &HostList, pairs: Vec<[barriers::Texture; 2]>) -> Access<'_> {
     Access { list, back }
 }
 
+pub(super) fn title_reads(
+    list: &HostList,
+    requests: &[Request<'_>],
+) -> Result<(), &'static str> {
+    barriers::flush(list);
+    requests.iter().try_for_each(|request| {
+        crate::rrraw::require_own(&request.view.copy)?;
+        check_view(&request.facts(list))
+    })
+}
+
 pub(crate) fn access<'a>(
     list: &'a HostList,
     requests: &[Request<'_>],

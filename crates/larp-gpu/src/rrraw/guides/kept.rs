@@ -248,9 +248,8 @@ fn keep_water(
         Request::read(surface, surfaces::SURFACE_FORMATS, render),
         Request::read(depth, surfaces::DEPTH_FORMATS, render),
     ];
-    let access = surfaces::access(list, &requests)?;
+    surfaces::title_reads(list, &requests)?;
     pass.record(list);
-    drop(access);
     hold(list, &[surface, depth]);
     hit::stamp(list, &kept.stamp, &[SURFACE_AT], |native| {
         carry_bias(list, native, &kept.stamp, bias);
@@ -268,9 +267,8 @@ fn keep_water_rays(
     let grid = surfaces::ray_grid(rays[0].resource(), render, trace_grid(render));
     let kept = Layer::Water.reserve(render, Some(grid))?;
     let pass = rays_plan(Layer::Water, rays, &kept)?;
-    let access = surfaces::access(list, &ray_requests(rays, grid))?;
+    surfaces::title_reads(list, &ray_requests(rays, grid))?;
     pass.record(list);
-    drop(access);
     hold(list, &rays);
     hit::stamp(list, &kept.stamp, &[RAYS_AT], |_| ())
 }
@@ -300,10 +298,9 @@ fn keep_glass(
         distance,
         owners,
     ];
-    let access = surfaces::access(list, &requests)?;
+    surfaces::title_reads(list, &requests)?;
     pass.record(list);
     rays_pass.record(list);
-    drop(access);
     hold(list, &[layer, rays[0], rays[1]]);
     hit::stamp(list, &kept.stamp, &[SURFACE_AT, RAYS_AT], |_| ())?;
     Layer::Glass.captured(&kept);
@@ -621,9 +618,13 @@ mod tests {
 
     impl Title {
         fn new(f: &mut Fixture, water: u16, glass: u16) -> Self {
+            let layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+            Self::tracked_as(layout, f, water, glass)
+        }
+
+        fn tracked_as(layout: u32, f: &mut Fixture, water: u16, glass: u16) -> Self {
             let mut texture = |format, bytes: Vec<u8>| {
                 let texture = f.texture(RENDER, format, bytes.len() / PIXELS, &bytes, READ, false);
-                let layout = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
                 TitleView::of_copy(
                     Arc::new(HostTexture::new_for_test(texture, layout)),
                     Kind::Shader,
@@ -823,6 +824,35 @@ mod tests {
             crate::queue::record_present_for_test();
         }
         assert!(ready(RENDER).is_none(), "a surface gone for long is still read");
+    }
+
+    #[test]
+    fn rrraw_kept_surfaces_are_copied_whatever_layout_is_known_of_them() {
+        if !alone("LARP_TEST_RR_RAW_KEPT_LAYOUT") {
+            return;
+        }
+        let host = crate::host::host().unwrap();
+        let mut f = Fixture::on_device(host.device.clone());
+        let known = [
+            barriers::LAYOUT_UNDEFINED,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32,
+        ];
+        let titles =
+            known.map(|layout| Title::tracked_as(layout, &mut f, METRES_2, METRES_4));
+        let scenes: [Scene; 2] = std::array::from_fn(|_| Scene::new(&mut f));
+        f.run();
+
+        for ((title, scene), frame) in titles.iter().zip(&scenes).zip(1..) {
+            let list = host.new_list().unwrap();
+            present(&list, frame);
+            title.capture(&list, &ALL, &|| cpu_bias(0.0));
+            scene.evaluate(&list);
+            submit(host, &[&list]);
+            let distances = scene.distances(host);
+            assert_eq!(distances[WATER_PIXEL], METRES_2);
+            assert_eq!(distances[GLASS_PIXEL], METRES_4);
+            assert_eq!(counts(), seen(frame, 0, frame, 0));
+        }
     }
 
     #[test]
