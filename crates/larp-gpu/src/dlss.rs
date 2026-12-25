@@ -56,6 +56,8 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+#[path = "dlss/int8.rs"]
+pub mod int8;
 #[path = "dlss/mask_combine.rs"]
 mod mask_combine;
 
@@ -1567,6 +1569,7 @@ fn preset_name(preset: u32) -> String {
 /// there and checks the parameter maps' layout. Ok: the line to print;
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
+    int8::preload();
     let res = prepare_ngx();
     if res.is_ok() {
         // Now that NGX readiness is latched, refresh sampler mip-LOD bias for the effective
@@ -1719,11 +1722,12 @@ fn prepare_ngx() -> Result<String, String> {
         rr_preset,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}; {}",
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}{}; {}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" },
+        if int8::loaded() { ", DLSS INT8 active" } else { "" },
         match &rr_why {
             None => format!("Ray Reconstruction available (dlss-rr; preset {})", preset_name(rr_preset)),
             Some(why) => why.clone(),
