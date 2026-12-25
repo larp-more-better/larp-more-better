@@ -48,6 +48,7 @@ mod subrender;
 mod sunshadow;
 mod thread_policy;
 mod title_opt;
+mod tree_crossfade;
 mod tupdate_trace;
 #[cfg(feature = "runtime-shader-compiler")]
 mod translate;

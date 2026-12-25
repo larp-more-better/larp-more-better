@@ -338,6 +338,7 @@ pub fn run(
     validate_direct_header(&image)?;
     // SAFETY: The direct image is validated and no title threads have started.
     unsafe { gi_probe_latch::install(&image, &rva_hash_hex) };
+    crate::tree_crossfade::install(&rva_hash_hex, image.base());
     let v2 = baked_v2::Boot::detect(&image)?.context("direct startup requires the .nvbc boot cells and HAL v2")?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").

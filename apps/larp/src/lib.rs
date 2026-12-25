@@ -62,6 +62,7 @@ mod thread_policy;
 mod title_opt;
 #[path = "native/tupdate_trace.rs"]
 mod tupdate_trace;
+mod tree_crossfade;
 #[path = "native/vehfree.rs"]
 mod vehfree;
 mod vehlock;

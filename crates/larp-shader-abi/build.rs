@@ -226,6 +226,7 @@ const DATA_SOURCES: &[&str] = &[
     "emit/sites/table/f76abe011ea678b3.rs",
     "emit/sites/table/fb515ca95d694c18.rs",
     "emit/sites/table/ffd9788ba9fec033.rs",
+    "emit/sites/tree_crossfade.rs",
 ];
 
 const AUX_SOURCES: &[&str] = &[
