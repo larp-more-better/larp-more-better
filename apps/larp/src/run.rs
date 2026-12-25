@@ -179,15 +179,20 @@ fn is_native_ultrawide(res: (u32, u32)) -> bool {
     )
 }
 
+fn is_high_res_16_9((w, h): (u32, u32)) -> bool {
+    w > 3840 && w <= 7680 && u64::from(w) * 9 == u64::from(h) * 16
+}
+
 /// Select the display-mode and settings-copy hook together with the title's
 /// temporal scale. Changing only the pool above 4K leaves both UI pairs at
 /// 3840x2160 and trips the unused-space check. DLSS/FSR pick their own input.
 fn native_output_scale((w, h): (u32, u32), series_s: bool) -> Option<f32> {
     if is_native_ultrawide((w, h)) {
         Some(1.0)
-    } else if !series_s && w > 3840 && w <= 7680 && u64::from(w) * 9 == u64::from(h) * 16 {
-        // Match Monitor on Series X: keep the temporal fallback at 3840x2160.
-        Some(3840.0 / w as f32)
+    } else if is_high_res_16_9((w, h)) {
+        // Bound the built-in temporal fallback independently of the display.
+        let render_width = if series_s { 2560.0 } else { 3840.0 };
+        Some(render_width / w as f32)
     } else {
         None
     }
@@ -678,12 +683,11 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
     env.map_or(setting == Some("on"), |value| value == "1")
 }
 
-/// Resolves physical monitor dimensions for `match_monitor` startup, keeping
-/// `Console::SeriesS` capped at `2560x1440` even on 4K monitors
-/// unless the user explicitly overrides `LARP_RESOLUTION` / `display.resolution`.
+/// Keep the Series S cap on ordinary modes. High-resolution 16:9 displays
+/// use the native output path with a separate temporal render size.
 fn resolve_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
     let clamped = larp_gpu::monitor::clamp_match_monitor(w, h, series_s);
-    if series_s && (clamped.0 > 2560 || clamped.1 > 1440) {
+    if series_s && !is_high_res_16_9(clamped) && (clamped.0 > 2560 || clamped.1 > 1440) {
         (2560, 1440)
     } else {
         clamped
@@ -1460,17 +1464,19 @@ mod output_tests {
             (4096, 2304, 136), (4480, 2520, 152), (5120, 2880, 180),
             (5760, 3240, 210), (6016, 3384, 224), (6144, 3456, 226), (7680, 4320, 320),
         ] {
-            let output = resolve_match_monitor(w, h, false);
-            assert_eq!(output, (w, h));
-            let scale = native_output_scale(output, false).unwrap();
-            assert_eq!(((w as f32 * scale).round(), (h as f32 * scale).round()), (3840.0, 2160.0));
-            assert_eq!(crate::hooks::ui_pool_bytes_for_layout((3840, 2160), output), mib << 20);
-            assert_eq!(resolve_match_monitor(w, h, true), (2560, 1440));
-            assert_eq!(native_output_scale(output, true), None);
+            for (series_s, fallback) in [(false, (3840.0, 2160.0)), (true, (2560.0, 1440.0))] {
+                let output = resolve_match_monitor(w, h, series_s);
+                assert_eq!(output, (w, h));
+                let scale = native_output_scale(output, series_s).unwrap();
+                assert_eq!(((w as f32 * scale).round(), (h as f32 * scale).round()), fallback);
+                assert_eq!(crate::hooks::ui_pool_bytes_for_layout((3840, 2160), output), mib << 20);
+            }
         }
         assert_eq!(native_output_scale((5120, 2880), false), Some(0.75));
+        assert_eq!(native_output_scale((5120, 2880), true), Some(0.5));
         for size in [(3840, 2160), (2560, 1440), (4096, 2160), (5120, 3200), (8192, 4608)] {
             assert_eq!(native_output_scale(size, false), None, "{size:?}");
+            assert_eq!(native_output_scale(size, true), None, "{size:?}");
         }
     }
 
