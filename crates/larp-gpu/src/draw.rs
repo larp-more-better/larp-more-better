@@ -6173,6 +6173,9 @@ impl State {
             return None;
         }
         self.targets_used(list);
+        if self.depth != 0 && self.depth_state != DEPTH_READ && self.targets.is_empty() {
+            list.local_shadow.drawn(list, self.depth, p);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
