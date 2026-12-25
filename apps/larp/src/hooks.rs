@@ -317,8 +317,10 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 
 /// Native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+pub unsafe fn native_output(
+    hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32), temporal_scale: f32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native output");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -349,7 +351,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
-        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        larp_loader::patch(scale, &stock_scale, &temporal_scale.to_le_bytes())?;
         if let Some(address) = crate::hud_virtual::pool_address() {
             // A live resize may temporarily need the previous layout's pool.
             // The title's assert assumes the pool is within 2 MiB of the
@@ -432,6 +434,26 @@ mod ui_pool_tests {
         let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
         let next = base + SETTINGS_CAVE as usize + load + 7;
         assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
+
+    #[test]
+    fn five_k_output_keeps_the_legacy_ui_pair_at_4k() {
+        let output = (5120, 2880);
+        let legacy = (3840, 2160);
+        let pool = ui_pool_bytes_for_layout(legacy, output);
+        // Each pair uses two tiled surfaces. Two 4K pairs left 52.5 MiB unused.
+        assert_eq!(pool - 4 * 30 * 17 * 65536, 0x0348_0000);
+        let used = 2 * (30 * 17 + 40 * 23) * 65536;
+        assert!((used..used + (2 << 20)).contains(&pool));
+
+        let cave = settings_cave_bytes(0x1_4000_0000, output, legacy, None).unwrap();
+        for ((w, h), offset) in [(legacy, 0x3c), (output, 0x54)] {
+            let mut store = vec![0x48, 0xb8];
+            store.extend_from_slice(&w.to_le_bytes());
+            store.extend_from_slice(&h.to_le_bytes());
+            store.extend_from_slice(&[0x48, 0x89, 0x86, offset, 0x06, 0, 0]);
+            assert!(cave.windows(store.len()).any(|bytes| bytes == store));
+        }
     }
 
     #[test]
