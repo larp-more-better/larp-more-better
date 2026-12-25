@@ -30,6 +30,7 @@ macro_rules! assert_layout {
 
 pub mod achievements;
 pub mod crashguard;
+pub mod first_speed;
 pub mod firstperson;
 pub mod rtultra;
 pub mod rrtitle;

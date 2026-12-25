@@ -569,6 +569,8 @@ pub fn run(
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     // 16-bit record-set overflow guard (byte-verified retail build only; LARP_RECSET_GUARD=0 disables).
     {
         let size = image_size;
