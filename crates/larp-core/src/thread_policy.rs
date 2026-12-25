@@ -538,12 +538,17 @@ pub fn is_intel_long_pause_cpu() -> bool {
 }
 
 /// Recording worker budget by logical processor count for uniform (non-hybrid)
-/// CPUs, matching the launcher's automatic rule.
+/// CPUs.
+///
+/// Only a title with more than its built-in 5 workers gets the
+/// `run_phases` detour the lighting split needs, so at 5 the ~16 ms lighting
+/// phase is recorded by one thread and is the longest task of the frame. On a
+/// 6C/12T 7500X3D with an RTX 4070 SUPER (same scene, card at full clock):
+/// 5 workers 40.4 fps, 6 workers 48.9 fps, 8 workers 51.4 fps.
 #[must_use]
 pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     match logical_processors {
-        0..=12 => 5,
-        13..=15 => 6,
+        0..=11 => 5,
         _ => 8,
     }
 }
@@ -570,7 +575,7 @@ pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -
 
 /// Topology-aware Subrender worker budget: uses P-core/P-LP sizing on hybrid
 /// CPUs and preserves the exact logical-CPU rule on uniform CPUs (e.g. AMD
-/// `9800X3D` 8C/16T -> 8, 6C/12T -> 5).
+/// `9800X3D` 8C/16T -> 8, `7500X3D` 6C/12T -> 8, 4C/8T -> 5).
 #[must_use]
 pub fn recommended_subrender_workers_for_topology(
     logical_processors: usize,
@@ -3303,7 +3308,8 @@ mod tests {
             ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
             ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
-            ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 5),
+            ("Ryzen 5 7500X3D / 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 8),
+            ("Ryzen 3 3300X (4C/8T uniform)", 4, 2, 0, 0, 5),
         ];
 
         for (name, p_cores, p_smt, ring_e, lpe, expected) in cases {
