@@ -1382,7 +1382,7 @@ pub(crate) fn headroom() -> Headroom {
 static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
-pub(crate) fn pressure_level() -> u32 {
+pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed)
 }
 
