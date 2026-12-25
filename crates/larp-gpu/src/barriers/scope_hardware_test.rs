@@ -626,6 +626,128 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
 }
 
 
+/// The title releases its alias pool and places the next, as it does when a
+/// setting is changed: the next one takes the heap, though a list and view
+/// slots still hold what lay in it. A second heap beside it can put a card
+/// with little room past its budget, and what Windows then makes in the PC's
+/// memory stays there.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1 with Windows Graphics Tools; run in isolation"]
+fn a_released_pools_heap_is_taken_by_the_next_one_on_hardware() {
+    use crate::{descriptor, hostmem};
+    // Read once, at the first host copy in a pool. (Run in isolation.)
+    unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
+    let host = host().expect("D3D12 host with enhanced barriers");
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+    let member = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let members = [(base, &member), (base + (16 << 20), &member)];
+    let desc = [descriptor::HeapDesc::views(8); 2];
+    let mut views = null();
+    let made = descriptor::create_heap(
+        null(),
+        desc.as_ptr(),
+        &resource::PAGEABLE_IIDS[0],
+        &mut views,
+    );
+    assert_eq!(made, S_OK);
+    // As in `TitleTexture::new`.
+    let _views = unsafe { IUnknown::from_raw(views.cast_mut().cast()) };
+    let views = descriptor::heap(views);
+    let slots = views.host().expect("a host view heap");
+    let shared = || {
+        let held = hostmem::now().largest(hostmem::Place::Card);
+        let pool = |p: &&(hostmem::Pool, u64)| matches!(p.0, hostmem::Pool::AliasPool);
+        held.iter().find(pool).map_or(0, |p| p.1)
+    };
+
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR)
+        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (
+        SYNC_RENDER_TARGET,
+        ACCESS_RENDER_TARGET,
+        LAYOUT_RENDER_TARGET,
+    );
+    const COPY_FROM: (u32, u32, u32) = (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE);
+    // Fills `texture` with `value`, and reads it back.
+    let fill = |texture: &TitleTexture, value: f32| {
+        let list = host.new_list().unwrap();
+        list.mark_work();
+        title_barrier(&list, texture.entry(NOTHING, TARGET, 1));
+        let rtv = host.rtv(0, Some(&texture.1.texture), None);
+        unsafe { list.list.ClearRenderTargetView(rtv, &[value; 4], None) };
+        title_barrier(&list, texture.entry(TARGET, COPY_FROM, 0));
+        let (buffer, placed) =
+            crate::capture::read_back(&host.device, &list.list, &texture.1.texture).unwrap();
+        let shape = placed.Footprint;
+        let (row, rows) = (shape.Width as usize * 8, shape.Height as usize);
+        let mut texels = vec![0u16; row / 2 * rows];
+        list.defer_read_back(
+            buffer,
+            texels.as_mut_ptr().cast(),
+            [row, rows, shape.RowPitch as usize],
+        );
+        list.close();
+        host.execute(&[&list]);
+        drop(list);
+        texels
+    };
+
+    place_pool(base, 2);
+    let before = TitleTexture::in_pool(members);
+    for (slot, texture) in (1..).zip(&before) {
+        descriptor::create_srv(null(), texture.guest(), null(), views.handle(slot).unwrap());
+        assert!(slots.kept_by(slot).is_some(), "slot {slot}");
+    }
+    let one = shared();
+    assert_ne!(one, 0);
+    let at = crate::poolheap::heap_of(&before[0].1.texture).expect("placed in the pool's heap");
+    assert!(fill(&before[0], 1.0).iter().all(|&t| t == 0x3C00));
+
+    // The title lets go of them. A list it has not reset yet still holds
+    // one, and the slots, which it does not write again, both.
+    let in_a_list = before[1].1.clone();
+    drop(before);
+    place_pool(base, 2);
+    let next = TitleTexture::in_pool(members);
+    assert_eq!(shared(), one, "both pools' heaps at once");
+    for next in &next {
+        assert!(next.1.pooled());
+        assert_eq!(crate::poolheap::heap_of(&next.1.texture), Some(at));
+    }
+    assert!(fill(&next[0], 0.5).iter().all(|&t| t == 0x3800));
+    callback.assert_clean();
+
+    // What lay in it before goes without the heap.
+    drop(in_a_list);
+    host.let_replaced_pools_go_at(crate::host::now_ms() + 60_000);
+    assert_eq!(shared(), one);
+    assert!(fill(&next[1], 1.0).iter().all(|&t| t == 0x3C00));
+    callback.assert_clean();
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("device removed");
+}
+
 /// End-to-end hardware verification of `W5B-1a` (`HostTexture` cached
 /// `ZeroCopyPlan`, persistent CPU RTV arena handles, `HostList::stated_all`,
 /// and `DZ-1` `(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED)` + companion
