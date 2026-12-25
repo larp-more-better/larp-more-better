@@ -243,6 +243,8 @@ fn link(id: SettingId) -> Link {
         | SettingId::DlssNrStructure
         | SettingId::DlssNrTone
         | SettingId::DlssNrSkin
+        | SettingId::DlssNrModel
+        | SettingId::DlssNrAutoMask
         | SettingId::DlssNrBuild
         | SettingId::FrameWarpWithFg
         | SettingId::WaterDisturberOrder => Link::Canon,
@@ -829,6 +831,32 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
                 }
             }
             s.store.canon_edits.insert(id.index(), v);
+            let field = match id {
+                SettingId::DlssNrIntensity => Some(0u8),
+                SettingId::DlssNrStructure => Some(1),
+                SettingId::DlssNrTone => Some(2),
+                SettingId::DlssNrSkin => Some(3),
+                SettingId::DlssNrModel => Some(4),
+                SettingId::DlssNrAutoMask => Some(5),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let value = match id {
+                    SettingId::DlssNrModel => v as f64,
+                    SettingId::DlssNrAutoMask => if v == 1 { 1.0 } else { 0.0 },
+                    _ => {
+                        let (canon, _) = canon_of(id)?;
+                        let pct = canon
+                            .tokens
+                            .get(usize::from(v))
+                            .and_then(|t| t.trim_end_matches('%').parse::<f64>().ok())
+                            .ok_or(HostError::Rejected)?;
+                        pct / 100.0
+                    }
+                };
+                larp_gpu::nr::ask(field, Some(value));
+                return Ok(Takes::Now);
+            }
             Ok(Takes::Start)
         }
         Link::Session => {

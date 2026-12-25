@@ -296,10 +296,12 @@ registry! {
     }
     Experimental / Experimental / Both {
         DlssNr, "graphics", "dlss_nr", "DLSS 5 Neural Rendering", Restart, Quality, Kind::Bool, "off", Engine("LARP_DLSS_NR");
-        DlssNrIntensity, "graphics", "dlss_nr_intensity", "DLSS 5 NR intensity", Restart, Quality, int(0, 100, 1, "%"), "100", Engine("LARP_DLSS_NR_INTENSITY");
-        DlssNrStructure, "graphics", "dlss_nr_structure", "DLSS 5 NR structure", Restart, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_STRUCTURE");
-        DlssNrTone, "graphics", "dlss_nr_tone", "DLSS 5 NR tone", Restart, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_TONE");
-        DlssNrSkin, "graphics", "dlss_nr_skin", "DLSS 5 NR skin", Restart, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_SKIN");
+        DlssNrIntensity, "graphics", "dlss_nr_intensity", "DLSS 5 NR intensity", Live, Quality, int(0, 100, 1, "%"), "100", Engine("LARP_DLSS_NR_INTENSITY");
+        DlssNrStructure, "graphics", "dlss_nr_structure", "DLSS 5 NR structure", Live, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_STRUCTURE");
+        DlssNrTone, "graphics", "dlss_nr_tone", "DLSS 5 NR tone", Live, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_TONE");
+        DlssNrSkin, "graphics", "dlss_nr_skin", "DLSS 5 NR skin", Live, Quality, int(0, 100, 1, "%"), "50", Engine("LARP_DLSS_NR_SKIN");
+        DlssNrModel, "graphics", "dlss_nr_model", "DLSS 5 NR style", Live, Quality, choices!("default", "natural", "cinematic"), "cinematic", Engine("LARP_DLSS_NR_MODEL");
+        DlssNrAutoMask, "graphics", "dlss_nr_auto_mask", "DLSS 5 NR auto mask", Live, Quality, Kind::Bool, "on", Engine("LARP_DLSS_NR_AUTOMASK");
         DlssNrBuild, "graphics", "dlss_nr_build", "DLSS 5 model build", Restart, Quality, choices!("auto", "fp8", "fp16"), "auto", Engine("LARP_DLSS_NR_BUILD");
         RtGiUltra, "graphics", "rt_gi_ultra", "Ultra ray-traced GI", Restart, Quality, Kind::Bool, "off", Engine("LARP_RT_GI_ULTRA");
         RrRaw, "graphics", "rr_raw", "Beer RR (Raw Reflections)", Restart, Quality, Kind::Bool, "off", Engine("LARP_RR_RAW");

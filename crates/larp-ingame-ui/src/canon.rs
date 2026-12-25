@@ -90,6 +90,8 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::DlssNrStructure => Some(&Canon { section: "graphics", key: "dlss_nr_structure", tokens: &["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100"] }),
         SettingId::DlssNrTone => Some(&Canon { section: "graphics", key: "dlss_nr_tone", tokens: &["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100"] }),
         SettingId::DlssNrSkin => Some(&Canon { section: "graphics", key: "dlss_nr_skin", tokens: &["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55", "60", "65", "70", "75", "80", "85", "90", "95", "100"] }),
+        SettingId::DlssNrModel => Some(&Canon { section: "graphics", key: "dlss_nr_model", tokens: &["default", "natural", "cinematic"] }),
+        SettingId::DlssNrAutoMask => Some(&Canon { section: "graphics", key: "dlss_nr_auto_mask", tokens: &["off", "on"] }),
         SettingId::DlssNrBuild => Some(&Canon { section: "graphics", key: "dlss_nr_build", tokens: &["auto", "fp8", "fp16"] }),
         SettingId::FrameWarpWithFg => Some(&Canon { section: "graphics", key: "frame_warp_with_fg", tokens: &["off", "on"] }),
         SettingId::MfgUnlocker => Some(&Canon { section: "graphics", key: "mfg_unlocker", tokens: &["auto", "off"] }),

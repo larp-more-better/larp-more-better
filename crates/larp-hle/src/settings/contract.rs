@@ -39,6 +39,8 @@ const PREREQUISITES: &[(&str, &[(&str, &str, &str)])] = &[
     ("dlss_nr_structure", NR_ON),
     ("dlss_nr_tone", NR_ON),
     ("dlss_nr_skin", NR_ON),
+    ("dlss_nr_model", NR_ON),
+    ("dlss_nr_auto_mask", NR_ON),
     ("dlss_nr_build", NR_ON),
 ];
 

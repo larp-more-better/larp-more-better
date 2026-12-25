@@ -271,9 +271,10 @@ pub(super) fn dlss_nr(
         }
     }
     if let Some(model) = o.get("dlss_nr_model").map(String::as_str) {
-        let code = match model {
-            "a" => "0",
-            "b" => "1",
+        let code = match model.trim().to_ascii_lowercase().as_str() {
+            "default" | "a" | "0" => "0",
+            "natural" | "b" | "1" => "1",
+            "cinematic" | "c" | "2" => "2",
             _ => "2",
         };
         out.entry("LARP_DLSS_NR_MODEL".into())
@@ -283,8 +284,8 @@ pub(super) fn dlss_nr(
         out.entry("LARP_DLSS_NR_PRESET".into())
             .or_insert_with(|| net.clone());
     }
-    if let Some(mask) = o.get("dlss_nr_automask").map(String::as_str) {
-        let val = if mask == "off" { "0" } else { "1" };
+    if let Some(mask) = o.get("dlss_nr_auto_mask").or_else(|| o.get("dlss_nr_automask")).map(String::as_str) {
+        let val = if matches!(mask.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no") { "0" } else { "1" };
         out.entry("LARP_DLSS_NR_AUTOMASK".into())
             .or_insert_with(|| val.into());
     }

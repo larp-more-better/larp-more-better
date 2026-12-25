@@ -2208,6 +2208,27 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
                     push(var, fraction);
                 }
             }
+            if let Some(model) = doc.get_str("graphics", "dlss_nr_model") {
+                let code = match model.trim().to_ascii_lowercase().as_str() {
+                    "default" | "a" | "0" => "0",
+                    "natural" | "b" | "1" => "1",
+                    "cinematic" | "c" | "2" => "2",
+                    _ => "2",
+                };
+                push("LARP_DLSS_NR_MODEL", code.to_owned());
+            }
+            if let Some(mask) = doc
+                .get("graphics", "dlss_nr_auto_mask")
+                .or_else(|| doc.get("graphics", "dlss_nr_automask"))
+            {
+                let on = match mask {
+                    LmbValue::Bool(b) => *b,
+                    LmbValue::Int(n) => *n != 0,
+                    LmbValue::Str(s) => parse_tolerant_bool(s).unwrap_or(true),
+                    _ => true,
+                };
+                push("LARP_DLSS_NR_AUTOMASK", if on { "1" } else { "0" }.to_owned());
+            }
         }
     }
     if doc.get_bool("graphics", "frame_warp_with_fg").unwrap_or(false) {
@@ -2687,6 +2708,39 @@ mod tests {
             let actual = plan.menu_vars.iter().find(|(key, _)| *key == "LARP_DLSS_PRESET");
             assert_eq!(actual.map(|(_, value)| value.as_str()), env);
         }
+    }
+
+    #[test]
+    fn dlss5_nr_style_and_auto_mask_reach_startup() {
+        for (model, code) in [("default", "0"), ("natural", "1"), ("cinematic", "2"), ("b", "1")] {
+            let doc = LmbDocument::parse(&format!(
+                "[graphics]\ndlss_nr = true\ndlss_nr_model = \"{model}\"\n"
+            ));
+            let env = build_startup_plan(&doc, false).resolve(|_| false);
+            assert!(
+                env.contains(&StartupEnv::Menu("LARP_DLSS_NR_MODEL", code.to_owned())),
+                "{model}"
+            );
+        }
+        for (key, mask, code) in [
+            ("dlss_nr_auto_mask", "off", "0"),
+            ("dlss_nr_auto_mask", "on", "1"),
+            ("dlss_nr_auto_mask", "true", "1"),
+            ("dlss_nr_auto_mask", "false", "0"),
+            ("dlss_nr_automask", "off", "0"),
+        ] {
+            let doc = LmbDocument::parse(&format!(
+                "[graphics]\ndlss_nr = true\n{key} = \"{mask}\"\n"
+            ));
+            let env = build_startup_plan(&doc, false).resolve(|_| false);
+            assert!(
+                env.contains(&StartupEnv::Menu("LARP_DLSS_NR_AUTOMASK", code.to_owned())),
+                "{key}={mask}"
+            );
+        }
+        let doc = LmbDocument::parse("[graphics]\ndlss_nr = true\ndlss_nr_model = \"unknown\"\n");
+        let env = build_startup_plan(&doc, false).resolve(|_| false);
+        assert!(env.contains(&StartupEnv::Menu("LARP_DLSS_NR_MODEL", "2".to_owned())));
     }
 
     #[test]

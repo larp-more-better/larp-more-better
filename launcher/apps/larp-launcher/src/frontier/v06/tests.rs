@@ -1885,6 +1885,30 @@ fn dlss5_neural_rendering_is_strictly_opt_in_and_exports_expected_env() -> Resul
         assert_eq!(projected[&env], expected);
     }
 
+    let canonical = Map::from([
+        ("dlss_nr".into(), "on".into()),
+        ("dlss_nr_model".into(), "cinematic".into()),
+        ("dlss_nr_auto_mask".into(), "on".into()),
+    ]);
+    let (canonical_out, _) = scoped_env(
+        dir.path(),
+        &l,
+        &canonical,
+        &Map::new(),
+        &Map::new(),
+        &Host::default(),
+    )?;
+    assert_eq!(
+        canonical_out.get("LARP_DLSS_NR_MODEL").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        canonical_out
+            .get("LARP_DLSS_NR_AUTOMASK")
+            .map(String::as_str),
+        Some("1")
+    );
+
     let fp16_dir = dir.path().join("bin/dlssnr/fp16");
     fs::create_dir_all(&fp16_dir)?;
     fs::write(fp16_dir.join("nvngx_dlssnr.dll"), b"stub")?;
