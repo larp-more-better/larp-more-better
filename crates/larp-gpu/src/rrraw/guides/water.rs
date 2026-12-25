@@ -11,10 +11,11 @@ use super::super::energy::{
     texture_desc, validate_slice,
 };
 use super::super::hit::Camera;
+use super::kept::Stamps;
 use super::{SURFACE, Targets, ray_views, view_words};
 
 pub(crate) const BIAS_AT: u32 = 0x264;
-const ROOT: &str = "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
+const ROOT: &str = "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=3))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
 
 pub(crate) struct Inputs<'a> {
@@ -25,6 +26,7 @@ pub(crate) struct Inputs<'a> {
     pub owners: Option<&'a ID3D12Resource>,
     pub grid: [u32; 2],
     pub roughness_bias: Constants<'a, f32>,
+    pub stamps: Option<Stamps<'a>>,
 }
 
 fn pass() -> Result<&'static ComputePass, &'static str> {
@@ -52,7 +54,7 @@ pub(crate) fn plan<'a>(
     targets: Targets<'a>,
     render: [u32; 2],
     camera: &Camera,
-) -> Result<Prepared<'a, 6, 3, 18>, &'static str> {
+) -> Result<Prepared<'a, 7, 3, 18>, &'static str> {
     check_extent(render)?;
     let surface = texture_desc(inputs.surface, render)?;
     if !matches!(
@@ -69,12 +71,18 @@ pub(crate) fn plan<'a>(
             (ReadView::Raw(Some(slice)), BIAS_AT, 1)
         }
     };
+    let (frame, clock) = match inputs.stamps {
+        Some(stamps) => (ReadView::Stamp(stamps.stamp), ReadView::Stamp(stamps.clock)),
+        None => (frame, ReadView::Raw(None)),
+    };
     let words = words(
         camera,
         render,
         inputs.grid,
         bias_bits,
-        gpu_bias | (u32::from(inputs.owners.is_some()) << 1),
+        gpu_bias
+            | (u32::from(inputs.owners.is_some()) << 1)
+            | (u32::from(inputs.stamps.is_some()) << 2),
     );
     let reads = [
         ReadView::texture(inputs.surface, DXGI_FORMAT_R8G8B8A8_UNORM),
@@ -83,6 +91,7 @@ pub(crate) fn plan<'a>(
         distance,
         owners,
         frame,
+        clock,
     ];
     pass()?.plan(
         reads,
@@ -127,6 +136,7 @@ Texture2D<float> depth_in : register(t2);
 Texture2D<float2> water_hit_in : register(t3);
 Texture2D<uint> water_owner_in : register(t4);
 ByteAddressBuffer frame_in : register(t5);
+ByteAddressBuffer clock_in : register(t6);
 RWTexture2D<float4> specular_out : register(u0);
 RWTexture2D<float4> normals_out : register(u1);
 RWTexture2D<float> hit_out : register(u2);
@@ -135,7 +145,14 @@ bool water_surface(float4 water) {
     return any(water.rgb) && ((uint(round(saturate(water.a) * 255.0))) & 63u) != 0u;
 }
 
+bool of_this_frame(uint at) {
+    return (flags & 4u) == 0u || frame_in.Load(at) == clock_in.Load(0);
+}
+
+static bool rays_of_this_frame;
+
 bool water_traced(uint2 p) {
+    if (!rays_of_this_frame) return false;
     if ((flags & 2u) == 0u) return true;
     uint word = water_owner_in[p];
     return word != 0xffffffffu && (word & 0x20000000u) == 0u;
@@ -144,7 +161,8 @@ bool water_traced(uint2 p) {
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= size)) return;
+    if (any(id.xy >= size) || !of_this_frame(0u)) return;
+    rays_of_this_frame = of_this_frame(4u);
     float4 water = water_in[id.xy];
     float water_depth = water_depth_in[id.xy];
     if (!water_surface(water) || !(water_depth > 0.0) || water_depth < depth_in[id.xy] * 0.999) return;
@@ -282,6 +300,7 @@ mod tests {
             distance_view,
             owners_view,
             ReadView::Raw(None),
+            ReadView::Raw(None),
         ];
         let writes = targets.views(size).unwrap();
         let constants = words(&camera(), size, size, 0.25f32.to_bits(), 2);
@@ -413,6 +432,7 @@ mod tests {
             owners: None,
             grid: size,
             roughness_bias,
+            stamps: None,
         };
         let targets = Targets {
             specular: &specular,

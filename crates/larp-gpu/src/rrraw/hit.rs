@@ -512,7 +512,36 @@ pub(super) fn make_buffer(
     resource.ok_or("raw reflection stamp buffer creation returned no resource")
 }
 
-fn write<const N: usize>(
+pub(super) fn stamp(
+    list: &HostList,
+    target: &ID3D12Resource,
+    at: &[u64],
+    carry: impl FnOnce(&ID3D12GraphicsCommandList2),
+) -> Result<(), &'static str> {
+    let native = list2(&list.list)?;
+    let clock = clock()?;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    unsafe {
+        native.ResourceBarrier(&[
+            transition(target, common, dest),
+            transition(&clock, common, source),
+        ]);
+        for &at in at {
+            native.CopyBufferRegion(target, at, &clock, 0, 4);
+        }
+        native.ResourceBarrier(&[transition(&clock, source, common)]);
+    }
+    carry(&native);
+    unsafe { native.ResourceBarrier(&[transition(target, dest, common)]) };
+    list.keep(target);
+    list.keep(&clock);
+    list.mark_work();
+    Ok(())
+}
+
+pub(super) fn write<const N: usize>(
     list: &ID3D12GraphicsCommandList2,
     target: &ID3D12Resource,
     offset: u64,

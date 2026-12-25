@@ -27,6 +27,7 @@ pub(crate) const FRAME: Slot = (0, 1032);
 pub(crate) const WATER_SURFACE: Slot = (1, 72);
 pub(crate) const WATER_DEPTH: Slot = (1, 24);
 pub(crate) const WATER_HIT: Slot = (1, 120);
+pub(crate) const WATER_RAYS: Slot = (1, 16);
 pub(crate) const WATER_OWNERS: Slot = (1, 40);
 pub(crate) const GLASS_LAYER: Slot = (0, 936);
 pub(crate) const GLASS_DISTANCE: Slot = (1, 16);
@@ -34,17 +35,17 @@ pub(crate) const GLASS_OWNERS: Slot = (1, 40);
 pub(crate) const BIAS_BYTES: usize = water::BIAS_AT as usize + 4;
 
 const FRAMES_KEPT: usize = 8;
-const SURFACE_FORMATS: &[DXGI_FORMAT] =
+pub(super) const SURFACE_FORMATS: &[DXGI_FORMAT] =
     &[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS];
-const DEPTH_FORMATS: &[DXGI_FORMAT] = &[
+pub(super) const DEPTH_FORMATS: &[DXGI_FORMAT] = &[
     DXGI_FORMAT_R32_FLOAT,
     DXGI_FORMAT_R32_TYPELESS,
     DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
     DXGI_FORMAT_R32G8X24_TYPELESS,
 ];
-const RAY_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R16G16_FLOAT];
-const OWNER_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS];
-const LAYER_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_TYPELESS];
+pub(super) const RAY_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R16G16_FLOAT];
+pub(super) const OWNER_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS];
+pub(super) const LAYER_FORMATS: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32_TYPELESS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GuidePolicy {
@@ -132,6 +133,10 @@ impl TitleView {
 
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.copy.texture
+    }
+
+    pub(super) fn copy(&self) -> &Arc<HostTexture> {
+        &self.copy
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -345,7 +350,11 @@ pub(crate) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    fn read(view: &'a TitleView, formats: &'a [DXGI_FORMAT], extent: [u32; 2]) -> Self {
+    pub(super) fn read(
+        view: &'a TitleView,
+        formats: &'a [DXGI_FORMAT],
+        extent: [u32; 2],
+    ) -> Self {
         Self {
             view,
             usage: Use::Read,
@@ -406,6 +415,17 @@ fn entered(list: &HostList, pairs: Vec<[barriers::Texture; 2]>) -> Access<'_> {
         barriers::record_textures7(&list.list7, &to);
     }
     Access { list, back }
+}
+
+pub(super) fn title_reads(
+    list: &HostList,
+    requests: &[Request<'_>],
+) -> Result<(), &'static str> {
+    barriers::flush(list);
+    requests.iter().try_for_each(|request| {
+        crate::rrraw::require_own(&request.view.copy)?;
+        check_view(&request.facts(list))
+    })
 }
 
 pub(crate) fn access<'a>(
@@ -642,7 +662,12 @@ pub(crate) fn publish(frame: FrameKey, captures: &Mutex<Held>) {
     }
 }
 
-fn view_of(list: &HostList, lookup: Lookup<'_>, slot: Slot, kind: Kind) -> Option<TitleView> {
+pub(super) fn view_of(
+    list: &HostList,
+    lookup: Lookup<'_>,
+    slot: Slot,
+    kind: Kind,
+) -> Option<TitleView> {
     TitleView::bound(list, lookup(slot.0, slot.1), true).filter(|view| view.kind == kind)
 }
 
@@ -752,12 +777,12 @@ pub(crate) fn take(frame: FrameKey) -> Held {
 
 /// A Beer evaluate consumes only the submitted app frame (or earlier passes of
 /// its own list). Captures after this evaluate cannot be charged to it.
-pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
+pub(crate) fn take_for_eval(frame: FrameKey, kept: bool) -> Held {
     if matches!(frame, FrameKey::Legacy(_)) {
         return take(frame);
     }
     if !frame.current() {
-        RING_MISS.fetch_add(1, Relaxed);
+        RING_MISS.fetch_add(u64::from(!kept), Relaxed);
         return Held::default();
     }
     let mut held = lookup_frame(&mut frames(), frame, true);
@@ -767,7 +792,7 @@ pub(crate) fn take_for_eval(frame: FrameKey) -> Held {
         }
     });
     if held.is_empty() {
-        RING_MISS.fetch_add(1, Relaxed);
+        RING_MISS.fetch_add(u64::from(!kept), Relaxed);
     }
     held
 }
@@ -869,6 +894,11 @@ fn dropped(counter: &AtomicU64, layer: &str, why: &'static str) {
     }
 }
 
+pub(super) fn note_captured(water: bool) {
+    let counter = if water { &WATER_CAPTURED } else { &GLASS_CAPTURED };
+    counter.fetch_add(1, Relaxed);
+}
+
 pub(crate) fn note_recorded(water: bool, glass: bool) {
     if water {
         recorded(&WATER, "water");
@@ -912,7 +942,11 @@ impl<'a> Layers<'a> {
     }
 }
 
-fn ray_grid(rays: &ID3D12Resource, render: [u32; 2], hint: [u32; 2]) -> [u32; 2] {
+pub(super) fn ray_grid(
+    rays: &ID3D12Resource,
+    render: [u32; 2],
+    hint: [u32; 2],
+) -> [u32; 2] {
     let desc = unsafe { rays.GetDesc() };
     let size = [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height];
     [render, render.map(|n| n.div_ceil(2))]
@@ -988,6 +1022,7 @@ fn water_layer<'a>(
         owners: owners.map(|request| request.view.resource()),
         grid,
         roughness_bias,
+        stamps: None,
     };
     Ok((inputs, requests))
 }
@@ -1022,6 +1057,7 @@ fn glass_layer<'a>(
         owners: owners.map(|request| request.view.resource()),
         grid,
         diffuse_albedo: scene.diffuse_albedo,
+        stamps: None,
     };
     Ok((inputs, requests))
 }

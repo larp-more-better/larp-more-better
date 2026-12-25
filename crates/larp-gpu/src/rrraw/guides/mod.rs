@@ -7,9 +7,12 @@ use super::energy::{GUIDES_READ, ReadView, WriteView, check_extent, check_textur
 use super::hit::Camera;
 
 pub(crate) mod glass;
+pub(crate) mod kept;
 pub(crate) mod specular_motion;
 pub(crate) mod surfaces;
 pub(crate) mod water;
+
+const KEPT_RAYS: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Targets<'a> {
@@ -132,7 +135,7 @@ pub(crate) fn record_chain<'a>(
 
 fn record_layers(
     list: &crate::host::HostList,
-    water: Option<super::energy::Prepared<'_, 6, 3, 18>>,
+    water: Option<super::energy::Prepared<'_, 7, 3, 18>>,
     glass: Option<glass::Plan<'_>>,
 ) {
     if let Some(water) = water {
@@ -144,6 +147,7 @@ fn record_layers(
 }
 
 pub(crate) fn clear() {
+    kept::clear();
     glass::clear();
     specular_motion::clear();
 }
@@ -176,14 +180,61 @@ fn ray_views<'a>(
     if grid != render && grid != render.map(|n| n.div_ceil(2)) {
         return Err("raw reflection guide ray grid is neither full nor half size");
     }
-    check_texture(hits, grid, DXGI_FORMAT_R16G16_FLOAT)?;
+    let format = match check_texture(hits, grid, KEPT_RAYS) {
+        Ok(()) => KEPT_RAYS,
+        Err(_) => DXGI_FORMAT_R16G16_FLOAT,
+    };
+    check_texture(hits, grid, format)?;
     if let Some(owners) = owners {
         check_texture(owners, grid, DXGI_FORMAT_R32_UINT)?;
     }
     Ok([
-        ReadView::texture(hits, DXGI_FORMAT_R16G16_FLOAT),
+        ReadView::texture(hits, format),
         ReadView::optional_texture(owners, DXGI_FORMAT_R32_UINT),
     ])
+}
+
+fn guide_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
+    check_extent(extent)?;
+    let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(extent[0]),
+        Height: extent[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource = None;
+    unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            GUIDES_READ,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(|_| "raw reflection guide target creation failed")?;
+    let resource = resource.ok_or("raw reflection guide target creation returned no resource")?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &resource);
+    crate::residency::set_resource(
+        &host.device,
+        &resource,
+        crate::residency::Priority::Critical,
+    );
+    Ok(resource)
 }
 
 struct Target(Mutex<Option<([u32; 2], ID3D12Resource)>>);
@@ -209,45 +260,7 @@ impl Target {
         {
             return Ok(resource.clone());
         }
-        let host = crate::host::host().ok_or("raw reflection guide target has no device")?;
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(render[0]),
-            Height: render[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut resource = None;
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                GUIDES_READ,
-                None,
-                &mut resource,
-            )
-        }
-        .map_err(|_| "raw reflection guide target creation failed")?;
-        let resource =
-            resource.ok_or("raw reflection guide target creation returned no resource")?;
-        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &resource);
-        crate::residency::set_resource(
-            &host.device,
-            &resource,
-            crate::residency::Priority::Critical,
-        );
+        let resource = guide_texture(render, format)?;
         *target = Some((render, resource.clone()));
         Ok(resource)
     }
@@ -369,6 +382,7 @@ mod tests {
                 owners: None,
                 grid: if rejected == "water" { [2, 2] } else { render },
                 roughness_bias: Constants::Cpu(0.0),
+                stamps: None,
             };
             let glass = glass::Inputs {
                 layer: if rejected == "glass" { &depth } else { &layer },
@@ -377,6 +391,7 @@ mod tests {
                 owners: None,
                 grid: render,
                 diffuse_albedo: &albedo,
+                stamps: None,
             };
             let motion = ChainMotion {
                 primary_motion: &primary_motion,
@@ -459,6 +474,7 @@ mod tests {
             owners: None,
             grid: render,
             roughness_bias: Constants::Cpu(0.0),
+            stamps: None,
         });
         let glass = with_glass.then(|| glass::Inputs {
             layer: &layer,
@@ -467,6 +483,7 @@ mod tests {
             owners: None,
             grid: render,
             diffuse_albedo: &albedo,
+            stamps: None,
         });
         let camera = camera();
         let targets = Targets {

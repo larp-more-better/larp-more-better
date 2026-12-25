@@ -576,21 +576,45 @@ fn surface_capture_frame(boot: Option<BootFrame>, lookup: Lookup<'_>) -> Option<
     }
 }
 
+fn keep_surface(
+    list: &HostList,
+    program: u64,
+    lookup: Lookup<'_>,
+    bias: impl FnOnce() -> Option<ConstantSlice<{ surfaces::BIAS_BYTES }>>,
+) -> bool {
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    let kept = live_render()
+        .and_then(|render| guides::kept::capture(list, program, render, lookup, bias));
+    if let Err(why) = kept {
+        let n = MISSED.fetch_add(1, Relaxed) + 1;
+        if said(n) {
+            tracing::warn!("LARP_RR_RAW_SURFACE_KEPT kept=0 program={program:016x} n={n} why=\"{why}\"");
+        }
+    }
+    kept.is_ok()
+}
+
 /// Runs what the raw chain owes after a title compute dispatch of `program`; true when a host pass was recorded and the title's state must be set again.
 pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot: Option<BootFrame>) -> bool {
     let Some(role) = state::role_of(program) else {
         return false;
     };
+    let mut kept = false;
     if surfaces::captures(program)
         && let Some(key) = surface_capture_frame(boot, lookup)
     {
+        let bias = || {
+            let (slot, dwords) = surfaces::FRAME;
+            resolve_gpu_constant_slice::<{ surfaces::BIAS_BYTES }>(list, lookup(slot, dwords))
+        };
         if indirect::condition().is_some() {
             // A zero-count indirect dispatch does not produce readable guides.
             surfaces::note_predicated_capture();
+        } else if boot.is_some() && keep_surface(list, program, lookup, bias) {
+            kept = true;
         } else {
             surfaces::note(list, key, program, lookup, || {
-                let (slot, dwords) = surfaces::FRAME;
-                match resolve_gpu_constant_slice::<{ surfaces::BIAS_BYTES }>(list, lookup(slot, dwords))? {
+                match bias()? {
                     ConstantSlice::Cpu(bytes) => surfaces::Bias::of_bytes(&bytes),
                     gpu => {
                         let backing = gpu.gpu()?;
@@ -604,7 +628,7 @@ pub(crate) fn dispatched(list: &HostList, program: u64, lookup: Lookup<'_>, boot
         }
     }
     if let Some(frame) = boot {
-        return boot_dispatched(list, frame, role, lookup);
+        return boot_dispatched(list, frame, role, lookup) || kept;
     }
     match role {
         Role::Sibling | Role::Cull => false,
@@ -1232,6 +1256,11 @@ fn prepare() {
     made(HostPass::Water, layers::prepare());
     made(HostPass::Alpha, layers::prepare());
     made(HostPass::Distance, distance::prepare().and_then(|()| hit::prepare()));
+    if state::boot_surfaces()
+        && let Err(why) = guides::kept::prepare()
+    {
+        tracing::warn!("LARP_RR_RAW_SURFACE_KEPT refused=\"{why}\"");
+    }
     if state::words_asked()
         && let Err(why) = energy::prepare_counts()
     {
@@ -1291,9 +1320,11 @@ fn present_armed(list: &HostList) {
     prepare();
     poll_stamps();
     poll_words();
+    guides::kept::poll();
     let present = crate::queue::presented();
     if present.is_multiple_of(120) {
         let counts = surfaces::counts();
+        let kept = guides::kept::counts();
         tracing::info!(
             present, water_captured = counts.water_captured, glass_captured = counts.glass_captured,
             water_recorded = counts.water_recorded, glass_recorded = counts.glass_recorded, water_dropped = counts.water_dropped,
@@ -1302,6 +1333,8 @@ fn present_armed(list: &HostList) {
             water_unused = counts.water_unused, glass_unused = counts.glass_unused,
             water_superseded = counts.water_superseded, glass_superseded = counts.glass_superseded,
             ring_miss = counts.ring_miss, predicated_captures = counts.predicated_captures,
+            water_landed = kept.water_landed, water_stale = kept.water_stale,
+            glass_landed = kept.glass_landed, glass_stale = kept.glass_stale,
             "LARP_RR_RAW_SURFACES"
         );
     }
@@ -1391,14 +1424,26 @@ pub(crate) fn record_surface_chain(
 ) -> Result<(), &'static str> {
     let render = trace.view.render;
     let surface_guides = token.raw && token.knobs.guides;
-    let held = key.filter(|_| surface_guides).map(surfaces::take_for_eval).unwrap_or_default();
+    let ready = (surface_guides && state::boot_mode())
+        .then(|| guides::kept::ready(render))
+        .flatten();
+    let held = key
+        .filter(|_| surface_guides)
+        .map(|key| surfaces::take_for_eval(key, ready.is_some()))
+        .unwrap_or_default();
     let policy = if surface_guides { surfaces::GuidePolicy::Surfaces } else { surfaces::GuidePolicy::Off };
     let mut layers = held.layers(list, surfaces::Scene { depth, render, grid: trace.grid, diffuse_albedo, policy });
-    let inputs = ChainInputs { water: layers.water.take(), glass: layers.glass.take(), motion: None };
+    let kept = ready.as_ref();
+    let inputs = ChainInputs {
+        water: layers.water.take().or_else(|| kept?.water(depth)),
+        glass: layers.glass.take().or_else(|| kept?.glass(depth, diffuse_albedo)),
+        motion: None,
+    };
     let (water, glass) = (inputs.water.is_some(), inputs.glass.is_some());
-    let result = record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs);
+    record_chain(list, trace, depth, targets, render, jitter, token.serial, inputs)?;
     drop(layers);
-    result.map(|_| surfaces::note_recorded(water, glass))
+    surfaces::note_recorded(water, glass);
+    kept.map_or(Ok(()), |kept| kept.report(list))
 }
 
 /// Optional surface plans share the same trace, scene depth and output textures.
