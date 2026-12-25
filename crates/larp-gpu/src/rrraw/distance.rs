@@ -1,4 +1,5 @@
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -13,6 +14,12 @@ use super::hit::{Matched, MismatchSlot, mismatch_ring};
 
 const ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
 static PASS: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
+const SCENE_ONLY_ROOT: &str = "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=1))";
+static SCENE_ONLY: OnceLock<Result<ComputePass, &'static str>> = OnceLock::new();
+
+fn scene_only() -> Result<&'static ComputePass, &'static str> {
+    cached_pass(&SCENE_ONLY, SCENE_ONLY_ROOT, "#define NO_HOST_FEEDBACK 1", SOURCE)
+}
 
 fn pass() -> Result<&'static ComputePass, &'static str> {
     cached_pass(&PASS, ROOT, "", SOURCE)
@@ -20,6 +27,7 @@ fn pass() -> Result<&'static ComputePass, &'static str> {
 
 pub(crate) fn prepare() -> Result<(), &'static str> {
     pass()?;
+    scene_only()?;
     mismatch_ring().map(|_| ())
 }
 
@@ -38,13 +46,12 @@ pub(crate) fn record(
     Ok(())
 }
 
-pub(crate) struct Plan<'a> {
-    pass: Prepared<'a, 6, 2, 20>,
-    mismatch: MismatchSlot<'static>,
-    serial: u64,
+pub(super) enum Plan<'a> {
+    Checked(Prepared<'a, 6, 2, 20>, MismatchSlot<'static>, u64),
+    SceneOnly(Prepared<'a, 6, 1, 20>),
 }
 
-pub(crate) fn plan<'a>(
+pub(super) fn plan<'a>(
     trace: &'a Matched,
     depth: &'a ID3D12Resource,
     normals: &'a ID3D12Resource,
@@ -54,25 +61,36 @@ pub(crate) fn plan<'a>(
     serial: u16,
 ) -> Result<Plan<'a>, &'static str> {
     let (reads, [output], words) = bindings(trace, depth, normals, output, render, jitter)?;
-    let mismatch = mismatch_ring()?.acquire()?;
-    let pass = pass()?.plan(
-        reads,
-        [output, mismatch.view()],
-        words,
-        groups(render, 8),
-        OutputState::Read,
-    )?;
-    Ok(Plan {
-        pass,
-        mismatch,
-        serial: super::state::stamp_serial(serial),
-    })
+    let size = groups(render, 8);
+    // Beer mode only: in the legacy chain a mismatch found here could taint the evaluate in flight.
+    if super::state::boot_mode() {
+        super::poll_stamps();
+    }
+    if let Some(mismatch) = mismatch_ring()?.try_acquire() {
+        let pass = pass()?.plan(reads, [output, mismatch.view()], words, size, OutputState::Read)?;
+        Ok(Plan::Checked(pass, mismatch, super::state::stamp_serial(serial)))
+    } else {
+        // Keep the GPU stamp check even when CPU feedback cannot be queued.
+        let pass = scene_only()?.plan(reads, [output], words, size, OutputState::Read)?;
+        Ok(Plan::SceneOnly(pass))
+    }
 }
 
 impl Plan<'_> {
     pub(crate) fn record(self, list: &HostList) {
-        self.pass.record(list);
-        list.after_signal(self.mismatch.finish(&list.list, self.serial));
+        match self {
+            Self::Checked(pass, mismatch, serial) => {
+                pass.record(list);
+                list.after_signal(mismatch.finish(&list.list, serial));
+            }
+            Self::SceneOnly(pass) => {
+                pass.record(list);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::info!("LARP_RR_RAW: stamp readback ring full; keeping GPU stamp validation");
+                }
+            }
+        }
     }
 }
 
@@ -162,7 +180,9 @@ Texture2D<float> depth_in : register(t3);
 ByteAddressBuffer tile_stamp : register(t4);
 ByteAddressBuffer present_stamp : register(t5);
 RWTexture2D<float> hit_out : register(u0);
+#ifndef NO_HOST_FEEDBACK
 RWBuffer<uint> stamp_mismatch : register(u1);
+#endif
 
 #define finite(x) ((asuint(x) & 0x7f800000u) != 0x7f800000u)
 
@@ -197,7 +217,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             && all(abs(asfloat(tile_stamp.Load3(52)) - back) < 0.015));
         valid_stamp = uint(tile_stamp.Load(4) == 1u && frame_matches && camera_matches
             && all(abs(asfloat(tile_stamp.Load2(8)) - jitter) < 0.015));
+#ifndef NO_HOST_FEEDBACK
         if (all(gid.xy == 0u)) stamp_mismatch[0] = 1u - valid_stamp;
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -679,6 +701,38 @@ mod tests {
             Some((44, Stamp::Matched))
         );
         assert_eq!(fixture.feedback.poll(|_| 44).unwrap(), None);
+    }
+
+    #[test]
+    fn rrraw_distance_without_readback_preserves_stamp_validation() {
+        let mut f = Fixture::new();
+        let checked = f.pass(ROOT, "", SOURCE);
+        let scene_only = f.pass(SCENE_ONLY_ROOT, "#define NO_HOST_FEEDBACK 1", SOURCE);
+        let render = [1, 1];
+        let fixture = DistanceFixture::new(
+            &mut f, render, render, &[0x4000], &[0x80000000], &[[0, 0, 0x3c00, 0]],
+        );
+        let cases = [(None, 0x4000), (Some(70), 0)].map(|(stale, expected)| {
+            fixture.mark(&f, stale);
+            let slot = fixture.feedback.try_acquire().unwrap();
+            fixture.dispatch_with_slot(&mut f, &checked, [0.0; 2], &slot);
+            let serial = if stale.is_some() { 2 } else { 1 };
+            slot.finish(&f.list, serial)(crate::host::QueueFence { queue: 0, value: serial });
+            let with_readback = f.read(&fixture.output, 2, GUIDES_READ);
+
+            let (reads, [output], words) = bindings(
+                &fixture.trace, &fixture.depth, &fixture.normals, &fixture.output, render, [0.0; 2],
+            )
+            .unwrap();
+            f.dispatch(&scene_only, &reads, &[output], &words, groups(render, 8), OutputState::Read);
+            let without_readback = f.read(&fixture.output, 2, GUIDES_READ);
+            (with_readback, without_readback, expected)
+        });
+        f.run();
+        for (with_readback, without_readback, expected) in cases {
+            assert_eq!(with_readback.u16_words(), [expected]);
+            assert_eq!(without_readback.u16_words(), with_readback.u16_words());
+        }
     }
 
     struct DistanceFixture {
