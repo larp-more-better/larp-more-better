@@ -3409,7 +3409,12 @@ extern "system" fn clear_dsv(
     if clear_flags == 0 {
         return;
     }
-    let Some(dsv) = host.dsv(texture, record.depth_desc().as_ref()) else {
+    let view = record.depth_desc();
+    let private = list.local_shadow.clear(
+        list, record.resource as usize, texture, view,
+        flags == 1 && depth == 1.0 && count == 0 && stencil == 0,
+    );
+    let Some(dsv) = host.dsv(private.as_ref().unwrap_or(texture), view.as_ref()) else {
         return;
     };
     crate::barriers::flush(list);
