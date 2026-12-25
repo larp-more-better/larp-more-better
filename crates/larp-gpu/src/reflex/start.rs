@@ -316,6 +316,27 @@ mod tests {
     }
 
     #[test]
+    fn a_present_that_returns_almost_at_once_leaves_the_start_alone() {
+        const PERIOD: Duration = Duration::from_millis(30);
+        const FRAMES: u32 = 40;
+        let is_held_back = |inside_present: Duration| {
+            let start = Instant::now();
+            let called_at = |frame: u32| start + PERIOD * frame + Duration::from_millis(20);
+            let mut pace = StartPace::default();
+            for frame in 1..=FRAMES {
+                let (number, began) = (u64::from(frame), start + PERIOD * frame);
+                pace.begun(number, began, Duration::ZERO);
+                pace.posted(number, began + Duration::from_millis(10));
+                pace.calling(number, called_at(frame));
+                pace.returned(number, called_at(frame) + inside_present);
+            }
+            pace.deadline(called_at(FRAMES) + inside_present, 2, DEFAULT_MARGIN).is_some()
+        };
+        assert!(is_held_back(LEAST_HOLD));
+        assert!(!is_held_back(LEAST_HOLD - Duration::from_micros(100)));
+    }
+
+    #[test]
     fn a_processor_bound_frame_never_waits() {
         let work = |frame: usize| Work {
             card: 12.0,
