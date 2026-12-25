@@ -2,10 +2,13 @@ use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) type Payload = Box<dyn Any + Send>;
 const BATCH: usize = 64;
+// Only assist when a producer actually encounters pressure. Bound the
+// extra in-flight drops even when a stamp contains thousands of items.
+const ASSIST_BATCH: usize = 32;
 const HIGH_WATER: usize = 4096;
 const BYTE_WATERMARK: u128 = 64 * 1024 * 1024;
 // Zero is used for opaque batches that can hold buffers or slabs. Charge
@@ -28,7 +31,8 @@ struct Submission {
 #[derive(Default)]
 struct Pending {
     finished: u64,
-    dropping: bool,
+    dropping: usize,
+    assist_at: Option<Instant>,
     queued: usize,
     ready_items: usize,
     ready_bytes: u128,
@@ -84,13 +88,13 @@ impl Pending {
         self.finished = at;
     }
 
-    fn take_ready(&mut self, batch: &mut Vec<Payload>) {
-        while batch.len() < BATCH
+    fn take_ready(&mut self, batch: &mut Vec<Payload>, limit: usize) {
+        while batch.len() < limit
             && let Some(mut entry) = self.by_submission.first_entry()
             && *entry.key() <= self.finished
         {
             let submission = entry.get_mut();
-            let take = submission.items.len().min(BATCH - batch.len());
+            let take = submission.items.len().min(limit - batch.len());
             for (bytes, estimated, item) in submission.items.drain(..take) {
                 submission.bytes -= bytes as u128;
                 self.ready_bytes -= bytes as u128;
@@ -108,6 +112,25 @@ impl Pending {
         }
     }
 
+    // A large count backlog can be thousands of cheap, shared refcounts.
+    // Give the primary a head start only when even a full primary batch
+    // cannot clear the item limit. This runs once per blocked burst.
+    fn assist_deadline(&self, now: Instant) -> Instant {
+        if self.ready_items >= HIGH_WATER + BATCH {
+            now + Duration::from_micros(250)
+        } else {
+            now
+        }
+    }
+
+    // Stop at the first item that relieves pressure, even within a stamp.
+    // A pressure burst should not turn the helper into a second primary.
+    fn take_pressure(&mut self, batch: &mut Vec<Payload>) {
+        while batch.len() < ASSIST_BATCH && self.under_pressure() {
+            self.take_ready(batch, batch.len() + 1);
+        }
+    }
+
     fn backlog(&self) -> Backlog {
         Backlog {
             ready_bytes: self.ready_bytes,
@@ -118,12 +141,15 @@ impl Pending {
 }
 
 /// A completed fence advances a watermark. The submitter never moves or
-/// destroys a batch; the worker takes at most 64 objects under the queue lock
-/// and destroys them after releasing it. A partially drained stamp stays
-/// ready even if there are no more submissions or completion notifications.
+/// destroys a batch. The primary takes at most 64 objects under the queue
+/// lock. A blocked submission can request a bounded batch of completed
+/// objects from the helper. Dequeue stays FIFO. Release-only destructors
+/// can overlap outside the lock; completion callbacks never enter this queue.
 #[derive(Default)]
 pub(super) struct Reaper {
     pending: Mutex<Pending>,
+    work: Condvar,
+    assist: Condvar,
     changed: Condvar,
     pressure: AtomicBool,
 }
@@ -131,13 +157,29 @@ pub(super) struct Reaper {
 impl Reaper {
     #[inline(never)]
     pub(super) fn start() -> Option<Arc<Self>> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::start_with_assist(crate::perf_flags::env_bool_default_on(
+            &ENABLED, "LARP_REAP_ASSIST", "assist blocked completion releases",
+        ))
+    }
+
+    fn start_with_assist(assist: bool) -> Option<Arc<Self>> {
         let reaper = Arc::new(Self::default());
         let reader = reaper.clone();
         std::thread::Builder::new()
             .name("larp-completion-reap".into())
-            .spawn(move || reader.run())
+            .spawn(move || reader.run(false))
             .inspect_err(|error| tracing::warn!(%error, "submit: completion reaper unavailable"))
             .ok()?;
+        if assist {
+            let helper = reaper.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("larp-completion-assist".into())
+                .spawn(move || helper.run(true))
+            {
+                tracing::warn!(%error, "submit: using the primary completion reaper alone");
+            }
+        }
         Some(reaper)
     }
 
@@ -146,7 +188,7 @@ impl Reaper {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.defer(at, bytes, item) {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            self.work.notify_one();
         }
     }
 
@@ -171,7 +213,7 @@ impl Reaper {
         }
         if any_ready {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            self.work.notify_one();
         }
         count
     }
@@ -182,7 +224,7 @@ impl Reaper {
         pending.complete(at);
         if pending.ready() {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            self.work.notify_one();
         }
     }
 
@@ -204,27 +246,55 @@ impl Reaper {
             return;
         }
         on_pressure();
-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.changed.wait_while(pending, |p| p.under_pressure())
-            .unwrap_or_else(|e| e.into_inner()));
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while pending.under_pressure() {
+            if pending.assist_at.is_none() {
+                pending.assist_at = Some(pending.assist_deadline(Instant::now()));
+                self.assist.notify_one();
+            }
+            pending = self.changed.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     pub(super) fn flush_ready(&self, budget: Duration) -> bool {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let (pending, _) = self.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping)
+        let (pending, _) = self.changed.wait_timeout_while(pending, budget, |p| p.ready() || p.dropping != 0)
             .unwrap_or_else(|e| e.into_inner());
-        !pending.ready() && !pending.dropping
+        !pending.ready() && pending.dropping == 0
     }
 
-    fn run(&self) {
-        let mut batch = Vec::with_capacity(BATCH);
+    fn run(&self, assisting: bool) {
+        let mut batch = Vec::with_capacity(if assisting { ASSIST_BATCH } else { BATCH });
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            pending = self.changed.wait_while(pending, |p| !p.ready()).unwrap_or_else(|e| e.into_inner());
+            if assisting {
+                // Recheck under the queue lock if the primary caught up
+                // or another burst replaced the original request.
+                loop {
+                    if let Some(at) = pending.assist_at {
+                        let delay = at.saturating_duration_since(Instant::now());
+                        if delay.is_zero() {
+                            break;
+                        }
+                        drop(pending);
+                        std::thread::sleep(delay);
+                        pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        pending = self.assist.wait(pending).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            } else {
+                pending = self.work.wait_while(pending, |p| !p.ready()).unwrap_or_else(|e| e.into_inner());
+            }
             let was_full = pending.under_pressure();
-            pending.take_ready(&mut batch);
-            pending.dropping = true;
+            if assisting {
+                pending.take_pressure(&mut batch);
+            } else {
+                pending.take_ready(&mut batch, BATCH);
+            }
+            pending.dropping += 1;
             if was_full && !pending.under_pressure() {
+                pending.assist_at = None;
                 self.pressure.store(false, Ordering::Relaxed);
                 self.changed.notify_all();
             }
@@ -237,8 +307,8 @@ impl Reaper {
             }
             super::slow_submit::record_worker_reap(started);
             pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.dropping = false;
-            if !pending.ready() {
+            pending.dropping -= 1;
+            if !pending.ready() && pending.dropping == 0 {
                 self.changed.notify_all();
             }
         }
@@ -289,7 +359,7 @@ mod tests {
         }
         let mut batch = Vec::new();
         for expected in [BATCH, BATCH, 1] {
-            pending.take_ready(&mut batch);
+            pending.take_ready(&mut batch, BATCH);
             assert_eq!(batch.len(), expected);
             batch.clear();
         }
@@ -317,7 +387,7 @@ mod tests {
         assert!(pending.under_pressure());
 
         let mut batch = Vec::new();
-        pending.take_ready(&mut batch);
+        pending.take_ready(&mut batch, BATCH);
         assert_eq!(batch.len(), 2);
         assert!(!pending.ready());
         assert!(!pending.under_pressure());
@@ -331,7 +401,7 @@ mod tests {
         assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK);
         assert_eq!(pending.backlog().unresolved_bytes, 0);
         batch.clear();
-        pending.take_ready(&mut batch);
+        pending.take_ready(&mut batch, BATCH);
         assert_eq!(batch.len(), BATCH);
         assert_eq!(pending.ready_items, unknown_to_fill - BATCH);
         assert_eq!(pending.backlog().estimated_bytes, BYTE_WATERMARK - (BATCH * UNKNOWN_PAYLOAD_BYTES) as u128);
@@ -346,9 +416,115 @@ mod tests {
         reaper.complete(2);
         reaper.defer(0, 0, Box::new(3u32));
         let mut batch = Vec::new();
-        reaper.pending.lock().unwrap().take_ready(&mut batch);
+        reaper.pending.lock().unwrap().take_ready(&mut batch, BATCH);
         let order: Vec<u32> = batch.into_iter().map(|item| *item.downcast::<u32>().unwrap()).collect();
         assert_eq!(order, [1, 2, 3]);
+    }
+
+    #[test]
+    fn only_large_completed_count_bursts_delay_assistance() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        pending.defer(0, BYTE_WATERMARK as usize, Box::new(()));
+        for _ in 1..(HIGH_WATER + BATCH - 1) {
+            pending.defer(1, 1, Box::new(()));
+        }
+        pending.defer(2, 1, Box::new(()));
+        assert_eq!(pending.assist_deadline(now), now);
+        pending.complete(1);
+        assert_eq!(pending.assist_deadline(now), now);
+        pending.complete(2);
+        assert_eq!(pending.assist_deadline(now), now + Duration::from_micros(250));
+    }
+
+    #[test]
+    fn assistant_only_claims_the_bounded_ready_prefix_needed_for_room() {
+        let mut pending = Pending::default();
+        let n = HIGH_WATER + ASSIST_BATCH + 2;
+        for i in 0..n {
+            pending.defer(1, 1, Box::new(i));
+        }
+        pending.defer(2, BYTE_WATERMARK as usize, Box::new(n));
+        let mut batch = Vec::new();
+        pending.take_pressure(&mut batch);
+        assert!(batch.is_empty());
+        pending.complete(1);
+        for (first, len) in [(0, ASSIST_BATCH), (ASSIST_BATCH, 3)] {
+            pending.take_pressure(&mut batch);
+            assert_eq!(batch.len(), len);
+            for (i, payload) in batch.drain(..).enumerate() {
+                assert_eq!(*payload.downcast::<usize>().unwrap(), first + i);
+            }
+        }
+        assert_eq!(pending.ready_items, HIGH_WATER - 1);
+        assert_eq!(pending.ready_bytes, (HIGH_WATER - 1) as u128);
+        assert_eq!(pending.backlog().unresolved_bytes, BYTE_WATERMARK);
+        pending.take_pressure(&mut batch);
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn blocked_release_can_be_assisted_without_crossing_a_fence_or_finishing_flush_early() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct Gate(Sender<()>, Receiver<()>);
+        impl Drop for Gate {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        let reaper = Reaper::start_with_assist(true).unwrap();
+        let budget = Duration::from_secs(3);
+        let (first, started) = channel();
+        let (resume, pause) = channel();
+        reaper.defer(0, 1, Box::new(Gate(first, pause)));
+        started.recv_timeout(budget).unwrap();
+
+        let later = Arc::new(AtomicUsize::new(0));
+        let (second, assisting) = channel();
+        let (finish, hold) = channel();
+        // A slow destructor ahead of the watermark-crossing item must
+        // not keep the sender blocked while both workers are in Drop.
+        reaper.defer(1, 1, Box::new(Gate(second, hold)));
+        reaper.defer(1, BYTE_WATERMARK as usize, Box::new(()));
+        reaper.defer(2, BYTE_WATERMARK as usize, Box::new(CountDrop(later.clone())));
+        reaper.wait_for_room(|| panic!("unfinished stamps cannot block submission"));
+        reaper.complete(1);
+        assert!(reaper.pressure.load(Relaxed));
+        let (sent, unblocked) = channel();
+        let sender = reaper.clone();
+        let thread = std::thread::spawn(move || {
+            sender.wait_for_room(|| {});
+            sent.send(()).unwrap();
+        });
+        assisting.recv_timeout(budget).unwrap();
+        unblocked.recv_timeout(budget).unwrap();
+        thread.join().unwrap();
+        assert_eq!(reaper.waiting(), 1);
+        assert_eq!(reaper.backlog().unresolved_bytes, BYTE_WATERMARK);
+        assert_eq!(reaper.pending.lock().unwrap().dropping, 2);
+        resume.send(()).unwrap();
+        assert!(!reaper.flush_ready(Duration::from_millis(10)));
+        finish.send(()).unwrap();
+        assert!(reaper.flush_ready(budget));
+        assert_eq!(later.load(Relaxed), 0);
+        reaper.complete(2);
+        assert!(reaper.flush_ready(budget));
+        assert_eq!(later.load(Relaxed), 1);
+        assert!(reaper.pending.lock().unwrap().assist_at.is_none());
+    }
+
+    #[test]
+    fn primary_alone_drains_pressure_and_releases_every_item() {
+        let reaper = Reaper::start_with_assist(false).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        reaper.defer_batch(1, (0..HIGH_WATER).map(|_| {
+            (1, Box::new(CountDrop(drops.clone())) as Payload)
+        }));
+        reaper.complete(1);
+        reaper.wait_for_room(|| {});
+        assert!(reaper.flush_ready(Duration::from_secs(5)));
+        assert_eq!(drops.load(Relaxed), HIGH_WATER);
     }
 
     #[test]
