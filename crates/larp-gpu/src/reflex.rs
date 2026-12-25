@@ -69,6 +69,8 @@ use windows::core::Interface;
 
 pub use crate::nvapi::{OutOfBandQueue, notify_out_of_band_queue};
 
+mod start;
+
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
 const SLEEP: u32 = 0x852C_D1D2;
@@ -1009,6 +1011,10 @@ fn paced_tick() -> Option<&'static Api> {
     applied_api()
 }
 
+fn latency_getter() -> Option<GetLatencyFn> {
+    crate::nvapi::query_interface(GET_LATENCY).map(|p| unsafe { std::mem::transmute::<*const c_void, GetLatencyFn>(p) })
+}
+
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
@@ -1051,8 +1057,7 @@ fn load() -> Result<Api, String> {
             )?),
             crate::nvapi::query_interface(SET_ASYNC_FRAME_MARKER)
                 .map(|p| std::mem::transmute::<*const c_void, AsyncMarkerFn>(p)),
-            crate::nvapi::query_interface(GET_LATENCY)
-                .map(|p| std::mem::transmute::<*const c_void, GetLatencyFn>(p)),
+            latency_getter(),
             crate::nvapi::query_interface(GET_SLEEP_STATUS)
                 .map(|p| std::mem::transmute::<*const c_void, GetSleepStatusFn>(p)),
         )
@@ -1106,6 +1111,13 @@ type Frame = (u64, bool);
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    presenting: bool,
+}
+
+impl Submitting {
+    fn ahead(&self, built: bool) -> u32 {
+        [built, self.current.is_some(), self.presenting].into_iter().map(u32::from).sum::<u32>() + self.posted.len() as u32
+    }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -1566,6 +1578,56 @@ fn say_unpaced_boot() {
     crate::pacing::say_plan(request, names(), &plan);
 }
 
+fn start_rule() -> start::Rule {
+    #[cfg(test)]
+    if let Some(rule) = testing::START_RULE.get() {
+        return rule;
+    }
+    static RULE: OnceLock<start::Rule> = OnceLock::new();
+    *RULE.get_or_init(|| {
+        let rule = start::Rule::parse(std::env::var("LARP_START_PACE").ok().as_deref());
+        match rule {
+            start::Rule::Off => {}
+            start::Rule::Measure => tracing::info!("frame start: measured, not held (LARP_START_PACE=measure)"),
+            start::Rule::Hold(margin) => tracing::info!(
+                "frame start: a tick waits until its frame can be posted {:.1} ms before the submit thread is free for it, in place of \
+                 the driver's sleep (LARP_START_PACE)",
+                margin.as_secs_f64() * 1e3
+            ),
+        }
+        rule
+    })
+}
+
+fn start_pace() -> std::sync::MutexGuard<'static, start::StartPace> {
+    static PACE: OnceLock<Mutex<start::StartPace>> = OnceLock::new();
+    PACE.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn frames_ahead() -> u32 {
+    let submitting = submitting();
+    submitting.ahead(BUILT.load(Relaxed) != 0)
+}
+
+fn hold_start() -> Option<Duration> {
+    let start::Rule::Hold(margin) = start_rule() else { return None };
+    if crate::pacing::active() {
+        return None;
+    }
+    let (now, ahead) = (Instant::now(), frames_ahead());
+    let deadline = {
+        let mut pace = start_pace();
+        if !pace.sees_presents(now) {
+            return None;
+        }
+        pace.deadline(now, ahead, margin)
+    };
+    let Some(deadline) = deadline else { return Some(Duration::ZERO) };
+    let _zone = larp_tracy::zone!("frame start: held before the game tick");
+    crate::frame::sleep_precise(deadline.saturating_duration_since(Instant::now()));
+    Some(now.elapsed())
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -1590,7 +1652,14 @@ fn begin_tick(api: Option<&Api>) {
         return;
     };
     let frame = number();
-    let slept_us = sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0);
+    let held = hold_start();
+    let slept_us = match held {
+        Some(held) => {
+            arm_after_sleep(false, None);
+            held.as_micros() as u64
+        }
+        None => sleep_before_tick(api, frame).inspect(|&us| slept(us)).unwrap_or(0),
+    };
     LAST_TICK_SLEEP_US.store(slept_us, Relaxed);
     record_sleep_sample(slept_us);
     larp_core::phase::tick_begin(slept_us);
@@ -1601,6 +1670,9 @@ fn begin_tick(api: Option<&Api>) {
         mark(api, frame, Kind::PcLatencyPing);
     }
     mark(api, frame, Kind::SimulationStart);
+    if start_rule().follows() {
+        start_pace().begun(frame, Instant::now(), held.unwrap_or_default());
+    }
 }
 
 fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
@@ -1690,6 +1762,7 @@ pub fn frame_built() {
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
     larp_core::phase::frame_posted();
+    let mut submitting = submitting();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -1699,11 +1772,14 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
-    let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
         submitting.posted.pop_front();
         NOT_RUN.fetch_add(1, Relaxed);
+    }
+    drop(submitting);
+    if start_rule().follows() {
+        start_pace().posted(frame.0, Instant::now());
     }
 }
 
@@ -1726,7 +1802,11 @@ pub(crate) fn submit_begin() {
 pub(crate) fn present_begin() -> u64 {
     larp_core::phase::present_begin();
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let (frame, ticked) = {
+        let mut submitting = submitting();
+        submitting.presenting = true;
+        submitting.current.take().unwrap_or_else(|| (number(), false))
+    };
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
@@ -1742,8 +1822,23 @@ pub(crate) fn presenting() -> u64 {
     if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
+pub(crate) fn present_call<R>(call: impl FnOnce() -> R) -> R {
+    let frame = presenting();
+    let follows = frame != 0 && start_rule().follows();
+    if follows {
+        start_pace().calling(frame, Instant::now());
+    }
+    let made = call();
+    submitting().presenting = false;
+    if follows {
+        start_pace().returned(frame, Instant::now());
+    }
+    made
+}
+
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
+    submitting().presenting = false;
     if frame != 0
         && let Some(api) = api()
     {
@@ -1850,6 +1945,51 @@ fn record_sleep_sample(us: u64) {
     }
 }
 
+fn read_latency(get_latency: GetLatencyFn, device: *mut c_void) -> Option<Box<LatencyResult>> {
+    // Allocate 15.4 KiB `NV_LATENCY_RESULT_PARAMS` on the heap rather than the render/submit stack.
+    // SAFETY: `LatencyResult` is plain integer/array data (`#[repr(C)]`), valid when zero-initialized.
+    let mut box_res: Box<LatencyResult> = unsafe {
+        let layout = std::alloc::Layout::new::<LatencyResult>();
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<LatencyResult>();
+        if ptr.is_null() {
+            return None;
+        }
+        Box::from_raw(ptr)
+    };
+    box_res.version = version::<LatencyResult>();
+    // SAFETY: `device` is the live `ID3D12Device` and `box_res` has `NV_LATENCY_RESULT_PARAMS_VER1` layout.
+    let status = unsafe { get_latency(device, &raw mut *box_res) };
+    (status == 0).then_some(box_res)
+}
+
+fn driver_delay() -> String {
+    let reports = || {
+        crate::nvapi::ensure_initialized().ok()?;
+        let device = crate::host::host()?.device.as_raw();
+        read_latency(latency_getter()?, device)
+    };
+    let Some(reports) = reports() else { return "the driver gives no latency reports".to_owned() };
+    summarize_latency_reports(&reports.frames, 0, &[]).map_or_else(
+        || "the driver's latency reports are empty".to_owned(),
+        |found| {
+            let [median, late] = found.total_driver_lat_us.map(|us| us as f64 / 1e3);
+            format!(
+                "by the driver's reports of {} frames, from a tick's start to its frame's last work on the card {median:.1} ms at the \
+                 median and {late:.1} at the 95th percentile",
+                found.count
+            )
+        },
+    )
+}
+
+fn start_line() {
+    if !start_rule().follows() {
+        return;
+    }
+    let Some(text) = start_pace().take_text() else { return };
+    tracing::info!("frame start since the last line: {text}; {}", driver_delay());
+}
+
 fn maybe_log_latency_1hz(api: &Api) {
     if api.streamline {
         return;
@@ -1864,23 +2004,8 @@ fn maybe_log_latency_1hz(api: &Api) {
         (tracker.last_frame_id, std::mem::take(&mut tracker.sleep_samples))
     };
 
-    // Allocate 15.4 KiB `NV_LATENCY_RESULT_PARAMS` on the heap rather than the render/submit stack.
-    // SAFETY: `LatencyResult` is plain integer/array data (`#[repr(C)]`), valid when zero-initialized.
-    let mut box_res: Box<LatencyResult> = unsafe {
-        let layout = std::alloc::Layout::new::<LatencyResult>();
-        let ptr = std::alloc::alloc_zeroed(layout).cast::<LatencyResult>();
-        if ptr.is_null() {
-            return;
-        }
-        Box::from_raw(ptr)
-    };
-    box_res.version = version::<LatencyResult>();
-    // SAFETY: `api.device` is the live `ID3D12Device` and `box_res` has `NV_LATENCY_RESULT_PARAMS_VER1` layout.
-    let status = unsafe { get_latency(api.device as *mut c_void, &raw mut *box_res) };
-    if status != 0 {
-        return;
-    }
-    let Some(summary) = summarize_latency_reports(&box_res.frames, prev_max_frame, &sleep_samples) else {
+    let Some(reports) = read_latency(get_latency, api.device as *mut c_void) else { return };
+    let Some(summary) = summarize_latency_reports(&reports.frames, prev_max_frame, &sleep_samples) else {
         return;
     };
     if summary.latest_gpu_render_us > 0 {
@@ -2218,6 +2343,7 @@ pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
     }
+    start_line();
     let refused = REFUSED.swap(0, Relaxed);
     if sleeps != 0 {
         tracing::info!(
@@ -2307,6 +2433,7 @@ pub(crate) mod testing {
         pub(crate) static LIVE_BACKEND: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
         pub(crate) static SLEEP_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         pub(crate) static CPU_BYPASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        pub(super) static START_RULE: std::cell::Cell<Option<super::start::Rule>> = const { std::cell::Cell::new(None) };
     }
 }
 
@@ -3309,6 +3436,107 @@ mod tests {
         assert_eq!(parse_use_markers(Some("1")), 1);
         assert_eq!(parse_use_markers(Some("0")), 0);
         assert_eq!(parse_use_markers(Some("off")), 0);
+    }
+
+    #[test]
+    fn a_frame_is_ahead_from_its_flip_until_its_present_returns() {
+        let mut submitting = Submitting::default();
+        assert_eq!([false, true].map(|built| submitting.ahead(built)), [0, 1]);
+        submitting.posted.extend([(1, true), (2, true)]);
+        assert_eq!([false, true].map(|built| submitting.ahead(built)), [2, 3]);
+        submitting.current = submitting.posted.pop_front();
+        assert_eq!(submitting.ahead(false), 2);
+        submitting.presenting = submitting.current.take().is_some();
+        assert_eq!(submitting.ahead(false), 2);
+        submitting.presenting = false;
+        assert_eq!(submitting.ahead(false), 1);
+    }
+
+    fn presented(frame: u64, at: Instant) {
+        let mut pace = start_pace();
+        pace.calling(frame, at);
+        pace.returned(frame, at);
+    }
+
+    fn with_start_rule<R>(rule: start::Rule, body: impl FnOnce() -> R) -> R {
+        testing::START_RULE.set(Some(rule));
+        *start_pace() = start::StartPace::default();
+        submitting().posted.clear();
+        let found = body();
+        testing::START_RULE.set(None);
+        *start_pace() = start::StartPace::default();
+        submitting().posted.clear();
+        found
+    }
+
+    const HOLD: start::Rule = start::Rule::Hold(Duration::from_millis(8));
+
+    #[test]
+    fn our_pause_takes_the_drivers_place_only_while_the_title_presents_and_no_cap_is_set() {
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::pacing::testing::reset();
+        fresh_sleep_arm();
+        crate::pacing::testing::force(Some(CapRequest::Off));
+        route_as(on(BACKEND_NVAPI, 0), BACKEND_NVAPI);
+        testing::SLEEP_ENABLED.set(Some(true));
+        let (now, long_ago) = (Duration::ZERO, Duration::from_secs(1));
+        let driver_sleeps = [
+            (HOLD, long_ago),
+            (HOLD, now),
+            (start::Rule::Measure, now),
+            (start::Rule::Off, now),
+        ]
+        .map(|(rule, ago)| {
+            with_start_rule(rule, || {
+                presented(1, Instant::now() - ago);
+                SLEEP_CALLS.set(0);
+                begin_tick(Some(&NVAPI_COUNTED));
+                SIM_OPEN.store(0, Relaxed);
+                TICK.store(0, Relaxed);
+                SLEEP_CALLS.get()
+            })
+        });
+        let ours = [CapRequest::Off, CapRequest::Auto].map(|cap| {
+            crate::pacing::testing::force(Some(cap));
+            with_start_rule(HOLD, || {
+                presented(1, Instant::now());
+                hold_start().is_some()
+            })
+        });
+        testing::SLEEP_ENABLED.set(None);
+        unroute();
+        fresh_sleep_arm();
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
+        assert_eq!(driver_sleeps, [1, 0, 1, 1]);
+        assert_eq!(ours, [true, false]);
+    }
+
+    #[test]
+    fn a_tick_with_frames_queued_ahead_is_held() {
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::pacing::testing::reset();
+        crate::pacing::testing::force(Some(CapRequest::Off));
+        let held = [0, 3].map(|queued| {
+            with_start_rule(HOLD, || {
+                let period = Duration::from_millis(26);
+                let first = Instant::now() - period * 40;
+                for frame in 1..=40 {
+                    let began = first + period * (frame as u32 - 1);
+                    let mut pace = start_pace();
+                    pace.begun(frame, began, Duration::ZERO);
+                    pace.posted(frame, began + Duration::from_millis(12));
+                    pace.calling(frame, began + Duration::from_millis(4));
+                    pace.returned(frame, began + Duration::from_millis(24));
+                }
+                submitting().posted.extend((0..queued).map(|n| (41 + n, true)));
+                hold_start().unwrap()
+            })
+        });
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
+        assert_eq!(held[0], Duration::ZERO);
+        assert!((Duration::from_micros(450)..Duration::from_millis(40)).contains(&held[1]), "{held:?}");
     }
 
     #[test]

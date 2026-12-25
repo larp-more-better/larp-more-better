@@ -26379,7 +26379,7 @@ impl Host {
                     });
                     if copied {
                         larp_core::flight::note_present_call();
-                        let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
+                        let hr = crate::reflex::present_call(|| turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags)));
                         presented(hr);
                         turn.presented();
                         hr
@@ -26389,7 +26389,7 @@ impl Host {
                     }
                 } else {
                     larp_core::flight::note_present_call();
-                    let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
+                    let hr = crate::reflex::present_call(|| self.with_present(|| p.swap_chain.Present(sync_interval, flags)));
                     presented(hr);
                     hr
                 };

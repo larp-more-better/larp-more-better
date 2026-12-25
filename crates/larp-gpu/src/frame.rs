@@ -86,7 +86,7 @@ thread_local! {
 /// cached thread-local high-resolution waitable timer plus a short spin tail.
 /// Returns immediately without yielding on `Duration::ZERO` (zero-timeout
 /// origin polls and already-late frames).
-fn sleep_precise(dur: Duration) {
+pub(crate) fn sleep_precise(dur: Duration) {
     if dur.is_zero() {
         return;
     }
