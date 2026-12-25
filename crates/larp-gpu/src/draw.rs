@@ -2622,6 +2622,11 @@ fn next_built_version() -> u64 {
 }
 
 impl Built {
+    fn view(&self, entry: usize) -> Option<View> {
+        let at = usize::from(*self.at.get(entry)?).checked_sub(1)?;
+        crate::descriptor::host::view_of_record(self.records.get(at).copied().flatten()?)
+    }
+
     #[inline]
     fn strip_shifts(&self, packed_shifts: bool) -> bool {
         debug_assert_eq!(self.has_packed_shifts, has_packed_shift(&self.words));
@@ -8664,6 +8669,17 @@ impl State {
         Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
     }
 
+    fn raw_view_as_bound(&self, list: u64, compute: bool, slot: usize, dwords: u64) -> Option<crate::descriptor::View> {
+        const DWORDS: u64 = crate::rrhit::VIEW_DESCRIPTOR_BYTES / 4;
+        let view = dwords.is_multiple_of(DWORDS).then_some(dwords / DWORDS)
+            .and_then(|entry| usize::try_from(entry).ok())
+            .and_then(|entry| self.bound_table(list, compute, slot).filter(|built| built.made)?.view(entry));
+        match view {
+            Some(view) => Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view)),
+            None => self.raw_view(compute, slot, dwords),
+        }
+    }
+
     fn raw_bind_token(&mut self, p: &HostPipeline, compute: bool) -> crate::rrraw::state::Token {
         use crate::rrraw::state::{self, Token};
         if !compute || !crate::rrraw::armed() {
@@ -8700,7 +8716,7 @@ impl State {
         if crate::rrraw::state::program_bit(program) != 0 {
             p.raw_executed(list, program, token, boot, self.host_pipeline);
         }
-        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_view(true, slot, dwords), boot) {
+        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_view_as_bound(list.id(), true, slot, dwords), boot) {
             self.set_again(list);
         }
     }
@@ -8708,7 +8724,7 @@ impl State {
     fn raw_trace_drawn(&self, list: &HostList, p: &HostPipeline) {
         if crate::rrraw::trace_stages(p.raw_programs()) {
             crate::rrraw::trace_drawn(list, self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]), &|slot, dwords| {
-                self.raw_view(false, slot, dwords)
+                self.raw_view_as_bound(list.id(), false, slot, dwords)
             });
         }
     }
@@ -8788,8 +8804,7 @@ impl State {
         true
     }
 
-    fn uber_source(&self, list: &HostList, compute: bool, word: crate::uber_guard::ConstAssumption) -> Option<crate::uber_guard::Source> {
-        let slot = usize::from(word.table_slot);
+    fn bound_table(&self, list: u64, compute: bool, slot: usize) -> Option<&Built> {
         let Some(&Root::Table(handle)) = self.roots_ref(compute).get(slot) else { return None };
         let table = self.table_slots[usize::from(compute)].get(slot)?;
         if handle == 0 || table.table != handle {
@@ -8800,12 +8815,13 @@ impl State {
             Described::Persistent(idx) => self.persistent.get(idx)?,
             Described::None => return None,
         };
-        if built.list != list.id() {
-            return None;
-        }
+        (built.list == list).then_some(built)
+    }
+
+    fn uber_source(&self, list: &HostList, compute: bool, word: crate::uber_guard::ConstAssumption) -> Option<crate::uber_guard::Source> {
+        let built = self.bound_table(list.id(), compute, usize::from(word.table_slot))?;
         let index = usize::from(word.entry_idx);
-        let at = usize::from(*built.at.get(index)?).checked_sub(1)?;
-        let view = crate::descriptor::host::view_of_record(built.records.get(at).copied().flatten()?)?;
+        let view = built.view(index)?;
         let (word_addr, _) = crate::uber_dump::resolve(&view, word.byte_off)?;
         if crate::regions::touches_owned(word_addr as usize, 4) || *built.words.get(index)? == built.title_null {
             return None;
@@ -17251,6 +17267,71 @@ fn zero_grow_u32_clears_stale_words_across_shrink_and_grow() {
 #[cfg(test)]
 #[path = "descriptor/table_memo_tests.rs"]
 mod table_memo_tests;
+
+#[cfg(test)]
+mod raw_view_tests {
+    use super::*;
+
+    const LIST: u64 = 7;
+    const ENTRY: usize = 5;
+    const DWORDS: u64 = 8 * ENTRY as u64;
+
+    #[repr(align(32))]
+    struct Slots([[u32; 8]; 8]);
+
+    fn address(view: Option<View>) -> Option<u64> {
+        match view? {
+            View::Constant(address, _) => Some(address),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_raw_pass_reads_the_views_its_dispatch_was_bound_with_while_the_title_rewrites_the_table() {
+        for persistent in [false, true] {
+            let mut slots = Box::new(Slots([[0; 8]; 8]));
+            let table = (&raw mut slots.0) as u64;
+            let handle = table + 32 * ENTRY as u64;
+            let mut heap = crate::descriptor::test_view_heap_with_count(8);
+            heap.start = table;
+            let write = |address: u32| crate::descriptor::create_cbv(std::ptr::null_mut(), &[address, 0, 256, 0], handle);
+            write(0x1000);
+            let built = Box::new(Built {
+                made: true,
+                list: LIST,
+                at: vec![0, 0, 0, 0, 0, 1],
+                records: vec![Some(crate::descriptor::record_words(handle))],
+                ..Default::default()
+            });
+            let mut state = State::default();
+            state.heaps[0] = (&*heap as *const crate::descriptor::Heap) as usize;
+            state.compute.push(Root::Table(table));
+            let (described, own) = if persistent {
+                state.persistent.get_or_insert_with(3, || built);
+                (Described::Persistent(3), Box::default())
+            } else {
+                (Described::Transient(0), built)
+            };
+            state.table_slots[1].push(SlotTable { table, described, built: own, used: true });
+            let bound = |state: &State, list| address(state.raw_view_as_bound(list, true, 0, DWORDS));
+
+            slots.0[ENTRY] = [0; 8];
+            assert_eq!(address(state.raw_view(true, 0, DWORDS)), None);
+            assert_eq!(bound(&state, LIST), Some(0x1000));
+
+            write(0x2000);
+            let writer = crate::descriptor::writing(handle);
+            assert_eq!(address(state.raw_view(true, 0, DWORDS)), None);
+            assert_eq!(bound(&state, LIST), Some(0x1000));
+            drop(writer);
+
+            assert_eq!(bound(&state, LIST + 1), Some(0x2000));
+            assert_eq!(address(state.raw_view_as_bound(LIST, true, 0, DWORDS + 1)), None);
+            state.compute[0] = Root::Table(table + 32);
+            assert_eq!(address(state.raw_view_as_bound(LIST, true, 0, DWORDS - 8)), Some(0x2000));
+        }
+    }
+}
 
 #[cfg(test)]
 mod zero_frame_alloc_root_constants_tests {
