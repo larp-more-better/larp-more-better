@@ -606,11 +606,14 @@ fn cube_arrays_on() -> bool {
 /// lane read.
 const SNAPSHOT_LANE_READS: &[u64] = include!("by_hash/snapshot_lane_reads.rs");
 
-/// Newly-translated local shadow-atlas shaders whose byte layout is rewritten in IR from
-/// `class << 6 | value` to `value << 2 | class` so all nine shadow-atlas shaders stay
-/// layout-consistent with the two `code.rs` translated writers (0xeb9a057a81d18c42,
-/// 0xe6ac855a4cddb16d).
-const SHADOW_ATLAS_LAYOUT: &[u64] = &[
+/// Local shadow-atlas programs whose byte layout is rewritten in IR from `class << 6 | value` to
+/// `value << 2 | class`. None: all nine programs keep the title's layout, and `larp-gpu`'s
+/// `shadow_atlas` gives the lighting its linear values.
+const SHADOW_ATLAS_LAYOUT: &[u64] = &[];
+
+/// The local-shadow programs translated without the fast floating-point flags and without the
+/// fast finite-value reasoning ([`super::fast_fp_mode`], [`super::flm3_fast_enabled`]).
+const PRECISE_FP: &[u64] = &[
     0x002e_93a6_cc2a_a355,
     0x07c9_3bfb_77fe_cebb,
     0x0e64_f14f_ae06_0d04,
@@ -618,6 +621,17 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
     0xdbdb_f362_9872_7135,
     0xb1eb_5db3_61c1_0621,
     0xc078_2359_1d4c_66c0,
+    0x4e81_6e1e_f600_ddcf,
+    0x559d_9f01_84e1_5fe3,
+    0xeb9a_057a_81d1_8c42,
+    0xe6ac_855a_4cdd_b16d,
+    0x2620_6188_6907_2a85,
+    0x2889_c213_28c6_9e58,
+    0x888a_f37a_584a_cf98,
+    0x65de_113e_23fa_4fdd,
+    0x6735_3810_417f_6c19,
+    0x4e9b_58cc_637d_9272,
+    0xeae3_498e_6553_afa8,
 ];
 
 /// Submerged volume transmission compute pass that partitions 3D volume XY columns by dispatch
@@ -633,7 +647,14 @@ const DECAL_FINITE_MATH: &[(u64, u8)] = &[
 
 const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
-/// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
+/// Group memory set to a value before the program runs, as (dword, value). CS_TraceShadowRays_Checkerboard
+/// (559d9f0184e15fe3) reads two f16 distances left of and above its tile at bytes 2036..2052, which on
+/// the console only its ray walk's stack ever writes; a host ray query leaves them unset. Infinity
+/// is a neighbour too far away to fill from.
+const LDS_PRESET: &[(u64, &[(u32, u32)])] =
+    &[(0x559d_9f01_84e1_5fe3, &[(509, 0x7C00_7C00), (510, 0x7C00_7C00), (511, 0x7C00_7C00), (512, 0x7C00_7C00)])];
+
+/// The shadow-atlas hashes rewritten in IR (`value << 2 | class`).
 pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
     SHADOW_ATLAS_LAYOUT
 }
@@ -674,11 +695,15 @@ pub(super) struct Lowering {
     pub snapshots: bool,
     /// [`SHADOW_ATLAS_LAYOUT`]: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
     pub shadow_atlas: bool,
+    /// [`PRECISE_FP`].
+    pub precise_fp: bool,
     /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
     pub submerged_volume_columns: bool,
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`.
     pub decal_finite_math: u8,
     pub decal_guarded_reciprocals: &'static [usize],
+    /// [`LDS_PRESET`]: (dword, value) of group memory every thread sets before the program runs.
+    pub lds_preset: &'static [(u32, u32)],
 }
 
 /// The lowering details of the program in `c`.
@@ -707,9 +732,11 @@ fn lowering_of(h: u64) -> Lowering {
             .then_some((4, 480)),
         snapshots: SNAPSHOT_LANE_READS.contains(&h),
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
+        precise_fp: PRECISE_FP.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        lds_preset: LDS_PRESET.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
     }
 }
 
@@ -731,9 +758,11 @@ thread_local! {
             uint_buffer: None,
             snapshots: false,
             shadow_atlas: false,
+            precise_fp: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
+            lds_preset: &[],
         }) };
 }
 
@@ -1021,7 +1050,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 40];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23, 40, 48];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1195,9 +1224,11 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             uint_buffer,
             snapshots,
             shadow_atlas,
+            precise_fp,
             submerged_volume_columns,
             decal_finite_math,
             decal_guarded_reciprocals,
+            lds_preset,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1234,6 +1265,9 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             f.u64(19);
             f.u32(0);
         }
+        if precise_fp {
+            f.u64(23);
+        }
         if submerged_volume_columns {
             f.u64(20);
             f.u32(0);
@@ -1249,6 +1283,13 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             for &at in decal_guarded_reciprocals {
                 f.u64(at as u64);
             }
+        }
+        if !lds_preset.is_empty() {
+            f.u64(48);
+            f.list(lds_preset, |f, &(dword, value)| {
+                f.u32(dword);
+                f.u32(value);
+            });
         }
         any = true;
     }
@@ -2234,10 +2275,11 @@ mod scoped_cache_tests {
 
     #[test]
     fn nonrt_lowering_rules_cover_expected_hashes_and_key_distinctly() {
-        assert_eq!(SHADOW_ATLAS_LAYOUT.len(), 7);
-        for &h in SHADOW_ATLAS_LAYOUT {
-            assert!(lowering_of(h).shadow_atlas, "{h:#018x} missing shadow_atlas");
+        for &h in PRECISE_FP {
+            assert!(lowering_of(h).precise_fp, "{h:#018x} missing precise_fp");
+            assert!(!lowering_of(h).shadow_atlas, "{h:#018x} leaves the title's atlas layout");
         }
+        assert!(!lowering_of(SUBMERGED_VOLUME_COLUMNS).precise_fp);
         assert!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns);
         assert_eq!(lowering_of(0xb968_8048_2a17_f632).decal_finite_math, 1);
         assert_eq!(lowering_of(0xc418_3d3c_bee2_8e8e).decal_finite_math, 1);
@@ -2359,23 +2401,6 @@ mod water_fallback_tests {
         let mut unrelated = vec![0u8; WATER_LEN];
         replace_code(&mut unrelated);
         assert!(unrelated.iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn trace_shadow_rays_full_res_has_unshifted_offsets() {
-        const FULL_RES_FNV: u64 = 0x40c3_10aa_bce1_82f4;
-        let rules: Vec<&Code> = CODE
-            .iter()
-            .filter(|r| r.fnv == FULL_RES_FNV)
-            .collect();
-        assert_eq!(rules.len(), 2);
-        // Both code.rs patches replace exact-length ranges before 0x631c / 0x6324,
-        // so the EXEC restore at 0x6318, v1=0 at 0x631c, and LDS[0] read at 0x6324
-        // remain at their exact offsets.
-        for r in rules {
-            assert_eq!(r.to - r.from, 4 * r.words.len());
-            assert!(r.to <= 0x631c);
-        }
     }
 }
 
@@ -2509,3 +2534,11 @@ mod shadow_classifier_tests {
 #[cfg(test)]
 #[path = "by_hash/wide_tiles_tests.rs"]
 mod wide_tiles_tests;
+
+#[cfg(test)]
+#[path = "by_hash/lamp_shadow_tests.rs"]
+mod lamp_shadow_tests;
+
+#[cfg(test)]
+#[path = "by_hash/lds_preset_tests.rs"]
+mod lds_preset_tests;

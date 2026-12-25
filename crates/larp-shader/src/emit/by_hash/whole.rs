@@ -13,7 +13,6 @@
     (0x1d44a723bdebbf27, Rule::LanePairs),
     (0x240cb516c1af0bc3, Rule::LanePairs),
     (0x2809db6c31de483d, Rule::LanePairs),
-    (0x2889c21328c69e58, Rule::LanePairs),
     (0x31d703207b51549a, Rule::LanePairs),
     (0x369cbe906ea72764, Rule::LanePairs),
     (0x466ec41d3f9d24c0, Rule::LanePairs),
@@ -36,14 +35,18 @@
     (0xf0c91b4d2578f5bf, Rule::LanePairs),
     (0xfd46520032208bed, Rule::LanePairs),
     (0x1aa247ed3653b616, Rule::LocalWaves),
+    (0x07c93bfb77fecebb, Rule::WaveWide),
     (0x0903802745985664, Rule::WaveWide),
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
     (0x12b0005a30bc18a9, Rule::WaveWide),
-    (0x2620618869072a85, Rule::WaveWide),
+    // The two shadow mask writers read whole-wave tile sums.
+    (0x2889c21328c69e58, Rule::WaveWide),
+    (0x4e816e1ef600ddcf, Rule::WaveWide),
     // CS_TransmissionVolumetrics (8x8 one-wave water transmission pass, RC9 waterline fix).
     (0x6871d6e4b3ac9a10, Rule::WaveWide),
     (0x6f225b641c5b0708, Rule::WaveWide),
     (0x7168dd781ca7efb9, Rule::WaveWide),
+    (0x888af37a584acf98, Rule::WaveWide),
     // CS_TransmissionVolumetrics_VolumePortalsOnly (8x8 one-wave water transmission pass, RC9 waterline fix).
     (0xa10179ab7eda0dc3, Rule::WaveWide),
     (0xa53a7977fe762268, Rule::WaveWide),

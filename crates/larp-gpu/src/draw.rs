@@ -8571,6 +8571,10 @@ impl State {
                 }
             }
         }
+        let program = p.stages.first().map(|s| s.shader.hash.as_str());
+        if let Some(hash) = program {
+            crate::shadow_atlas::restore_before(list, self, hash, true);
+        }
         let flicker_enabled = crate::flicker::enabled();
         if flicker_enabled {
             self.flicker_compute_writer(list, p);
@@ -8647,6 +8651,9 @@ impl State {
         self.local_dispatched += 1;
         if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
             self.raw_dispatched(list, p);
+        }
+        if let Some(hash) = program {
+            crate::shadow_atlas::unpack_after(list, self, hash);
         }
     }
 
@@ -9679,6 +9686,14 @@ impl State {
             note_dropped();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// The descriptor table bound at compute root slot `slot`: its first descriptor's address.
+    pub(crate) fn compute_table(&self, slot: usize) -> Option<u64> {
+        match self.compute.get(slot) {
+            Some(&Root::Table(handle)) => Some(handle),
+            _ => None,
         }
     }
 
@@ -14207,6 +14222,10 @@ impl State {
             }
         }
         drop(rr_guard);
+        let program = p.stages.first().filter(|_| kind == DISPATCH).map(|s| s.shader.hash.as_str());
+        if let Some(hash) = program {
+            crate::shadow_atlas::restore_before(list, self, hash, false);
+        }
         let gather = far_gather_barriers(p, kind == DISPATCH);
         if gather.before {
             crate::barriers::sync_wait(list);
@@ -14344,6 +14363,9 @@ impl State {
                     None if counter.is_none() => self.raw_dispatched(list, p),
                     None => {}
                 }
+            }
+            if let Some(hash) = program {
+                crate::shadow_atlas::unpack_after(list, self, hash);
             }
         } else {
             self.local_drawn += 1;

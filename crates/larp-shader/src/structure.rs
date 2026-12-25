@@ -1750,6 +1750,34 @@ impl<'a> Lanes<'a> {
         })
     }
 
+    /// Whether scalar operand `op` is a join that a loaded or computed number reaches. The
+    /// other edges may bring a stale lane mask: a register reused for the number in a block
+    /// that a wave with no lane there skips.
+    fn may_hold_number(&self, inst: &Inst, op: &Operand) -> bool {
+        let Operand::Scalar { code, .. } = *op else {
+            return false;
+        };
+        let mut todo: Vec<Value> = inst.read(Reg::S(code)).into_iter().collect();
+        let mut seen = HashSet::default();
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(&(b, i)) = self.phis.get(&v) {
+                todo.extend(self.p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&(b, i)) = self.defs.get(&v) {
+                let def = &self.p.blocks[b].insts[i];
+                let name = def.name();
+                if matches!(def.fields, Fields::Smem { .. })
+                    || ["s_bfe_", "s_lshl_", "s_lshr_", "s_add_", "s_sub_", "s_mul_"].iter().any(|n| name.starts_with(n))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Lane-mask meaning of a lane-width scalar operation.
     fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
@@ -1933,7 +1961,8 @@ impl<'a> Lanes<'a> {
                         }
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane. Of a register that may hold
+                // a number instead ([`Self::may_hold_number`]) it is one compare for the wave.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -1942,6 +1971,7 @@ impl<'a> Lanes<'a> {
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
                     && let [a, c] = &src[..]
+                    && !src.iter().any(|s| self.may_hold_number(inst, s))
                     && let (Some((a, _)), Some((c, _))) =
                         (self.operand(inst, a), self.operand(inst, c))
                 {

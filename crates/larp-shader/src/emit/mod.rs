@@ -415,6 +415,12 @@ pub fn flm3_fast_enabled() -> bool {
     parse_flm3_fast(val.as_deref(), host_is_amd())
 }
 
+/// Runs `f` with neither the fast floating-point flags nor the fast finite-value reasoning when
+/// `on`, else as the run is set.
+fn with_precise_fp<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    if on { with_fast_fp(FastFpMode::Off, || with_flm3_fast(false, f)) } else { f() }
+}
+
 pub fn with_flm3_fast<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&FLM3_FAST_OVR, Some(on), f)
 }
@@ -2512,7 +2518,8 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = shader::with_rt_temporal_cap(
+    let precise_fp = by_hash::current_lowering().precise_fp;
+    let l = with_precise_fp(precise_fp, || shader::with_rt_temporal_cap(
         by_hash::rt_temporal_blend_cap(c),
         by_hash::rt_spatial_filter_bypass(c),
         || {
@@ -2520,7 +2527,7 @@ fn emit_program(
                 with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || lower::lower(&parts))
             })
         },
-    )?;
+    ))?;
     let wave_size = l.wave_size;
     let static_samplers: Vec<StaticSampler> = l
         .samplers

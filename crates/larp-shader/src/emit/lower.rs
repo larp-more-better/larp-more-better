@@ -7027,6 +7027,13 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
+        for &(dword, value) in super::by_hash::current_lowering().lds_preset {
+            if dword < self.s.lds_dwords {
+                let (index, x, lds) = (self.s.m.i32(dword), self.s.m.i32(value), self.s.lds());
+                let at = self.s.m.element(self.cur, lds, index);
+                self.s.m.store(self.cur, at, x);
+            }
+        }
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
             let mask = self.host_word(RootType::Other(super::shader::USER_QUAD_MASK), 0, 0);
