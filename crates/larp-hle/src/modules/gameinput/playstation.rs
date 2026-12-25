@@ -764,11 +764,13 @@ fn hat(value: u8) -> u32 {
     }
 }
 
-/// Face buttons in the first button byte, the rest in the second and third
-/// (the PS button and the mute button have no console pad button). Both pads
+/// Face buttons in the first button byte, the rest in the second and third.
+/// The PS button has no console pad button: it is a host-only bit for the
+/// pad shortcuts, as is the DualSense's mute button (only the DualSense has
+/// one: the DualShock 4 counts frames in that byte's upper bits). Both pads
 /// lay the three bytes out alike; the DualShock 4's Share is the
 /// DualSense's Create.
-const BUTTONS: [(usize, u8, u32); 11] = [
+const BUTTONS: [(usize, u8, u32); 12] = [
     (0, 0x10, X), // square
     (0, 0x20, A), // cross
     (0, 0x40, B), // circle
@@ -780,7 +782,11 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),
     (2, 0x02, VIEW), // touchpad click
+    (2, 0x01, super::shortcuts::PS),
 ];
+/// The DualSense's mute button, in its third button byte of a full report
+/// (USB 0x01, Bluetooth 0x31); the short Bluetooth 0x01 counts frames there.
+const MUTE_BIT: u8 = 0x04;
 
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
@@ -811,7 +817,12 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
         buttons: BUTTONS
             .iter()
             .filter(|&&(byte, mask, _)| bytes[byte] & mask != 0)
-            .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit),
+            .fold(hat(bytes[0]), |all, &(_, _, bit)| all | bit)
+            | if pad == Sony::DualSense && !(bluetooth && report[0] == 0x01) && bytes[2] & MUTE_BIT != 0 {
+                super::shortcuts::MUTE
+            } else {
+                0
+            },
         left_trigger: f32::from(report[triggers]) / 255.0,
         right_trigger: f32::from(report[triggers + 1]) / 255.0,
         left_x: axis(report[sticks]),
