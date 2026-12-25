@@ -1962,6 +1962,40 @@ fn read_latency(get_latency: GetLatencyFn, device: *mut c_void) -> Option<Box<La
     (status == 0).then_some(box_res)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardRest {
+    inside_us: u64,
+    between_us: u64,
+    worked_us: u64,
+}
+
+fn card_rest(reports: &[FrameReport]) -> Option<CardRest> {
+    let mut drawn: Vec<&FrameReport> = reports.iter().filter(|r| r.gpu_start != 0 && r.gpu_end > r.gpu_start && r.gpu_active_us != 0).collect();
+    drawn.sort_unstable_by_key(|r| r.frame);
+    let mut inside: Vec<u64> = drawn.iter().map(|r| (r.gpu_end - r.gpu_start).saturating_sub(u64::from(r.gpu_active_us))).collect();
+    let mut worked: Vec<u64> = drawn.iter().map(|r| u64::from(r.gpu_active_us)).collect();
+    let mut between: Vec<u64> = drawn
+        .windows(2)
+        .filter(|pair| pair[1].frame == pair[0].frame + 1)
+        .map(|pair| pair[1].gpu_start.saturating_sub(pair[0].gpu_end))
+        .collect();
+    if between.is_empty() {
+        return None;
+    }
+    Some(CardRest {
+        inside_us: percentile_pair(&mut inside)[0],
+        between_us: percentile_pair(&mut between)[0],
+        worked_us: percentile_pair(&mut worked)[0],
+    })
+}
+
+fn card_rest_text(reports: &[FrameReport]) -> String {
+    card_rest(reports).map_or_else(String::new, |rest| {
+        let [worked, inside, between] = [rest.worked_us, rest.inside_us, rest.between_us].map(|us| us as f64 / 1e3);
+        format!("; the card worked {worked:.1} ms a frame, rested {inside:.1} ms inside it and {between:.1} ms before the next")
+    })
+}
+
 fn driver_delay() -> String {
     let reports = || {
         crate::nvapi::ensure_initialized().ok()?;
@@ -1975,8 +2009,9 @@ fn driver_delay() -> String {
             let [median, late] = found.total_driver_lat_us.map(|us| us as f64 / 1e3);
             format!(
                 "by the driver's reports of {} frames, from a tick's start to its frame's last work on the card {median:.1} ms at the \
-                 median and {late:.1} at the 95th percentile",
-                found.count
+                 median and {late:.1} at the 95th percentile{}",
+                found.count,
+                card_rest_text(&reports.frames)
             )
         },
     )
@@ -3690,6 +3725,30 @@ mod tests {
         assert_eq!(s.total_driver_lat_us, [20_400, 20_800]);
         assert_eq!(s.sleep_us, [1_000, 2_000]);
         assert!(summarize_latency_reports(&ring, 109, &[]).is_none());
+    }
+
+    #[test]
+    fn the_card_rests_where_its_work_stops_inside_a_frame_and_before_the_next_one() {
+        let zero: FrameReport = unsafe { std::mem::zeroed() };
+        let frame = |frame: u64, gpu_start: u64, gpu_end: u64, gpu_active_us: u32| FrameReport { frame, gpu_start, gpu_end, gpu_active_us, ..zero };
+        let alone = frame(10, 5_000, 33_000, 24_000);
+        let mut ring = [zero; 12];
+        ring[..5].copy_from_slice(&[
+            frame(12, 70_000, 98_000, 25_000),
+            alone,
+            frame(11, 35_000, 65_000, 26_000),
+            frame(20, 400_000, 430_000, 25_000),
+            frame(30, 800_000, 830_000, 26_000),
+        ]);
+        assert_eq!(card_rest(&ring), Some(CardRest { inside_us: 4_000, between_us: 5_000, worked_us: 25_000 }));
+        assert_eq!(
+            card_rest_text(&ring),
+            "; the card worked 25.0 ms a frame, rested 4.0 ms inside it and 5.0 ms before the next"
+        );
+        let overlapping = [frame(1, 1_000, 31_000, 30_000), frame(2, 30_500, 60_000, 29_500)];
+        assert_eq!(card_rest(&overlapping), Some(CardRest { inside_us: 0, between_us: 0, worked_us: 30_000 }));
+        assert_eq!(card_rest(&[alone]), None);
+        assert_eq!(card_rest_text(&[zero; 4]), "");
     }
 
     #[test]
