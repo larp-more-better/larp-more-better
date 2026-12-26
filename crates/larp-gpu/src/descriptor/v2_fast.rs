@@ -92,7 +92,17 @@ pub(crate) struct AtomicSlotPool {
     bits: Box<[AtomicU64]>,
     kept_mask: Box<[AtomicU64]>,
     cursor: CachePaddedCursor,
+    /// Where the next run that is packed across words is looked for ([`packs`]).
+    packed: CachePaddedCursor,
     free: AtomicU32,
+}
+
+/// Whether runs of `n` are laid end to end across words, not each within one:
+/// they do not fill a word. Kept within words, a run of 34 loses 30 slots of
+/// 64, so the pool ends when half of it is taken, and as such words never
+/// fill, the cursor stays and every search passes all of them again (#453).
+fn packs(n: u32) -> bool {
+    !64u32.is_multiple_of(n)
 }
 
 fn low_bits(len: u32) -> u64 {
@@ -118,6 +128,7 @@ impl AtomicSlotPool {
                 .collect(),
             kept_mask: (0..words).map(|_| AtomicU64::new(0)).collect(),
             cursor: CachePaddedCursor(AtomicU32::new(0)),
+            packed: CachePaddedCursor(AtomicU32::new(0)),
             free: AtomicU32::new(total),
         }
     }
@@ -134,6 +145,15 @@ impl AtomicSlotPool {
     pub(crate) fn alloc(&self, n: u32) -> Option<u32> {
         if n == 0 || n > self.total {
             return None;
+        }
+        if packs(n) {
+            // Threads at once start a run apart.
+            let from = self.packed.0.fetch_add(n, Relaxed) % self.total;
+            let start = self.alloc_run(from, n).or_else(|| self.alloc_run(0, n))?;
+            if start != from {
+                self.packed.0.store(start + n, Relaxed);
+            }
+            return Some(start);
         }
         let words = self.bits.len();
         let cursor = self.cursor.0.load(Relaxed) as usize % words;
@@ -160,7 +180,7 @@ impl AtomicSlotPool {
                         return Some(w as u32 * 64);
                     }
                 }
-                _ if n < 64 => {
+                _ => {
                     while let Some(bit) = zero_run(bits, n) {
                         let claimed = bits | (low_bits(n) << bit);
                         match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
@@ -172,15 +192,14 @@ impl AtomicSlotPool {
                         }
                     }
                 }
-                _ => break,
             }
         }
-        if n == 1 {
-            return None;
-        }
-
         // Search from the physical start so a run through the cursor is seen.
-        let mut from = 0;
+        if n == 1 { None } else { self.alloc_run(0, n) }
+    }
+
+    /// The first `n` consecutive slots free at or past `from`, taken.
+    fn alloc_run(&self, mut from: u32, n: u32) -> Option<u32> {
         while let Some(start) = self.find_run(from, n) {
             let end = start + n;
             let first = (start / 64) as usize;
@@ -420,7 +439,7 @@ mod tests {
                 scope.spawn(move || {
                     barrier.wait();
                     for turn in 0..512 {
-                        let n = [1, 16, 64, 128][(turn + worker) % 4];
+                        let n = [1, 16, 34, 64, 128][(turn + worker) % 5];
                         let at = (0..1000).find_map(|_| {
                             let found = pool.alloc(n);
                             if found.is_none() {
@@ -468,6 +487,33 @@ mod tests {
         short.mark_kept(2);
         short.clear_kept(2);
         assert_eq!(short.release_with(1, 64, |_| panic!("cleared kept bit")), 64);
+    }
+
+    /// Runs that do not fill a word are packed across words: the pool
+    /// holds as many as fit it end to end, and again once some are back.
+    #[test]
+    fn atomic_slot_pool_packs_runs_that_do_not_fill_a_word() {
+        let total = 64 * 64;
+        for n in [3, 9, 17, 34, 60, 67] {
+            let pool = AtomicSlotPool::new(total);
+            let mut taken = vec![false; total as usize];
+            let mut runs = Vec::new();
+            while let Some(at) = pool.alloc(n) {
+                for slot in &mut taken[at as usize..(at + n) as usize] {
+                    assert!(!std::mem::replace(slot, true), "overlap in the run of {n} at {at}");
+                }
+                runs.push(at);
+            }
+            assert_eq!(runs.len() as u32, total / n, "runs of {n}");
+            for &at in runs.iter().step_by(2) {
+                assert_eq!(pool.release_with(at, n, |_| {}), n);
+            }
+            for _ in runs.iter().step_by(2) {
+                assert!(pool.alloc(n).is_some(), "a run of {n} given back is found again");
+            }
+            assert_eq!(pool.alloc(n), None);
+            assert_eq!(pool.free(), total % n);
+        }
     }
 
     #[test]
