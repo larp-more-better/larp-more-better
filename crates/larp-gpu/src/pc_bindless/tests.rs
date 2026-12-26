@@ -3241,15 +3241,16 @@ fn pc_bindless_list_pages_take_a_larger_free_room_once_their_share_is_full() {
     assert!(records.reserve_list(LARGE / 2).is_none());
     drop(large);
     let live = records.live_dwords();
-    let (room, mut page) = records.reserve_list(LARGE / 2).expect("the room of a page given back");
-    assert_eq!((page.left(), records.live_dwords() - live), (LARGE, LARGE), "taken whole");
-    let (at, _) = page.take_cbv(LARGE).expect("all of it");
-    assert!(room.contains(at, LARGE) && !small.contains(at, 1));
-    let (other, _) = records.reserve_list(LARGE).expect("the other one, of its own size");
-    assert!(records.reserve_list(LARGE / 2).is_none(), "each is taken once");
-    drop((room, other, small));
+    let (room, mut page) = records.reserve_list(LARGE / 2).expect("split from the coalesced free room");
+    assert_eq!((page.left(), records.live_dwords() - live), (LARGE / 2, LARGE / 2), "split to requested size");
+    let (at, _) = page.take_cbv(LARGE / 2).expect("all of it");
+    assert!(room.contains(at, LARGE / 2) && !small.contains(at, 1));
+    let (other, _) = records.reserve_list(LARGE).expect("a full page fits in the remainder");
+    let (tail, _) = records.reserve_list(LARGE / 2).expect("the leftover half stays reusable");
+    assert!(records.reserve_list(LARGE / 2).is_none(), "share is full again");
+    drop((room, other, tail, small));
     assert_eq!(records.live_dwords(), 0);
-    assert!(records.reserve_list(LARGE).is_some() && records.reserve_list(LARGE / 2).is_some(), "rooms go back to their own sizes");
+    assert!(records.reserve_list(LARGE).is_some() && records.reserve_list(LARGE / 2).is_some(), "rooms coalesce cleanly");
 }
 
 #[test]

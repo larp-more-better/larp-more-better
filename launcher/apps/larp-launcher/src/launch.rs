@@ -328,6 +328,44 @@ fn is_overridden(cfg: &LmbConfig, key: &str) -> bool {
         .any(|name| name.trim().eq_ignore_ascii_case(key))
 }
 
+fn apply_inherited_pc_record_mib(
+    cfg: &LmbConfig,
+    vars: &mut Map<String>,
+    inherited: Option<&str>,
+) {
+    const KEY: &str = "LARP_PC_RECORD_MIB";
+    if is_overridden(cfg, KEY) {
+        return;
+    }
+    if let Some(value) = inherited.map(str::trim).filter(|s| !s.is_empty()) {
+        vars.insert(KEY.into(), value.into());
+    }
+}
+
+#[test]
+fn inherited_pc_record_mib_forwards_unless_overridden() {
+    let key = "LARP_PC_RECORD_MIB";
+    for (override_val, inherited, expected) in [
+        (None, None, None),
+        (None, Some(""), None),
+        (None, Some("   "), None),
+        (None, Some(" 256 "), Some("256")),
+        (Some("192"), Some("256"), Some("192")),
+        (Some(""), Some("256"), None),
+    ] {
+        let mut cfg = LmbConfig::default();
+        let mut vars = Map::new();
+        if let Some(val) = override_val {
+            cfg.overrides.insert(key.into(), val.into());
+            if !val.is_empty() {
+                vars.insert(key.into(), val.into());
+            }
+        }
+        apply_inherited_pc_record_mib(&cfg, &mut vars, inherited);
+        assert_eq!(vars.get(key).map(String::as_str), expected, "{override_val:?} / {inherited:?}");
+    }
+}
+
 fn absolute_text(root: &Path, path: impl AsRef<Path>) -> Result<String> {
     let path = root.join(path);
     ensure!(path.is_absolute(), "{} is not a full path", path.display());
@@ -1255,6 +1293,11 @@ fn prepare(
                 .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
         }
         let (mut vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
+        apply_inherited_pc_record_mib(
+            &cfg,
+            &mut vars,
+            std::env::var("LARP_PC_RECORD_MIB").ok().as_deref(),
+        );
         let mod_inv = mods::inventory::scan(root, &cfg, host.local.as_deref());
         let clean_launch = cfg.mods.clean_launch;
         let mods_active = mod_inv.mods_active(clean_launch);
