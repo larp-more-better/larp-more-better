@@ -172,8 +172,14 @@ fn auto_external_mfg_allowed(backend: Option<&str>, generator: Option<&str>, mul
         && !names(multiplier, &["off", "0", "1x"])
 }
 
-fn unlocker_yields_to_framewarp(framewarp: bool, explicit_dll: bool) -> bool {
-    framewarp && !explicit_dll
+/// `warp_with_fg`: Frame Warp may run in Streamline's present, which the unlocker needs.
+fn unlocker_yields_to_framewarp(framewarp: bool, warp_with_fg: bool, explicit_dll: bool) -> bool {
+    framewarp && !warp_with_fg && !explicit_dll
+}
+
+/// Only a switch that says so: unset, the unlockers stand down as the settings' default asks.
+fn warp_allowed_with_fg() -> bool {
+    std::env::var("LARP_FRAME_WARP_WITH_FG").is_ok_and(|value| sm86_requested(Some(&value), false))
 }
 
 fn proxy_stands_down_builtin(is_system: bool, external_loaded: bool) -> bool {
@@ -209,18 +215,13 @@ fn sm86_candidates(explicit: Option<PathBuf>, exe: Option<&Path>, local: Option<
     .collect()
 }
 
-fn sm86_yields_to_framewarp(framewarp: bool, warp_with_fg: bool, explicit_dll: bool) -> bool {
-    unlocker_yields_to_framewarp(framewarp, explicit_dll) && !warp_with_fg
-}
-
 fn load_sm86() -> bool {
     let explicit = std::env::var_os("LARP_SM86_FG_DLL").filter(|value| !value.is_empty()).map(PathBuf::from);
     let explicit_dll = explicit.is_some();
     if !sm86_requested(std::env::var("LARP_SM86_FG").ok().as_deref(), explicit_dll) {
         return false;
     }
-    let warp_with_fg = std::env::var("LARP_FRAME_WARP_WITH_FG").is_ok_and(|value| sm86_requested(Some(&value), false));
-    if sm86_yields_to_framewarp(larp_hle::framewarp::wanted(), warp_with_fg, explicit_dll) {
+    if unlocker_yields_to_framewarp(larp_hle::framewarp::wanted(), warp_allowed_with_fg(), explicit_dll) {
         tracing::warn!("dlssg_for_sm86 not loaded because Reflex 2 Frame Warp requires the native host-paced presenter");
         return false;
     }
@@ -431,9 +432,9 @@ fn load_mfg() -> bool {
     if !mfg_asked_with(has_proxy || explicit_dll, mode) {
         return explicit_dll && selected_adjacent;
     }
-    if unlocker_yields_to_framewarp(larp_hle::framewarp::wanted(), explicit_dll) {
+    if unlocker_yields_to_framewarp(larp_hle::framewarp::wanted(), warp_allowed_with_fg(), explicit_dll) {
         tracing::warn!(
-            "MFG Unlocker DLL not loaded because Reflex 2 Frame Warp requires the native host-paced presenter"
+            "MFG Unlocker DLL not loaded because Reflex 2 Frame Warp requires the native host-paced presenter (frame_warp_with_fg = true allows both)"
         );
         return selected_adjacent || (mode == larp_hle::mfg::Mode::Auto && adjacent.is_some());
     }
@@ -1055,16 +1056,6 @@ mod sm86_tests {
     }
 
     #[test]
-    fn it_yields_to_framewarp_unless_fg_is_allowed_or_its_dll_is_named() {
-        for with_fg in [false, true] {
-            for explicit in [false, true] {
-                assert!(!sm86_yields_to_framewarp(false, with_fg, explicit));
-                assert_eq!(sm86_yields_to_framewarp(true, with_fg, explicit), !with_fg && !explicit);
-            }
-        }
-    }
-
-    #[test]
     fn the_unlocker_is_tried_only_after_sm86_did_not_load() {
         for (loaded, adjacent, legacy) in [
             (true, true, false),
@@ -1537,11 +1528,13 @@ mod fg_choice_tests {
     }
 
     #[test]
-    fn a_found_unlocker_yields_to_framewarp_unless_its_dll_is_named() {
-        assert!(unlocker_yields_to_framewarp(true, false));
-        assert!(!unlocker_yields_to_framewarp(true, true));
-        assert!(!unlocker_yields_to_framewarp(false, false));
-        assert!(!unlocker_yields_to_framewarp(false, true));
+    fn a_found_unlocker_yields_to_framewarp_unless_fg_is_allowed_or_its_dll_is_named() {
+        for with_fg in [false, true] {
+            for explicit in [false, true] {
+                assert!(!unlocker_yields_to_framewarp(false, with_fg, explicit));
+                assert_eq!(unlocker_yields_to_framewarp(true, with_fg, explicit), !with_fg && !explicit);
+            }
+        }
     }
 
     #[test]

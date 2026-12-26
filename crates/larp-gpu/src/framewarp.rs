@@ -78,7 +78,7 @@ fn mode() -> Mode {
             Mode::Native => {
                 tracing::info!(
                     with_fg = with_fg(),
-                    "Reflex 2 Frame Warp (experimental): native host-paced backend enabled (Streamline/Skodar/XeSS-FG proxies disabled)"
+                    "Reflex 2 Frame Warp (experimental): native backend enabled (with_fg=false disables the Streamline and XeSS-FG proxies)"
                 );
             }
             Mode::Ngx => {

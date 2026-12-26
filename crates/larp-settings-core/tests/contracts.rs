@@ -335,7 +335,7 @@ fn exhaustive_pipeline_matrix_has_no_silent_noops_or_broken_fixes() {
                                             arch => panic!("unexpected unlocker architecture: {arch:?}"),
                                         };
                                         assert!(pipeline.fg_multiplier.factor() >= minimum);
-                                        assert_ne!(mode, LatencyMode::FrameWarp);
+                                        assert!(mode != LatencyMode::FrameWarp || intent.frame_warp_with_fg);
                                         assert!(caps.has_mfg_unlocker_dll);
                                     }
                                     states += 1;
@@ -712,7 +712,18 @@ fn mfg_and_warp_exclusions_and_refresh_limit_are_explicit() {
             ..
         }
     ));
+    assert_eq!(conflicting.fg_multiplier, FgMultiplier::X2);
     intent.frame_warp_with_fg = true;
+    for unlocker in [MfgUnlocker::Auto, MfgUnlocker::On] {
+        intent.mfg_unlocker = unlocker;
+        let together = resolve_pipeline(&intent, &caps);
+        assert_eq!(together.fg_multiplier, intent.fg_multiplier);
+        assert_eq!(together.mfg_unlocker.effective, "on");
+        assert_eq!(together.frame_warp.status, FeatureStatus::Active);
+    }
+    intent.mfg_unlocker = MfgUnlocker::Off;
+    assert_eq!(resolve_pipeline(&intent, &caps).fg_multiplier, FgMultiplier::X2);
+    intent.mfg_unlocker = MfgUnlocker::Auto;
     intent.vsync = true;
     caps.refresh_hz = Some(60);
     let limited = resolve_pipeline(&intent, &caps);

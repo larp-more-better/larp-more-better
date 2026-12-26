@@ -886,7 +886,7 @@ fn fg_requirements(backend: FgBackend, caps: &SystemCaps) -> Option<&'static str
 fn legacy_mfg_available(intent: &PipelineIntent, caps: &SystemCaps) -> bool {
     caps.has_mfg_unlocker_dll
         && intent.mfg_unlocker != MfgUnlocker::Off
-        && intent.latency_mode != LatencyMode::FrameWarp
+        && (intent.latency_mode != LatencyMode::FrameWarp || intent.frame_warp_with_fg)
 }
 
 fn sm86_blocker(intent: &PipelineIntent, caps: &SystemCaps) -> Option<&'static str> {
@@ -989,7 +989,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
     if unlocker_floor == 2 && !has_legacy_mfg {
         return make_off(FeatureTruth::blocked(
             &requested_text,
-            "Streamline on RTX 20/30 requires the external MFG Unlocker in bin/mfg, enabled with Frame Warp off",
+            "Streamline on RTX 20/30 requires the external MFG Unlocker in bin/mfg, enabled with Frame Warp off or allowed with FG",
             disable(),
         ));
     }
@@ -1009,7 +1009,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
             .or_else(disable);
         return make_off(FeatureTruth::blocked(
             &requested_text,
-            "Forced MFG needs a compatible unlocker DLL in bin/mfg and Frame Warp off. Use 2x",
+            "Forced MFG needs a compatible unlocker DLL in bin/mfg and Frame Warp off or allowed with FG. Use 2x",
             fix,
         ));
     }
@@ -1026,7 +1026,7 @@ fn frame_generation(intent: &PipelineIntent, caps: &SystemCaps) -> FrameGenerati
             FgBackend::DlssStreamline if mfg_needs_unlocker && !has_legacy_mfg => (
                 FgMultiplier::X2,
                 Some(
-                    "3x and higher need the MFG Unlocker enabled and Frame Warp off on RTX 40",
+                    "3x and higher need the MFG Unlocker enabled and Frame Warp off or allowed with FG on RTX 40",
                 ),
             ),
             FgBackend::DlssStreamline
@@ -1168,7 +1168,7 @@ pub fn resolve_pipeline(intent: &PipelineIntent, caps: &SystemCaps) -> Effective
     } else if intent.mfg_unlocker == MfgUnlocker::On {
         FeatureTruth::blocked(
             "on",
-            "Use Streamline at 2x or higher on RTX 20/30 or 3x or higher on RTX 40, with the unlocker available and Frame Warp off",
+            "Use Streamline at 2x or higher on RTX 20/30 or 3x or higher on RTX 40, with the unlocker available and Frame Warp off or allowed with FG",
             intent.fix(MFG, FixPatch::SetMfgUnlocker(MfgUnlocker::Off)),
         )
     } else {
