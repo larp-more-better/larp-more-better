@@ -785,6 +785,23 @@ mod tests {
     }
 
     #[test]
+    fn ada_4x_through_the_unlocker_starts_with_frame_warp_only_where_both_are_allowed() {
+        let caps = SystemCaps { nvidia_arch: NvidiaArch::Ada40, has_mfg_unlocker_dll: true, ..fail_open_caps() };
+        for (with_fg, multiplier, unlocker, warp) in [(true, "4x", "1", None), (false, "2x", "0", Some("off"))] {
+            let doc = LmbDoc::parse(&format!(
+                "[graphics]\nupscaler = 'dlss'\nfg_backend = 'dlss_streamline'\nfg_multiplier = '4x'\nlatency_mode = 'frame_warp'\nframe_warp_with_fg = {with_fg}\n"
+            ));
+            let env = env_of(&resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps));
+            let value = |var: &str| env.iter().find(|(name, _)| *name == var).map(|(_, v)| v.as_str());
+            assert_eq!(value("LARP_FG_BACKEND"), Some("streamline"));
+            assert_eq!(value("LARP_FRAME_GENERATION"), Some(multiplier));
+            assert_eq!(value("LARP_MFG_UNLOCKER"), Some(unlocker));
+            assert_eq!(value("LARP_FRAME_WARP"), warp);
+            assert_eq!(value("LARP_REFLEX"), Some("on"));
+        }
+    }
+
+    #[test]
     fn every_resolved_backend_and_multiplier_reaches_the_runtime_variables() {
         let caps = SystemCaps { nvidia_arch: NvidiaArch::Blackwell50, ..fail_open_caps() };
         let intel = SystemCaps { gpu_vendor: GpuVendor::Intel, nvidia_arch: NvidiaArch::None, ..fail_open_caps() };

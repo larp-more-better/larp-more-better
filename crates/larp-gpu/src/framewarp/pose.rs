@@ -501,11 +501,12 @@ impl Motion {
         let a = self.earlier;
         let b = self.current;
         let mut out = Prediction::default();
-        if self.cut
-            || !now.gameplay
-            || !b.input.gameplay
-            || now.first_person != b.input.first_person
-        {
+        if !now.gameplay || !b.input.gameplay {
+            out.why = Why::NoGameplay;
+            return out;
+        }
+        if self.cut || now.first_person != b.input.first_person {
+            out.why = Why::Cut;
             return out;
         }
         let frame_seconds = self.frame_seconds();
@@ -513,6 +514,7 @@ impl Motion {
         let late_us = now.time_us.saturating_sub(b.input.time_us) as f64;
         let late_elapsed = late_us / 1e6;
         if late_elapsed > 0.120 {
+            out.why = Why::Late;
             return out;
         }
         let elapsed = (late_us + (1.0 - t) * interval) / 1e6;
@@ -706,7 +708,19 @@ pub(super) const IDENTITY: [[f32; 4]; 4] = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
+/// Why a present is left alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Why {
+    /// The camera is not being turned.
+    #[default]
+    Still,
+    NoGameplay,
+    Cut,
+    Late,
+}
+
 pub(super) struct Prediction {
+    pub why: Why,
     pub matrices: Matrices,
     pub ngx_cameras: NgxCameras,
     pub active: bool,
@@ -723,6 +737,7 @@ pub(super) struct Prediction {
 impl Default for Prediction {
     fn default() -> Self {
         Self {
+            why: Why::default(),
             matrices: [IDENTITY; 3],
             ngx_cameras: [IDENTITY; 4],
             active: false,

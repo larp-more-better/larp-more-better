@@ -2216,9 +2216,12 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
             }
         }
     }
-    if doc.get_bool("graphics", "frame_warp_with_fg").unwrap_or(false) {
+    let warp_with_fg = doc.get_bool("graphics", "frame_warp_with_fg").unwrap_or(false);
+    if warp_with_fg {
         push("LARP_FRAME_WARP_WITH_FG", "1".to_owned());
     }
+    // Streamline's present warps too: only a warp without frame generation needs the native presenter.
+    let warp_alone = frame_warp_on && !warp_with_fg;
 
     if let Some(camera) = doc.get_str("graphics", "fg_camera") {
         let camera = camera.trim().to_ascii_lowercase();
@@ -2235,7 +2238,7 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         .unwrap_or_else(|| "auto".to_owned())
         .trim()
         .to_ascii_lowercase();
-    if !frame_warp_on {
+    if !warp_alone {
         match streamline.as_str() {
             "off" | "ngx" | "dlss_ngx" => push("LARP_FG_BACKEND", "ngx".to_owned()),
             "streamline" | "on" | "skodar" | "dlss_streamline" => push("LARP_FG_BACKEND", "streamline".to_owned()),
@@ -2252,7 +2255,7 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         .to_ascii_lowercase();
     match mfg.as_str() {
         "on" | "1" | "true" => {
-            if !frame_warp_on {
+            if !warp_alone {
                 push("LARP_MFG_UNLOCKER", "1".to_owned());
             } else {
                 push("LARP_MFG_UNLOCKER", "0".to_owned());
@@ -2260,7 +2263,7 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         }
         "off" | "0" | "false" => push("LARP_MFG_UNLOCKER", "0".to_owned()),
         _ => {
-            if frame_warp_on {
+            if warp_alone {
                 push("LARP_MFG_UNLOCKER", "0".to_owned());
             }
         }
@@ -2997,6 +3000,26 @@ vignette = true
         assert_eq!(menu_map.get("LARP_HDR"), Some(&"1"));
         assert_eq!(menu_map.get("LARP_HDR_PEAK_NITS"), Some(&"1400"));
         assert!(!menu_map.values().any(|value| value.contains("9EXTRA")), "{menu_map:?}");
+    }
+
+    #[test]
+    fn frame_warp_keeps_streamline_and_the_unlocker_only_with_frame_generation_allowed() {
+        for (with_fg, mfg, backend, unlocker) in [
+            (true, "auto", Some("streamline"), None),
+            (true, "on", Some("streamline"), Some("1")),
+            (true, "off", Some("streamline"), Some("0")),
+            (false, "auto", None, Some("0")),
+            (false, "on", None, Some("0")),
+        ] {
+            let doc = LmbDocument::parse(&format!(
+                "[graphics]\nfg_backend = \"dlss_streamline\"\nframe_warp = \"on\"\nframe_warp_with_fg = {with_fg}\nmfg_unlocker = \"{mfg}\"\n"
+            ));
+            let plan = build_startup_plan(&doc, false);
+            let got = |var: &str| plan.menu_vars.iter().find(|(k, _)| *k == var).map(|(_, v)| v.as_str());
+            assert_eq!((got("LARP_FG_BACKEND"), got("LARP_MFG_UNLOCKER")), (backend, unlocker), "{with_fg} {mfg}");
+            assert_eq!(got("LARP_FRAME_WARP"), Some("on"));
+            assert_eq!(got("LARP_FRAME_WARP_WITH_FG"), with_fg.then_some("1"));
+        }
     }
 
     #[test]
