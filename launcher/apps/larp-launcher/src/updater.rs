@@ -1714,6 +1714,30 @@ fn old_backup_path(exe: &Path) -> PathBuf {
     exe.with_file_name(name)
 }
 
+fn is_dll_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
+fn is_in_use_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(5) | Some(32))
+        })
+    })
+}
+
+fn files_identical(a: &Path, b: &Path) -> Result<bool> {
+    let (ma, mb) = (fs::metadata(a)?, fs::metadata(b)?);
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    Ok(hash_reader(&mut fa)? == hash_reader(&mut fb)?)
+}
+
 fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) else {
         return false;
@@ -2193,25 +2217,65 @@ where
     paths.sort();
     report.plan = plan_native_update(root, &files, &paths)?;
 
-    // Determine whether one of the target files is the currently running launcher binary.
-    let mut self_rel: Option<PathBuf> = None;
+    // Skip non-manifest files whose contents already match disk (avoids failing on locked
+    // but byte-identical DLLs such as `D3D12\D3D12Core.dll` or `SDL3.dll`).
+    let mut unchanged_rels: BTreeSet<PathBuf> = BTreeSet::new();
     for rel in &paths {
+        if retired.contains(rel) || is_version_manifest_rel(rel) {
+            continue;
+        }
+        let staged = inside(&files, rel)?;
+        let dst = update_target(root, rel)?;
+        if dst.is_file() && files_identical(&staged, &dst)? {
+            unchanged_rels.insert(rel.clone());
+        }
+    }
+    let swap_paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|rel| !unchanged_rels.contains(*rel))
+        .cloned()
+        .collect();
+
+    // Determine whether one of the target files is the currently running launcher binary
+    // or a changed DLL currently loaded in memory (which must be rotated via `.old` rename).
+    let mut self_rel: Option<PathBuf> = None;
+    let mut in_use_rels: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in &swap_paths {
         let dst = update_target(root, rel)?;
         let is_self = running_exe.is_some_and(|run| paths_refer_to_same_file(&dst, run));
         if is_self {
             self_rel = Some(rel.clone());
         }
-        preflight_target(&dst, is_self)?;
-        if is_self {
-            let old_exe = old_backup_path(&dst);
-            if old_exe.try_exists()? {
-                fs::remove_file(&old_exe).with_context(|| {
-                    format!(
-                        "Cannot clear previous launcher backup {}",
-                        old_exe.display()
-                    )
-                })?;
+        match preflight_target(&dst, is_self) {
+            Ok(()) => {
+                if is_self {
+                    let old_exe = old_backup_path(&dst);
+                    if old_exe.try_exists()? {
+                        fs::remove_file(&old_exe).with_context(|| {
+                            format!(
+                                "Cannot clear previous launcher backup {}",
+                                old_exe.display()
+                            )
+                        })?;
+                    }
+                }
             }
+            Err(err)
+                if !is_self
+                    && !retired.contains(rel)
+                    && is_dll_path(&dst)
+                    && is_in_use_error(&err) =>
+            {
+                preflight_target(&dst, true)?;
+                let old_dll = old_backup_path(&dst);
+                if old_dll.try_exists()? {
+                    fs::remove_file(&old_dll).with_context(|| {
+                        format!("Cannot clear previous DLL backup {}", old_dll.display())
+                    })?;
+                }
+                in_use_rels.insert(rel.clone());
+            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -2225,7 +2289,7 @@ where
 
     // Order swaps: ordinary files first, then running launcher via `.old` rename,
     // and `bin/version.json` LAST so an interrupted update never advertises the new version.
-    let mut ordered_paths: Vec<PathBuf> = paths
+    let mut ordered_paths: Vec<PathBuf> = swap_paths
         .iter()
         .filter(|rel| self_rel.as_ref() != Some(*rel) && !is_version_manifest_rel(rel))
         .cloned()
@@ -2233,7 +2297,7 @@ where
     if let Some(sr) = &self_rel {
         ordered_paths.push(sr.clone());
     }
-    for rel in &paths {
+    for rel in &swap_paths {
         if self_rel.as_ref() != Some(rel) && is_version_manifest_rel(rel) {
             ordered_paths.push(rel.clone());
         }
@@ -2297,6 +2361,7 @@ where
     let pending_files = pending.join("files");
     let pending_before = pending.join("before");
     let mut applied_non_self: Vec<PathBuf> = Vec::new();
+    let mut in_use_swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut self_swap: Option<(PathBuf, PathBuf)> = None;
 
     let swap_result: Result<()> = (|| {
@@ -2311,6 +2376,14 @@ where
                     format!("Back up running launcher to {}", old_exe.display())
                 })?;
                 self_swap = Some((dst.clone(), old_exe.clone()));
+                install_fn(&src, &dst)
+                    .with_context(|| format!("Install updated {}", dst.display()))?;
+            } else if in_use_rels.contains(rel) {
+                let old_dll = old_backup_path(&dst);
+                install_fn(&dst, &old_dll).with_context(|| {
+                    format!("Back up in-use DLL to {}", old_dll.display())
+                })?;
+                in_use_swaps.push((dst.clone(), old_dll));
                 install_fn(&src, &dst)
                     .with_context(|| format!("Install updated {}", dst.display()))?;
             } else if retired.contains(rel) {
@@ -2344,6 +2417,14 @@ where
                     }
                     Err(re) => rollback_errs.push(format!("resolve launcher backup: {re:#}")),
                 }
+            }
+        }
+        // Roll back any rotated in-use DLLs in reverse order.
+        for (dst, old_dll) in in_use_swaps.iter().rev() {
+            if old_dll.try_exists().unwrap_or(false)
+                && let Err(re) = restore_fn(old_dll, dst)
+            {
+                rollback_errs.push(format!("restore {}: {re}", dst.display()));
             }
         }
         // Roll back every replaced non-self file and remove newly added files, tracking all errors.
@@ -2402,6 +2483,20 @@ pub fn cleanup_old_binaries(root: &Path) {
         && canon_cur.parent() == Some(canon_root.as_path())
     {
         candidates.insert(old_backup_path(&root.join(cur.file_name().unwrap())));
+    }
+    for dir in [root.to_path_buf(), root.join("D3D12")] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().is_some_and(|n| {
+                    n.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".dll.old")
+                }) {
+                    candidates.insert(path);
+                }
+            }
+        }
     }
     for path in candidates {
         if !path.is_file() {
@@ -4491,6 +4586,96 @@ profile = "ps5-pro"
 "#
         );
         assert!(available_rollback(root).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_loaded_dll_is_skipped_without_failing_preflight() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("D3D12"))?;
+        fs::create_dir_all(root.join("bin"))?;
+        let dll = root.join("D3D12/D3D12Core.dll");
+        let dll_bytes = b"d3d12core-identical-payload";
+        fs::write(&dll, dll_bytes)?;
+        fs::write(root.join("bin/version.json"), br#"{"version":"v0.9.0"}"#)?;
+
+        // Hold D3D12Core.dll open with read-only sharing (simulates a DLL loaded by the launcher).
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1 | 0x4); // FILE_SHARE_READ | FILE_SHARE_DELETE
+        }
+        let _held = opts.open(&dll)?;
+
+        let zip_bytes = make_zip(&[
+            ("D3D12/D3D12Core.dll", dll_bytes.as_slice()),
+            ("bin/version.json", br#"{"version":"v0.9.1"}"#.as_slice()),
+        ])?;
+        let mut cursor = std::io::Cursor::new(zip_bytes);
+        let report = apply_staged_update_reader(
+            root,
+            &mut cursor,
+            None,
+            None,
+            None,
+            replace_staged_file,
+            replace_staged_file,
+        )?;
+        assert_eq!(report.files_updated, 1);
+        assert_eq!(fs::read(&dll)?, dll_bytes);
+        assert_eq!(
+            fs::read(root.join("bin/version.json"))?,
+            br#"{"version":"v0.9.1"}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changed_in_use_dll_rotates_to_old_and_cleans_up_on_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir_all(root.join("D3D12"))?;
+        fs::create_dir_all(root.join("bin"))?;
+        let dll = root.join("D3D12/D3D12Core.dll");
+        fs::write(&dll, b"old-d3d12core")?;
+        fs::write(root.join("bin/version.json"), br#"{"version":"v0.9.0"}"#)?;
+
+        // Hold D3D12Core.dll open with FILE_SHARE_READ | FILE_SHARE_DELETE so
+        // GENERIC_WRITE | DELETE preflight fails, while renaming to `.old` succeeds on Windows.
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1 | 0x4);
+        }
+        let held = opts.open(&dll)?;
+
+        let zip_bytes = make_zip(&[
+            ("D3D12/D3D12Core.dll", b"new-d3d12core".as_slice()),
+            ("bin/version.json", br#"{"version":"v0.9.1"}"#.as_slice()),
+        ])?;
+        let mut cursor = std::io::Cursor::new(zip_bytes);
+        let report = apply_staged_update_reader(
+            root,
+            &mut cursor,
+            None,
+            None,
+            None,
+            replace_staged_file,
+            replace_staged_file,
+        )?;
+        assert_eq!(report.files_updated, 2);
+        assert_eq!(fs::read(&dll)?, b"new-d3d12core");
+        let old_dll = root.join("D3D12/D3D12Core.dll.old");
+        assert!(old_dll.is_file());
+        assert_eq!(fs::read(&old_dll)?, b"old-d3d12core");
+        drop(held);
+        cleanup_old_binaries(root);
+        assert!(!old_dll.exists());
         Ok(())
     }
 }
