@@ -7,8 +7,8 @@ use larp_ui::views::Painter;
 
 use crate::achievements::{
     ACHIEVEMENT_TOAST_FADE_S, ACHIEVEMENT_TOAST_HOLD_S, ACHIEVEMENT_TOAST_QUEUE_CAP,
-    AchievementFilter, AchievementNotice, AchievementSettingsView, AchievementsSnapshot,
-    MAX_ACHIEVEMENTS,
+    AchievementFilter, AchievementNotice, AchievementSettingsView, AchievementSort,
+    AchievementsSnapshot, MAX_ACHIEVEMENTS,
 };
 use crate::anim::Anim;
 use crate::bundle;
@@ -50,18 +50,20 @@ pub mod node {
     pub const ACH_FILTER_ALL: u32 = 220;
     pub const ACH_FILTER_UNLOCKED: u32 = 221;
     pub const ACH_FILTER_LOCKED: u32 = 222;
+    pub const ACH_FILTER_RARE: u32 = 223;
     pub const ACH_CTRL_TOASTS: u32 = 224;
     pub const ACH_CTRL_SOUND: u32 = 225;
     pub const ACH_CTRL_VOLUME: u32 = 226;
     pub const ACH_CTRL_POSITION: u32 = 227;
     pub const ACH_CTRL_SECRETS: u32 = 228;
     pub const ACH_CTRL_TEST_TOAST: u32 = 229;
+    pub const ACH_SORT: u32 = 230;
     pub const ACH_ROW_BASE: u32 = 1000;
 }
 
 const ACH_CTRL_COUNT: usize = 6;
 
-const _: () = assert!(node::ACH_CTRL_TEST_TOAST < node::ROW_BASE);
+const _: () = assert!(node::ACH_SORT < node::ROW_BASE);
 const _: () = assert!(node::ROW_BASE + SETTING_COUNT as u32 <= node::ACH_ROW_BASE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +366,7 @@ pub struct OverlayShell {
     ach_toast: AchToastState,
     achievements: AchievementsSnapshot,
     ach_filter: AchievementFilter,
+    ach_sort: AchievementSort,
     ach_scroll_px: f32,
     ach_scroll_manual: bool,
 }
@@ -435,6 +438,7 @@ impl OverlayShell {
             ach_toast: AchToastState::new(t),
             achievements: AchievementsSnapshot::default(),
             ach_filter: AchievementFilter::All,
+            ach_sort: AchievementSort::Default,
             ach_scroll_px: 0.0,
             ach_scroll_manual: false,
         }
@@ -481,6 +485,10 @@ impl OverlayShell {
 
     pub fn achievement_filter(&self) -> AchievementFilter {
         self.ach_filter
+    }
+
+    pub fn achievement_sort(&self) -> AchievementSort {
+        self.ach_sort
     }
 
     pub fn achievement_toast(&self) -> Option<AchievementNotice> {
@@ -1222,6 +1230,17 @@ impl OverlayShell {
         self.clamp_focus(t, true);
     }
 
+    fn set_ach_sort(&mut self, sort: AchievementSort, t: f64) {
+        if self.ach_sort == sort {
+            return;
+        }
+        self.ach_sort = sort;
+        self.ach_scroll_px = 0.0;
+        self.ach_scroll_manual = false;
+        self.relayout();
+        self.clamp_focus(t, true);
+    }
+
     fn edit_ach_settings(
         &mut self,
         t: f64,
@@ -1418,7 +1437,9 @@ impl OverlayShell {
             Action::PrevTab => self.step_tab(-1, t),
             Action::NextTab => self.step_tab(1, t),
             Action::FixOrUndo => {
-                if self.truth().first_fix().is_some() {
+                if self.tab == Tab::Achievements {
+                    self.set_ach_sort(self.ach_sort.step(1), t);
+                } else if self.truth().first_fix().is_some() {
                     self.auto_fix(t, host);
                 } else if self.undo_available() {
                     self.undo_fix(t, host);
@@ -1531,6 +1552,14 @@ impl OverlayShell {
             node::ACH_FILTER_LOCKED => {
                 self.set_focus(0, t, false);
                 self.set_ach_filter(AchievementFilter::Locked, t);
+            }
+            node::ACH_FILTER_RARE => {
+                self.set_focus(0, t, false);
+                self.set_ach_filter(AchievementFilter::Rare, t);
+            }
+            node::ACH_SORT => {
+                self.set_focus(0, t, false);
+                self.set_ach_sort(self.ach_sort.step(1), t);
             }
             node::ACH_CTRL_TOASTS => {
                 self.set_focus(self.ach_ctrl_base(), t, false);
@@ -1734,6 +1763,7 @@ impl OverlayShell {
             prewarm: self.prewarm.view(t, self.reduce_motion()),
             achievements_enabled: self.achievements_enabled(),
             ach_filter: self.ach_filter,
+            ach_sort: self.ach_sort,
             ach_scroll_px: self.ach_scroll_px,
             ach_scroll_manual: self.ach_scroll_manual,
             ach_toast: self.ach_toast.current,
@@ -4067,7 +4097,8 @@ mod tests {
     #[test]
     fn achievements_tab_respects_enabled_filters_settings_and_test_toast() {
         use crate::achievements::{
-            AchievementFilter, AchievementRowView, AchievementSettingsView, AchievementTier,
+            AchievementFilter, AchievementRowView, AchievementSettingsView, AchievementSort,
+            AchievementTier,
             AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
         };
         use crate::line::Line;
@@ -4097,6 +4128,7 @@ mod tests {
             max_value: 1,
             hidden: true,
             imported: false,
+            global_rarity_bp: 9952,
             unlocked_date: Line::format(format_args!("2026-12-17")),
         };
         snap.rows[1] = AchievementRowView {
@@ -4109,6 +4141,7 @@ mod tests {
             max_value: 250,
             hidden: false,
             imported: false,
+            global_rarity_bp: 107,
             unlocked_date: Line::new(),
         };
         snap.rows[2] = AchievementRowView {
@@ -4121,6 +4154,7 @@ mod tests {
             max_value: 1,
             hidden: true,
             imported: false,
+            global_rarity_bp: 1823,
             unlocked_date: Line::new(),
         };
         snap.len = 3;
@@ -4132,14 +4166,25 @@ mod tests {
         assert_eq!(r.shell.tab(), Tab::Achievements);
         r.build();
 
-        // Filter bar starts at focus 0: Right cycles All -> Unlocked -> Locked -> All.
+        // Filter bar starts at focus 0: Right cycles All -> Unlocked -> Locked -> Rare -> All.
         assert_eq!(r.shell.achievement_filter(), AchievementFilter::All);
         r.pad(PadButton::DpadRight);
         assert_eq!(r.shell.achievement_filter(), AchievementFilter::Unlocked);
         r.pad(PadButton::DpadRight);
         assert_eq!(r.shell.achievement_filter(), AchievementFilter::Locked);
         r.pad(PadButton::DpadRight);
+        assert_eq!(r.shell.achievement_filter(), AchievementFilter::Rare);
+        r.pad(PadButton::DpadRight);
         assert_eq!(r.shell.achievement_filter(), AchievementFilter::All);
+
+        // X cycles rarity sort on the Achievements tab: Default -> Rarest -> Common -> Default.
+        assert_eq!(r.shell.achievement_sort(), AchievementSort::Default);
+        r.pad(PadButton::X);
+        assert_eq!(r.shell.achievement_sort(), AchievementSort::Rarest);
+        r.pad(PadButton::X);
+        assert_eq!(r.shell.achievement_sort(), AchievementSort::Common);
+        r.pad(PadButton::X);
+        assert_eq!(r.shell.achievement_sort(), AchievementSort::Default);
 
         // Navigate down past 3 rows into settings strip: Toasts, Sound, Volume, Position, Secrets, Test Toast.
         for _ in 0..4 {

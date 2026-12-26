@@ -18,7 +18,8 @@ pub mod truth;
 
 pub use achievements::{
     AchievementFilter, AchievementNotice, AchievementRowView, AchievementSettingsView,
-    AchievementTier, AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
+    AchievementSort, AchievementTier, AchievementToastPosition, AchievementToastsMode,
+    AchievementsSnapshot,
 };
 pub use bundle::BundleNotice;
 pub use host::{DisplayInfo, GamePauseState, HostError, OverlayHost, ToastKind};

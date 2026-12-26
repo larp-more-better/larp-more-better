@@ -8,6 +8,8 @@ pub const ACHIEVEMENT_TOAST_HOLD_S: f64 = 4.5;
 pub const ACHIEVEMENT_TOAST_FADE_S: f64 = 0.35;
 /// Capacity of the in-shell FIFO achievement toast ring buffer.
 pub const ACHIEVEMENT_TOAST_QUEUE_CAP: usize = 16;
+/// Global unlock share threshold below which an achievement counts as Rare (`< 10.0%`).
+pub const RARE_THRESHOLD_BP: u16 = 1_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AchievementTier {
@@ -133,16 +135,18 @@ pub enum AchievementFilter {
     All,
     Unlocked,
     Locked,
+    Rare,
 }
 
 impl AchievementFilter {
-    pub const ALL: [Self; 3] = [Self::All, Self::Unlocked, Self::Locked];
+    pub const ALL: [Self; 4] = [Self::All, Self::Unlocked, Self::Locked, Self::Rare];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::Unlocked => "Unlocked",
             Self::Locked => "Locked",
+            Self::Rare => "Rare",
         }
     }
 
@@ -151,6 +155,39 @@ impl AchievementFilter {
             Self::All => 0,
             Self::Unlocked => 1,
             Self::Locked => 2,
+            Self::Rare => 3,
+        };
+        Self::ALL[(idx + delta).rem_euclid(4) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AchievementSort {
+    /// The catalog's default ID order (with Mythic/Completionist last).
+    #[default]
+    Default,
+    /// Lowest global player unlock share first.
+    Rarest,
+    /// Highest global player unlock share first.
+    Common,
+}
+
+impl AchievementSort {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Rarest, Self::Common];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Rarest => "Rarest",
+            Self::Common => "Common",
+        }
+    }
+
+    pub const fn step(self, delta: i32) -> Self {
+        let idx = match self {
+            Self::Default => 0,
+            Self::Rarest => 1,
+            Self::Common => 2,
         };
         Self::ALL[(idx + delta).rem_euclid(3) as usize]
     }
@@ -219,6 +256,8 @@ pub struct AchievementRowView {
     pub max_value: u32,
     pub hidden: bool,
     pub imported: bool,
+    /// Global player unlock share in basis points (`0.01%` units, e.g. `3543` = `35.4%`; `0` = unavailable).
+    pub global_rarity_bp: u16,
     pub unlocked_date: Line<24>,
 }
 
@@ -234,6 +273,7 @@ impl Default for AchievementRowView {
             max_value: 1,
             hidden: false,
             imported: false,
+            global_rarity_bp: 0,
             unlocked_date: Line::new(),
         }
     }
@@ -246,6 +286,24 @@ impl AchievementRowView {
 
     pub const fn masked(&self, hide_secrets: bool) -> bool {
         hide_secrets && self.hidden && !self.unlocked()
+    }
+
+    pub const fn has_global_rarity(&self) -> bool {
+        self.global_rarity_bp > 0
+    }
+
+    pub const fn is_globally_rare(&self) -> bool {
+        self.global_rarity_bp > 0 && self.global_rarity_bp < RARE_THRESHOLD_BP
+    }
+
+    /// Formats the global player unlock percentage with one decimal place (e.g. `35.4%`),
+    /// or empty when no public rarity figure is available.
+    pub fn global_rarity_label(&self) -> Line<12> {
+        if self.global_rarity_bp == 0 {
+            return Line::new();
+        }
+        let tenths = (u32::from(self.global_rarity_bp) + 5) / 10;
+        Line::format(format_args!("{}.{}%", tenths / 10, tenths % 10))
     }
 
     pub fn current_value(&self) -> u32 {
@@ -296,6 +354,7 @@ impl AchievementsSnapshot {
             AchievementFilter::All => true,
             AchievementFilter::Unlocked => row.unlocked(),
             AchievementFilter::Locked => !row.unlocked(),
+            AchievementFilter::Rare => row.is_globally_rare(),
         }
     }
 
@@ -313,11 +372,101 @@ impl AchievementsSnapshot {
             .nth(index)
     }
 
+    /// Returns indices into `self.rows()` matching `filter`, ordered by `sort`,
+    /// without heap allocation. Rows lacking a global rarity figure stay at the
+    /// end under `Rarest` and `Common`.
+    pub fn sorted_filtered_indices(
+        &self,
+        filter: AchievementFilter,
+        sort: AchievementSort,
+    ) -> ([usize; MAX_ACHIEVEMENTS], usize) {
+        let rows = self.rows();
+        let mut out = [0usize; MAX_ACHIEVEMENTS];
+        let mut n = 0usize;
+        for (i, row) in rows.iter().enumerate() {
+            if Self::matches_filter(row, filter) && n < MAX_ACHIEVEMENTS {
+                out[n] = i;
+                n += 1;
+            }
+        }
+        let slice = &mut out[..n];
+        match sort {
+            AchievementSort::Default => {}
+            AchievementSort::Rarest => {
+                slice.sort_by_key(|&i| {
+                    let r = &rows[i];
+                    let missing = u8::from(!r.has_global_rarity());
+                    (missing, r.global_rarity_bp, i)
+                });
+            }
+            AchievementSort::Common => {
+                slice.sort_by_key(|&i| {
+                    let r = &rows[i];
+                    let missing = u8::from(!r.has_global_rarity());
+                    (missing, std::cmp::Reverse(r.global_rarity_bp), i)
+                });
+            }
+        }
+        (out, n)
+    }
+
     pub fn unlocked_count(&self) -> usize {
         self.rows().iter().filter(|r| r.unlocked()).count()
     }
 
     pub fn locked_count(&self) -> usize {
         self.rows().iter().filter(|r| !r.unlocked()).count()
+    }
+
+    pub fn rare_count(&self) -> usize {
+        self.rows().iter().filter(|r| r.is_globally_rare()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_with_rarity(id: u32, rarity_bp: u16, unlocked: bool) -> AchievementRowView {
+        AchievementRowView {
+            id,
+            percent: if unlocked { 100 } else { 0 },
+            global_rarity_bp: rarity_bp,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn global_rarity_formats_with_one_decimal() {
+        assert_eq!(row_with_rarity(1, 9952, false).global_rarity_label().as_str(), "99.5%");
+        assert_eq!(row_with_rarity(13, 63, false).global_rarity_label().as_str(), "0.6%");
+        assert_eq!(row_with_rarity(14, 107, false).global_rarity_label().as_str(), "1.1%");
+        assert_eq!(row_with_rarity(15, 497, false).global_rarity_label().as_str(), "5.0%");
+        assert_eq!(row_with_rarity(1000, 0, false).global_rarity_label().as_str(), "");
+    }
+
+    #[test]
+    fn rare_filter_and_rarity_sort_order_rows_cleanly() {
+        let mut snap = AchievementsSnapshot::default();
+        snap.rows[0] = row_with_rarity(1, 9952, true);
+        snap.rows[1] = row_with_rarity(13, 63, false);
+        snap.rows[2] = row_with_rarity(15, 497, true);
+        snap.rows[3] = row_with_rarity(1000, 0, false);
+        snap.len = 4;
+
+        assert_eq!(snap.rare_count(), 2);
+        assert_eq!(snap.filtered_count(AchievementFilter::Rare), 2);
+
+        let (rarest, n) = snap.sorted_filtered_indices(AchievementFilter::All, AchievementSort::Rarest);
+        assert_eq!(n, 4);
+        assert_eq!(&rarest[..n], &[1, 2, 0, 3]); // 0.6%, 5.0%, 99.5%, unranked
+
+        let (common, n) = snap.sorted_filtered_indices(AchievementFilter::All, AchievementSort::Common);
+        assert_eq!(n, 4);
+        assert_eq!(&common[..n], &[0, 2, 1, 3]); // 99.5%, 5.0%, 0.6%, unranked
+
+        let (rare_only, n) = snap.sorted_filtered_indices(AchievementFilter::Rare, AchievementSort::Rarest);
+        assert_eq!(n, 2);
+        assert_eq!(&rare_only[..n], &[1, 2]);
     }
 }

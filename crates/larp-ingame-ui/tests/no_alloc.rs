@@ -366,6 +366,7 @@ fn achievements_toast_queue_and_tab_never_allocate_once_warmed() {
         max_value: 250,
         hidden: false,
         imported: false,
+        global_rarity_bp: 107,
         unlocked_date: Line::format(format_args!("2026-12-17")),
     };
     snap.len = 1;
