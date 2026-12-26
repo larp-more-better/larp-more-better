@@ -775,6 +775,63 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
     }
 }
 
+/// What the title's squared distances are multiplied by at every streamed
+/// texture's band choice ([`stream_distance`]), an f32's bits.
+static STREAM_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+/// The factor on the squared distance the title chooses a streamed
+/// texture's band by, 1.0 where nothing changes.
+///
+/// The title's band thresholds grow with the pixels of the view it renders.
+/// It has a term that takes its upscaler back out (`exp2` of minus the mip
+/// bias, squared), but its texture streaming quality sets the switch that
+/// holds that term at 1 (byte at title+0x71287F0, set by title+0x21F9697 at
+/// every quality of 0 and up, cleared nowhere). So behind an upscaler each
+/// level is let go at a distance shorter by the render scale, while the
+/// samplers' bias asks for a finer one that is not there. The render
+/// scale squared (thresholds and distances are both squared) puts the bands
+/// where the same output without an upscaler has them, never farther.
+pub fn stream_distance() -> f32 {
+    f32::from_bits(STREAM_DISTANCE.load(Relaxed))
+}
+
+/// The least memory of a card whose streamed textures follow the output
+/// unasked: 12 GB cards report somewhat less than 12 GiB.
+const OUTPUT_DETAIL_CARD: u64 = 11 << 30;
+
+/// `LARP_STREAM_OUTPUT_DETAIL`: on, off, or by the card's memory (`None`).
+fn parse_output_detail(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    larp_core::switch::word_in("LARP_STREAM_OUTPUT_DETAIL", value, &["0", "off", "false", "no", "1", "on", "true", "yes"])
+        .map(|word| !matches!(word, "0" | "off" | "false" | "no"))
+}
+
+fn stream_distance_for(asked: Option<bool>, dedicated: u64, render_scale: f32) -> f32 {
+    let on = asked.unwrap_or(dedicated >= OUTPUT_DETAIL_CARD);
+    if on && render_scale > 0.0 && render_scale < 1.0 {
+        // A third is the smallest scale the upscalers take.
+        render_scale.max(1.0 / 3.0).powi(2)
+    } else {
+        1.0
+    }
+}
+
+/// Sets [`stream_distance`] for the frame that begins (`crate::frame`).
+pub(crate) fn stream_distance_tick() {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| parse_output_detail(std::env::var_os("LARP_STREAM_OUTPUT_DETAIL").as_deref()));
+    let scale = crate::dlss::current_render_scale();
+    let bits = stream_distance_for(*ASKED, crate::heaps::dedicated(), scale).to_bits();
+    if STREAM_DISTANCE.load(Relaxed) != bits {
+        STREAM_DISTANCE.store(bits, Relaxed);
+        tracing::info!(
+            render_scale = scale,
+            factor = f32::from_bits(bits),
+            "card memory: streamed texture detail follows the output's size where the factor is below 1 \
+             (LARP_STREAM_OUTPUT_DETAIL)"
+        );
+    }
+}
+
 /// The streaming pressure: how far the streamed textures are thinned below
 /// the title's choice, by distance ([`adaptive_drop`]), so the title's
 /// streamed pool and the card hold what is near and needed now.
@@ -2885,6 +2942,42 @@ mod pressure_tests {
         }
         assert_eq!(level_on.load(Relaxed), 1);
         assert_eq!(wakes_on, 1, "pressure step-up must wake proactive VRAM trimmer");
+    }
+
+    #[test]
+    fn streamed_detail_follows_the_output_only_behind_an_upscaler() {
+        use super::{parse_output_detail, stream_distance_for};
+        use std::ffi::OsStr;
+        const GB: u64 = 1 << 30;
+        // Without an upscaler, or with a scale that is none, the title's own distances to the bit.
+        for scale in [1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            for asked in [None, Some(false), Some(true)] {
+                assert_eq!(stream_distance_for(asked, 24 * GB, scale), 1.0, "{asked:?} {scale}");
+            }
+        }
+        // By the card's memory unless asked; a 12 GB card reports less than 12 GiB.
+        assert_eq!(stream_distance_for(None, 0, 0.5), 1.0);
+        assert_eq!(stream_distance_for(None, 8 * GB, 0.5), 1.0);
+        assert_eq!(stream_distance_for(None, 12 * GB - (300 << 20), 0.5), 0.25);
+        assert_eq!(stream_distance_for(Some(true), 8 * GB, 0.5), 0.25);
+        assert_eq!(stream_distance_for(Some(false), 24 * GB, 0.5), 1.0);
+        assert_eq!(stream_distance_for(Some(true), 0, 0.01), (1.0f32 / 3.0).powi(2));
+        // The thresholds shrink with the rendered pixels; the factor gives the unscaled view's
+        // bands back at every distance, never a finer one.
+        let band = |d2: f32, pixels: f32| [1.0, 4.0, 16.0].iter().position(|t| t * pixels > d2).unwrap_or(3);
+        for scale in [0.5f32, 0.58, 2.0 / 3.0, 0.77, 0.9] {
+            let factor = stream_distance_for(Some(true), 0, scale);
+            let mut coarser_before = 0;
+            for step in 0..200 {
+                let d2 = (step as f32 * 0.025 + 0.013).powi(2);
+                assert_eq!(band(d2 * factor, scale * scale), band(d2, 1.0), "{scale} {d2}");
+                coarser_before += u32::from(band(d2, scale * scale) > band(d2, 1.0));
+            }
+            assert!(coarser_before > 0, "{scale}");
+        }
+        for (word, want) in [(None, None), (Some("1"), Some(true)), (Some("on"), Some(true)), (Some("0"), Some(false)), (Some("off"), Some(false))] {
+            assert_eq!(parse_output_detail(word.map(OsStr::new)), want, "{word:?}");
+        }
     }
 
     #[test]

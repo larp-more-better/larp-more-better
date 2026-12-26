@@ -4197,6 +4197,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail or the streaming pressure
 /// asks for at that band (`larp_hle::cardmem::band_drop`), at least 0.
+/// Behind an upscaler the distance is taken as the output's view has it
+/// (`larp_hle::cardmem::stream_distance`).
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -4210,7 +4212,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
