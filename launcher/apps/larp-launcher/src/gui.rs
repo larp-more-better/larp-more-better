@@ -1673,7 +1673,17 @@ impl AppState {
             _ => &[],
         }
     }
+    fn gyro_visible(&self, i: usize) -> bool {
+        let row = ROWS[i];
+        !row.key.starts_with("gyro_") || row.key == "gyro_mode" || matches!(
+            self.settings.get("controls", "gyro_mode").and_then(|v| v.as_str()),
+            Some("always" | "aiming" | "on_foot")
+        )
+    }
     fn visible(&self, i: usize) -> bool {
+        if !self.gyro_visible(i) {
+            return false;
+        }
         (self.show_advanced || ROWS[i].common())
             && (self.raw_tweaks || ROWS[i].section != Section::Raw)
     }
@@ -1744,7 +1754,7 @@ impl AppState {
                 .iter()
                 .enumerate()
                 .filter(|(i, row)| {
-                    if row.section != section {
+                    if row.section != section || !self.gyro_visible(*i) {
                         return false;
                     }
                     if query.is_empty() {
@@ -1895,6 +1905,7 @@ impl AppState {
                     .iter()
                     .position(|(v, _)| v.eq_ignore_ascii_case(&current))
                 {
+                    Some(at) if row.is_gyro_sensitivity() => (at as i32 + dir).clamp(0, count - 1),
                     Some(at) => (at as i32 + dir).rem_euclid(count),
                     None if dir > 0 => 0,
                     None => count - 1,

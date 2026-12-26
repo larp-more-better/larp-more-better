@@ -723,6 +723,11 @@ fn rows(p: &mut Painter, v: &View, x: f32, right: f32, scroll: f32) {
             _ if locked || disabled_reason.is_some() => {
                 p.text_right(value_label(v, id), right, cy + 6.0, ty::LABEL, vd::TEXT_TERTIARY, false);
             }
+            Control::Action => {
+                let caption = crate::gyro::calibration_label();
+                let left = p.text_right(caption, right, cy + 6.0, ty::LABEL, value_color, false);
+                p.hit(n, Part::Button, Rect::new(left - ARROW_PAD, row.y, right - left + 2.0 * ARROW_PAD, row.h));
+            }
             Control::Toggle => {
                 let track = toggle(p, right, cy, v.settings.is_on(id));
                 p.hit(n, Part::Toggle, arrow_target(track, row));

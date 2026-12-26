@@ -83,6 +83,16 @@ Connect the controller over USB or Bluetooth and start from `larp-launcher.exe` 
 
 ---
 
+### Gyro aiming (off by default)
+
+Choose **Controls → Gyro activation** in the launcher or **F10 → Controls** in-game. **Always** follows the gameplay camera, **Only while aiming** follows the game's aim state, and **Only on foot** stops in vehicles, including passenger seats. Gyro does not move the camera in menus, the map, or cinematic camera modes.
+
+The six spaces are Player space, World space, Local yaw, Local roll, Local yaw + roll, and Laser pointer. While gyro is on, both menus show horizontal and vertical sensitivity in 0.1× steps; F10 also offers deadzone, tightening, touchpad pause, and recalibration. Turning gyro Off hides its extra controls without resetting their values. Set the controller on a still surface when recalibrating. Native DualSense and DualSense Edge use USB or Bluetooth motion reports; SDL gamepads need working motion sensors.
+
+If gyro was Off at launch, restart once after turning it on. After starting with gyro enabled, switch modes live. Direct gyro uses the verified camera hook on title build 1.0.2.1; unsupported camera hooks leave it inactive.
+
+---
+
 ## 3. Other controllers via SDL3
 
 The Windows package includes `bin\SDL3.dll` for devices such as Switch Pro, 8BitDo and generic Bluetooth gamepads. The log records the SDL version and each connected pad. Set `LARP_SDL_PATH` in `env.ini` only if you need another SDL folder.

@@ -30,6 +30,64 @@ fn app(dir: &Path) -> Result<AppState> {
 }
 
 #[test]
+fn launcher_gyro_rows_hide_while_off_and_keep_both_tenth_step_axis_values() -> Result<()> {
+    let fixture = NativeFixture::new(false)?;
+    let mut a = fixture.reopen_ready()?;
+    finish_scan(&mut a)?;
+    a.goto(Page::Controls);
+    let activation = key("gyro_mode");
+    let dependent = [
+        "gyro_space", "gyro_sensitivity_x", "gyro_sensitivity_y", "gyro_deadzone",
+        "gyro_tightening", "gyro_touch_pause",
+    ].map(key);
+    let assert_visible = |a: &AppState, wanted: bool| {
+        let items = a.items();
+        assert!(items.contains(&Item::Row(activation)));
+        for i in dependent {
+            assert_eq!(items.contains(&Item::Row(i)), wanted, "{}", ROWS[i].key);
+        }
+    };
+    assert_visible(&a, false);
+    a.focus = row_id("gyro_mode");
+    a.row_activate(activation, 1, None)?;
+    assert_visible(&a, true);
+    assert_eq!(a.focus, row_id("gyro_mode"));
+    for axis in ["gyro_sensitivity_x", "gyro_sensitivity_y"] {
+        let i = key(axis);
+        assert_eq!(a.choices(i).len(), 101);
+        assert_eq!(a.value_label(i), "2.0×");
+        a.row_activate(i, 1, None)?;
+        assert_eq!(a.value_label(i), "2.1×");
+        a.row_activate(i, -1, None)?;
+        assert_eq!(a.value_label(i), "2.0×");
+        a.set_row(i, "10")?;
+        a.row_activate(i, 1, None)?;
+        assert_eq!(a.value_label(i), "10.0×");
+        a.set_row(i, "0")?;
+        a.row_activate(i, -1, None)?;
+        assert_eq!(a.value_label(i), "0.0×");
+    }
+    a.set_row(key("gyro_sensitivity_x"), "2.3")?;
+    a.set_row(key("gyro_sensitivity_y"), "1.7")?;
+    a.row_activate(activation, -1, None)?;
+    assert_visible(&a, false);
+    a.settings_search = "gyro".into();
+    assert_visible(&a, false);
+    a.flush()?;
+    drop(a);
+    let mut next = fixture.open()?;
+    next.start_native_scan()?;
+    finish_scan(&mut next)?;
+    next.goto(Page::Controls);
+    assert_visible(&next, false);
+    next.row_activate(activation, 1, None)?;
+    assert_visible(&next, true);
+    assert_eq!(next.value_label(key("gyro_sensitivity_x")), "2.3×");
+    assert_eq!(next.value_label(key("gyro_sensitivity_y")), "1.7×");
+    Ok(())
+}
+
+#[test]
 fn first_person_fov_row_is_marked_experimental() {
     assert_eq!(
         ROWS[key("first_person_fov")].title,

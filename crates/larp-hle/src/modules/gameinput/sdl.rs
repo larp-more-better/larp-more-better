@@ -125,12 +125,14 @@ type Export = unsafe extern "system" fn() -> isize;
 macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
         struct Api {
+            sensor: Option<SensorApi>,
             $($field: $ty,)*
         }
 
         impl Api {
             fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
                 Ok(Api {
+                    sensor: SensorApi::bind(&find),
                     $($field: {
                         let f = find($name)?;
                         // SAFETY: SDL's export of that name, of that signature.
@@ -237,6 +239,47 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+// SDL 3.2+ public ABI. Optional as a group: an older/incomplete library
+// must never knock out buttons, sticks or rumble just because gyro is absent.
+#[derive(Clone, Copy)]
+struct SensorApi {
+    set: unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    event: unsafe extern "C" fn(u32, bool),
+    peep: unsafe extern "C" fn(*mut Event, c_int, c_int, u32, u32) -> c_int,
+    ticks: unsafe extern "C" fn() -> u64,
+}
+
+impl SensorApi {
+    fn bind(find: &impl Fn(&CStr) -> Result<Export, String>) -> Option<Self> {
+        // SAFETY: these are the signatures of the named SDL exports.
+        unsafe { Some(Self {
+            set: std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad,c_int,bool)->bool>(find(c"SDL_SetGamepadSensorEnabled").ok()?),
+            event: std::mem::transmute::<Export, unsafe extern "C" fn(u32,bool)>(find(c"SDL_SetEventEnabled").ok()?),
+            peep: std::mem::transmute::<Export, unsafe extern "C" fn(*mut Event,c_int,c_int,u32,u32)->c_int>(find(c"SDL_PeepEvents").ok()?),
+            ticks: std::mem::transmute::<Export, unsafe extern "C" fn()->u64>(find(c"SDL_GetTicksNS").ok()?),
+        }) }
+    }
+}
+
+const SENSOR_EVENT: u32 = 0x659;
+const ACCEL: c_int = 1;
+const GYRO: c_int = 2;
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct Event([u8; 128]); // SDL_Event, not merely SDL_GamepadSensorEvent
+
+impl Event {
+    fn parse(&self, now: Instant, ticks: u64) -> Option<(u32, c_int, Instant, [f32;3])> {
+        let u32_at = |i| u32::from_ne_bytes(self.0[i..i+4].try_into().unwrap());
+        let timestamp = u64::from_ne_bytes(self.0[8..16].try_into().unwrap());
+        if u32_at(0) != SENSOR_EVENT || timestamp == 0 { return None; }
+        let age = Duration::from_nanos(ticks.checked_sub(timestamp)?);
+        if age > Duration::from_millis(50) { return None; }
+        Some((u32_at(16), u32_at(20) as c_int, now.checked_sub(age)?,
+            std::array::from_fn(|i| f32::from_bits(u32_at(24 + 4*i)))))
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
@@ -254,6 +297,7 @@ struct Snapshot {
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
+    sensor: Mutex<Option<(u64, super::gyro::Sample)>>,
     xinput_active: AtomicBool,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
@@ -299,6 +343,12 @@ impl Source for Sdl {
         Some(pad.state)
     }
 
+    fn motion(&self, slot: usize) -> Option<super::gyro::Sample> {
+        let PadConnection::Sdl(id) = self.connection(slot) else {return None};
+        let (owner, sample) = (*lock(&self.shared.sensor))?;
+        (owner == id).then_some(sample)
+    }
+
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
@@ -335,6 +385,7 @@ impl Source for Sdl {
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
+        sensor: Mutex::new(None),
         xinput_active: AtomicBool::new(false),
         rumble: Mutex::new([None; PADS]),
     });
@@ -594,6 +645,8 @@ struct Thread<'a> {
     refused: Refused,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    sensor_owner: Option<(u32,u64,bool)>,
+    accel: Option<(Instant,[f32;3])>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -617,6 +670,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         next_connection: 0,
         refused: Refused::default(),
         rumble_refused: false,
+        sensor_owner: None,
+        accel: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -638,6 +693,7 @@ impl Thread<'_> {
         self.plug();
         self.poll_native();
         self.read();
+        self.motion();
         self.rumble();
     }
 
@@ -804,6 +860,61 @@ impl Thread<'_> {
         }
     }
 
+    /// Only the first occupied gameplay slot owns motion. A real SDL sensor
+    /// event timestamps a reading; repeatedly polling cached values must not
+    /// turn an old flick into fresh motion.
+    fn motion(&mut self) {
+        let Some(api) = self.api.sensor else { return };
+        let want = super::gyro::sensor_wanted();
+        let primary = self.pads.iter().zip(&self.native_slots)
+            .find(|(sdl, hid)| sdl.is_some() || hid.is_some())
+            .and_then(|(sdl, _)| sdl.as_ref());
+        let next = primary.filter(|_| want).map(|p| (p.id,p.connection,p.gamepad));
+        let identity = next.map(|(id, instance,_)|(id,instance));
+        if self.sensor_owner.map(|(id,instance,_)|(id,instance)) != identity {
+            if let Some((old,_,true)) = self.sensor_owner
+                && let Some(p) = self.pads.iter().flatten().find(|p|p.id==old) {
+                unsafe { (api.set)(p.gamepad,GYRO,false); (api.set)(p.gamepad,ACCEL,false); }
+            }
+            // Turning this event off flushes queued events of this type.
+            unsafe { (api.event)(SENSOR_EVENT,false); }
+            *lock(&self.shared.sensor) = None;
+            self.accel = None;
+            self.sensor_owner = next.map(|(id,instance,p)| {
+                let on = unsafe {
+                    let a = (api.set)(p,ACCEL,true);
+                    let g = a && (api.set)(p,GYRO,true);
+                    if a && !g { (api.set)(p,ACCEL,false); }
+                    if g { (api.event)(SENSOR_EVENT,true); }
+                    g
+                };
+                (id,instance,on)
+            });
+        }
+        let Some((id,instance,true)) = self.sensor_owner else { return };
+        let Some(p) = primary else { return };
+        let touched = p.raw.touchpads.iter().flatten().any(Option::is_some);
+        let mut events = [Event([0;128]); 32];
+        // Remove only our sensor events; do not consume unrelated SDL input.
+        let mut latest = None;
+        for _ in 0..8 {
+            let n = unsafe { (api.peep)(events.as_mut_ptr(), 32, 2, SENSOR_EVENT, SENSOR_EVENT) }.clamp(0,32) as usize;
+            let ticks = unsafe { (api.ticks)() };
+            let now = Instant::now();
+            for e in &events[..n] {
+                let Some((which, kind, at, data)) = e.parse(now,ticks) else { continue };
+                if which!=id || !data.iter().all(|x|x.is_finite()) { continue; }
+                if kind==ACCEL { self.accel=Some((at,data)); }
+                if kind==GYRO && let Some((age,a))=self.accel
+                    && now.saturating_duration_since(age)<Duration::from_millis(50) {
+                    latest = Some((instance,(at,data,a,touched)));
+                }
+            }
+            if n < events.len() { break; }
+        }
+        if let Some(last)=latest { *lock(&self.shared.sensor) = Some(last); }
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
@@ -860,6 +971,22 @@ impl Thread<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_sensor_event_preserves_arrival_time_and_drops_old_motion() {
+        let now=Instant::now();
+        let mut e=Event([0;128]);
+        e.0[..4].copy_from_slice(&SENSOR_EVENT.to_ne_bytes());
+        e.0[8..16].copy_from_slice(&1_000_000_000u64.to_ne_bytes());
+        e.0[16..20].copy_from_slice(&42u32.to_ne_bytes());
+        e.0[20..24].copy_from_slice(&GYRO.to_ne_bytes());
+        e.0[24..28].copy_from_slice(&0.75f32.to_ne_bytes());
+        let (id,kind,t,v)=e.parse(now,1_020_000_000).unwrap();
+        assert_eq!((id,kind,v),(42,GYRO,[0.75,0.,0.]));
+        assert_eq!(now-t,Duration::from_millis(20));
+        assert!(e.parse(now,1_070_000_000).is_none());
+        assert!(e.parse(now,0).is_none());
+    }
 
     #[test]
     fn native_valve_and_sdl_steam_devices_choose_steam_prompts() {

@@ -1755,7 +1755,7 @@ use heap::view_guard as view;
 use larp_hle::modules::gameinput::{haptics as pad, mouse as input};
 use larp_hle::{joinwake as jw, mapmouse as map, mousehook as mouse, recguard as rec, rtultra as rt, vehicle as veh};
 
-fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bool) -> Result<()> {
+fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, hash: &str, trace: bool) -> Result<()> {
     let env = |key| std::env::var(key).ok();
     // The before adapter, including the camera selector, preserves volatile
     // vectors as well as flags. Never install a Regs callback as an entry.
@@ -1787,12 +1787,14 @@ fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bo
         larp_gpu::framewarp::set_input_source(mouse::warp_input);
         larp_hle::modules::gameinput::start_late_stick();
     }
-    if mouse::wants_direct_camera(
+    let direct = mouse::wants_direct_camera(
         input::mnk_enabled(),
         warp,
         input::controls_mode(),
         env("LARP_MOUSE_CAMERA").as_deref(),
-    ) {
+    );
+    let gyro = mouse::prepare_gyro(hash, base, size, direct);
+    if direct || gyro {
         mouse::AFTER.store(larp_loader::callhook::after_stub(mouse::look_returned)?, Release);
         mouse::BASE.store(base, Release);
         t.before(0xe4e3d0, mouse::look_entered);
@@ -2144,7 +2146,7 @@ impl Boot {
         engine(&mut t, &o, base, size, hash, budget, expanded, upscale, phase_timing)?;
         scheduler(&mut t, &o, base, tls, threads);
         let trace = tracing_hooks(&mut t, base, info.size_of_image as usize, trace_path)?;
-        observers(&mut t, &o, base, info.size_of_image as usize, trace)?;
+        observers(&mut t, &o, base, info.size_of_image as usize, hash, trace)?;
         ui_callbacks(image, &mut t, &o, capture_ped, hash)?;
         let mixer = controller(image, &mut t, &o, &mut v)?;
         let slots = assemble(base, self.m6, bridge, &o, t, table.replay, expanded)?;

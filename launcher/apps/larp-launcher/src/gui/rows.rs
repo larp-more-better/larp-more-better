@@ -132,6 +132,13 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
         KbmEnabled => "Allow the keyboard and mouse to control the game.",
         ControlPreset => "Pick a starting layout for keyboard and mouse controls.",
         MixedInput => "Use a controller and keyboard or mouse together without switching modes.",
+        GyroMode => "Choose when controller motion turns the camera.",
+        GyroSpace => "Select the axes used for motion aiming.",
+        GyroSensitivityX => "Scale horizontal motion aiming.",
+        GyroSensitivityY => "Scale vertical motion aiming.",
+        GyroDeadzone => "Ignore small motion below this threshold.",
+        GyroTightening => "Reduce motion near rest for stability.",
+        GyroTouchPause => "Pause motion aiming while touching the pad.",
         DsHaptics => "Feel movement and impacts through vibration on a DualSense controller.",
         PerfOverlay => {
             "Show the frame rate and performance details during play, or hide them for a clear view."
@@ -351,7 +358,16 @@ impl Row {
             .collect()
     }
 
+    pub(crate) fn is_gyro_sensitivity(self) -> bool {
+        matches!(self.key, "gyro_sensitivity_x" | "gyro_sensitivity_y")
+    }
+
     pub(crate) fn label(self, raw: &str) -> String {
+        if self.is_gyro_sensitivity()
+            && let Ok(value) = raw.parse::<f64>()
+        {
+            return format!("{value:.1}×");
+        }
         if let Kind::Slider { unit, .. } = self.kind {
             return match (self.key, raw, unit) {
                 ("first_person_fov", "0", _) => "Default".into(),

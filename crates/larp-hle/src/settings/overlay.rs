@@ -256,7 +256,9 @@ fn link(id: SettingId) -> Link {
         | SettingId::WaterDisturberOrder
         | SettingId::LegacyAudioClamp => Link::Canon,
         SettingId::GraphicsPreset => Link::Template,
-        SettingId::RawTweaks => Link::Session,
+        SettingId::GyroMode | SettingId::GyroSpace | SettingId::GyroSensitivityX | SettingId::GyroSensitivityY
+        | SettingId::GyroDeadzone | SettingId::GyroTightening | SettingId::GyroTouchPause => Link::Canon,
+        SettingId::GyroCalibrate | SettingId::RawTweaks => Link::Session,
         SettingId::RawAmbientLightingQuality
         | SettingId::RawDesiredFps
         | SettingId::RawGlobalIlluminationQuality
@@ -762,6 +764,16 @@ fn dispatch_canon_live(field: Field, id: SettingId, token: &str) -> Result<Takes
             Ok(Takes::Start)
         }
         Field::Setting(def) => {
+            if larp_ingame_ui::gyro::VARS.iter().any(|(gyro_id, _)| *gyro_id == id)
+                && let Some(index) = larp_ingame_ui::gyro::choice_index(id, token)
+                && larp_ingame_ui::gyro::set_choice(id, index)
+            {
+                return Ok(if id == SettingId::GyroMode && index != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
+                    Takes::Start
+                } else {
+                    Takes::Now
+                });
+            }
             match id {
                 SettingId::FgCamera => {
                     larp_gpu::dlssfg::set_camera_mode(token);
@@ -1297,6 +1309,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
             s.store.canon_edits.insert(id.index(), v);
             Ok(timing)
         }
+        Link::Session if id == SettingId::GyroCalibrate => Err(HostError::Rejected),
         Link::Session => {
             s.store.raw_tweaks = v == value::ON;
             Ok(Takes::Now)
@@ -1416,6 +1429,7 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
         )),
         Link::Achievements => Some(u16::from(crate::achievements::config().enabled)),
         Link::Canon => shown_canon(s, id),
+        Link::Session if id == SettingId::GyroCalibrate => Some(0),
         Link::Session => Some(u16::from(s.store.raw_tweaks)),
         Link::Template => Some(shown_template(s)),
         Link::Kept { .. } if id == SettingId::HeatHaze && larp_gpu::pipeline::heatwave_pinned_off() => Some(value::OFF),
@@ -1711,6 +1725,9 @@ fn kept_timing(id: SettingId, takes: Takes) -> Takes {
 }
 
 fn timing(s: &State, id: SettingId) -> Takes {
+    if id == SettingId::GyroMode && !larp_ingame_ui::gyro::enabled_at_boot() {
+        return Takes::Start;
+    }
     if id == SettingId::FrameGen
         && (super::frame_generation_needs_streamline_restart() || super::frame_generator_awaits_restart())
     {

@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::{mouse,gyro};
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -212,6 +212,9 @@ struct CameraLatch {
 
 /// The image, once the look hook is in (0: not hooked).
 pub static BASE: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_MOUSE: AtomicBool = AtomicBool::new(false);
+static GYRO_SUPPORTED: AtomicBool = AtomicBool::new(false);
+static AIM_STATE: AtomicUsize = AtomicUsize::new(0);
 pub static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -466,7 +469,7 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 
 /// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    DIRECT_MOUSE.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
@@ -488,7 +491,7 @@ fn cached_radial_wheel_active() -> bool {
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if active() {
         if larp_gpu::framewarp::wanted() {
             CUM_MOUSE_COUNTS.add(dx, dy);
             remember_mouse();
@@ -521,7 +524,7 @@ pub fn clear_motion() {
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0
+    if !active()
         || !mouse::mnk_enabled()
         || mouse::right_stick_mouse_active()
     {
@@ -645,6 +648,53 @@ pub unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
+/// Decode only the title's existing, registered SPOTMETER_aiming comparison.
+/// If the vignette is turned off the jump after this comparison is patched;
+/// neither the operand nor the underlying game-owned byte changes.
+fn aim_operand(rva:usize, code:&[u8], expected:&[u8], size:usize)->Option<usize> {
+    if code.len()!=9 || expected.len()!=9 || code[..7]!=expected[..7] || code[..2]!=[0x80,0x3d]
+        || code[6]!=1 || !matches!(code[7],0x75|0xeb) || code[8]!=expected[8] {return None;}
+    let disp=i32::from_le_bytes(code[2..6].try_into().ok()?);
+    let field=rva.checked_add(7)?.checked_add_signed(disp as isize)?;
+    (field<size).then_some(field)
+}
+fn camera_mode_allows(mode:u8, gameplay:bool, aim:bool, foot:bool)->bool {
+    gameplay && match mode {1=>true,2=>aim,3=>foot,_=>false}
+}
+fn apply_gyro(block:u64) {
+    let mode=larp_ingame_ui::gyro_settings().mode;
+    if mode==0 || !larp_ingame_ui::gyro::enabled_at_boot() || !GYRO_SUPPORTED.load(Ordering::Acquire) {return;}
+    let base=BASE.load(Ordering::Acquire);
+    if base==0 {return;}
+    // SAFETY: the supported build, checked at startup, and the return hook's
+    // live native look block. Camera context and writes stay on its thread.
+    unsafe {
+        let gameplay = gyro::host_allows() && pause_state()==larp_ingame_ui::GamePauseState::Playing
+            && !is_ui_or_wheel_active() && !crate::mapmouse::is_map_active() && !crate::vehicle::is_cinematic_camera_active();
+        let addr=AIM_STATE.load(Ordering::Acquire);
+        let aiming = mode==2 && gameplay && addr!=0 && (addr as *const u8).read_volatile()==1;
+        let foot = mode==3 && gameplay && crate::vehicle::gyro_on_foot();
+        let allowed=camera_mode_allows(mode,gameplay,aiming,foot);
+        static PREVIOUS:AtomicUsize=AtomicUsize::new(usize::MAX);
+        let state=(usize::from(mode)<<1)|usize::from(allowed);
+        if PREVIOUS.swap(state,Ordering::Relaxed)!=state {tracing::debug!(mode,allowed,aiming,foot,"gyro: camera gate");}
+        let ms=((base+ENGINE_TIME_MS) as *const u32).read_unaligned();
+        let [right,up]=gyro::camera(mode,allowed,block as usize,ms);
+        if right==0.0 && up==0.0 {return;}
+        let b=block as *mut u8;
+        for (off,zoom,delta) in [(0,0x30,-right),(4,0x34,up)] {
+            let z=b.add(zoom).cast::<f32>().read_unaligned();
+            let scale=if z.is_finite() && (0.02..=2.).contains(&z) {z} else {1.};
+            let dst=b.add(off).cast::<f32>(); let current=dst.read_unaligned();
+            if current.is_finite() && delta.is_finite() {dst.write_unaligned(current+delta*scale);}
+        }
+        b.add(0x8c).cast::<f32>().write_unaligned(1.);
+        b.add(0x90).cast::<u32>().write_unaligned(ms);
+        b.add(0x94).write(1);
+        crate::vehicle::note_mouse_motion();
+    }
+}
+
 pub unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
@@ -653,6 +703,8 @@ pub unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
     larp_gpu::reflex::input_sampled();
 
+    apply_gyro(block);
+    if !active() {return;} // gyro-only hook must not enable direct mouse look
     if !mouse::mnk_enabled() || !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -876,12 +928,32 @@ fn learn_title(base: usize, title: &AtomicUsize) -> Vec<u8> {
     found
 }
 
+/// Prepare the same direct-look state for the classic and native HAL paths.
+/// Called only by startup with a validated image and before title threads run.
+pub fn prepare_gyro(hash: &str, base: usize, size: usize, direct: bool) -> bool {
+    DIRECT_MOUSE.store(direct, Ordering::Release);
+    let hooks = larp_game::hooks::hooks(hash);
+    let known = hooks.is_some_and(|h| h.aim_vignette.is_some())
+        && size > ENGINE_TIME_MS + 4;
+    GYRO_SUPPORTED.store(known, Ordering::Release);
+    AIM_STATE.store(0, Ordering::Release);
+    if known && let Some((rva, expected)) = hooks.and_then(|h| h.aim_vignette.as_ref()).map(|p| p.guards[0]) {
+        if rva.checked_add(expected.len()).is_some_and(|end| end <= size)
+            && let Some(field) = aim_operand(rva, &bytes(base, rva, expected.len()), expected, size) {
+            AIM_STATE.store(base + field, Ordering::Release);
+        } else {
+            tracing::warn!("gyro: aim state unavailable; Only while aiming will remain inactive");
+        }
+    }
+    known && larp_ingame_ui::gyro_settings().mode != 0
+}
+
 /// Installs direct mouse look on the supported title build when requested by
 /// the mouse settings or by Frame Warp with compatible controls.
 ///
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
+pub unsafe fn install(hash: &str, base: usize) {
     let found = learn_title(base, &TITLE_BASE);
     let warp = larp_gpu::framewarp::wanted();
     let direct = wants_direct_camera(
@@ -890,7 +962,8 @@ pub unsafe fn install(base: usize) {
         mouse::controls_mode(),
         std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(),
     );
-    if !warp && !direct {
+    let gyro_requested = prepare_gyro(hash, base, image_size(base), direct);
+    if !warp && !direct && !gyro_requested {
         return;
     }
     if found != LOOK_PULL_PROLOGUE {
@@ -905,9 +978,7 @@ pub unsafe fn install(base: usize) {
         larp_gpu::framewarp::set_input_source(warp_input);
         crate::modules::gameinput::start_late_stick();
     }
-    if !direct {
-        return;
-    }
+    if !direct && !gyro_requested { return; }
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
         Err(e) => {
@@ -924,9 +995,12 @@ pub unsafe fn install(base: usize) {
             radians_per_count = *CAMERA_SENS,
             smooth = SMOOTH_MODE.label(),
             diag = *DIAG_ENABLED,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            direct_mouse = direct, gyro_enabled = gyro_requested,
+            "camera: native look hook installed"
         ),
         Err(e) => {
+            GYRO_SUPPORTED.store(false,Ordering::Release);
+            DIRECT_MOUSE.store(false,Ordering::Release);
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
@@ -935,6 +1009,25 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gyro_aim_reads_the_camera_comparison_not_the_vignette_jump() {
+        let code=[0x80,0x3d,0xf6,0x0f,0x70,0x07,1,0x75,0x27];
+        let address=0x49_6aaf+7+0x7700ff6;
+        assert_eq!(super::aim_operand(0x49_6aaf,&code,&code,address+1),Some(address));
+        let mut off=code; off[7]=0xeb;
+        assert_eq!(super::aim_operand(0x49_6aaf,&off,&code,address+1),Some(address));
+        assert_eq!(super::aim_operand(0x49_6aaf,&off,&code,address),None);
+        off[4]^=1;assert_eq!(super::aim_operand(0x49_6aaf,&off,&code,address+1),None);
+    }
+    #[test]
+    fn gyro_scopes_are_independent() {
+        for aim in [false,true] { for foot in [false,true] {
+            for (mode,ok) in [(0,false),(1,true),(2,aim),(3,foot),(4,false)] {
+                assert_eq!(super::camera_mode_allows(mode,true,aim,foot),ok);
+                assert!(!super::camera_mode_allows(mode,false,aim,foot));
+            }
+        } }
+    }
     use super::{AtomicPair, MotionSmoother, SmoothMode, parse_direct_camera, same_tick_blend};
 
     #[test]
