@@ -48,6 +48,7 @@ pub use blackwell_reg::{
 use super::pass::{PassConfig, Pipeline};
 use super::uniform_analysis::{Level, Scope, UniformAnalysis};
 
+mod amd_branches;
 mod blackwell_reg;
 mod bounded_loops;
 mod cbv_remat;
@@ -1150,6 +1151,12 @@ impl Module {
         {
             p.run(self, "local_arithmetic", |m| m.local_arithmetic(pad));
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && crate::emit::host_is_amd()
+            && p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions)
+        {
+            p.run(self, "drop_dead", Self::drop_dead);
+        }
         if lanes.is_some() {
             p.run(self, "meet_at_group_barriers", |m| m.meet_at_group_barriers(Scope::of_context(ctx)));
         }
@@ -1175,6 +1182,9 @@ impl Module {
                     break;
                 }
             }
+        }
+        if cleanup & FOLD != 0 && crate::emit::host_is_amd() {
+            self.branch_on_plain_conditions();
         }
         if cleanup & DEAD != 0 {
             self.drop_dead();

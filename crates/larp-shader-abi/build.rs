@@ -34,6 +34,7 @@ const SOURCES: &[&str] = &[
     "emit/bitcode/lds_preload.rs",
     "emit/bitcode/load_vec.rs",
     "emit/bitcode/opt.rs",
+    "emit/bitcode/opt/amd_branches.rs",
     "emit/bitcode/opt/blackwell_reg.rs",
     "emit/bitcode/opt/bounded_loops.rs",
     "emit/bitcode/opt/cbv_remat.rs",
