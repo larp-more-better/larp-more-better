@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -133,14 +133,40 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// A screenshot (`XAppCaptureTakeScreenshot`): the picture shown two
+/// presents from now is saved as a PNG file in the screenshots' folder (`LARP_SCREENSHOTS`). The
+/// title takes photo mode's photos this way. One is taken at a time: while an earlier one is
+/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing, so
+/// the title is never told of a photo that is not saved. The result (`XAppCaptureTakeScreenshotResult`: the
+/// local id, 250 chars, then at 252 the formats it is in) names it, in SDR.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    const LOCAL_ID_MAX: usize = 250;
+    const FORMATS: usize = 252;
+    const SDR: u32 = 1;
+    if !larp_gpu::hdrshot::photo() {
+        tracing::warn!("screenshot: not taken, an earlier one is still being saved");
+        return PHOTO_BUSY;
+    }
+    let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if !result.is_null() {
+        let id = format!("larp-photo-{n}\0");
+        // SAFETY: the title's result structure, its local id `LOCAL_ID_MAX`
+        // bytes and the formats after it.
+        unsafe {
+            let out = result.cast::<u8>();
+            out.copy_from_nonoverlapping(id.as_ptr(), id.len().min(LOCAL_ID_MAX));
+            out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
+        }
+    }
+    tracing::info!(n, "screenshot: taken, saved as a photo");
+    S_OK
 }
+
+/// A screenshot asked for while an earlier one is still to be saved
+/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`).
+const PHOTO_BUSY: HRESULT = 0x8007_00AA_u32 as i32;
 
 static HDR_VTABLE: Methods<5> = Methods([
     missing::<0> as *const (),

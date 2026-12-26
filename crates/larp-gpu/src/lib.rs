@@ -158,6 +158,7 @@ mod mini_pix;
 mod runtime_truth;
 pub mod bug_bundle;
 pub mod hdrshot;
+mod photo_sdr;
 pub mod monitor;
 pub mod tonemap;
 pub(crate) mod hudless;
