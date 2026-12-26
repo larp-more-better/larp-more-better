@@ -325,10 +325,21 @@ fn on_wine() -> bool {
     })
 }
 
+/// Whether the workers' reads are hinted `IoPriorityHintLow`: off unless
+/// `LARP_DSTORAGE_LOW_IO_PRIO` asks for it, never under Wine.
+///
+/// These are the reads the world streams in by, not background work. Windows'
+/// disk class driver takes a read at Low or under as an idle one (classpnp in
+/// Microsoft's driver samples, `ClasspIsIdleRequestSupported`): one at a time
+/// on the drive, whatever the number of workers; not until 12 ms after the
+/// last read or write of normal priority by any program; and while such ones
+/// are outstanding, one each 500 ms (`CLASS_STARVATION_INTERVAL`). The title's
+/// own reads, the decoded-result store's and the shader caches' are all of
+/// normal priority, so streaming could come to a stop while they ran.
 fn low_io_priority(value: Option<&str>, wine: bool) -> bool {
-    !wine && value.is_none_or(|v| {
+    !wine && value.is_some_and(|v| {
         let v = v.trim();
-        v != "0" && !v.eq_ignore_ascii_case("off")
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off")
     })
 }
 
@@ -358,8 +369,9 @@ pub fn log_low_io_priority_summary() {
     );
 }
 
-/// Lower bulk reads relative to the title's synchronous reads. The original
-/// handle keeps its default priority for serial reads and archive recovery.
+/// Where asked for ([`low_io_priority`]), lowers bulk reads relative to the
+/// title's synchronous reads. The original handle keeps its default priority
+/// for serial reads and archive recovery.
 fn hint_bulk_reader(reader: &std::fs::File) -> std::io::Result<()> {
     if !low_io_priority_enabled() {
         return Ok(());
@@ -2780,10 +2792,10 @@ mod queue_tests {
     }
 
     #[test]
-    fn bulk_priority_defaults_on_only_on_native_windows() {
-        assert!(low_io_priority(None, false));
+    fn streaming_reads_keep_normal_priority_unless_low_is_asked_for() {
+        assert!(!low_io_priority(None, false), "an unset variable must not make streaming idle I/O");
         assert!(low_io_priority(Some("1"), false));
-        for off in ["0", "off", " OFF "] {
+        for off in ["", " ", "0", "off", " OFF "] {
             assert!(!low_io_priority(Some(off), false));
         }
         assert!(!low_io_priority(None, true));
@@ -2799,8 +2811,8 @@ mod queue_tests {
 
     #[test]
     fn native_windows_accepts_the_bulk_priority_hint() {
-        if !low_io_priority_enabled() {
-            return; // Wine or explicit opt-out
+        if on_wine() {
+            return;
         }
         let path = std::env::temp_dir().join(format!("larp-dstorage-native-{}", std::process::id()));
         std::fs::write(&path, b"abcdef").unwrap();
