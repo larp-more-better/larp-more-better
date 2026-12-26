@@ -2886,6 +2886,11 @@ fn create() -> windows::core::Result<Host> {
         // AMD GPUs have native -0 < +0 `v_max_f32`/`v_min_f32` and exact RTZ `legacyF32ToF16`.
         let is_amd = vendor_id == Some(AMD_VENDOR_ID);
         larp_shader::emit::set_host_amd(is_amd);
+        // Only AMD's Windows driver is known to fault on killed lanes that stay in their quad.
+        let is_rdna2 = native && is_amd
+            && adapter.as_ref().and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|desc| larp_shader::emit::rdna2_device(desc.DeviceId));
+        larp_shader::emit::set_host_rdna2(is_rdna2);
         if is_amd {
             if let Some(updated) = amd_default_opt_active(vendor_id, std::env::var("LARP_OPT_ACTIVE").ok().as_deref()) {
                 // SAFETY: called during host device init before shader translation or
@@ -2906,6 +2911,7 @@ fn create() -> windows::core::Result<Host> {
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs = %programs,
+                every_program_on_rx_6000 = is_rdna2 && larp_shader::emit::no_live_quads_by_host(),
                 "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
             );
         }

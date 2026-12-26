@@ -33,6 +33,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
+  - Removed on entering the world: set `LARP_NO_LIVE_QUADS = "all"` under `[overrides]` in `lmb.toml` (already the default on RX 6000 cards under Windows). The first start after the change builds the pixel shaders again and takes longer.
   - If a cache rebuild is needed, close the runtime and clear its active `cache-v06\` folder.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).

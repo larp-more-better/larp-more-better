@@ -158,8 +158,8 @@ pub use interphigh::{
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use lower::{
     host_float_bits,
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
+    set_host_nvidia, set_host_rdna2,
 };
 pub use rect::{
     PsRectInfo, RECT_MS_GROUP_RECTS, RECT_MS_MAX_GROUPS_X, RectTransform, inspect_ps_for_rect,
@@ -1151,7 +1151,8 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// Pixel programs translated with killed lanes leaving at the kill (`without_live_quads`)
 /// on AMD GPUs when `LARP_NO_LIVE_QUADS` is unset or `default`: these three shaders trigger
 /// world-entry `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) on AMD RDNA drivers when killed lanes
-/// stay live in the quad (kept sorted for binary search).
+/// stay live in the quad (kept sorted for binary search). An RX 6000 card takes every pixel
+/// program instead ([`host_takes_beyond_default`]).
 const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
@@ -1175,20 +1176,47 @@ fn learned_no_live_quad(hash: u64) -> bool {
         .is_some_and(|list| list.binary_search(&hash).is_ok())
 }
 
-/// Whether `container` is covered only by [`LEARNED_NO_LIVE_QUADS`] (so the shader cache keys
-/// learned entries per program without invalidating the rest of the cache).
-pub fn learned_no_live_quads_takes(container: &[u8]) -> bool {
-    *no_live_quads() == NoLiveQuads::ByHost
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is a discrete RDNA 2 card
+/// (RX 6000), by the ranges Linux's `amdgpu` lists: Navi 21, 22 and 23 (`0x73A0`-`0x73FF`, but
+/// for the RDNA 3 RX 7600M XT, `0x73F0`) and Navi 24 (`0x7420`-`0x743F`).
+pub fn rdna2_device(device: u32) -> bool {
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether, with `LARP_NO_LIVE_QUADS` unset, pixel program `hash` leaves at its kills on this
+/// AMD host though [`DEFAULT_NO_LIVE_QUADS`] does not name it: every one on an RX 6000 card,
+/// where programs outside that list fault too, else the learned ones.
+fn host_takes_beyond_default(hash: u64) -> bool {
+    lower::host_is_amd() && (lower::host_is_rdna2() || learned_no_live_quad(hash))
+}
+
+/// Whether pixel program `hash` is translated with its killed lanes leaving at the kill.
+fn leaves_at_kills(hash: u64) -> bool {
+    no_live_quads().takes(lower::host_is_amd(), hash)
+        || (no_live_quads_by_host() && host_takes_beyond_default(hash))
+}
+
+/// Whether `container` is a pixel program only [`host_takes_beyond_default`] covers (so the
+/// shader cache keys these per program without invalidating the rest of the cache).
+pub fn no_live_quads_beyond_default(container: &[u8]) -> bool {
+    no_live_quads_by_host()
         && lower::host_is_amd()
         && Container::parse(container).is_ok_and(|c| {
             let h = by_hash::hash(&c);
-            learned_no_live_quad(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err()
+            host_takes_beyond_default(h) && DEFAULT_NO_LIVE_QUADS.binary_search(&h).is_err() && is_pixel(&c)
         })
+}
+
+fn is_pixel(c: &Container) -> bool {
+    c.part(FourCC::DXIL)
+        .and_then(|part| crate::DxilProgram::parse(part.data).ok())
+        .is_some_and(|program| program.kind == crate::ShaderKind::Pixel)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Unset / `default`: [`DEFAULT_NO_LIVE_QUADS`] on AMD, none on NVIDIA/Intel.
+    /// Unset / `default`: [`DEFAULT_NO_LIVE_QUADS`] on AMD (every program on an RX 6000 card,
+    /// [`host_takes_beyond_default`]), none on NVIDIA/Intel.
     ByHost,
     /// `0`, `off`, `none`.
     None,
@@ -1266,6 +1294,11 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(lower::host_is_amd())
 }
 
+/// Whether `LARP_NO_LIVE_QUADS` leaves the choice to the host GPU (unset or `default`).
+pub fn no_live_quads_by_host() -> bool {
+    *no_live_quads() == NoLiveQuads::ByHost
+}
+
 /// [`translate`] with killed pixel lanes leaving immediately at the kill (`without_live_quads`),
 /// regardless of `LARP_NO_LIVE_QUADS` (for tools and unit tests).
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1285,10 +1318,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned_no_live_quad(h));
-    if takes && !structure::live_quad_sources(p).is_empty() {
+    if leaves_at_kills(by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -3681,7 +3711,40 @@ mod w4_tests {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads};
+    use super::{
+        DEFAULT_NO_LIVE_QUADS, NoLiveQuads, leaves_at_kills, lower, no_live_quads_beyond_default,
+        no_live_quads_by_host, parse_no_live_quads, rdna2_device,
+    };
+
+    /// `f` as on an AMD card (`amd`), an RX 6000 one (`rdna2`).
+    fn on_host<T>(amd: bool, rdna2: bool, f: impl FnOnce() -> T) -> T {
+        let was = (lower::TEST_HOST_AMD.replace(Some(amd)), lower::TEST_HOST_RDNA2.replace(Some(rdna2)));
+        let r = f();
+        lower::TEST_HOST_AMD.set(was.0);
+        lower::TEST_HOST_RDNA2.set(was.1);
+        r
+    }
+
+    /// A container with a DXIL part of shader kind `kind` and nothing in its bitcode.
+    fn container(kind: u32) -> Vec<u8> {
+        let mut part = Vec::new();
+        for word in [kind << 16 | 0x66, 7] {
+            part.extend_from_slice(&word.to_le_bytes());
+        }
+        part.extend_from_slice(b"DXIL");
+        for word in [0x106_u32, 16, 4, 0xdec0_4342] {
+            part.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut out = b"DXBC".to_vec();
+        out.extend_from_slice(&[0; 16]);
+        for word in [1_u32, 32 + 4 + 8 + part.len() as u32, 1, 36] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&part);
+        out
+    }
 
     const A: u64 = 0x43fc_2af1_f709_20f1;
     const B: u64 = 0xc10e_7d95_d826_6d2a;
@@ -3706,6 +3769,45 @@ mod no_live_quads_tests {
                 Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a")
             );
         }
+    }
+
+    #[test]
+    fn rx_6000_device_ids_are_told_from_other_radeons() {
+        // RX 6900 XT / 6800 XT, 6700 XT / 6750 XT, 6600, 6600 XT, 6500 XT.
+        for device in [0x73BF, 0x73DF, 0x73FF, 0x73E3, 0x743F] {
+            assert!(rdna2_device(device), "{device:#x}");
+        }
+        // RX 5700 XT, 7600M XT, 7900 XTX, 7800 XT, 7600, 9070 XT, 9060 XT, a Ryzen's graphics.
+        for device in [0x731F, 0x73F0, 0x744C, 0x747E, 0x7480, 0x7550, 0x7590, 0x164E] {
+            assert!(!rdna2_device(device), "{device:#x}");
+        }
+    }
+
+    #[test]
+    fn an_rx_6000_takes_every_pixel_program_and_other_cards_what_they_did() {
+        if !no_live_quads_by_host() {
+            return; // LARP_NO_LIVE_QUADS is set where the tests run.
+        }
+        const UNLISTED: u64 = 0x1111_2222_3333_4444;
+        assert!(on_host(true, true, || leaves_at_kills(UNLISTED) && leaves_at_kills(A)));
+        assert!(on_host(true, false, || !leaves_at_kills(UNLISTED) && leaves_at_kills(A)));
+        assert!(on_host(false, false, || !leaves_at_kills(UNLISTED) && !leaves_at_kills(A)));
+    }
+
+    #[test]
+    fn only_an_rx_6000s_pixel_programs_get_new_cache_entries() {
+        if !no_live_quads_by_host() {
+            return;
+        }
+        let (pixel, compute, mesh) = (container(0), container(5), container(13));
+        on_host(true, true, || {
+            assert!(no_live_quads_beyond_default(&pixel));
+            assert!(!no_live_quads_beyond_default(&compute));
+            assert!(!no_live_quads_beyond_default(&mesh));
+            assert!(!no_live_quads_beyond_default(b"not a container"));
+        });
+        assert!(!on_host(true, false, || no_live_quads_beyond_default(&pixel)));
+        assert!(!on_host(false, false, || no_live_quads_beyond_default(&pixel)));
     }
 
     #[test]

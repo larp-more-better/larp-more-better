@@ -100,7 +100,7 @@ fn export_snapshot_of(cache: Option<&Cache>, dst: &std::path::Path) -> Result<()
 
 fn program_flags(container: &[u8]) -> u8 {
     u8::from(larp_shader::emit::differs_by_diagnostics(container))
-        | (u8::from(larp_shader::emit::learned_no_live_quads_takes(container)) << 1)
+        | (u8::from(larp_shader::emit::no_live_quads_beyond_default(container)) << 1)
 }
 
 pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {

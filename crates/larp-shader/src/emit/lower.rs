@@ -4525,6 +4525,30 @@ pub fn host_is_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is an RX 6000 (RDNA 2) card under Windows; see [`set_host_rdna2`].
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_rdna2`], whatever [`set_host_rdna2`] said.
+    pub(super) static TEST_HOST_RDNA2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records whether the host GPU is an RX 6000 card run by AMD's Windows driver
+/// ([`super::rdna2_device`]).
+pub fn set_host_rdna2(rdna2: bool) {
+    HOST_RDNA2.store(rdna2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an RX 6000 card run by AMD's Windows driver ([`set_host_rdna2`]).
+pub fn host_is_rdna2() -> bool {
+    #[cfg(test)]
+    if let Some(rdna2) = TEST_HOST_RDNA2.get() {
+        return rdna2;
+    }
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a pixel shader's non-marked heap index is scalarized with `WaveReadLaneFirst`
 /// before `createHandleFromHeap`: on by default on every AMD host (`R21 9985d21`), off on
 /// NVIDIA/Intel; `LARP_HEAP_FIRST_LANE=0|1` overrides.
