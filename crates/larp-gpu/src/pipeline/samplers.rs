@@ -400,9 +400,14 @@ mod tests {
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;
         }
-        assert_eq!(identity(), b"title places");
+        let (expected, promoted): (&[u8], &[Words]) = if aniso16_enabled() {
+            (b"title places aniso16", &TITLE_ANISO16)
+        } else {
+            (b"title places", &[])
+        };
+        assert_eq!(identity(), expected);
         let _ = take_run_own();
-        for (i, w) in TITLE.iter().enumerate() {
+        for (i, w) in TITLE.iter().chain(promoted).enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
             assert!(!take_run_own(), "a listed sampler's place is every run's");
@@ -418,6 +423,6 @@ mod tests {
         assert!(places(device, &[]).is_empty());
         assert!(!take_run_own());
         // Samplers made past the list leave the identity as it was.
-        assert_eq!(identity(), b"title places");
+        assert_eq!(identity(), expected);
     }
 }

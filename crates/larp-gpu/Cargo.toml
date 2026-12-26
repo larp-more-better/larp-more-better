@@ -43,6 +43,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# nvtex_store tests decode BC4 without relying on larp-hle's workspace features.
+larp-formats = { workspace = true, features = ["bcpack"] }
+
 # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
 [build-dependencies]
 cc = "1"
