@@ -26141,8 +26141,17 @@ impl Host {
                 crate::hudless::Hud::Unknown
             };
             let without_interface = !over.is_empty() || matches!(hud, crate::hudless::Hud::Absent);
-            let plane_hudless =
-                if streamline && whole && without_interface { crate::hudless::copy_presented(copy, texture) } else { None };
+            let bare = streamline && whole && without_interface;
+            // Turned before the planes over it are drawn: the interface stays as the title drew it.
+            let warped = if bare { crate::framewarp::late::record(self, copy, &back) } else { None };
+            let plane_hudless = if !bare {
+                None
+            } else if warped.as_ref().is_some_and(|w| w.turned) {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::hudless::copy_presented_from(copy, texture, &back)
+            } else {
+                crate::hudless::copy_presented(copy, texture)
+            };
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
@@ -26286,7 +26295,7 @@ impl Host {
             // open command list before submission on the native `DIRECT` queue.
             crate::hudless::submitted(plane_hudless);
             let sl_prepared = if streamline {
-                crate::slfg::tag_on_list(crate::reflex::presenting(), [width, height], &shown.texture, &p.swap_chain, copy, coverage)
+                crate::slfg::tag_on_list(crate::reflex::presenting(), [width, height], &shown.texture, &p.swap_chain, copy, coverage, warped)
             } else {
                 None
             };

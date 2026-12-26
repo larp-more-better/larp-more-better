@@ -1863,6 +1863,8 @@ struct State {
     failed_options: Option<(SlOptionsRequest, std::time::Instant)>,
     off_refusals: u32,
     tags_live: bool,
+    /// The last present tagged Frame Warp's distortion field.
+    field_tagged: bool,
     resources_kept: bool,
 }
 
@@ -2009,6 +2011,25 @@ fn asked_tags(mut tags: [abi::ResourceTag; 6], letterboxed: bool, interface_alph
         tags.swap(4, 5);
     }
     (tags, 4 + u32::from(interface_alpha) + u32::from(letterboxed))
+}
+
+/// `tags` with Frame Warp's distortion field after them: `field` (of its size) where the picture
+/// went through the warp, a null tag where the last present had one and this has none, so that
+/// no turn is applied to a picture it is not of. Without Frame Warp: `tags` alone.
+fn with_distortion(
+    tags: &[abi::ResourceTag],
+    field: Option<(&mut abi::Resource, [u32; 2])>,
+    tagged_last: bool,
+) -> Vec<abi::ResourceTag> {
+    let (resource, size) = match field {
+        Some((resource, size)) => (std::ptr::from_mut(resource), size),
+        None if tagged_last => (std::ptr::null_mut(), [0, 0]),
+        None => return tags.to_vec(),
+    };
+    // The one field is written again at the next present, so Streamline copies it on this list.
+    let extent = abi::Extent::sized(size);
+    let tag = abi::ResourceTag::new(resource, abi::BUFFER_BIDIRECTIONAL_DISTORTION, abi::ONLY_VALID_NOW, extent);
+    tags.iter().copied().chain([tag]).collect()
 }
 
 fn interface_inputs<U>(
@@ -2208,6 +2229,9 @@ fn maybe_emit_fg_state(asked: u32, is_on: bool, untagged_streak: u32, no_reflex_
         ui_missing: UI_MISSING.load(Relaxed),
     };
     tracing::info!("{}", abi::format_fg_state_line(&snap));
+    if let Some(warp) = crate::framewarp::telemetry() {
+        tracing::info!("{warp}");
+    }
 }
 
 /// State carried from [`tag_on_list`] (while the pre-present command list is
@@ -2236,6 +2260,7 @@ pub(crate) fn tag_on_list(
     swap_chain: &IDXGISwapChain3,
     copy: &crate::host::HostList,
     coverage: Option<Arc<ID3D12Resource>>,
+    warped: Option<crate::framewarp::late::Warped>,
 ) -> Option<PreparedPresent> {
     if !live() {
         return None;
@@ -2343,6 +2368,7 @@ pub(crate) fn tag_on_list(
         let mut ui_resource = ui_capture
             .as_ref()
             .map(|(ui_tex, ui_state, _)| abi::Resource::from_d3d12_texture(ui_tex, *ui_state));
+        let mut distortion = warped.as_ref().map(|w| abi::Resource::from_d3d12_texture(&w.field, INPUT_STATE));
         let hudless_extent = optional_tag_extent(hudless_resource.is_some(), picture);
         let ui_extent = optional_tag_extent(ui_resource.is_some(), picture);
         let mut coverage_resource =
@@ -2372,9 +2398,11 @@ pub(crate) fn tag_on_list(
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
         ];
         let (tags, tag_count) = asked_tags(tags, letterboxed, crate::hudless::ui_alpha_enabled());
+        let field = distortion.as_mut().zip(warped.as_ref().map(|w| w.field_size));
+        let tags = with_distortion(&tags[..tag_count as usize], field, state.field_tagged);
         // SAFETY: `tags` reference stack resources alive for the call; `list` is
         // an open, recording `DIRECT` command list executed before `Present`.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, list.as_raw()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -2403,10 +2431,15 @@ pub(crate) fn tag_on_list(
     if !tagged && (state.on || state.tags_live) {
         // A menu, load or rejected input invalidates the previous tags (`0` stale tag leak).
         let (tags, tag_count) = clear_null_tags(letterboxed, crate::hudless::ui_alpha_enabled());
+        let tags = with_distortion(&tags[..tag_count as usize], None, state.field_tagged);
         // SAFETY: null tags on open pre-present command list.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tag_count, list.as_raw()) };
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
     }
     state.tags_live = tagged;
+    state.field_tagged = tagged && warped.is_some();
+    if state.field_tagged {
+        once!(info, "Streamline: the first frame with Frame Warp's distortion field tagged");
+    }
     if decision.held_by_grace {
         GRACE_HELD.fetch_add(1, Relaxed);
     }
@@ -2421,7 +2454,7 @@ pub(crate) fn tag_on_list(
         if crate::hudless::ui_alpha_enabled() {
             if recomposed { &UI_TAGGED } else { &UI_MISSING }.fetch_add(1, Relaxed);
         }
-        copy.hold(Box::new(ui_tex));
+        copy.hold(Box::new((ui_tex, warped.map(|w| w.field))));
         with_leases(|leases| leases.hold(Box::new((inputs.map(|f| f.keep), hudless, coverage))));
     }
     Some(PreparedPresent {
@@ -4296,6 +4329,29 @@ mod menu_pause_tests {
             assert_eq!(tags.iter().map(|tag| tag.kind).collect::<Vec<_>>(), expected, "{letterboxed} {interface_alpha}");
             assert!(tags.iter().all(|tag| tag.resource.is_null() && tag.extent == abi::Extent::sized([0, 0])));
         }
+    }
+
+    #[test]
+    fn a_warp_s_field_is_tagged_then_cleared_and_nothing_is_added_without_one() {
+        let (base, count) = clear_null_tags(true, true);
+        let base = &base[..count as usize];
+        let kinds = |tags: &[abi::ResourceTag]| tags.iter().map(|tag| tag.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&with_distortion(base, None, false)), kinds(base));
+
+        let mut resource = abi::Resource::texture(std::ptr::null_mut(), INPUT_STATE);
+        let at = std::ptr::from_mut(&mut resource);
+        let tagged = with_distortion(base, Some((&mut resource, [1280, 720])), false);
+        assert_eq!(kinds(&tagged[..base.len()]), kinds(base));
+        let field = tagged.last().unwrap();
+        // `sl::kBufferTypeBidirectionalDistortionField` in sl_core_types.h.
+        assert_eq!((field.kind, field.lifecycle), (50, abi::ONLY_VALID_NOW));
+        assert_eq!((field.resource, field.extent), (at, abi::Extent::sized([1280, 720])));
+
+        let cleared = with_distortion(base, None, true);
+        assert_eq!(cleared.len(), base.len() + 1);
+        let field = cleared.last().unwrap();
+        assert_eq!(field.kind, abi::BUFFER_BIDIRECTIONAL_DISTORTION);
+        assert!(field.resource.is_null());
     }
 
     #[test]

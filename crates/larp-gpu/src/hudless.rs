@@ -991,6 +991,12 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
 }
 
 pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> Option<Copied> {
+    copy_presented_from(list, shown, shown)
+}
+
+/// [`copy_presented`] of `source` (in a copy-source state): the picture made of `shown`, of its
+/// size and format family, before the interface goes over it.
+pub(crate) fn copy_presented_from(list: &HostList, shown: &ID3D12Resource, source: &ID3D12Resource) -> Option<Copied> {
     if !wanted() {
         return None;
     }
@@ -998,7 +1004,7 @@ pub(crate) fn copy_presented(list: &HostList, shown: &ID3D12Resource) -> Option<
     let copy = hudless_texture(shown, id)?;
     let [written, rested] = written_at_rest(&copy);
     crate::barriers::record_textures7_q(list.list7(), std::slice::from_ref(&written), list.is_compute());
-    unsafe { list.list().CopyResource(copy.as_ref(), shown) };
+    unsafe { list.list().CopyResource(copy.as_ref(), source) };
     crate::barriers::record_textures7_q(list.list7(), std::slice::from_ref(&rested), list.is_compute());
     list.hold(Box::new(copy.clone()));
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
