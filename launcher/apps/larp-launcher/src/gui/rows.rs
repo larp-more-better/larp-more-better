@@ -1,5 +1,6 @@
 use larp_settings::lmb_config::LmbConfig;
 use larp_settings_core::{
+    keybinds,
     pipeline::FgBackend,
     registry::{self, BlockKind, RAW_BLOCK_REGISTRY, REGISTRY, SearchHit, SettingId, Tab, When},
     toml::{LmbDoc, LmbValue, parse_tolerant_bool},
@@ -72,6 +73,7 @@ pub(crate) static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
         .iter()
         .map(SearchHit::Setting)
         .chain(RAW_BLOCK_REGISTRY.iter().map(SearchHit::RawBlock))
+        .chain(keybinds::BINDINGS.iter().map(SearchHit::Binding))
         .map(Row::new)
         .collect();
     place_after(&mut rows, "rr_raw", "ray_reconstruction");
@@ -116,6 +118,14 @@ fn about(key: &str) -> &'static str {
         }
         _ => "",
     }
+}
+
+/// A binding value is a comma-separated list of key names (`Shift, Enter`) or `none`.
+fn valid_binding_text(raw: &str) -> bool {
+    let raw = raw.trim();
+    !raw.is_empty()
+        && raw.len() <= 80
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b',' | b'_' | b'-' | b'+' | b'0'..=b'9'))
 }
 
 impl Row {
@@ -164,17 +174,22 @@ impl Row {
                 (section, kind, def.when)
             }
             SearchHit::RawBlock(raw) => (Section::Raw, Kind::Choice, raw.when),
+            SearchHit::Binding(_) => (Section::Controls, Kind::Text, When::Live),
         };
         let help = match when {
             When::Live => "Can be changed in F10 during play.",
             When::FrameReset => "Takes effect when the game resets the renderer.",
             When::Restart => "Takes effect on game restart.",
         };
+        let about = match source {
+            SearchHit::Binding(def) => def.about,
+            _ => about(source.key()),
+        };
         Self {
             source,
             key: source.key(),
             title: source.label(),
-            about: about(source.key()),
+            about,
             help,
             section,
             kind,
@@ -197,6 +212,7 @@ impl Row {
         match self.source {
             SearchHit::Setting(def) => (def.section, def.key),
             SearchHit::RawBlock(raw) => ("raw_block", raw.key),
+            SearchHit::Binding(def) => ("controls.bindings", def.key),
         }
     }
 
@@ -204,10 +220,14 @@ impl Row {
         match self.source {
             SearchHit::Setting(def) => def.default,
             SearchHit::RawBlock(_) => "default",
+            SearchHit::Binding(def) => def.default,
         }
     }
 
     pub(crate) fn value(self, doc: &LmbDoc) -> String {
+        if let SearchHit::Binding(def) = self.source {
+            return keybinds::effective(doc, def);
+        }
         let (section, key) = self.location();
         let Some(value) = doc.get(section, key) else {
             return self.default().into();
@@ -240,11 +260,16 @@ impl Row {
             SearchHit::Setting(def) if def.id == SettingId::ExtraIds => valid_extra_ids(raw),
             SearchHit::Setting(def) => def.accepts(raw),
             SearchHit::RawBlock(raw_def) => raw == "default" || raw_def.accepts(raw),
+            SearchHit::Binding(_) => valid_binding_text(raw),
         }
     }
 
     pub(crate) fn set(self, cfg: &mut LmbConfig, raw: &str) {
         if !self.accepts(raw) {
+            return;
+        }
+        if let SearchHit::Binding(def) = self.source {
+            cfg.set_control_binding(def.key, raw.trim());
             return;
         }
         if matches!(self.source, SearchHit::Setting(def) if def.id == SettingId::ControlPreset)
@@ -288,6 +313,7 @@ impl Row {
             SearchHit::RawBlock(raw) => std::iter::once("default".into())
                 .chain(raw.choices.iter().map(|choice| choice.text.into()))
                 .collect(),
+            SearchHit::Binding(_) => Vec::new(),
         };
         tokens
             .into_iter()

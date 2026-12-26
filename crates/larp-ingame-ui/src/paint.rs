@@ -14,7 +14,8 @@ use crate::line::Line;
 use crate::prewarm::{self, PrewarmLook, PrewarmView};
 use crate::restart::PendingSet;
 use crate::settings::{Control, IdSet, Rows, SETTING_COUNT, SettingId, Settings, Tab, When, row_disabled_reason, value};
-use crate::shell::{UndoRecord, ViewMode, node};
+use crate::shell::{KEYBIND_COUNT, UndoRecord, ViewMode, node};
+use larp_settings_core::keybinds::BINDINGS;
 use crate::telemetry::{
     FgHealth, PerfStats, PerfStatus, SPARK_FRAMES, base_and_output_fps, base_and_output_low1_fps,
 };
@@ -182,6 +183,10 @@ pub struct View {
     pub ach_scroll_manual: bool,
     pub ach_toast: Option<AchievementNotice>,
     pub ach_toast_level: f32,
+    pub keybinds_open: bool,
+    pub keybinds_focus: usize,
+    pub keybinds_capture: bool,
+    pub keybinds_values: [Line<48>; KEYBIND_COUNT],
     pub footer_slot_base: usize,
 }
 
@@ -313,7 +318,9 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
 
     let footer_top = sheet.bottom() - FOOTER_H;
     let export_y = footer_top - GAP - EXPORT_H;
-    if v.tab == Tab::Achievements {
+    if v.keybinds_open {
+        keybinds_editor(p, v, x, right, footer_top);
+    } else if v.tab == Tab::Achievements {
         achievements_tab(p, v, achievements, sheet, x, right, export_y);
     } else {
         let banner_y = export_y - GAP - BANNER_H;
@@ -390,6 +397,103 @@ fn sheet(p: &mut Painter, v: &View, achievements: Option<&AchievementsSnapshot>)
     p.pop_clip();
 }
 
+/// Full-height key-binding list opened from Controls → Key bindings.
+/// Shows every action's effective value; Enter starts capture, Backspace clears,
+/// Esc leaves capture / closes the editor back to Controls.
+fn keybinds_editor(p: &mut Painter, v: &View, x: f32, right: f32, footer_top: f32) {
+    let inner = right - x;
+    let row_h = 40.0;
+    let gap = 4.0;
+    let list_top = ROWS_TOP + 32.0;
+    let available = (footer_top - 12.0 - list_top).max(row_h);
+    let visible = (((available + gap) / (row_h + gap)).floor() as usize).clamp(1, BINDINGS.len());
+    let total = BINDINGS.len();
+    let focus = v.keybinds_focus.min(total - 1);
+    let first = if focus >= visible { focus + 1 - visible } else { 0 };
+    let head = if v.keybinds_capture {
+        Line::<128>::format(format_args!(
+            "Press a new key for {} — Esc cancels",
+            BINDINGS[focus].label
+        ))
+    } else {
+        Line::<128>::format(format_args!(
+            "Key bindings  {}/{}  ·  Enter rebind  ·  Backspace clear  ·  Esc back",
+            focus + 1,
+            total
+        ))
+    };
+    p.text(
+        head.as_str(),
+        x,
+        ROWS_TOP + 16.0,
+        ty::CAPTION,
+        if v.keybinds_capture {
+            vd::ACCENT_CYAN
+        } else {
+            vd::TEXT_SECONDARY
+        },
+        false,
+    );
+    for (slot, idx) in (first..total.min(first + visible)).enumerate() {
+        let def = &BINDINGS[idx];
+        let y = list_top + slot as f32 * (row_h + gap);
+        let row = Rect::new(x - 12.0, y, inner + 24.0, row_h);
+        let focused = idx == focus;
+        if focused {
+            p.rect(row, vd::SURFACE_HOVER, vd::RADIUS_M);
+            p.border(row, vd::ACCENT_CYAN, 1.5, vd::RADIUS_M, None);
+        } else {
+            p.rect(row, vd::SURFACE_BASE, vd::RADIUS_M);
+        }
+        p.text(
+            def.label,
+            x + 4.0,
+            y + 26.0,
+            ty::LABEL,
+            if focused {
+                vd::TEXT_PRIMARY
+            } else {
+                vd::TEXT_SECONDARY
+            },
+            false,
+        );
+        let text = if focused && v.keybinds_capture {
+            "Press a key…".to_owned()
+        } else {
+            let raw = v.keybinds_values[idx].as_str();
+            if raw.eq_ignore_ascii_case("none") || raw.trim().is_empty() {
+                "Unbound".to_owned()
+            } else {
+                raw.to_owned()
+            }
+        };
+        p.text_right(
+            &text,
+            right - 8.0,
+            y + 26.0,
+            ty::LABEL,
+            if focused && v.keybinds_capture {
+                vd::ACCENT_CYAN
+            } else {
+                vd::TEXT_PRIMARY
+            },
+            false,
+        );
+        p.hit(9000 + idx as u32, Part::Row, row);
+    }
+    // A small scroll indicator when the list is longer than the visible window.
+    if total > visible {
+        let bar_x = right + 10.0;
+        let bar_top = list_top;
+        let bar_h = available;
+        let thumb_h = (bar_h * visible as f32 / total as f32).max(24.0);
+        let max_first = total - visible;
+        let thumb_y = bar_top + (bar_h - thumb_h) * (first as f32 / max_first.max(1) as f32);
+        p.rect(Rect::new(bar_x, bar_top, 3.0, bar_h), faded(vd::BORDER_HAIRLINE, 0.6), 1.5);
+        p.rect(Rect::new(bar_x, thumb_y, 3.0, thumb_h), vd::ACCENT_CYAN, 1.5);
+    }
+}
+
 fn export_button(p: &mut Painter, v: &View, r: Rect) {
     footer_button(p, v, r, v.footer_slot_base, EXPORT_LABEL, node::EXPORT);
 }
@@ -433,6 +537,7 @@ fn header(p: &mut Painter, v: &View, x: f32, right: f32) {
         .then(|| Line::<48>::format(format_args!("Search: {}{}", v.query.as_str(), if v.searching { "_" } else { "" })));
     let heading = match &search {
         Some(line) => line.as_str(),
+        None if v.keybinds_open => "Key bindings",
         None if v.tab == Tab::Achievements => "Achievements",
         None => "Graphics",
     };

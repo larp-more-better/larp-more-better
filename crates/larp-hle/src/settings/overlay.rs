@@ -4,6 +4,7 @@ use larp_ingame_ui::{BundleNotice, DisplayInfo, HostError, OverlayHost, SettingI
 
 use larp_ingame_ui::host::LockReason;
 use larp_ingame_ui::Canon;
+use larp_settings_core::keybinds;
 use larp_settings_core::presets::{self as templates, BUILTIN_PRESETS, Preset as Template};
 use larp_settings_core::registry::{Backend, BlockKind, Kind, RAW_BLOCK_REGISTRY, REGISTRY, RawBlockDef, SettingDef};
 use larp_settings_core::toml::{self as core, LmbDoc};
@@ -28,6 +29,7 @@ enum Link {
     Latency,
     Session,
     Template,
+    KeyBinding,
 }
 
 const REFLEX: &str = "reflex";
@@ -162,7 +164,8 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::Vsync => Link::Kept { key: "vsync", var: Some("LARP_VSYNC"), values: &["0", "1"], takes: Takes::Now },
         SettingId::RtGiUltra => Link::Kept { key: "rt_gi_ultra", var: Some("LARP_RT_GI_ULTRA"), values: &["0", "1"], takes: Takes::Start },
-        SettingId::ControlPreset => Link::Kept { key: "preset", var: None, values: &["default", "vodka", "classic", "custom"], takes: Takes::Now },
+        SettingId::ControlPreset => Link::Kept { key: "preset", var: None, values: &["default", "vodka", "classic", "legacy", "custom"], takes: Takes::Now },
+        SettingId::FlightMouse => Link::Canon,
         SettingId::FirstPerson => Link::Opt { key: "first_person", picks: &["off", "on"] },
         SettingId::TouchpadMap => Link::Kept { key: "ds_touchpad_map", var: Some("LARP_DS_TOUCHPAD_MAP"), values: &["0", "1"], takes: Takes::Now },
         SettingId::PadFirstPerson => Link::Kept {
@@ -359,6 +362,7 @@ fn link(id: SettingId) -> Link {
             key: MOTION_BLUR_SCALE,
             picks: &["0.25", "0.5", "0.75", "1", "1.5", "2"],
         },
+        SettingId::KeyBindings => Link::KeyBinding,
     }
 }
 
@@ -695,7 +699,8 @@ fn profile_index(profile: crate::modules::gameinput::mouse::Profile) -> u16 {
         Profile::Modern => 0,
         Profile::Vodka => 1,
         Profile::Classic => 2,
-        Profile::Custom => 3,
+        Profile::Legacy => 3,
+        Profile::Custom => 4,
     }
 }
 
@@ -704,6 +709,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
         return Err(HostError::Rejected);
     }
     match link(id) {
+        Link::KeyBinding => Ok(Takes::Now),
         Link::Opt { key, picks } => {
             let o = opt(s, key)?;
             let text = *picks.get(usize::from(v)).ok_or(HostError::Rejected)?;
@@ -848,6 +854,7 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
 
 fn persist(s: &mut State, id: SettingId, v: u16) -> Result<(), HostError> {
     let o = match link(id) {
+        Link::KeyBinding => return Ok(()),
         Link::Kept { key, values, .. } => {
             let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
             return store::write_value(s, key, (!kept.is_empty()).then_some(*kept)).map_err(|_| HostError::Io);
@@ -915,6 +922,7 @@ impl StartupSwitches {
 pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
     let index = |i: usize| u16::try_from(i).ok();
     match link(id) {
+        Link::KeyBinding => Some(0),
         Link::Opt { key, picks } => shown_opt(s, id, key, picks),
         Link::Latency if frame_warp_on(s) => Some(FRAME_WARP_CHOICE),
         Link::Latency => shown_opt(s, id, REFLEX, &REFLEX_PICKS),
@@ -1118,7 +1126,7 @@ pub(super) fn lock_reason(s: &State, id: SettingId) -> Option<LockReason> {
             },
             _ => None,
         },
-        Link::Session | Link::Template => None,
+        Link::Session | Link::Template | Link::KeyBinding => None,
     }
 }
 
@@ -1167,7 +1175,7 @@ fn timing(s: &State, id: SettingId) -> Takes {
     }
     match link(id) {
         Link::Kept { takes, .. } => kept_timing(id, takes),
-        Link::KbmEnabled | Link::KeyboardDriving | Link::Achievements | Link::Session => Takes::Now,
+        Link::KbmEnabled | Link::KeyboardDriving | Link::Achievements | Link::Session | Link::KeyBinding => Takes::Now,
         Link::Start { .. } | Link::Canon | Link::Template => id.spec().when,
         Link::Opt { key, .. } => opt(s, key).map_or(id.spec().when, |o| takes(s.opts[o].when(s.live))),
         Link::Latency if frame_warp_on(s) => Takes::Start,
@@ -1294,6 +1302,7 @@ fn stage_lmb_persist(
             return Ok(Some(PendingLmbEdit::MenuValue { key, value: to }));
         }
         Link::KbmEnabled | Link::KeyboardDriving | Link::Start { .. } | Link::Session => return Ok(None),
+        Link::KeyBinding => return Ok(None),
         Link::Canon if id == SettingId::RrRaw && v == value::ON => {
             let upscaler = opt(s, UPSCALER)?;
             s.file.set(UPSCALER, DLSS_RR, s.opts[upscaler].def.page);
@@ -1341,6 +1350,27 @@ fn stage_lmb_persist(
 /// The in-game overlay's view of the layer's settings: changes go through
 /// the same paths as the menu and are kept in the same files.
 pub struct OverlaySettings;
+
+fn binding_line(text: &str) -> larp_ingame_ui::line::Line<48> {
+    let mut line = larp_ingame_ui::line::Line::new();
+    let _ = std::fmt::Write::write_str(&mut line, text);
+    line
+}
+
+fn write_binding(
+    path: &std::path::Path,
+    def: &larp_settings_core::keybinds::BindDef,
+    value: Option<&str>,
+) -> Result<(), HostError> {
+    lmb_config::update_async_returning(path, |doc| {
+        lmb_config::set_control_binding_doc(doc, def, value);
+    })
+    .map_err(|_| HostError::Io)?;
+    if let Some(s) = state().as_mut() {
+        s.store.canon_doc = std::cell::OnceCell::new();
+    }
+    Ok(())
+}
 
 impl OverlayHost for OverlaySettings {
     fn apply_live_setting(
@@ -1421,6 +1451,29 @@ impl OverlayHost for OverlaySettings {
             tracing::warn!(?id, value, ?e, "in-game overlay: setting not saved");
         }
         result
+    }
+
+    fn key_binding(&self, key: &str) -> Option<larp_ingame_ui::line::Line<48>> {
+        let path = lmb_config::active_path()?;
+        let def = keybinds::find(key)?;
+        let doc = lmb_config::canonical_snapshot(&path).ok()?;
+        Some(binding_line(&keybinds::effective(&doc, def)))
+    }
+
+    fn set_key_binding(&mut self, key: &str, vk: u16) -> Result<Option<larp_ingame_ui::line::Line<48>>, HostError> {
+        let path = lmb_config::active_path().ok_or(HostError::Unavailable)?;
+        let def = keybinds::find(key).ok_or(HostError::Rejected)?;
+        let vk = u8::try_from(vk).map_err(|_| HostError::Rejected)?;
+        let name = crate::modules::gameinput::mouse::vk_name(vk);
+        write_binding(&path, def, Some(&name))?;
+        Ok(Some(binding_line(&name.to_ascii_uppercase())))
+    }
+
+    fn clear_key_binding(&mut self, key: &str) -> Result<Option<larp_ingame_ui::line::Line<48>>, HostError> {
+        let path = lmb_config::active_path().ok_or(HostError::Unavailable)?;
+        let def = keybinds::find(key).ok_or(HostError::Rejected)?;
+        write_binding(&path, def, None)?;
+        Ok(Some(binding_line("none")))
     }
 
     fn undo_last(&mut self, restored: &[(SettingId, u16)]) {

@@ -1337,7 +1337,7 @@ fn controls_rows_map_every_choice_onto_a_kept_start_value_and_refuse_the_rest() 
     let Link::Kept { values, .. } = link(SettingId::ControlPreset) else {
         panic!("ControlPreset is not a kept row");
     };
-    assert_eq!(values, &["default", "vodka", "classic", "custom"]);
+    assert_eq!(values, &["default", "vodka", "classic", "legacy", "custom"]);
     assert_eq!(values.len(), SettingId::ControlPreset.spec().options.len());
 }
 

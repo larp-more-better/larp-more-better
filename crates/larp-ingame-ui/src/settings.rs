@@ -119,6 +119,7 @@ pub enum SettingId {
     NvapiCvv,
     RtGiUltra,
     ControlPreset,
+    FlightMouse,
     FirstPerson,
     TouchpadMap,
     PadFirstPerson,
@@ -281,9 +282,10 @@ pub enum SettingId {
     HdrGradeHueCorrection,
     HdrRenodxUpgrade,
     MotionBlurScale,
+    KeyBindings,
 }
 
-pub const SETTING_COUNT: usize = 203;
+pub const SETTING_COUNT: usize = 205;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -328,6 +330,7 @@ impl SettingId {
         SettingId::NvapiCvv,
         SettingId::RtGiUltra,
         SettingId::ControlPreset,
+        SettingId::FlightMouse,
         SettingId::FirstPerson,
         SettingId::TouchpadMap,
         SettingId::PadFirstPerson,
@@ -490,6 +493,7 @@ impl SettingId {
         SettingId::HdrGradeHueCorrection,
         SettingId::HdrRenodxUpgrade,
         SettingId::MotionBlurScale,
+        SettingId::KeyBindings,
     ];
 
     pub const fn index(self) -> usize {
@@ -1229,9 +1233,23 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Stock", "Vodka", "Classic", "Custom"],
+        options: &["Stock", "Vodka", "Classic", "Legacy", "Custom"],
         default: 0,
         blurb: ["Selects the keyboard and mouse layout.", "Changes apply immediately."],
+    },
+    SettingSpec {
+        id: SettingId::FlightMouse,
+        label: "Aircraft mouse steering",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Off", "GTA V", "TrueKeys"],
+        default: 0,
+        blurb: [
+            "Choose what the mouse does in an aircraft's pilot seat.",
+            "Off: camera. GTA V: hold Mouse1 to fly. TrueKeys: mouse rudder.",
+        ],
     },
     SettingSpec {
         id: SettingId::FirstPerson,
@@ -2993,6 +3011,20 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Changes apply straight away.",
         ],
     },
+    SettingSpec {
+        id: SettingId::KeyBindings,
+        label: "Key bindings",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Open"],
+        default: 0,
+        blurb: [
+            "View and change every keyboard and mouse binding.",
+            "Enter: rebind · Backspace: clear · Esc: cancel.",
+        ],
+    },
 ];
 
 /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
@@ -3232,6 +3264,7 @@ impl Rows {
                 hits.iter().any(|hit| match hit {
                     SearchHit::Setting(def) => def.section == canon.section && def.key == canon.key,
                     SearchHit::RawBlock(def) => canon.section == "raw_block" && def.key == canon.key,
+                    SearchHit::Binding(_) => false,
                 })
             })
         };

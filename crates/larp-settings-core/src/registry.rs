@@ -268,7 +268,8 @@ registry! {
         KeyboardDriving, "controls", "keyboard_driving", "Keyboard driving", Live, UserPersonal, Kind::Bool, "off", Engine("keyboard_driving");
         MixedInput, "controls", "mixed_input", "Mixed input", Restart, UserPersonal, Kind::Bool, "on", Engine("LARP_MIXED_INPUT");
         Prompts, "controls", "prompts", "Button prompts", Live, UserPersonal, choices!("auto", "xbox", "playstation", "steam", "keys"), "auto", Engine("LARP_PROMPTS");
-        ControlPreset, "controls", "preset", "Keyboard and mouse preset", Live, UserPersonal, choices!("default", "classic", "vodka", "custom"), "default", Engine("control_preset");
+        ControlPreset, "controls", "preset", "Keyboard and mouse preset", Live, UserPersonal, choices!("default", "classic", "vodka", "legacy", "custom"), "default", Engine("control_preset");
+        FlightMouse, "controls", "flight_mouse", "Aircraft mouse steering", Live, UserPersonal, choices!("off", "stick", "plane"), "off", Engine("flight_mouse");
         FirstPerson, "controls", "first_person", "First person", Live, UserPersonal, Kind::Bool, "off", Engine("first_person");
         PadFirstPerson, "controls", "pad_first_person", "First-person shortcut", Live, UserPersonal, choices!("square_dpad_down", "off", "stick_clicks", "steam_grip"), "off", Engine("LARP_PAD_FIRST_PERSON");
         DsHaptics, "controls", "ds_haptics", "DualSense haptics", Live, UserPersonal, Kind::Bool, "on", Engine("LARP_DS_HAPTICS");
@@ -479,6 +480,8 @@ pub fn setting(id: SettingId) -> &'static SettingDef {
 pub enum SearchHit {
     Setting(&'static SettingDef),
     RawBlock(&'static RawBlockDef),
+    /// A key / mouse binding row, offered only on launcher surfaces.
+    Binding(&'static crate::keybinds::BindDef),
 }
 
 impl SearchHit {
@@ -486,6 +489,7 @@ impl SearchHit {
         match self {
             Self::Setting(def) => def.key,
             Self::RawBlock(def) => def.key,
+            Self::Binding(def) => def.key,
         }
     }
 
@@ -493,6 +497,7 @@ impl SearchHit {
         match self {
             Self::Setting(def) => def.label,
             Self::RawBlock(def) => def.label,
+            Self::Binding(def) => def.label,
         }
     }
 
@@ -500,6 +505,7 @@ impl SearchHit {
         match self {
             Self::Setting(def) => def.tier,
             Self::RawBlock(_) => Tier::RawBlock,
+            Self::Binding(_) => Tier::Standard,
         }
     }
 }
@@ -519,14 +525,20 @@ pub fn search_settings(query: &str, include_raw: bool, surface: SurfaceFilter) -
         .iter()
         .filter(|_| include_raw)
         .map(SearchHit::RawBlock);
+    let bindings = crate::keybinds::BINDINGS
+        .iter()
+        .filter(|_| surface == SurfaceFilter::Launcher)
+        .map(SearchHit::Binding);
     standard
         .chain(raw)
+        .chain(bindings)
         .filter(|hit| {
             let searchable = match hit {
                 SearchHit::Setting(def) => {
                     format!("{:?} {} {} {}", def.id, def.key, def.label, def.section)
                 }
                 SearchHit::RawBlock(def) => format!("{} {} raw_block", def.key, def.label),
+                SearchHit::Binding(def) => crate::keybinds::search_text(def),
             }
             .replace(['_', '-'], " ")
             .to_lowercase();
