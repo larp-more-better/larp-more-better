@@ -229,9 +229,17 @@ fn is_native_ultrawide(res: (u32, u32)) -> bool {
     )
 }
 
+const FIVE_K: (u32, u32) = (5120, 2880);
+
+// Keep the advertised mode and the native boot display override in sync.
+// 5K is still 16:9, so it does not need ultrawide HUD or letterbox policies.
+fn native_display_mode(res: (u32, u32)) -> bool {
+    res == FIVE_K || is_native_ultrawide(res)
+}
+
 fn resolve_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
     let clamped = larp_gpu::monitor::clamp_match_monitor(w, h, series_s);
-    if series_s && (clamped.0 > 2560 || clamped.1 > 1440) {
+    if series_s && clamped != FIVE_K && (clamped.0 > 2560 || clamped.1 > 1440) {
         (2560, 1440)
     } else {
         clamped
@@ -472,7 +480,7 @@ pub fn run(
         Some(clamped)
     });
     if let Some(res) = resolved_res {
-        if is_native_ultrawide(res) {
+        if native_display_mode(res) {
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         }
@@ -1261,7 +1269,20 @@ include!("../startup_settings.rs");
 
 #[cfg(test)]
 mod output_tests {
-    use super::{is_native_ultrawide, resolve_match_monitor};
+    use super::{FIVE_K, is_native_ultrawide, native_display_mode, resolve_match_monitor};
+
+    #[test]
+    fn match_monitor_5k_uses_a_native_16_9_display() {
+        for series_s in [false, true] {
+            let output = resolve_match_monitor(5120, 2880, series_s);
+            assert_eq!(output, FIVE_K);
+            assert!(native_display_mode(output));
+            assert!(!is_native_ultrawide(output));
+        }
+        assert!(native_display_mode((5120, 2160)));
+        assert!(!native_display_mode((3840, 2160)));
+        assert!(!native_display_mode((5120, 2881)));
+    }
 
     #[test]
     fn match_monitor_keeps_series_s_capped_at_1440p_on_4k_and_1440p_monitors() {
