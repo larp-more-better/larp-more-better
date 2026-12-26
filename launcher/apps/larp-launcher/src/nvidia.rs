@@ -203,12 +203,29 @@ fn verify(p: &Path, nvidia: bool) -> Result<()> {
     if nvidia {
         let offset = u32::from_le_bytes(nt[168..172].try_into()?) as u64;
         let size = u32::from_le_bytes(nt[172..176].try_into()?) as u64;
-        ensure!(offset > 0 && size >= 8 && offset + size <= f.metadata()?.len());
+        signed_and_whole(offset, size, f.metadata()?.len())?;
         #[cfg(windows)]
         signer(p)?;
     }
     Ok(())
 }
+
+/// Whether a DLL of `len` bytes has the digital signature its header places
+/// at `offset`. This is only a first look: `signer` checks whose it is.
+fn signed_and_whole(offset: u64, size: u64, len: u64) -> Result<()> {
+    ensure!(
+        offset > 0 && size >= 8,
+        "the file has no digital signature. It was changed after NVIDIA signed it, or it is not NVIDIA's. \
+         Only files signed by NVIDIA are accepted here: put the original file back, or turn this feature off"
+    );
+    ensure!(
+        offset + size <= len,
+        "the file is incomplete ({len} bytes, at least {} expected). Copy it again",
+        offset + size
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 fn signer(p: &Path) -> Result<()> {
     use windows::{
@@ -241,7 +258,10 @@ fn signer(p: &Path) -> Result<()> {
             (&mut data as *mut WINTRUST_DATA).cast(),
         ) == 0;
         let result = (|| -> Result<()> {
-            ensure!(ok, "Authenticode verification failed");
+            ensure!(
+                ok,
+                "its digital signature is not valid. The file was changed or is damaged: put the original file back"
+            );
             let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
             ensure!(!provider.is_null());
             let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
@@ -286,6 +306,46 @@ mod tests {
         assert!(verify(&f, true).is_err());
         fs::write(&f, b"MZinvalid").unwrap();
         assert!(verify(&f, true).is_err())
+    }
+
+    /// A 64-bit DLL's headers with the signature's place and size, `len` bytes long.
+    fn dll(offset: u32, size: u32, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[..2].copy_from_slice(b"MZ");
+        b[60..64].copy_from_slice(&64u32.to_le_bytes());
+        let nt = &mut b[64..240];
+        nt[..6].copy_from_slice(b"PE\0\0\x64\x86");
+        nt[23] = 0x20;
+        nt[24..26].copy_from_slice(&[11, 2]);
+        nt[168..172].copy_from_slice(&offset.to_le_bytes());
+        nt[172..176].copy_from_slice(&size.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_refused_dll_says_what_is_wrong_with_it() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("nvngx_dlssnr.dll");
+        let said = |bytes: Vec<u8>| {
+            fs::write(&f, bytes).unwrap();
+            format!("{:#}", verify(&f, true).unwrap_err())
+        };
+        for (offset, size) in [(0, 0), (0, 4096), (1024, 0)] {
+            let why = said(dll(offset, size, 8192));
+            assert!(
+                why.contains("no digital signature"),
+                "{offset} {size}: {why}"
+            );
+        }
+        let why = said(dll(8192, 4096, 8192));
+        assert!(
+            why.contains("incomplete (8192 bytes, at least 12288 expected)"),
+            "{why}"
+        );
+        // An unsigned file is still fine where no signature is asked for.
+        fs::write(&f, dll(0, 0, 8192)).unwrap();
+        verify(&f, false).unwrap();
+        assert!(signed_and_whole(8192, 4096, 12288).is_ok());
     }
 
     #[test]
