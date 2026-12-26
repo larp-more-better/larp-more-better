@@ -264,7 +264,8 @@ const STREAM_POOL_12G_MIN_RAM: u64 = 24 << 30;
 /// The pool budget to lower the title's to. An explicit budget takes precedence.
 /// Without one, cards under 7 GiB start at a third of the available budget.
 /// Cards from 7 to under 10 GiB start at three fifths, limited to 4000 MiB
-/// (or 3200 MiB on <=8 GiB cards when frame generation is active at >=1440p).
+/// (or 3200 MiB on <=8 GiB cards when frame generation is active at >=1440p
+/// and the title's own budget is over 4000 MiB, [`fg_lowers_ceiling`]).
 /// Both tiers target a 2880 MiB floor, capped at half the process budget.
 /// The 7 to under 10 GiB tier also caps the result at two thirds of the
 /// process budget. On larger cards the title's own budget stands.
@@ -294,6 +295,16 @@ fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, fg_hig
     let avail = process_budget.min(physical);
     let target = (avail * 3 / 5).min(ceil);
     cap_eight_gb_budget(target.max(floor), process_budget) & !0xFFFF
+}
+
+/// Whether frame generation at 1440p or more (`fg_highres`) holds a title
+/// whose pool budget is `own` to the lower ceiling. Not one that is under
+/// the tier's own ceiling already, as the Series S's 3977 MB: that pool does
+/// not fill up to whatever it may hold, and 3200 MB were 90 MB short of what
+/// it used in the city, so its loads were refused all the time (100,000 in
+/// three minutes) for no less memory of the card in use.
+fn fg_lowers_ceiling(fg_highres: bool, own: u64) -> bool {
+    fg_highres && own > EIGHT_GB_AUTO_CEIL
 }
 
 #[inline]
@@ -652,14 +663,14 @@ fn lower_budget() {
             }
         }
     }
-    let fg_highres = fg_highres_active();
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let fg_highres = fg_lowers_ceiling(fg_highres_active(), own);
     let asked = auto_stream_budget_for(asked, process, physical, fg_highres);
     if asked == 0 {
         return;
     }
-    let t = title();
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
         if from == BUDGET_AUTO {
             tracing::info!(
@@ -2504,6 +2515,25 @@ mod tests {
         assert!(is_highres_for_fg(Some([3840, 2160])));
         assert!(!is_highres_for_fg(Some([1920, 1080])));
         assert!(!is_highres_for_fg(None));
+    }
+
+    /// On the Series S profile the title's own pool (3977 MB) is under the
+    /// ceiling of the tier: frame generation at 1440p leaves it as it is. A
+    /// Series X's pool is held to the lower ceiling as before.
+    #[test]
+    fn frame_generation_leaves_a_series_s_pool_on_an_eight_gb_card() {
+        const MIB: u64 = 1 << 20;
+        let (series_s, series_x) = (3977 * MIB, SERIES_X_POOL);
+        assert!(!fg_lowers_ceiling(true, series_s));
+        assert!(fg_lowers_ceiling(true, series_x));
+        for own in [series_s, series_x] {
+            assert!(!fg_lowers_ceiling(false, own), "no frame generation");
+        }
+        let auto = |own, process| auto_stream_budget_for(0, process, 8192 * MIB, fg_lowers_ceiling(true, own));
+        assert!(auto(series_s, 7000 * MIB) >= series_s, "not lowered");
+        assert_eq!(auto(series_x, 7000 * MIB), EIGHT_GB_FG_HIGHRES_AUTO_CEIL);
+        // With less of the card for the title, three fifths of that still hold.
+        assert_eq!(auto(series_s, 5500 * MIB), 3300 * MIB);
     }
 
     #[test]
