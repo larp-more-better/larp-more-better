@@ -31,6 +31,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "../../build_paths.rs"]
+mod build_paths;
 #[path = "src/replace_build_flags.rs"]
 mod replace_build_flags;
 
@@ -231,7 +233,7 @@ fn parallel_jobs() -> usize {
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = build_paths::workspace_root();
     let shaders = repo.join("shaders");
     let sources = std::env::var_os("LARP_SHADERS_DIR")
         .filter(|v| !v.is_empty())
