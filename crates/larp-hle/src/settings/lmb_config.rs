@@ -3438,62 +3438,54 @@ vignette = true
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let allow_success = Arc::new(AtomicBool::new(false));
-        let attempts = Arc::new(AtomicU64::new(0));
-        let warns = Arc::new(AtomicU64::new(0));
-
+        let (done, finished) = std::sync::mpsc::channel();
         let bg_writer = Arc::clone(&writer);
         let bg_stop = Arc::clone(&stop);
-        let bg_allow = Arc::clone(&allow_success);
-        let bg_attempts = Arc::clone(&attempts);
-        let bg_warns = Arc::clone(&warns);
         let handle = std::thread::spawn(move || {
+            let mut attempts = Vec::new();
+            let mut warnings = Vec::new();
             async_writer_loop_with(
                 &bg_writer,
                 Some(&bg_stop),
                 Duration::from_millis(60),
                 Duration::from_millis(240),
-                move |_p, _bytes| {
-                    bg_attempts.fetch_add(1, Ordering::Relaxed);
-                    if bg_allow.load(Ordering::Acquire) {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "simulated read-only lmb.toml",
-                        ))
+                |_p, _bytes| {
+                    attempts.push(Instant::now());
+                    if attempts.len() == 3 {
+                        // The loop records this failure before it checks the stop flag again.
+                        bg_stop.store(true, Ordering::Release);
                     }
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated read-only lmb.toml"))
                 },
-                move |_p, _failures, _backoff, _err| {
-                    bg_warns.fetch_add(1, Ordering::Relaxed);
-                },
+                |_p, failures, backoff, _err| warnings.push((failures, backoff.as_millis())),
             );
+            done.send(()).unwrap();
+            (attempts, warnings)
         });
 
-        // Over ~220ms with 60ms -> 120ms -> 240ms backoff, persistent failure must only
-        // attempt ~2-3 times (never hot-spin hundreds/thousands of times).
-        std::thread::sleep(Duration::from_millis(220));
-        let count_during_failure = attempts.load(Ordering::Relaxed);
-        let warns_during_failure = warns.load(Ordering::Relaxed);
-        assert!(
-            (1..=4).contains(&count_during_failure),
-            "expected exponential backoff (1..=4 attempts), got {count_during_failure}"
-        );
-        assert!(
-            (1..=count_during_failure).contains(&warns_during_failure),
-            "expected warnings on first failure and post-backoff only, got {warns_during_failure}"
-        );
-        // Slot stays dirty so a final sync flush on exit can still make one last attempt.
+        // Wait for three failures instead of sampling a moving deadline after a fixed sleep.
+        let result = finished.recv_timeout(Duration::from_secs(10));
+        if result.is_err() {
+            let _guard = writer.state.lock().unwrap();
+            stop.store(true, Ordering::Release);
+            writer.cv.notify_all();
+        }
+        let (attempts, warnings) = handle.join().unwrap();
+        result.expect("writer did not finish three attempts");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(warnings, [(1, 60), (2, 120), (3, 240)]);
+        assert!(attempts[1] >= attempts[0] + Duration::from_millis(60));
+        assert!(attempts[2] >= attempts[1] + Duration::from_millis(120));
         {
             let guard = writer.state.lock().unwrap();
             let slot = guard.get(&path).unwrap();
             assert!(slot.dirty);
-            assert!(slot.consecutive_errors >= 1);
-            assert!(slot.deadline > Instant::now());
+            assert_eq!(slot.consecutive_errors, 3);
+            assert_eq!(slot.backoff_until, Some(slot.deadline));
+            assert!(slot.deadline >= attempts[2] + Duration::from_millis(240));
         }
 
-        // Flip to writable and verify explicit sync flush clears dirty & resets error backoff.
-        allow_success.store(true, Ordering::Release);
+        // A successful sync flush clears the dirty flag and resets the backoff.
         flush_slot_under_io_lock_with(&writer, &path, |_p, _bytes| Ok(())).unwrap();
         {
             let guard = writer.state.lock().unwrap();
@@ -3502,10 +3494,6 @@ vignette = true
             assert_eq!(slot.consecutive_errors, 0);
             assert!(slot.backoff_until.is_none());
         }
-
-        stop.store(true, Ordering::Release);
-        writer.cv.notify_all();
-        handle.join().unwrap();
     }
 
     fn canonical_test_path(name: &str) -> PathBuf {
