@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, Weak};
 
 const CLASS_DWORDS: u32 = larp_shader_abi::pc::PC_CBV_ALIGNMENT_BYTES / 4;
 const LIST_DWORDS: u32 = 4096;
+/// Cap the persistent-record cushion on large buffers at 8 MiB so transient
+/// emit pages can use 120 MiB of a 128 MiB buffer (while keeping 3/4 on small ones).
+const PERSISTENT_RESERVE_CAP_DWORDS: u32 = 8 << 18;
 
 #[cfg(test)]
 thread_local! {
@@ -238,8 +241,12 @@ impl PcMaterialRecords {
         Some(Arc::new(RecordRoom { records: Arc::clone(self), dword, dwords, from_top }))
     }
 
+    pub(crate) fn list_share_dwords(&self) -> u32 {
+        self.dwords - (self.dwords / 4).min(PERSISTENT_RESERVE_CAP_DWORDS)
+    }
+
     pub(crate) fn reserve_list(self: &Arc<Self>, dwords: u32) -> Option<(Arc<RecordRoom>, super::emit::EmitPage)> {
-        let room = self.room_from(dwords as usize, self.dwords / 4 * 3, false)?;
+        let room = self.room_from(dwords as usize, self.list_share_dwords(), false)?;
         let card = std::ptr::NonNull::new(self.card)?;
         let page = unsafe { super::emit::EmitPage::over(card, self.gpu, room.dword, room.dwords) };
         Some((room, page))
@@ -544,13 +551,38 @@ mod usage_tests {
     }
 
     #[test]
+    fn list_share_caps_persistent_reserve_at_8_mib_on_large_buffers() {
+        for (cap, want_share) in [
+            (1 << 25, 120 << 18), // 128 MiB -> 120 MiB share (8 MiB persistent reserve)
+            (1 << 24, 56 << 18),  // 64 MiB -> 56 MiB share
+            (1 << 23, 24 << 18),  // 32 MiB -> 24 MiB share (boundary)
+            (1 << 22, 12 << 18),  // 16 MiB -> 12 MiB share (3/4)
+            (16_384, 12_288),     // small test buffer -> exact 3/4
+        ] {
+            let records = buffer(cap);
+            assert_eq!(records.list_share_dwords(), want_share, "cap={cap}");
+        }
+
+        // Verify the reserved 8 MiB at the top stays usable for publish() even after
+        // filling the entire 120 MiB emit-page share.
+        const CAP_DWORDS: u32 = 1 << 25;
+        const PAGE_LARGE: u32 = 1 << 18;
+        let records = buffer(CAP_DWORDS);
+        let max_pages = (records.list_share_dwords() - CLASS_DWORDS) / PAGE_LARGE;
+        let pages: Vec<_> = (0..max_pages).map(|_| records.reserve_list(PAGE_LARGE).unwrap().0).collect();
+        assert!(records.reserve_list(PAGE_LARGE).is_none(), "emit share is full");
+        let kept = records.publish(vec![7; CLASS_DWORDS as usize].into()).expect("8 MiB top reserve stays available");
+        drop((kept, pages));
+        assert_eq!(records.live_dwords(), 0);
+    }
+
+    #[test]
     fn persistent_records_do_not_fragment_transient_list_pages() {
         const CAP_DWORDS: u32 = 1 << 25; // 128 MiB
         const PAGE_LARGE: u32 = 1 << 18; // 1 MiB
-        const SHARE_DWORDS: u32 = CAP_DWORDS / 4 * 3; // 96 MiB
-        let max_pages = (SHARE_DWORDS - CLASS_DWORDS) / PAGE_LARGE;
 
         let records = buffer(CAP_DWORDS);
+        let max_pages = (records.list_share_dwords() - CLASS_DWORDS) / PAGE_LARGE;
         let mut persistent = Vec::new();
         // Interleave 1 MiB transient emit pages with long-lived 256 B persistent records.
         for _ in 0..4 {
@@ -564,9 +596,9 @@ mod usage_tests {
         }
         assert_eq!(VramSnapshot::of([&records]).refused, 0);
 
-        // Every single 1 MiB slot inside the 96 MiB share must remain contiguous and reusable.
+        // Every single 1 MiB slot inside the 120 MiB share must remain contiguous and reusable.
         let full_share: Vec<_> = (0..max_pages)
-            .map(|_| records.reserve_list(PAGE_LARGE).expect("full 96 MiB share stays unfragmented").0)
+            .map(|_| records.reserve_list(PAGE_LARGE).expect("full 120 MiB share stays unfragmented").0)
             .collect();
         assert_eq!(VramSnapshot::of([&records]).refused, 0);
         drop((full_share, persistent));
