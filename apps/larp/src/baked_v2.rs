@@ -268,7 +268,7 @@ impl Hal {
 fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 35]> {
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
-    let display = is_native_ultrawide(output);
+    let display = native_display_mode(output);
     let hud = larp_hle::settings::legacy_ui_size(None);
     ensure!(
         (1..=16384).contains(&output.0) && (1..=16384).contains(&output.1),
@@ -295,7 +295,9 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
         pair(hud),
         pair(output),
         display as u64,
-        if display { 0x3f800000 } else { 0x3f2aaaab },
+        // The native HAL accepts 1 or 2/3. Keep the 16:9 temporal fallback
+        // below the lighting limit at 5K. PC upscalers choose their own input.
+        if is_native_ultrawide(output) { 0x3f800000 } else { 0x3f2aaaab },
         pools[0],
         pools[1],
         0,
@@ -2438,6 +2440,22 @@ mod tests {
                 ..valid
             }
         ]));
+    }
+
+    #[test]
+    fn five_k_display_and_ui_pool_match_the_output() {
+        for series_s in [false, true] {
+            let boot = cells(series_s, Some((5120, 2880)), 5, false).unwrap();
+            assert_eq!(boot[0], 3840 | (2160u64 << 32));
+            assert_eq!(boot[1], 5120 | (2880u64 << 32));
+            assert_eq!(boot[2], 1);
+            assert_eq!(boot[3], u64::from((2.0_f32 / 3.0).to_bits()));
+            let pool = boot[if series_s { 4 } else { 5 }];
+            assert_eq!(pool, 180 << 20);
+            let used = 2 * (30 * 17 + 40 * 23) * 65536;
+            assert!((used..used + (2 << 20)).contains(&pool));
+            assert_eq!(boot[6], 0);
+        }
     }
 
     #[test]
