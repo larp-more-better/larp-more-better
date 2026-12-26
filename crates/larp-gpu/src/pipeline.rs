@@ -606,17 +606,70 @@ fn shed_dxil_enabled() -> bool {
     })
 }
 
+/// Translated code made since the last shed that is worth another one.
+const SHED_AGAIN_BYTES: u64 = 64 << 20;
+/// The least time between two sheds.
+const SHED_AGAIN_MS: u64 = 60_000;
+
+/// When translated code is shed again. The shed at the end of the warmup
+/// reaches only what was translated by then: on a first start the title makes
+/// tens of thousands of pipelines after it, and a prewarm tier leaves most to
+/// the background drain. Their code would stay for the rest of the run.
+struct ShedAgain {
+    /// The bytes resident after the last shed, `u64::MAX` before the first
+    /// and while one runs.
+    floor: std::sync::atomic::AtomicU64,
+    ended_ms: std::sync::atomic::AtomicU64,
+}
+
+static SHED_AGAIN: ShedAgain = ShedAgain::new();
+
+impl ShedAgain {
+    const fn new() -> Self {
+        Self { floor: std::sync::atomic::AtomicU64::new(u64::MAX), ended_ms: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// A shed ended with `resident` bytes left.
+    fn ended(&self, resident: u64, now_ms: u64) {
+        self.ended_ms.store(now_ms, Relaxed);
+        self.floor.store(resident, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether to shed again now. True claims the shed: false until it ends.
+    fn claim(&self, resident: u64, now_ms: u64) -> bool {
+        let floor = self.floor.load(std::sync::atomic::Ordering::Acquire);
+        floor != u64::MAX
+            && resident.saturating_sub(floor) >= SHED_AGAIN_BYTES
+            && now_ms.saturating_sub(self.ended_ms.load(Relaxed)) >= SHED_AGAIN_MS
+            && self.floor.compare_exchange(floor, u64::MAX, Relaxed, Relaxed).is_ok()
+    }
+}
+
 fn start_post_warmup() {
     let shed = shed_dxil_enabled();
     let name = if shed { "larp-shed-dxil" } else { "larp-post-warmup" };
-    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
-        // SAFETY: priority hint on this background thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+    spawn_lowest(name, move || {
         if shed {
             shed_dxil();
         }
         larp_core::ram_hooks::run_post_warmup_once();
+    });
+}
+
+/// Sheds again once enough was translated since the last time. Called with
+/// the warmup over and no pipeline waiting.
+fn shed_late_dxil() {
+    if SHED_AGAIN.claim(KEPT[3].load(Relaxed), crate::host::now_ms()) {
+        spawn_lowest("larp-shed-dxil", shed_dxil);
+    }
+}
+
+fn spawn_lowest(name: &str, work: impl FnOnce() + Send + 'static) {
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+        // SAFETY: priority hint on this background thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+        work();
     });
     if let Err(error) = spawned {
         tracing::warn!(%error, "pipelines: could not start the post-warmup worker");
@@ -668,6 +721,7 @@ fn shed_dxil() {
         inspect(shader, false);
     }
     DXIL_INTERNER.prune();
+    SHED_AGAIN.ended(KEPT[3].load(Relaxed), crate::host::now_ms());
     tracing::info!(eligible, skipped, evicted, freed_bytes, reload_failures = DXIL_RELOAD_FAILURES.load(Relaxed), "pipelines: shed translated DXIL");
 }
 
@@ -2626,6 +2680,62 @@ pub(crate) mod shed_tests {
             assert_eq!(&*slot.lease().unwrap(), variant.as_bytes());
         }
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn code_translated_after_the_warmup_shed_is_shed_too() {
+        let path = fixture("late");
+        let resident = std::sync::atomic::AtomicU64::new(0);
+        let gate = ShedAgain::new();
+        let translate = |name: &str| {
+            let code = vec![name.as_bytes()[0]; SHED_AGAIN_BYTES as usize / 4];
+            let entry = crate::shader_cache::CacheEntry::for_test(path.join(name), &code);
+            resident.fetch_add(code.len() as u64, Relaxed);
+            Dxil::test_with_entry(entry, code)
+        };
+        let shed = |slots: &[Dxil], now_ms| {
+            for slot in slots {
+                if let Eviction::Evicted { owned_bytes, .. } = slot.evict() {
+                    resident.fetch_sub(owned_bytes as u64, Relaxed);
+                }
+            }
+            gate.ended(resident.load(Relaxed), now_ms);
+        };
+        let left = || resident.load(Relaxed);
+
+        // Before the warmup's own shed nothing sheds, however much there is.
+        let mut slots = vec![translate("a"), translate("b"), translate("c"), translate("d")];
+        assert!(!gate.claim(left(), 10 * SHED_AGAIN_MS));
+        shed(&slots, 1_000);
+        assert_eq!(left(), 0);
+
+        // Little new code, or too soon after the last shed: it waits.
+        slots.push(translate("e"));
+        assert!(!gate.claim(left(), 1_000 + SHED_AGAIN_MS));
+        slots.extend([translate("f"), translate("g"), translate("h")]);
+        assert!(!gate.claim(left(), 1_000 + SHED_AGAIN_MS - 1));
+
+        // Then one shed is claimed, once, and the late code goes.
+        assert!(gate.claim(left(), 1_000 + SHED_AGAIN_MS), "code translated after the warmup's shed stays for the run");
+        assert!(!gate.claim(left(), 9 * SHED_AGAIN_MS), "two sheds at once");
+        shed(&slots, 2 * SHED_AGAIN_MS);
+        assert_eq!(left(), 0);
+        for (slot, name) in slots.iter().zip(["a", "b", "c", "d", "e", "f", "g", "h"]) {
+            assert!(slot.bytes.lock().unwrap().is_none());
+            assert_eq!(slot.lease().unwrap()[0], name.as_bytes()[0]);
+        }
+        assert!(!gate.claim(left(), 99 * SHED_AGAIN_MS));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_shed_arms_the_next_one() {
+        // `shed_dxil` returns at once where the host keeps its translated code.
+        if !shed_dxil_enabled() {
+            return;
+        }
+        shed_dxil();
+        assert_ne!(SHED_AGAIN.floor.load(Relaxed), u64::MAX);
     }
 
     #[test]

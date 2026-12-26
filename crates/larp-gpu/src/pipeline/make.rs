@@ -2041,6 +2041,7 @@ fn progress() {
                     super::start_post_warmup();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    super::shed_late_dxil();
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
