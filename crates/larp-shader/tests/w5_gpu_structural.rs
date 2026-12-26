@@ -1,6 +1,6 @@
 //! Verification of default-OFF structural translator passes (`W5-RAYQUERY-DEAD-LDS` and `W5-T253-BYPASS`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13,25 +13,40 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
+fn tool_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    // is_file() doesn't append .exe like Command does on Windows.
+    #[cfg(windows)]
+    {
+        let exe = dir.join(format!("{name}.exe"));
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    let bare = dir.join(name);
+    bare.is_file().then_some(bare)
+}
+
+#[test]
+fn a_tool_can_be_found_by_its_stem() {
+    let exe = std::env::current_exe().unwrap();
+    let found = tool_in(exe.parent().unwrap(), exe.file_stem().unwrap().to_str().unwrap());
+    assert_eq!(found.as_ref(), Some(&exe));
+}
+
+fn find_tool(name: &str, variable: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(path);
+    }
     if let Some(tools) = std::env::var_os("LARP_TOOLS") {
         let base = PathBuf::from(tools);
-        for sub in [
-            base.join("dxc/bin").join(name),
-            base.join("bin").join(name),
-            base.join("ubuntu/usr/lib/llvm-21/bin").join(name),
-            base.join("ubuntu/usr/bin").join(name),
-        ] {
-            if sub.is_file() {
-                return Some(sub);
+        for sub in ["dxc/bin", "bin", "ubuntu/usr/lib/llvm-21/bin", "ubuntu/usr/bin"] {
+            if let Some(tool) = tool_in(&base.join(sub), name) {
+                return Some(tool);
             }
         }
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|p| p.join(name))
-            .find(|p| p.is_file())
-    })
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).find_map(|dir| tool_in(&dir, name))
 }
 
 fn validate_with_dxv(dxil_container: &[u8], label: &str) {
@@ -42,7 +57,7 @@ fn validate_with_dxv(dxil_container: &[u8], label: &str) {
     let prog = DxilProgram::parse(dxil.data).unwrap_or_else(|e| panic!("{label}: bad DXIL: {e}"));
     assert!(prog.bitcode.len() > 4, "{label}: empty bitcode");
 
-    let Some(dxv) = find_tool("dxv") else {
+    let Some(dxv) = find_tool("dxv", "LARP_DXV") else {
         return;
     };
     let tmp = std::env::temp_dir().join(format!(
@@ -63,7 +78,7 @@ fn validate_with_dxv(dxil_container: &[u8], label: &str) {
 }
 
 fn disassemble_bitcode_ll(dxil_container: &[u8]) -> Option<String> {
-    let dxc = find_tool("dxc")?;
+    let dxc = find_tool("dxc", "DXC")?;
     let tmp_dxil = std::env::temp_dir().join(format!(
         "larp-w5-dump-{}-{}-{}.dxil",
         std::process::id(),
