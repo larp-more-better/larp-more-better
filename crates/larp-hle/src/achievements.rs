@@ -7,6 +7,7 @@
 //! IAT slots are patched, keeping third-party achievement DLLs compatible.
 
 pub mod catalog;
+pub mod rarity;
 pub mod sound;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -661,6 +662,7 @@ impl AchievementStore {
                     max_value: meta.max_value.max(1),
                     hidden: meta.hidden,
                     imported: st.imported,
+                    global_rarity_bp: rarity::global_rarity_bp(meta.id),
                     unlocked_date,
                 };
                 snap.len += 1;

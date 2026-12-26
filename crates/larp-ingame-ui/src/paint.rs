@@ -4,7 +4,7 @@ use larp_ui::theme::{Rgba, TypeToken, ty, vd};
 use larp_ui::views::{Painter, SHEET_MAX_W, SHEET_MIN_W};
 
 use crate::achievements::{
-    AchievementFilter, AchievementNotice, AchievementRowView, AchievementTier,
+    AchievementFilter, AchievementNotice, AchievementRowView, AchievementSort, AchievementTier,
     AchievementToastPosition, AchievementToastsMode, AchievementsSnapshot,
 };
 use crate::bundle;
@@ -179,6 +179,7 @@ pub struct View {
     pub prewarm: Option<PrewarmView>,
     pub achievements_enabled: bool,
     pub ach_filter: AchievementFilter,
+    pub ach_sort: AchievementSort,
     pub ach_scroll_px: f32,
     pub ach_scroll_manual: bool,
     pub ach_toast: Option<AchievementNotice>,
@@ -2285,11 +2286,13 @@ fn achievements_tab(
         p.pop_clip();
     }
 
-    // 2. Filter chips row (focus slot 0).
+    // 2. Filter chips + rarity sort chip row (focus slot 0).
     let filter_y = summary_r.bottom() + 10.0;
     let filter_h = 34.0;
-    let chip_gap = 8.0;
-    let chip_w = (card_w - chip_gap * 2.0) / 3.0;
+    let chip_gap = 6.0;
+    let sort_w = 104.0;
+    let filters_w = card_w - sort_w - chip_gap;
+    let chip_w = (filters_w - chip_gap * 3.0) / 4.0;
     let filter_ring = v.sheet_open && v.focus_visible && v.focus == 0;
     if filter_ring {
         focus_frame(p, Rect::new(card_x - 3.0, filter_y - 3.0, card_w + 6.0, filter_h + 6.0));
@@ -2298,6 +2301,7 @@ fn achievements_tab(
         (AchievementFilter::All, ach.rows().len(), node::ACH_FILTER_ALL),
         (AchievementFilter::Unlocked, ach.unlocked_count(), node::ACH_FILTER_UNLOCKED),
         (AchievementFilter::Locked, ach.locked_count(), node::ACH_FILTER_LOCKED),
+        (AchievementFilter::Rare, ach.rare_count(), node::ACH_FILTER_RARE),
     ];
     for (i, (filt, cnt, hit_node)) in filter_specs.iter().enumerate() {
         let cr = Rect::new(card_x + (chip_w + chip_gap) * i as f32, filter_y, chip_w, filter_h);
@@ -2315,6 +2319,7 @@ fn achievements_tab(
         p.rect(cr, bg, vd::RADIUS_PILL);
         p.border(cr, border, 1.0, vd::RADIUS_PILL, None);
         let lbl = Line::<32>::format(format_args!("{} ({cnt})", filt.label()));
+        p.push_clip(cr);
         p.text_center(
             lbl.as_str(),
             cr.x + cr.w * 0.5,
@@ -2322,8 +2327,48 @@ fn achievements_tab(
             ty::CAPTION,
             if active { vd::TEXT_PRIMARY } else { vd::TEXT_SECONDARY },
         );
+        p.pop_clip();
         p.hit(*hit_node, Part::Button, cr);
     }
+
+    // Rarity sort cycle chip on the right end of the filter bar.
+    let sort_r = Rect::new(card_x + card_w - sort_w, filter_y, sort_w, filter_h);
+    let sort_active = v.ach_sort != AchievementSort::Default;
+    p.rect(
+        sort_r,
+        if sort_active {
+            vd::SURFACE_HOVER
+        } else {
+            faded(vd::SURFACE_BASE, 0.85)
+        },
+        vd::RADIUS_PILL,
+    );
+    p.border(
+        sort_r,
+        if sort_active {
+            ACH_GOLD
+        } else {
+            vd::BORDER_HAIRLINE
+        },
+        1.0,
+        vd::RADIUS_PILL,
+        None,
+    );
+    let sort_lbl = match v.ach_sort {
+        AchievementSort::Default => Line::<24>::format(format_args!("Sort: ID")),
+        AchievementSort::Rarest => Line::<24>::format(format_args!("Sort: Rarest")),
+        AchievementSort::Common => Line::<24>::format(format_args!("Sort: Common")),
+    };
+    p.push_clip(sort_r);
+    p.text_center(
+        sort_lbl.as_str(),
+        sort_r.x + sort_r.w * 0.5,
+        sort_r.y + 22.0,
+        ty::CAPTION,
+        if sort_active { ACH_GOLD_LIGHT } else { vd::TEXT_SECONDARY },
+    );
+    p.pop_clip();
+    p.hit(node::ACH_SORT, Part::Button, sort_r);
 
     // 3. Settings & Test Strip pinned above footer buttons.
     let strip_h = 112.0;
@@ -2436,6 +2481,7 @@ fn achievements_tab(
         let empty = match v.ach_filter {
             AchievementFilter::Unlocked => "No achievements unlocked yet.",
             AchievementFilter::Locked => "All achievements unlocked!",
+            AchievementFilter::Rare => "No rare achievements (< 10%) listed.",
             AchievementFilter::All => "No achievements recorded for this title.",
         };
         p.text_center(
@@ -2458,13 +2504,10 @@ fn achievements_tab(
             }
         }
 
-        let mut visible_idx = 0usize;
-        for row in ach.rows() {
-            if !AchievementsSnapshot::matches_filter(row, v.ach_filter) {
-                continue;
-            }
-            let row_idx = visible_idx;
-            visible_idx += 1;
+        let rows = ach.rows();
+        let (order, order_n) = ach.sorted_filtered_indices(v.ach_filter, v.ach_sort);
+        for (row_idx, &src_idx) in order[..order_n].iter().enumerate() {
+            let row = &rows[src_idx];
             let y = list_top + row_idx as f32 * ACH_ROW_H - scroll;
             if y + ACH_ROW_H < list_top || y > list_top + list_h {
                 continue;
@@ -2537,7 +2580,7 @@ fn paint_achievement_row(
         masked,
     );
 
-    let right_col_w = 88.0;
+    let right_col_w = 122.0;
     let text_x = r.x + 52.0;
     let text_w = (r.w - 52.0 - right_col_w - 10.0).max(40.0);
 
@@ -2598,25 +2641,33 @@ fn paint_achievement_row(
     }
     p.pop_clip();
 
-    // Right column: Gamerscore + local unlock date / Imported / Locked.
+    // Right column: Gamerscore + global player rarity share, and unlock status below.
+    let rarity_lbl = row.global_rarity_label();
     let badge = if row.tier == AchievementTier::Mythic && row.gamerscore == 0 {
-        Line::<16>::format(format_args!("MYTHIC"))
+        Line::<24>::format(format_args!("MYTHIC"))
+    } else if row.gamerscore > 0 && !rarity_lbl.as_str().is_empty() {
+        Line::<24>::format(format_args!("{}G · {}", row.gamerscore, rarity_lbl.as_str()))
     } else if row.gamerscore > 0 {
-        Line::<16>::format(format_args!("{}G", row.gamerscore))
+        Line::<24>::format(format_args!("{}G", row.gamerscore))
+    } else if !rarity_lbl.as_str().is_empty() {
+        Line::<24>::format(format_args!("{}", rarity_lbl.as_str()))
     } else {
-        Line::<16>::new()
+        Line::<24>::new()
     };
     if !badge.as_str().is_empty() {
+        let badge_color = if row.unlocked() {
+            tier_accent(row.tier)
+        } else if row.is_globally_rare() {
+            vd::ACCENT_CYAN
+        } else {
+            vd::TEXT_TERTIARY
+        };
         p.text_right(
             badge.as_str(),
             r.right() - 12.0,
             r.y + 23.0,
             ty::CAPTION,
-            if row.unlocked() {
-                tier_accent(row.tier)
-            } else {
-                vd::TEXT_TERTIARY
-            },
+            badge_color,
             true,
         );
     }
