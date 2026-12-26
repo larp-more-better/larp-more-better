@@ -1142,6 +1142,38 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
     #[test]
+    fn opaque_cut_boot_and_live_switch_do_not_disable_rr_or_the_panes() {
+        const CHILD: &str = "LARP_TEST_OPAQUE_CUT_OPT_IN";
+        if std::env::var_os(CHILD).is_none() {
+            // Each process must initialize its own OnceLock. Avoid changing
+            // process-global environment or racing other RR tests.
+            for (value, expected) in [(None, "0"), (Some("1"), "1"), (Some("0"), "0")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, expected)
+                    .env_remove("LARP_RR_GLASS_CUT")
+                    .env_remove("LARP_RR_WATER_CUT");
+                match value {
+                    Some(v) => child.env("LARP_RR_REFLECTION_CUT", v),
+                    None => child.env_remove("LARP_RR_REFLECTION_CUT"),
+                };
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+        let expected = std::env::var(CHILD).unwrap() == "1";
+        crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
+        for enabled in [expected, !expected, expected] {
+            assert!(crate::dlss::rr_requested());
+            assert_eq!(reflection_cut_enabled(), enabled);
+            assert_eq!(reflection_cut_runs(), enabled);
+            assert!(glass_cut_enabled() && water_cut_enabled());
+            set_reflection_cut_enabled(!enabled);
+        }
+    }
+
+    #[test]
     fn resolve_camera_cbv_lookup_uses_each_programs_table_entry() {
         assert_eq!(resolve_camera_bindings(RESOLVE).unwrap().cbv, (1, 152));
         assert_eq!(resolve_camera_bindings(ULTRA).unwrap().cbv, (1, 144));
