@@ -1,7 +1,7 @@
 # Cut 10c boot cells and dispatch
 
-This is an offline retail bake. No title code needs to be writable for the 223
-locations in `manifests/cut10_runtime_remaining.csv`. The engine still has
+This is an offline retail bake. No title code needs to be writable for the 224
+locations in `manifests/cut10_runtime_remaining.csv` (223 emitted sites; the retired cave is unchanged). The engine still has
 to select this boot path, supply callbacks and data, suppress the old installers
 (including the 43 retired SGA writes) and prove page protection through boot.
 The baked SGA path still refuses experimental virtual HUD.
@@ -35,8 +35,8 @@ scarlett-gut verify ../re-db/scarlett.exe out/converted.exe --plan out/stack.jso
 
 Build HAL with `full-sga157` and absolute `NVI_EXTRA_PLAN` pointing at the
 verified stack. The generated DLL keeps v2 row order, including the 93
-Cut 10c slots after the 272 existing entries and 22 M6 rows. The runtime must
-register all 387 rows once, including stock forwarding or no-op observers
+Cut 10c slots after the 275 runtime entries and 22 M6 rows. The runtime must
+register all 390 rows once, including stock forwarding or no-op observers
 for disabled features. There is no implicit fallback. Rebuild the DLL
 when the stack changes.
 
@@ -44,23 +44,22 @@ when the stack changes.
 
 Find exactly one section named `.nvbc` at RVA `0x0b06d000`, flags
 `0xc0000040` (RW initialized data, NX), VirtualSize 525496. Verify the range
-fits SizeOfImage, the base is 64-byte aligned and the header and all 35
+fits SizeOfImage, the base is 64-byte aligned and the header and all 36
 descriptors match the verified plan's build. Reject stale, duplicate, missing
 or unknown rows. Integers are little endian and offsets section-relative.
 
 | Offset | Meaning |
 |---|---|
 | 0 | Eight ASCII bytes `NVIBC001` |
-| 8 | Eight u32s in order, 1 (version), 525496 (bytes), 64 (first row), 32 (stride), 35 (count), 1216 (alias array), 65535 (capacity), 8 (element bytes) |
+| 8 | Eight u32s in order, 1 (version), 525496 (bytes), 64 (first row), 32 (stride), 36 (count), 1216 (alias array), 65535 (capacity), 8 (element bytes) |
 | 40 | u32 publication marker, initially 0, HAL writes 1 last |
 | 44–63 | Zero |
 | 64 + 32i | NUL-padded 16-byte key, u64 value, u64 inclusive maximum |
-| 1184–1215 | Zero alignment padding |
 | 1216 | 65,535 zeroed 8-byte page slots, referenced directly by four LEAs |
 
 Configure before any title thread or dispatch, inside runtime init or before
-hosted direct init. Construct a separate 35-element u64 array in this order.
-Call `nvi_hal_configure_boot_v1(base + rva, VirtualSize, values, 35)` once.
+hosted direct init. Construct a separate 36-element u64 array in this order.
+Call `nvi_hal_configure_boot_v1(base + rva, VirtualSize, values, 36)` once.
 HAL checks pristine bytes, all keys, maxima, zero padding and array, and
 cross-field constraints before copying any value. Abort startup on any
 nonzero HRESULT. A failed value validation latches failure. A call on a
@@ -79,6 +78,7 @@ DirectInitV1. Validate display and device limits in the runtime before calling.
 | 21–25 | radio, route, speaker, prefetch, guard | Boolean radio, route 2 or 6, boolean speaker send, bounded RT prefetch and null-child guard. Keep controller choices consistent with device state. |
 | 26–31 | size_73c0, size_9960, size_2be0, size_2b90, size_860, size_2b7b0 | Stock hex values in names or expanded 0x11510, 0xc290, 0xc2a0, 0xc260, 0x910, 0x2b8a0 |
 | 32–34 | particle0, particle1, particle2 | Stock 0x295e8, 0x295fc, 0x29610 or expanded 0x2b7b0, 0x2b818, 0x2b880 |
+| 35 | haptic_gain | Stock 0xf613181b or PS5 0xe42af179, selected at startup with the native feel callbacks. |
 
 All size and particle cells follow expanded together. They reserve through
 index 25. Alloc/free pairs share cells. Cut 9 reserves 52 arrays in .nvsr.

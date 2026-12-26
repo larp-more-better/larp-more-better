@@ -23,14 +23,25 @@ mod m6;
 
 const SIZE: usize = 1216 + 65535 * 8;
 const PAGE: usize = 4096;
-const M6: std::ops::Range<usize> = 272..294;
-const ROWS: usize = 387;
+const M6: std::ops::Range<usize> = 275..297;
+const ROWS: usize = 390;
+const FEEL_GAIN_SITE: u32 = 0x5ad0dd4;
+const FEEL_GAIN_CELL: u32 = 80 + 35 * 32;
+
+fn gain_relay_destination(site: u32, branch: [u8; 5], body: [u8; 7]) -> Option<(u32, u32)> {
+    if branch[0] != 0xe8 || body[..2] != [0x8b, 0x15] || body[6] != 0xc3 {
+        return None;
+    }
+    let adapter = site.checked_add(5)?.checked_add_signed(i32::from_le_bytes(branch[1..].try_into().ok()?))?;
+    let cell = adapter.checked_add(6)?.checked_add_signed(i32::from_le_bytes(body[2..6].try_into().ok()?))?;
+    Some((adapter, cell))
+}
 
 unsafe fn pristine(p: *const u8) -> Result<()> {
     ensure!(
         unsafe {
             p.cast::<[u8; 8]>().read() == *b"NVIBC001"
-                && p.add(8).cast::<[u32; 9]>().read() == [1, SIZE as u32, 64, 32, 35, 1216, 65535, 8, 0]
+                && p.add(8).cast::<[u32; 9]>().read() == [1, SIZE as u32, 64, 32, 36, 1216, 65535, 8, 0]
         },
         "invalid or previously published .nvbc"
     );
@@ -125,6 +136,10 @@ impl Boot {
         let nvi = base + adapters.rva as usize;
         let nvi_len = adapters.virtual_size as usize;
         pages(nvi, nvi_len, true).context(".nvi")?;
+        let branch = read_baked_code::<5>(image, ".text", FEEL_GAIN_SITE).context("missing PS5 feel gain relay")?;
+        let adapter = FEEL_GAIN_SITE.checked_add(5).and_then(|at| at.checked_add_signed(i32::from_le_bytes(branch[1..].try_into().unwrap()))).context("invalid PS5 feel gain relay")?;
+        let body = read_baked_code::<7>(image, ".nvi", adapter).context("missing PS5 feel gain adapter")?;
+        ensure!(gain_relay_destination(FEEL_GAIN_SITE, branch, body) == Some((adapter, data.rva.checked_add(FEEL_GAIN_CELL).context("gain cell overflow")?)), "misdirected PS5 feel gain selector");
         let names = |modules: &[larp_pe::ImportModule]| {
             modules
                 .iter()
@@ -181,7 +196,7 @@ impl Boot {
         let adapters = pages(self.nvi, self.nvi_len, true).context(".nvi")?;
         tracing::info!("larp: verified .nvi ({adapters} RX pages, 0 writable)");
         let m = self.count();
-        tracing::info!("larp: verified 100% read-only .text ({n} pages, 0 writable, {m} HAL v2 callbacks, 35 .nvbc cells)");
+        tracing::info!("larp: verified 100% read-only .text ({n} pages, 0 writable, {m} HAL v2 callbacks, 36 .nvbc cells)");
         Ok((n, adapters))
     }
 }
@@ -233,7 +248,7 @@ impl Hal {
             })
         }
     }
-    unsafe fn publish(&self, cells: usize, values: &[u64; 35]) -> Result<()> {
+    unsafe fn publish(&self, cells: usize, values: &[u64; 36]) -> Result<()> {
         let p = cells as *mut u8;
         // HAL additionally compares all descriptor defaults, bounds, padding,
         // reserved alias storage and cross-field constraints before writing.
@@ -265,7 +280,7 @@ impl Hal {
     }
 }
 
-fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 35]> {
+fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 36]> {
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
     let display = is_native_ultrawide(output);
@@ -331,9 +346,10 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
         0x295e8,
         0x295fc,
         0x29610,
+        u64::from(gameinput::feel_native::XBOX_GAIN_KEY),
     ];
     if expanded {
-        v[26..].copy_from_slice(&[0x11510, 0xc290, 0xc2a0, 0xc260, 0x910, 0x2b8a0, 0x2b7b0, 0x2b818, 0x2b880])
+        v[26..35].copy_from_slice(&[0x11510, 0xc290, 0xc2a0, 0xc260, 0x910, 0x2b8a0, 0x2b7b0, 0x2b818, 0x2b880])
     }
     Ok(v)
 }
@@ -762,6 +778,7 @@ static PLAN:[Row;ROWS]=[
     row(0x7e93f0,"cut10_hooks_upscaler_mode_picked_7e93f0",Kind::Typed,true),
     row(0x812620,"cut10_hooks_ingame_ticking_812620",Kind::Typed,true),
     row(0x8317a0,"cut10_before_hooks_first_person_select_8317a0",Kind::Before(0),true),
+    row(0x83ca10,"cut10_feel_lookup_83ca10",Kind::Typed,true),
     row(0x8cbed0,"cut10_subrender_replay_8cbed0",Kind::Replay(2),true),
     row(0x8cc5d0,"cut10_subrender_replay_8cc5d0",Kind::Replay(3),true),
     row(0x9782f0,"cut10_mips_wind_levels_9782f0",Kind::Typed,false),
@@ -784,6 +801,7 @@ static PLAN:[Row;ROWS]=[
     row(0xf833e0,"cut10_hooks_vertex_copy_filled_1_f833e0",Kind::Typed,true),
     row(0xff0120,"cut10_subrender_replay_ff0120",Kind::Replay(6),true),
     row(0x1034a30,"cut10_subrender_replay_1034a30",Kind::Replay(7),true),
+    row(0x112d920,"cut10_feel_shake_112d920",Kind::Typed,true),
     row(0x1181470,"cut10_subrender_replay_1181470",Kind::Replay(8),true),
     row(0x11818d0,"cut10_subrender_replay_11818d0",Kind::Replay(9),true),
     row(0x124e100,"cut10_copyback_set_a_sampled_124e100",Kind::Typed,true),
@@ -809,6 +827,7 @@ static PLAN:[Row;ROWS]=[
     row(0x2054740,"cut10_subrender_replay_2054740",Kind::Replay(18),true),
     row(0x20cf700,"cut10_hooks_mip_job_alloc_clamped_20cf700",Kind::Typed,true),
     row(0x221a620,"cut10_hooks_wc_heap_alloc_221a620",Kind::Typed,true),
+    row(0x2234860,"cut10_feel_tracks_2234860",Kind::Typed,true),
     row(0x22470e0,"cut10_hle_native_settings_rows_focused_description_22470e0",Kind::Typed,true),
     row(0x2322a20,"cut10_before_hle_mapmouse_map_unbind_or_dtor_entered_2322a20",Kind::Before(3),true),
     row(0x2322dc0,"cut10_before_hle_mapmouse_map_unbind_or_dtor_entered_2322dc0",Kind::Before(4),true),
@@ -1900,7 +1919,7 @@ fn change<const N: usize>(image: &LoadedImage, rva: u32, new: [u8; N], expected:
     }
     Ok(())
 }
-fn data(image: &LoadedImage, hash: &str, v: &[u64; 35]) -> Result<()> {
+fn data(image: &LoadedImage, hash: &str, v: &[u64; 36]) -> Result<()> {
     let caps = larp_game::hooks::hooks(hash)
         .and_then(|h| h.capacities.as_ref())
         .context("missing WC sizes")?;
@@ -1939,7 +1958,7 @@ unsafe extern "system" fn speaker(_: *mut Regs, gain: f32, output: usize, zero: 
     }
 }
 
-fn controller(image: &LoadedImage, t: &mut Targets, o: &Originals, values: &mut [u64; 35]) -> Result<Option<pad::HapticsSetting>> {
+fn controller(image: &LoadedImage, t: &mut Targets, o: &Originals, values: &mut [u64; 36]) -> Result<Option<pad::HapticsSetting>> {
     if gameinput::script::physical_input_locked() {
         return Ok(None);
     }
@@ -1947,11 +1966,26 @@ fn controller(image: &LoadedImage, t: &mut Targets, o: &Originals, values: &mut 
     gameinput::install_console_ctrl_handler();
     let set = |key| pad::parse_haptics_setting(std::env::var(key).ok().as_deref());
     let Some(setting) = pad::prepare_mixer() else { return Ok(None) };
+    use gameinput::feel_native as feel;
+    // The matching converted image supplies verified stock continuations and
+    // a writable boot-data gain selector. No executable page is changed here.
+    let callbacks = unsafe { feel::bind_title(image.base(), image.info().size_of_image as usize,
+        [o.get(feel::LOOKUP_RVA), o.get(feel::SHAKE_RVA), o.get(feel::TRACKS_RVA)]) }
+        .map_err(anyhow::Error::msg)?;
+    let ps5_feel = callbacks.is_some();
+    if let Some(callbacks) = callbacks {
+        t.put(feel::LOOKUP_RVA, ptr!(callbacks.lookup));
+        t.put(feel::SHAKE_RVA, ptr!(callbacks.shake));
+        t.put(feel::TRACKS_RVA, ptr!(callbacks.tracks));
+        values[35] = u64::from(feel::PS5_GAIN_KEY);
+    }
+    tracing::info!(ps5_gain = ps5_feel, engine_haptics = ps5_feel, shake_levels = ps5_feel,
+        "haptics: DualSense PS5 feel (verified native boot bindings)");
     pad::IMAGE.store(image.base(), Release);
     pad::TRAMPOLINE.store(o.get(0x4e59960), Release);
     pad::RADIO_ORIGINAL.store(o.get(0xb99f80), Release);
     pad::RADIO_BASE.store(image.base(), Release);
-    pad::GAIN.store(pad::gain_from_env(false).to_bits(), Release);
+    pad::configure_startup_feel(ps5_feel, ps5_feel);
     pad::SPEAKER_GAIN.store(pad::speaker_gain_from_env().to_bits(), Release);
     pad::SPEAKER.store(set("LARP_DS_SPEAKER") != pad::HapticsSetting::Off, Release);
     pad::RADIO.store(set("LARP_DS_POLICE_RADIO") != pad::HapticsSetting::Off, Release);
@@ -2448,7 +2482,7 @@ mod tests {
         assert_eq!(small[2..11], [0, 0x3f2aaaab, 0x5200000, 0x4000000, 0, 0, 65535, 65535, 1]);
         assert_eq!(small[16..24], [3, 7, 4, 1, 0, 0, 2, 0]);
         assert_eq!(
-            small[26..],
+            small[26..35],
             [0x73c0, 0x9960, 0x2be0, 0x2b90, 0x860, 0x2b7b0, 0x295e8, 0x295fc, 0x29610]
         );
         let wide = cells(false, Some((3440, 1440)), 8, true).unwrap();
@@ -2456,9 +2490,11 @@ mod tests {
         assert_eq!(wide[14], 1);
         assert_eq!(wide[16..21], [8, 255, 9, 0, 1]);
         assert_eq!(
-            wide[26..],
+            wide[26..35],
             [0x11510, 0xc290, 0xc2a0, 0xc260, 0x910, 0x2b8a0, 0x2b7b0, 0x2b818, 0x2b880]
         );
+        assert_eq!(small[35], u64::from(gameinput::feel_native::XBOX_GAIN_KEY));
+        assert_eq!(wide[35], u64::from(gameinput::feel_native::XBOX_GAIN_KEY));
         for output in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
             let (w, h) = larp_hle::settings::legacy_ui_size(None);
             for series_s in [false, true] {
@@ -2470,6 +2506,23 @@ mod tests {
             assert!(cells(false, None, n, false).is_err());
         }
         assert!(cells(false, Some((0, 100)), 5, false).is_err());
+    }
+
+    #[test]
+    fn gain_relay_requires_exact_call_cell_load_and_return() {
+        let site = 0x1000u32;
+        let adapter = 0x2000u32;
+        let cell = 0x3000u32;
+        let mut branch = [0xe8, 0, 0, 0, 0];
+        branch[1..].copy_from_slice(&((adapter - site - 5) as i32).to_le_bytes());
+        let mut body = [0x8b, 0x15, 0, 0, 0, 0, 0xc3];
+        body[2..6].copy_from_slice(&((cell - adapter - 6) as i32).to_le_bytes());
+        assert_eq!(gain_relay_destination(site, branch, body), Some((adapter, cell)));
+        body[6] = 0x90;
+        assert_eq!(gain_relay_destination(site, branch, body), None);
+        body[6] = 0xc3;
+        branch[0] = 0xe9;
+        assert_eq!(gain_relay_destination(site, branch, body), None);
     }
 
     #[test]
@@ -2498,7 +2551,7 @@ mod tests {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         unsafe extern "system" fn register(r: *const Registration) -> i32 {
             let r = unsafe { &*r };
-            if r.version != 2 || r.size != 24 || r.count != 387 {
+            if r.version != 2 || r.size != 24 || r.count != 390 {
                 return -1;
             }
             CALLS.fetch_add(1, Release) as i32
@@ -2507,7 +2560,7 @@ mod tests {
             0
         }
         unsafe extern "system" fn configure(p: *mut u8, n: usize, v: *const u64, k: usize) -> i32 {
-            if n != SIZE || k != 35 {
+            if n != SIZE || k != 36 {
                 return -1;
             }
             unsafe {
@@ -2530,14 +2583,14 @@ mod tests {
                 entry: ptr!(observe),
             })
             .collect();
-        assert_eq!(plan(false).count(), 365);
+        assert_eq!(plan(false).count(), 368);
         assert_eq!(plan(true).filter(|r| matches!(r.kind, Kind::Replay(_))).count(), 100);
         assert_eq!(plan(true).filter(|r| matches!(r.kind, Kind::Before(_))).count(), 11);
         assert_eq!(plan(true).map(|r| r.rva).collect::<BTreeSet<_>>().len(), ROWS);
         assert!(hal.bind(true, &rows[1..]).is_err());
-        rows.swap(271, 272);
+        rows.swap(274, 275);
         assert!(hal.bind(true, &rows).is_err());
-        rows.swap(271, 272);
+        rows.swap(274, 275);
         hal.bind(true, &rows).unwrap();
         assert!(hal.bind(true, &rows).is_err());
         let mut mem = vec![0u64; SIZE / 8];
@@ -2546,7 +2599,7 @@ mod tests {
         unsafe {
             assert!(hal.publish(ptr as usize, &values).is_err());
             ptr.cast::<[u8; 8]>().write(*b"NVIBC001");
-            ptr.add(8).cast::<[u32; 9]>().write([1, SIZE as u32, 64, 32, 35, 1216, 65535, 8, 0]);
+            ptr.add(8).cast::<[u32; 9]>().write([1, SIZE as u32, 64, 32, 36, 1216, 65535, 8, 0]);
             hal.publish(ptr as usize, &values).unwrap();
             assert!(hal.publish(ptr as usize, &values).is_err());
         }
@@ -2579,7 +2632,7 @@ mod tests {
         assert!(build(true, Some(&bridge[..21])).is_err());
         assert!(build(true, Some(&[0; 22])).is_err());
         assert!(build(false, Some(&bridge)).is_err());
-        assert_eq!(build(false, None).unwrap().len(), 365);
+        assert_eq!(build(false, None).unwrap().len(), 368);
         let mut out = [0u8; 3];
         let src = [1u8, 2, 3];
         unsafe { volume_copy(out.as_mut_ptr(), &src.as_ptr(), 3) };
@@ -2838,7 +2891,7 @@ mod tests {
         let sga = BakedSga::from_imports(image.info())?.context("missing SGA")?;
         let text = || unsafe { std::slice::from_raw_parts(boot.text as *const u8, boot.length) }.to_vec();
         let mut patched = text();
-        ensure!(boot.count() == 387, "expected the combined Cut 10c fixture");
+        ensure!(boot.count() == 390, "expected the combined Cut 10c fixture");
         ensure!(pages(boot.text, boot.length, true)? == 24384, "incomplete retail audit");
         sga.register_baked_sga(&image, &session)?;
         let table = boot.bridge(base)?;
@@ -3067,7 +3120,7 @@ mod tests {
             map::helper_status()
         );
         println!(
-            "mapped offline fixture: {} RX pages, {} registrations, 35 published cells, unchanged .text",
+            "mapped offline fixture: {} RX pages, {} registrations, 36 published cells, unchanged .text",
             text_pages,
             boot.count()
         );

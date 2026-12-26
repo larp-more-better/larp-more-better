@@ -125,7 +125,7 @@ conversion check with the title and its two companion DLLs, run
 This option implies direct boot and recording-thread relocation. It selects
 `cut10c_fixed.json` (16 fixed writes plus seven paired call patches), the
 runtime entries, the three M6 files in order and the calls manifest for
-both patch and verify. The resulting image includes 35 boot cells and 387
+both patch and verify. The resulting image includes 36 boot cells and 390
 HAL v2 callbacks. Runtime selection of M6 is separate and defaults to stock.
 The image and HAL hashes are pinned to the verified stack. Omitting
 `--readonly-text` retains the standalone byte-patch and relocation options.

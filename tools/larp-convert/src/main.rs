@@ -573,7 +573,7 @@ fn patch_title(
         data.input_sha256 == title.sha && data.output_sha256 == sha_file(&target)?,
         "scarlett-gut patch plan SHA-256s do not match the input and output"
     );
-    let extras = if args.pc_cut1 { 392 } else if args.readonly_text { 387 } else { 0 };
+    let extras = if args.pc_cut1 { 392 } else if args.readonly_text { 390 } else { 0 };
     ensure!(data.extra_detours.len() == extras, "unexpected HAL v2 slot count");
     if args.pc_cut1 {
         cut1::check_plan(&data)?;
@@ -1277,7 +1277,7 @@ fn main() -> ExitCode {
                 ensure!(manifest.input_sha256.get("byte_patches") == Some(&sha_file(&path)?),
                     "installation does not match --byte-patches");
             }
-            if manifest.flags.readonly_text { println!("Verified Cut 10c image and 387 HAL v2 callbacks"); }
+            if manifest.flags.readonly_text { println!("Verified Cut 10c image and 390 HAL v2 callbacks"); }
             if let Some(count) = manifest.byte_patches_baked {
                 println!("Verified {count} byte patches and PE checksum");
             }

@@ -832,7 +832,7 @@ fn dispatch_canon_live(field: Field, id: SettingId, token: &str) -> Result<Takes
                 }
                 SettingId::DsHapticsGain => {
                     let raw = (!token.is_empty() && !token.eq_ignore_ascii_case("default")).then_some(token);
-                    crate::modules::gameinput::haptics::set_gain_db(raw, false);
+                    crate::modules::gameinput::haptics::set_gain_db(raw, crate::modules::gameinput::haptics::ps5_gain_active());
                     return Ok(Takes::Now);
                 }
                 SettingId::DsSpeakerGain => {

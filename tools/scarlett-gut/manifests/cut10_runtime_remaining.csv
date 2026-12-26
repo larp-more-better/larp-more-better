@@ -222,3 +222,4 @@ site_rva,family,kind,retail_call_target,call_rva
 0x5eb278d,alias cap,cell,,
 0x5efbd20,virtual HUD,cell,,
 0x5efbd28,virtual HUD,cell,,
+0x5ad0dd4,pad haptics gain,cell,,

@@ -987,6 +987,24 @@
     "return": "tail jump to continuation (preserve title return ABI)"
   },
   {
+    "rva": "0x83ca10",
+    "expected_prologue_hex": "ffc983f904",
+    "hal_export_name": "cut10_feel_lookup_83ca10",
+    "abi": "win64",
+    "arguments": [
+      {
+        "register": "RCX",
+        "type": "uint32_t",
+        "name": "class"
+      }
+    ],
+    "end_rva_exclusive": "0x83ca35",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x83ca15",
+    "needs_continuation": true,
+    "return": "uintptr_t"
+  },
+  {
     "rva": "0x8cbed0",
     "expected_prologue_hex": "415741564155",
     "hal_export_name": "cut10_subrender_replay_8cbed0",
@@ -2056,6 +2074,34 @@
     "displaced_instruction_end_rva": "0x1034a36",
     "needs_continuation": true,
     "return": "RAX and XMM0 from final pass"
+  },
+  {
+    "rva": "0x112d920",
+    "expected_prologue_hex": "4883ec38c5f2590564a87105",
+    "hal_export_name": "cut10_feel_shake_112d920",
+    "abi": "win64",
+    "arguments": [
+      {
+        "register": "RCX",
+        "type": "int32_t",
+        "name": "duration"
+      },
+      {
+        "register": "XMM1",
+        "type": "float",
+        "name": "intensity"
+      },
+      {
+        "register": "R8",
+        "type": "int32_t",
+        "name": "delay"
+      }
+    ],
+    "end_rva_exclusive": "0x112d9c1",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x112d92c",
+    "needs_continuation": true,
+    "return": "uintptr_t"
   },
   {
     "rva": "0x1181470",
@@ -3560,6 +3606,29 @@
     "displaced_instruction_end_rva": "0x221a625",
     "needs_continuation": true,
     "return": "uint64_t"
+  },
+  {
+    "rva": "0x2234860",
+    "expected_prologue_hex": "4883ec38c5f2590524396104",
+    "hal_export_name": "cut10_feel_tracks_2234860",
+    "abi": "win64",
+    "arguments": [
+      {
+        "register": "RCX",
+        "type": "int32_t",
+        "name": "duration"
+      },
+      {
+        "register": "XMM1",
+        "type": "float",
+        "name": "intensity"
+      }
+    ],
+    "end_rva_exclusive": "0x2234900",
+    "jump_bytes": 5,
+    "displaced_instruction_end_rva": "0x223486c",
+    "needs_continuation": true,
+    "return": "uintptr_t"
   },
   {
     "rva": "0x22470e0",

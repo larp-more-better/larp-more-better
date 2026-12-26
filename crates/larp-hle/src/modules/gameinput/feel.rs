@@ -6,6 +6,9 @@
 //! is open.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use super::feel_rules::{engine_keys, ps5_shake, vehicle_class};
+pub(crate) use super::feel_rules::ps5_feel_choice;
+pub(super) use super::feel_rules::wanted;
 
 const GAIN_NAME: usize = 0x5ad_0dd4;
 const XBOX_GAIN: [u8; 5] = [0xba, 0x1b, 0x18, 0x13, 0xf6];
@@ -13,58 +16,18 @@ const PS5_GAIN: [u8; 5] = [0xba, 0x79, 0xf1, 0x2a, 0xe4];
 
 const LOOKUP: usize = 0x83_ca10;
 const LOOKUP_ENTRY: [u8; 7] = [0xff, 0xc9, 0x83, 0xf9, 0x04, 0x77, 0x1b];
-const FIND: usize = 0x83_ca40;
-const CLASSES: u32 = 0x17;
-const XBOX_KEYS: [u32; 5] = [0x4e02_24c1, 0xe585_9c7d, 0x27f0_c939, 0x4e02_24c1, 0xfcd1_a8e2];
-const PS5_KEYS: [u32; 5] = [0xb021_20b1, 0x95e6_2057, 0x9fee_c5bd, 0, 0x8097_c4c8];
+pub(super) const FIND: usize = 0x83_ca40;
 
 const SHAKE: usize = 0x112_d920;
 const SHAKE_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x64, 0xa8, 0x71, 0x05];
 const TRACKS: usize = 0x223_4860;
 const TRACKS_ENTRY: [u8; 12] = [0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x24, 0x39, 0x61, 0x04];
-const SUBMIT: usize = 0x112_d9d0;
-const SHAKE_MANAGER: usize = 0xab7_78d0;
+pub(super) const SUBMIT: usize = 0x112_d9d0;
+pub(super) const SHAKE_MANAGER: usize = 0xab7_78d0;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static STOCK_SHAKE: AtomicUsize = AtomicUsize::new(0);
 static STOCK_TRACKS: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn ps5_feel_choice(raw: &str) -> &'static str {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" => "on",
-        "0" | "off" | "false" | "no" => "off",
-        _ => "auto",
-    }
-}
-
-pub(super) fn wanted(raw: Option<&str>, playstation_present: impl FnOnce() -> bool) -> bool {
-    match raw.map(ps5_feel_choice) {
-        Some("on") => true,
-        Some("off") => false,
-        _ => playstation_present(),
-    }
-}
-
-fn vehicle_class(class: u32) -> Option<usize> {
-    class
-        .checked_sub(1)
-        .filter(|&i| i <= 4 && CLASSES & (1 << i) != 0)
-        .map(|i| i as usize)
-}
-
-fn engine_keys(index: usize, playstation: bool) -> impl Iterator<Item = u32> {
-    let ps5 = playstation.then_some(PS5_KEYS[index]).filter(|&key| key != 0);
-    ps5.into_iter().chain([XBOX_KEYS[index]])
-}
-
-fn ps5_shake(v: f32) -> (i32, i32) {
-    let level = if v.is_nan() || v <= 0.0 {
-        0
-    } else {
-        v.min(1.0).mul_add(254.0, 1.0) as i32
-    };
-    (level, level)
-}
 
 fn entry_jump(at: usize, entry_len: usize, to: usize) -> Option<Vec<u8>> {
     let rel = i32::try_from(to as i64 - (at + 5) as i64).ok()?;
