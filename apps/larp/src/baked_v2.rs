@@ -269,7 +269,27 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
     let display = is_native_ultrawide(output);
-    let hud = larp_hle::settings::legacy_ui_size(None);
+    let virtual_stage = if display && !series_s && larp_hle::modules::d3d12x::virtual_hud() {
+        larp_gpu::hud_layout::active_virtual_size()
+            .or_else(|| larp_hle::modules::d3d12x::selected_virtual_size(output))
+    } else {
+        None
+    };
+    cells_with_virtual(series_s, res, threads, pause, virtual_stage)
+}
+
+fn cells_with_virtual(
+    series_s: bool,
+    res: Option<(u32, u32)>,
+    threads: usize,
+    pause: bool,
+    virtual_stage: Option<(u32, u32)>,
+) -> Result<[u64; 35]> {
+    let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
+    let output = res.unwrap_or(stock);
+    let display = is_native_ultrawide(output);
+    let virtual_on = display && !series_s && virtual_stage.is_some();
+    let hud = larp_hle::settings::legacy_ui_size(if virtual_on { virtual_stage } else { None });
     ensure!(
         (1..=16384).contains(&output.0) && (1..=16384).contains(&output.1),
         "unsupported output size"
@@ -298,8 +318,8 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
         if display { 0x3f800000 } else { 0x3f2aaaab },
         pools[0],
         pools[1],
-        0,
-        0, // virtual HUD is refused earlier by baked SGA
+        virtual_on as u64,
+        virtual_on as u64,
         // 8..16: alias counts, pieces, bars, audio, weather, pause, compaction.
         h::ALIAS_PAGES as u64,
         h::ALIAS_PAGES as u64,
@@ -1780,6 +1800,15 @@ fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bo
             t.before(0x2323392, map::map_center_cursor_before);
         }
     }
+    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
+        map::set_handler_vtable(base);
+        t.before(0x232470f, map::map_set_cursor_x_before);
+        t.before(0x592e7e, map::ui_bind_float_before);
+        if !*map::ON {
+            t.before(0x2322dc0, map::map_unbind_or_dtor_entered);
+        }
+        tracing::info!("virtual HUD: baked map reticle hooks bound");
+    }
     mouse::know_title(base);
     let warp = larp_gpu::framewarp::wanted();
     if warp {
@@ -2550,6 +2579,26 @@ mod tests {
             hal.publish(ptr as usize, &values).unwrap();
             assert!(hal.publish(ptr as usize, &values).is_err());
         }
+    }
+
+    #[test]
+    fn cells_enable_16_10_virtual_hud_and_relax_pool_bounds() {
+        let v = cells_with_virtual(false, Some((2560, 1600)), 8, true, Some((3840, 2400))).unwrap();
+        assert_eq!(v[0], 3840u64 | (2400u64 << 32));
+        assert_eq!(v[1], 2560u64 | (1600u64 << 32));
+        assert_eq!(v[2], 1);
+        assert_eq!(v[3], 0x3f800000);
+        assert_eq!(v[5], 104 << 20);
+        assert_eq!(v[5] % (2 << 20), 0);
+        assert_eq!(v[6], 1);
+        assert_eq!(v[7], 1);
+
+        // Standard 16:9 leaves virtual HUD off.
+        let v169 = cells_with_virtual(false, Some((2560, 1440)), 8, true, None).unwrap();
+        assert_eq!(v169[0], 3840u64 | (2160u64 << 32));
+        assert_eq!(v169[2], 0);
+        assert_eq!(v169[6], 0);
+        assert_eq!(v169[7], 0);
     }
 
     static ADAPTER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());

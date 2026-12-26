@@ -285,7 +285,6 @@ pub fn run(
     let http_slots = direct_http_slots(&info)?;
     let bink_slots = direct_bink_slots(&info)?;
     let baked_sga = BakedSga::from_imports(&info)?;
-    anyhow::ensure!(!larp_hle::modules::d3d12x::virtual_hud(), "virtual HUD is not supported with baked SGA");
     let baked_sga = baked_sga
         .filter(|_| uses_native_vi_hal && larp_loader::has_nvi_direct_tls_in_pe(&info, &original))
         .context("direct startup requires the full baked SGA and TLS image")?;
@@ -473,6 +472,16 @@ pub fn run(
     });
     if let Some(res) = resolved_res {
         if is_native_ultrawide(res) {
+            if u64::from(res.0) * 9 < u64::from(res.1) * 16 && !series_s {
+                larp_hle::modules::d3d12x::enable_auto_virtual_hud();
+            }
+            if larp_hle::modules::d3d12x::virtual_hud() {
+                anyhow::ensure!(!series_s, "virtual HUD requires Series X");
+                let stage = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                    .context("HUD dimensions exceed supported texture limits")?;
+                larp_hle::modules::d3d12x::set_active_virtual_size(stage);
+                println!("hud            virtual stage {}x{} for {}x{}", stage.0, stage.1, res.0, res.1);
+            }
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         }
