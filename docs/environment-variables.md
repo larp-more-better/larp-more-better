@@ -160,6 +160,6 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_RT_OWN_COMPACTION` | `0`, `1` | Auto by adapter | Enables compaction of owned ray-tracing acceleration structures. Auto enables it on NVIDIA and leaves it off on AMD. |
 | `LARP_CARD_CLOCK` | `0`, `1` | `0` | Enables GPU queue busy-time sampling for performance reports and the overlay. |
 | `LARP_CORES` | `fast`, `free`, `title`, `spread`, `tiers` | `fast` | CPU placement policy. `tiers` opts into three-tier placement on hybrid CPUs. |
-| `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |
+| `LARP_FRAME_PACING` | `cap`, `smooth`, `static`, `auto` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. `auto` (the saved **Auto (VRR)** pacing) caps the shown frames, generated ones included, just under the display's refresh rate; a `LARP_FRAME_CAP` of its own wins. |
 | `LARP_XESS_FG` | `off`, `2`, `3`, `4` | `off` | Requests Intel XeSS Frame Generation when the required libraries and hardware are available. |
 | `LARP_VIGNETTE` / `LARP_DOF` | `0`, `1` | on | `0` disables the corresponding vignette or depth-of-field effect. |

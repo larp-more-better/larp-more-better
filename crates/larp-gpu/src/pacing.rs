@@ -1,4 +1,4 @@
-//! Shown-frame cap (`LARP_FRAME_CAP`): one owner paces the base frame so
+//! Shown-frame cap (`LARP_FRAME_CAP`, or `LARP_FRAME_PACING=auto`): one owner paces the base frame so
 //! base x (generated + 1) stays at the shown limit, Reflex's frame limiter
 //! when the driver takes it, else the frame clock.
 
@@ -16,6 +16,7 @@ macro_rules! unpaced {
 pub(crate) use unpaced;
 
 pub const ENV: &str = "LARP_FRAME_CAP";
+const PACING_ENV: &str = "LARP_FRAME_PACING";
 
 const MIN_SHOWN_MILLIHZ: u32 = 10_000;
 const MAX_SHOWN_MILLIHZ: u32 = 1_000_000;
@@ -135,6 +136,17 @@ pub fn parse_request(raw: Option<&str>) -> Result<CapRequest, String> {
     } else {
         Err(invalid())
     }
+}
+
+/// The cap the environment asks for. The saved frame pacing "Auto (VRR)" starts
+/// the engine with `LARP_FRAME_PACING=auto`, which asks for a cap just under the
+/// display's refresh; a `LARP_FRAME_CAP` of its own, `off` included, wins.
+fn request_from(cap: Option<&str>, pacing: Option<&str>) -> Result<CapRequest, String> {
+    let named = cap.is_some_and(|c| !c.trim().is_empty());
+    if !named && pacing.is_some_and(|p| p.trim().eq_ignore_ascii_case("auto")) {
+        return Ok(CapRequest::Auto);
+    }
+    parse_request(cap)
 }
 
 fn ceil_div(num: u128, den: u128) -> Option<u128> {
@@ -322,7 +334,8 @@ pub fn request() -> CapRequest {
     if let Some(forced) = *testing::REQUEST.lock().unwrap_or_else(PoisonError::into_inner) {
         return forced;
     }
-    *REQUEST.get_or_init(|| match parse_request(std::env::var(ENV).ok().as_deref()) {
+    let read = |name: &str| std::env::var(name).ok();
+    *REQUEST.get_or_init(|| match request_from(read(ENV).as_deref(), read(PACING_ENV).as_deref()) {
         Ok(request) => request,
         Err(why) => {
             tracing::warn!("frame cap: {why}; the cap stays off");
@@ -775,6 +788,31 @@ mod tests {
 
     fn auto(hz: Refresh, m: u32) -> Resolved {
         resolve_cap(CapRequest::Auto, Some(hz), m, CapPolicy::default()).unwrap()
+    }
+
+    #[test]
+    fn auto_vrr_pacing_caps_just_under_the_refresh() {
+        let seen = |generated| Observed {
+            refresh: Some(Refresh { num: 120_600_000, den: 1_004_800 }),
+            requested_generated: generated,
+            confirmed_generated: generated,
+            vendor_pacer: false,
+            dynamic_target: false,
+            reflex_can_limit: true,
+            title_interval_ns: UNLIMITED_TITLE_NS,
+        };
+        let request = request_from(None, Some("auto")).unwrap();
+        let native = plan(request, seen(0), 0, CapPolicy::default());
+        assert_eq!((native.owner, native.resolved.unwrap().base_millihz), (Owner::Reflex, 116_000));
+        let doubled = plan(request, seen(1), 0, CapPolicy::default());
+        assert_eq!((doubled.owner, doubled.resolved.unwrap().base_millihz), (Owner::Reflex, 58_000));
+
+        assert_eq!(request_from(Some(" "), Some(" AUTO ")), Ok(CapRequest::Auto));
+        assert_eq!(request_from(Some("off"), Some("auto")), Ok(CapRequest::Off));
+        assert_eq!(request_from(Some("90"), Some("auto")), Ok(CapRequest::ShownMilliHz(90_000)));
+        for pacing in [None, Some(""), Some("cap"), Some("smooth"), Some("static")] {
+            assert_eq!(request_from(None, pacing), Ok(CapRequest::Off), "{pacing:?}");
+        }
     }
 
     #[test]
