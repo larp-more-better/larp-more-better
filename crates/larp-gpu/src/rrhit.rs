@@ -48,16 +48,26 @@ static REFLECTION_CUT: OnceLock<AtomicBool> = OnceLock::new();
 
 fn reflection_cut_switch() -> &'static AtomicBool {
     REFLECTION_CUT.get_or_init(|| {
-        let on = on_unless_disabled(std::env::var("LARP_RR_REFLECTION_CUT").ok().as_deref());
+        // Keep the title's opaque reflection filters until the native raw
+        // resolver's sparkle/colour-dot regression (#961) is addressed.
+        // Pane cuts are independent and remain enabled by default.
+        let on = opaque_cut_opt_in(std::env::var("LARP_RR_REFLECTION_CUT").ok().as_deref());
         AtomicBool::new(on)
     })
+}
+
+fn opaque_cut_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn on_unless_disabled(value: Option<&str>) -> bool {
     value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Returns whether Ray Reconstruction takes the raw reflections instead of the title's denoised ones (`LARP_RR_REFLECTION_CUT`, default `true`).
+/// Whether Ray Reconstruction takes experimental raw opaque reflections rather
+/// than the title's denoised opaque reflections. The safe default is off;
+/// explicit opt-in is via `LARP_RR_REFLECTION_CUT=1` or the live diagnostic switch.
+/// Ray Reconstruction, the opaque ray rate, glass and water are independent.
 pub fn reflection_cut_enabled() -> bool {
     reflection_cut_switch().load(Relaxed)
 }
@@ -1134,6 +1144,51 @@ pub(crate) fn clear_camera() {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    #[test]
+    fn opaque_reflection_cut_is_explicit_opt_in_but_pane_defaults_are_unchanged() {
+        for value in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("false"), Some("no"), Some("unknown")] {
+            assert!(!opaque_cut_opt_in(value), "{value:?}");
+        }
+        for value in ["1", "on", "TRUE", "yes", "  On  "] {
+            assert!(opaque_cut_opt_in(Some(value)), "{value}");
+        }
+        // Glass and water still use the pre-existing default-on parser.
+        assert!(on_unless_disabled(None));
+        assert!(!on_unless_disabled(Some(" OFF ")));
+    }
+
+    #[test]
+    fn opaque_cut_boot_and_live_switch_do_not_disable_rr_or_the_panes() {
+        const CHILD: &str = "LARP_TEST_OPAQUE_CUT_OPT_IN";
+        if std::env::var_os(CHILD).is_none() {
+            // Each process must initialize its own OnceLock. Avoid changing
+            // process-global environment or racing other RR tests.
+            for (value, expected) in [(None, "0"), (Some("1"), "1"), (Some("0"), "0")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, expected)
+                    .env_remove("LARP_RR_GLASS_CUT")
+                    .env_remove("LARP_RR_WATER_CUT");
+                match value {
+                    Some(v) => child.env("LARP_RR_REFLECTION_CUT", v),
+                    None => child.env_remove("LARP_RR_REFLECTION_CUT"),
+                };
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            }
+            return;
+        }
+        let expected = std::env::var(CHILD).unwrap() == "1";
+        crate::dlss::ask_upscaler(Some(crate::dlss::DLSS_RR));
+        for enabled in [expected, !expected, expected] {
+            assert!(crate::dlss::rr_requested());
+            assert_eq!(reflection_cut_enabled(), enabled);
+            assert_eq!(reflection_cut_runs(), enabled);
+            assert!(glass_cut_enabled() && water_cut_enabled());
+            set_reflection_cut_enabled(!enabled);
+        }
+    }
+
     #[test]
     fn resolve_camera_cbv_lookup_uses_each_programs_table_entry() {
         assert_eq!(resolve_camera_bindings(RESOLVE).unwrap().cbv, (1, 152));
