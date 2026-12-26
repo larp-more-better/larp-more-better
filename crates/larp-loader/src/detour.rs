@@ -458,6 +458,51 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     unsafe { patch(target, old, &new) }
 }
 
+/// [`call_stub`] for a stub of up to two slots.
+///
+/// # Safety
+/// As [`call_stub`].
+pub unsafe fn call_long_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    const ROOM: usize = 2 * SLOT;
+    if !(5..=MAX_DISPLACED).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.len() > ROOM {
+        return Err(DetourError::Length(stub.len()));
+    }
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + ROOM <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our page, executable whenever code in it can run.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+        }
+        pages[index].1 = used + ROOM;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE8;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;

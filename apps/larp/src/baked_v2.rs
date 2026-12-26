@@ -13,7 +13,7 @@ use larp_loader::{LoadedImage, callhook::Regs};
 use larp_pe::{ImportSymbol, SectionInfo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{
-    AtomicUsize,
+    AtomicU64, AtomicUsize,
     Ordering::{Acquire, Release},
 };
 use windows_sys::Win32::System::Memory::*;
@@ -175,6 +175,28 @@ impl Boot {
     }
     pub(super) fn count(&self) -> usize {
         if self.m6 { ROWS } else { ROWS - M6.len() }
+    }
+    /// An interface wider than 16:9 ([`crate::wide_hud`]): its size, the pool its surfaces take and that the title
+    /// keeps its shape, over the values [`Hal::publish`] wrote. Before any title thread runs.
+    pub(super) fn wide_interface(&self, stage: (u32, u32), pool: u32) -> Result<()> {
+        let values = [
+            (0usize, "hud", u64::from(stage.0) | u64::from(stage.1) << 32),
+            (5, "pool_x", u64::from(pool)),
+            (7, "hud_bounds", 1),
+        ];
+        let row = |index: usize| self.cells + 64 + 32 * index;
+        // SAFETY: the mapped, writable section `detect` checked, which has a row for each index.
+        unsafe {
+            for (index, name, _) in values {
+                let mut key = [0u8; 16];
+                key[..name.len()].copy_from_slice(name.as_bytes());
+                ensure!((row(index) as *const [u8; 16]).read() == key, "boot cell {index} is not {name}");
+            }
+            for (index, _, value) in values {
+                (*((row(index) + 16) as *const AtomicU64)).store(value, Release);
+            }
+        }
+        Ok(())
     }
     pub(super) fn audit(&self) -> Result<(usize, usize)> {
         let n = pages(self.text, self.length, true).context(".text")?;
@@ -1778,6 +1800,14 @@ fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bo
         t.before(0x2322ec3, map::map_get_cam_before);
         if map::helper_status().2 {
             t.before(0x2323392, map::map_center_cursor_before);
+        }
+    }
+    if let Some(reticle) = map::baked_reticle(base) {
+        for (site, before) in reticle {
+            t.before(site, before);
+        }
+        if !*map::ON {
+            t.before(0x2322dc0, map::map_unbind_or_dtor_entered);
         }
     }
     mouse::know_title(base);

@@ -109,6 +109,12 @@ pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     )
 }
 
+/// The size of an interface as wide as the output, whatever the placement:
+/// the native build lays either one out on it (`apps/larp` `wide_hud`).
+pub fn wide_stage(output: (u32, u32)) -> Option<(u32, u32)> {
+    virtual_size(output, true, f32::from_bits(SCALE.load(Ordering::Relaxed)))
+}
+
 pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
