@@ -7206,6 +7206,7 @@ impl<'a> Lower<'a> {
                     self.close_span();
                     self.meeting_barrier();
                 }
+                self.raw_before(b, i)?;
                 self.inst(b, i)?;
                 self.hdr_blit(b, i);
                 self.hdr_vignette(b, i);
