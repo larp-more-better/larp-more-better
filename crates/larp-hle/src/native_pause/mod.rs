@@ -1,5 +1,6 @@
 //! Native pause actions for the identified Series build.
 
+mod desktop;
 pub mod exitgame;
 pub(crate) mod offsets;
 
@@ -23,6 +24,14 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
         return Err("unexpected Exit visibility binding");
     }
     exitgame::install()?;
+    // SAFETY: install only on the same recognized build before title threads start.
     unsafe { callhook::patch_bytes(at, &offsets::EXIT_CALL, &offsets::ALWAYS_SHOW_EXIT) }
-        .map_err(|_| "failed to enable native Exit visibility")
+        .map_err(|_| "failed to enable native Exit visibility")?;
+    if std::env::var("LMB_ESC_EXIT").as_deref() != Ok("0") {
+        // SAFETY: the image identity and stopped-thread requirement are the same.
+        if let Err(why) = unsafe { desktop::install(image) } {
+            tracing::warn!(why, "pause menu: extra Exit to Desktop row unavailable");
+        }
+    }
+    Ok(())
 }

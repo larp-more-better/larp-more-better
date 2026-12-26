@@ -151,6 +151,10 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(crate) fn is_title_window(hwnd: HWND) -> bool {
+    TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(hwnd as usize))
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,

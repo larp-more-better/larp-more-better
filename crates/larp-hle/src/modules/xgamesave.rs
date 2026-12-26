@@ -147,6 +147,11 @@ fn drain(timeout: std::time::Duration) -> bool {
     }
 }
 
+/// A save can still be queued even when the store mutex is idle.
+pub(crate) fn save_pending() -> bool {
+    !drain(std::time::Duration::ZERO)
+}
+
 pub(super) fn drain_on_exit() {
     if !drain(std::time::Duration::from_secs(5)) {
         tracing::warn!("game save: queued saves still unwritten after 5 s at exit; they may be lost");
