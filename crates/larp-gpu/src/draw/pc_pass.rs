@@ -2603,6 +2603,7 @@ impl State {
         let sources = meta.cbv_bank_sources.iter().zip(&meta.plan.bank_reads);
         for ((at, span), (source, &read)) in banks.iter_mut().zip(&meta.cbv_banks).zip(sources) {
             rec.needs = 0;
+            let vig_target = vignette_target_for_bank(pass.pipeline.vignette_cb, source);
             let block = match *source {
                 PcCbvBankSource::Unused => continue,
                 PcCbvBankSource::PassUserData => {
@@ -2615,11 +2616,24 @@ impl State {
                     continue;
                 }
                 PcCbvBankSource::RootCbv { slot } => self.pc_root_block(pass.compute, slot),
-                PcCbvBankSource::TableCbv { .. } if rec.same[read as usize] => continue,
+                PcCbvBankSource::TableCbv { .. } if vig_target.is_none() && rec.same[read as usize] => continue,
                 PcCbvBankSource::TableCbv { .. } => rec.heads[read as usize].constant(),
             };
             if census && let Some(cbv) = color_cbvs.get_mut(span.bank.as_usize()) {
                 *cbv = block;
+            }
+            if let Some(target) = vig_target
+                && crate::tonemap::vignette_off_now()
+                && let Some(block) = block
+                && let Some(gpu) = pc_vignette_bank(
+                    pass.list,
+                    block.for_bank(meta.plan.bank_exact[span.bank.as_usize()]),
+                    u64::from(meta.plan.bank_reach(*span)),
+                    target,
+                )
+            {
+                *at = gpu;
+                continue;
             }
             *at = match block {
                 Some(block) => self.pc_bank(rec, pass, block.for_bank(meta.plan.bank_exact[span.bank.as_usize()]),
@@ -2743,4 +2757,85 @@ impl State {
             };
         }
     }
+}
+
+fn vignette_target_for_bank(
+    target: Option<crate::tonemap::VignetteCbTarget>,
+    source: &PcCbvBankSource,
+) -> Option<crate::tonemap::VignetteCbTarget> {
+    let target = target?;
+    match *source {
+        PcCbvBankSource::TableCbv { table_slot, entry_idx }
+            if table_slot == target.table_slot && u32::from(entry_idx) == target.entry_idx =>
+        {
+            Some(target)
+        }
+        _ => None,
+    }
+}
+
+/// Builds a per-draw/per-dispatch patched copy of a PostFX or bilateral-grid CB4 bank
+/// when Vignette (Dark Edges) is off on Moonshot PC bindless pipelines, overwriting
+/// `[patch_start..patch_end)` (212 bytes) with identity constants while defer-filling
+/// the disjoint prefix and suffix ranges at submission.
+#[cold]
+#[inline(never)]
+fn pc_vignette_bank(
+    list: &HostList,
+    block: TitleCbv,
+    reach: u64,
+    target: crate::tonemap::VignetteCbTarget,
+) -> Option<u64> {
+    let address = block.va();
+    let len = usize::try_from(block.bytes()).ok()?;
+    let patch_start = target.patch_start;
+    let patch_end = patch_start.checked_add(super::COMPOSITE_CB4_PATCH_LEN)?;
+    if address == 0 || len < patch_end {
+        return None;
+    }
+    let end = (address as usize).checked_add(len)?;
+    if crate::regions::touches_owned(address as usize, len)
+        || crate::regions::touches_taken(address as usize, len)
+        || (crate::host::late() && crate::host::flights_write(address as usize, end))
+    {
+        once!(
+            address,
+            len,
+            "composite/bilateral-grid vignette CB is GPU-owned or in-flight written; skipping edge-gradient strip"
+        );
+        return None;
+    }
+    let room = u64::from(block.view_bytes()).max(reach).next_multiple_of(256);
+    if (room as usize) < patch_end {
+        return None;
+    }
+    let (gpu, to) = list.scratch(room)?;
+    let pad = (room as usize).saturating_sub(len);
+    if pad > 0 {
+        // SAFETY: `to` points to `room` writable bytes owned by `list` scratch.
+        unsafe { std::ptr::write_bytes(to.add(len), 0, pad) };
+    }
+    if patch_start > 0 {
+        // Disjoint prefix `[0..patch_start)` filled at submission.
+        list.defer_fill(to, address as *const u8, patch_start, crate::host::StepFrom::FillTable);
+    }
+    // SAFETY: `room >= len >= patch_end`; neither `defer_fill` overlaps `[patch_start..patch_end)`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            super::COMPOSITE_CB4_PATCH_BYTES.as_ptr(),
+            to.add(patch_start),
+            super::COMPOSITE_CB4_PATCH_LEN,
+        );
+    }
+    if len > patch_end {
+        // Disjoint suffix `[patch_end..len)` filled at submission.
+        // SAFETY: `patch_end < len <= room`; `address + patch_end` is within `[address, end)`.
+        list.defer_fill(
+            unsafe { to.add(patch_end) },
+            (address + patch_end as u64) as *const u8,
+            len - patch_end,
+            crate::host::StepFrom::FillTable,
+        );
+    }
+    Some(gpu)
 }
