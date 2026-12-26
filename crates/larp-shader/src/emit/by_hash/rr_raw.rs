@@ -14,6 +14,7 @@ pub(in crate::emit) const CONES: u64 = 0x1171_43a2_78e9_a631;
 pub(in crate::emit) const PROBE_PLACES: u64 = 0xb538_852f_58c9_9307;
 pub(in crate::emit) const EXTRA_PROBE_PLACES: u64 = 0x39f0_e9ae_b156_a61c;
 pub(in crate::emit) const WALKS: u16 = 1;
+pub(in crate::emit) const MEANS: u16 = 2;
 
 pub(in crate::emit) static REPEATED_DRAWS: [(u64, usize); 19] = [
     (CONES, 0x230),
@@ -69,9 +70,26 @@ impl Walk {
     }
 }
 
+fn refused(asked: &str) -> bool {
+    ["0", "off", "false", "no"].iter().any(|no| asked.eq_ignore_ascii_case(no))
+}
+
 fn walk_asked(asked: Option<&str>) -> bool {
     let asked = asked.map_or("", str::trim);
-    !asked.is_empty() && !["0", "off", "false", "no"].iter().any(|no| asked.eq_ignore_ascii_case(no))
+    !asked.is_empty() && !refused(asked)
+}
+
+fn mean_kept(asked: Option<&str>) -> bool {
+    !asked.map(str::trim).is_some_and(refused)
+}
+
+fn means_asked() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = MEANS_ASKED.get() {
+        return asked;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| mean_kept(std::env::var("LARP_LIGHT_MEAN").ok().as_deref()))
 }
 
 pub(in crate::emit) fn walk(hash: u64) -> Option<Walk> {
@@ -93,14 +111,99 @@ pub(in crate::emit) fn walk(hash: u64) -> Option<Walk> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Cones {
+    pub draws: [(usize, u8); 2],
+    pub sums: [(usize, u8); 4],
+    pub after: [usize; 2],
+    pub done: usize,
+}
+
+impl Cones {
+    pub const TURNS: [[f32; 2]; 3] = [[64.0, 128.0], [128.0, 64.0], [192.0, 192.0]];
+}
+
+pub(in crate::emit) fn cones(hash: u64) -> Option<Cones> {
+    (hash == CONES).then_some(Cones {
+        draws: [(0x41c, 12), (0x3b4, 13)],
+        sums: [(0x11bc, 15), (0x11d8, 17), (0x11e8, 12), (0x1208, 13)],
+        after: [0x11f4, 0x1204],
+        done: 0x1210,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Gloss {
+    pub first: usize,
+    pub probe: u8,
+    pub light: [u8; 3],
+    pub store: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::emit) struct Gather {
+    pub probes: [(usize, u8); 4],
+    pub weights: [(usize, u8); 4],
+    pub gloss: [Gloss; 2],
+}
+
+pub(in crate::emit) fn gather(hash: u64) -> Option<Gather> {
+    if super::gi_probes::clean_gather() {
+        return None;
+    }
+    Some(match hash {
+        PROBES => Gather {
+            probes: [(0x1754, 21), (0x1908, 20), (0x1754, 19), (0x1760, 18)],
+            weights: [(0x173c, 27), (0x18e8, 25), (0x18e8, 24), (0x18f4, 23)],
+            gloss: [
+                Gloss {
+                    first: 0x2068,
+                    probe: 28,
+                    light: [11, 12, 13],
+                    store: 0x24b0,
+                },
+                Gloss {
+                    first: 0x24cc,
+                    probe: 28,
+                    light: [3, 4, 5],
+                    store: 0x27f0,
+                },
+            ],
+        },
+        THIN_PROBES => Gather {
+            probes: [(0x21c4, 30), (0x2370, 27), (0x21c4, 24), (0x21d0, 23)],
+            weights: [(0x21ac, 51), (0x2350, 31), (0x2350, 28), (0x235c, 25)],
+            gloss: [
+                Gloss {
+                    first: 0x2e70,
+                    probe: 33,
+                    light: [12, 13, 14],
+                    store: 0x31b8,
+                },
+                Gloss {
+                    first: 0x31d4,
+                    probe: 33,
+                    light: [3, 4, 5],
+                    store: 0x34f8,
+                },
+            ],
+        },
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     pub(in crate::emit) static WALK_ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::emit) static MEANS_ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn light(hash: u64) -> u16 {
     let walks = walk(hash).is_some() || repeated_draw(hash).is_some();
-    if walks && Walk::asked() { WALKS } else { 0 }
+    let means = cones(hash).is_some() || gather(hash).is_some();
+    let walks = if walks && Walk::asked() { WALKS } else { 0 };
+    let means = if means && means_asked() { MEANS } else { 0 };
+    walks | means
 }
 
 thread_local! {
@@ -235,6 +338,52 @@ mod tests {
     }
 
     #[test]
+    fn the_light_is_averaged_unless_refused_and_only_where_it_is_gathered() {
+        for on in [None, Some(""), Some("1"), Some("mean")] {
+            assert!(mean_kept(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" Off "), Some("false"), Some("no")] {
+            assert!(!mean_kept(off), "{off:?}");
+        }
+        for hash in RR_RAW.into_iter().chain([PROBE_PLACES, EXTRA_PROBE_PLACES]).chain(REPEATED_DRAWS.map(|draw| draw.0)) {
+            let gathered = [CONES, PROBES, THIN_PROBES].contains(&hash);
+            let keys = [(false, false), (false, true), (true, false), (true, true)].map(|(walks, means)| {
+                crate::with_translation_setting(&WALK_ASKED, Some(walks), || {
+                    crate::with_translation_setting(&MEANS_ASKED, Some(means), || {
+                        let keep = scoped_rr_raw(hash).map_or(0, |raw| raw.keep);
+                        assert_eq!(keep & MEANS != 0, means && gathered, "{hash:016x}");
+                        let mut feed = Feed(blake3::Hasher::new());
+                        feed_rr_raw(hash, &mut feed).then(|| *feed.0.finalize().as_bytes())
+                    })
+                })
+            });
+            let kinds = keys.into_iter().collect::<std::collections::BTreeSet<_>>().len();
+            let walked = walk(hash).is_some() || repeated_draw(hash).is_some();
+            assert_eq!(kinds, (1 + usize::from(walked)) * (1 + usize::from(gathered)), "{hash:016x}");
+        }
+    }
+
+    #[test]
+    fn the_repeated_cones_split_the_turn_and_the_step_evenly_for_any_draw() {
+        for own in 0..=255u32 {
+            for draw in 0..2 {
+                let mut parts: Vec<u32> = Cones::TURNS
+                    .iter()
+                    .map(|turn| (own + turn[draw] as u32) % 256)
+                    .chain([own])
+                    .collect();
+                parts.sort_unstable();
+                for pair in parts.windows(2) {
+                    assert_eq!(pair[1] - pair[0], 64, "{own} {draw} {parts:?}");
+                }
+            }
+        }
+        for (pass, turn) in Cones::TURNS.iter().enumerate() {
+            assert_eq!(turn[0], 64.0 * (pass + 1) as f32);
+        }
+    }
+
+    #[test]
     fn only_the_light_programs_join_the_raw_edits_with_the_walk() {
         assert!(REPEATED_DRAWS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         let placed = [PROBE_PLACES, EXTRA_PROBE_PLACES];
@@ -243,9 +392,11 @@ mod tests {
             assert_eq!(walk(hash).is_some(), placed.contains(&hash), "{hash:016x}");
             assert_eq!(repeated_draw(hash).is_some(), !placed.contains(&hash), "{hash:016x}");
             for asked in [false, true] {
-                crate::with_translation_setting(&WALK_ASKED, Some(asked), || {
-                    assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: WALKS }), "{hash:016x}");
-                    assert_eq!(keyed(hash), asked, "{hash:016x}");
+                crate::with_translation_setting(&MEANS_ASKED, Some(false), || {
+                    crate::with_translation_setting(&WALK_ASKED, Some(asked), || {
+                        assert_eq!(scoped_rr_raw(hash), asked.then_some(RrRaw { keep: WALKS }), "{hash:016x}");
+                        assert_eq!(keyed(hash), asked, "{hash:016x}");
+                    })
                 });
             }
         }

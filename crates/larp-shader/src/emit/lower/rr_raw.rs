@@ -120,6 +120,10 @@ impl Sites {
         self.hash != CULL && !self.hashed() && self.keep & WALKS != 0
     }
 
+    fn means(&self) -> bool {
+        self.hash != CULL && !self.hashed() && self.keep & MEANS != 0
+    }
+
     pub(super) fn verify(&self) -> Result<(), Stop> {
         #[cfg(test)]
         if !RESTORE.get().is_empty() && self.seen == 0 {
@@ -130,7 +134,15 @@ impl Sites {
             OPAQUE if !self.hashed() => 7,
             OPAQUE | OPAQUE_SSR | ALPHA | WATER | WATER_SSR | CULL => 3,
             PROBE_PLACES | EXTRA_PROBE_PLACES => 7,
-            hash if repeated_draw(hash).is_some() && self.walks() => 2,
+            hash if repeated_draw(hash).is_some() => {
+                let drawn = if self.walks() { 2 } else { 0 };
+                let meant = match hash {
+                    _ if !self.means() => 0,
+                    CONES => 4,
+                    _ => 0xc,
+                };
+                drawn | meant
+            }
             _ => 0,
         };
         if self.seen != expected {
@@ -157,10 +169,93 @@ impl Lower<'_> {
         self.i32_of(value)
     }
 
+    fn raw_entering(&mut self, at: usize, reg: Reg) -> Result<V, Why> {
+        let value = self.raw_value(at, reg)?;
+        let (b, phi) = self
+            .x
+            .p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| Some((b, block.phis.iter().find(|phi| phi.value == value)?)))
+            .ok_or("raw reflection loop")?;
+        let entry = self.x.p.blocks[b]
+            .preds
+            .iter()
+            .position(|&before| self.rpo[before] < self.rpo[b])
+            .ok_or("raw reflection loop entry")?;
+        self.i32_of(phi.args[entry])
+    }
+
+    fn raw_put(&mut self, value: Value, x: V) {
+        let bits = self.as_int(x);
+        self.vals.insert(value, Val::I32(bits));
+        self.floats.insert(value, x);
+    }
+
     fn raw_put_bits(&mut self, value: Value, bits: V) {
         self.vals.insert(value, Val::I32(bits));
         self.floats.remove(&value);
         self.lane_bits.remove(&value);
+    }
+
+    fn raw_repeat(
+        &mut self,
+        b: usize,
+        span: std::ops::Range<usize>,
+        seeds: &[(Value, V)],
+        results: &[Value],
+    ) -> Result<Vec<V>, Stop> {
+        let insts = &self.x.p.blocks[b].insts;
+        let mut made: Vec<Value> = seeds.iter().map(|seed| seed.0).collect();
+        let mut again = Vec::new();
+        for j in span {
+            if insts[j].reads.iter().any(|read| made.contains(&read.1)) {
+                made.extend(insts[j].writes.iter().map(|write| write.1));
+                again.push(j);
+            }
+        }
+        let (inst, site) = (self.cur_inst, self.cur_site);
+        self.close_span();
+        let held: Vec<_> = made
+            .iter()
+            .map(|value| {
+                let float = self.floats.get(value).copied();
+                let bit = self.lane_bits.get(value).copied();
+                (*value, self.vals.unasked(value), float, bit)
+            })
+            .collect();
+        self.bools.clear();
+        for &(value, x) in seeds {
+            self.vals.insert(value, Val::I32(x));
+            self.floats.remove(&value);
+        }
+        for j in again {
+            self.inst(b, j)?;
+        }
+        self.close_span();
+        let results = results
+            .iter()
+            .map(|&value| self.float_of(value))
+            .collect::<Result<Vec<V>, Why>>()
+            .map_err(|why| unsupported(insts[inst].machine.offset, why))?;
+        for (value, val, float, bit) in held {
+            match val {
+                Some(val) => self.vals.insert(value, val),
+                None => self.vals.remove(&value),
+            };
+            match float {
+                Some(float) => self.floats.insert(value, float),
+                None => self.floats.remove(&value),
+            };
+            match bit {
+                Some(bit) => self.lane_bits.insert(value, bit),
+                None => self.lane_bits.remove(&value),
+            };
+        }
+        self.bools.clear();
+        (self.cur_inst, self.cur_site) = (inst, site);
+        Ok(results)
     }
 
     pub(super) fn raw_before(&mut self, b: usize, i: usize) -> Result<(), Stop> {
@@ -174,7 +269,140 @@ impl Lower<'_> {
         {
             return self.raw_walk(at, walk).map_err(|why| unsupported(at, why));
         }
+        if !self.raw.means() {
+            return Ok(());
+        }
+        if let Some(cones) = cones(self.raw.hash).filter(|cones| cones.done == at) {
+            (self.cur_inst, self.cur_site) = (i, (b, i));
+            return self.raw_cones(b, i, cones);
+        }
+        if let Some(gather) = gather(self.raw.hash)
+            && let Some(gloss) = gather.gloss.iter().position(|gloss| gloss.store == at)
+        {
+            (self.cur_inst, self.cur_site) = (i, (b, i));
+            return self.raw_gloss(b, i, &gather, gloss);
+        }
         Ok(())
+    }
+
+    fn raw_cones(&mut self, b: usize, i: usize, cones: Cones) -> Result<(), Stop> {
+        let why = |why| unsupported(cones.done, why);
+        let insts = &self.x.p.blocks[b].insts;
+        let find = |at: usize| {
+            insts[..i]
+                .iter()
+                .position(|inst| inst.machine.offset == at)
+                .ok_or_else(|| why("raw reflection cones"))
+        };
+        let made = |(at, reg): (usize, u8)| {
+            insts[find(at)?]
+                .write(Reg::V(reg))
+                .ok_or_else(|| why("raw reflection cone value"))
+        };
+        let sums = [made(cones.sums[0])?, made(cones.sums[1])?, made(cones.sums[2])?, made(cones.sums[3])?];
+        let draws = [made(cones.draws[0])?, made(cones.draws[1])?];
+        let first = find(cones.draws[0].0)?.min(find(cones.draws[1].0)?);
+        let mut own = Vec::new();
+        for sum in sums {
+            own.push(self.float_of(sum).map_err(why)?);
+        }
+        let mut total = own.clone();
+        for turn in Cones::TURNS {
+            let mut seeds = Vec::new();
+            for (draw, part) in draws.into_iter().zip(turn) {
+                let drawn = self.float_of(draw).map_err(why)?;
+                let part = self.s.m.f32(part.to_bits());
+                let moved = self.s.m.bin(self.cur, Bin::Add, drawn, part);
+                seeds.push((draw, self.as_int(moved)));
+            }
+            let again = self.raw_repeat(b, first..i, &seeds, &sums)?;
+            for (total, again) in total.iter_mut().zip(again) {
+                *total = self.s.m.bin(self.cur, Bin::Add, *total, again);
+            }
+        }
+        let live = self.guard(b, i).map_err(why)?;
+        let share = self.s.m.f32((1.0 / (Cones::TURNS.len() + 1) as f32).to_bits());
+        for ((sum, total), own) in sums.into_iter().zip(total).zip(own) {
+            let mean = self.s.m.bin(self.cur, Bin::Mul, total, share);
+            let mean = live.map_or(mean, |live| self.s.m.select(self.cur, live, mean, own));
+            self.raw_put(sum, mean);
+        }
+        for at in cones.after {
+            self.inst(b, find(at)?)?;
+        }
+        (self.cur_inst, self.cur_site) = (i, (b, i));
+        self.raw.seen |= 4;
+        Ok(())
+    }
+
+    fn raw_gloss(&mut self, b: usize, i: usize, gather: &Gather, gloss: usize) -> Result<(), Stop> {
+        let Gloss { first, probe, light, store } = gather.gloss[gloss];
+        let why = |why| unsupported(store, why);
+        let insts = &self.x.p.blocks[b].insts;
+        let first = insts[..i]
+            .iter()
+            .position(|inst| inst.machine.offset == first)
+            .ok_or_else(|| why("raw reflection gloss"))?;
+        let probe = insts[first]
+            .read(Reg::V(probe))
+            .ok_or_else(|| why("raw reflection gloss probe"))?;
+        let light = light
+            .iter()
+            .map(|&reg| insts[i].read(Reg::V(reg)))
+            .collect::<Option<Vec<Value>>>()
+            .ok_or_else(|| why("raw reflection gloss light"))?;
+        let picked = self.i32_of(probe).map_err(why)?;
+        let slots = self.raw_slots(gather, picked).map_err(why)?;
+        let zero = self.s.m.f32(0);
+        let mut sum = vec![zero; light.len()];
+        let mut total = zero;
+        for (index, weight) in slots {
+            let again = self.raw_repeat(b, first..i, &[(probe, index)], &light)?;
+            let c = self.cur;
+            let m = &mut self.s.m;
+            for (sum, again) in sum.iter_mut().zip(again) {
+                let part = m.bin(c, Bin::Mul, again, weight);
+                *sum = m.bin(c, Bin::Add, *sum, part);
+            }
+            total = m.bin(c, Bin::Add, total, weight);
+        }
+        for (value, sum) in light.into_iter().zip(sum) {
+            let mean = self.s.m.bin(self.cur, Bin::SDiv, sum, total);
+            self.raw_put(value, mean);
+        }
+        self.raw.seen |= 4 << gloss;
+        Ok(())
+    }
+
+    fn raw_slots(&mut self, gather: &Gather, picked: V) -> Result<Vec<(V, V)>, Why> {
+        let mut slots = Vec::new();
+        for (slot, (probe, weight)) in gather.probes.into_iter().zip(gather.weights).enumerate() {
+            let index = self.raw_read(probe.0, Reg::V(probe.1))?;
+            let weight = if slot == 0 {
+                self.raw_entering(weight.0, Reg::V(weight.1))?
+            } else {
+                self.raw_read(weight.0, Reg::V(weight.1))?
+            };
+            let weight = self.as_float(weight);
+            let c = self.cur;
+            let m = &mut self.s.m;
+            let (none, zero) = (m.i32(!0), m.f32(0));
+            let heavy = m.cmp(c, pred::OGT, weight, zero);
+            let real = m.cmp(c, pred::NE, index, none);
+            slots.push((m.bin(c, Bin::And, heavy, real), index, weight));
+        }
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let (zero, one) = (m.f32(0), m.f32(1.0f32.to_bits()));
+        let some = slots[1..].iter().fold(slots[0].0, |some, slot| m.bin(c, Bin::Or, some, slot.0));
+        let alone = m.select(c, some, zero, one);
+        Ok(slots
+            .into_iter()
+            .zip([alone, zero, zero, zero])
+            .map(|((valid, index, weight), other)| {
+                (m.select(c, valid, index, picked), m.select(c, valid, weight, other))
+            })
+            .collect())
     }
 
     fn raw_walk(&mut self, at: usize, walk: Walk) -> Result<(), Why> {
@@ -813,14 +1041,23 @@ mod tests {
             assert!(child.status.success() && said[0].contains("1 passed"), "{}{}", said[0], said[1]);
             return;
         }
-        let placed: [(u64, &'static [usize]); 2] =
-            [(PROBE_PLACES, &[0x1d0, 0x270, 0x788]), (EXTRA_PROBE_PLACES, &[0x10a0, 0x1100, 0x2a15c])];
-        let repeated = REPEATED_DRAWS.iter().map(|draw| (draw.0, std::slice::from_ref(&draw.1)));
+        let placed: [(u64, &'static [usize]); 5] = [
+            (PROBE_PLACES, &[0x1d0, 0x270, 0x788]),
+            (EXTRA_PROBE_PLACES, &[0x10a0, 0x1100, 0x2a15c]),
+            (CONES, &[0x230, 0x1210]),
+            (PROBES, &[0x3b0, 0x24b0, 0x27f0]),
+            (THIN_PROBES, &[0x1090, 0x31b8, 0x34f8]),
+        ];
+        let repeated = REPEATED_DRAWS
+            .iter()
+            .filter(|draw| ![CONES, PROBES, THIN_PROBES].contains(&draw.0))
+            .map(|draw| (draw.0, std::slice::from_ref(&draw.1)));
         crate::with_translation_setting(&TEST_HOST_WAVE, Some(32), || {
             with_static_view_promo(true, || {
                 for (hash, sites) in placed.into_iter().chain(repeated) {
                     let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
-                    let stock = translate(&bytes).unwrap();
+                    let stock =
+                        crate::with_translation_setting(&MEANS_ASKED, Some(false), || translate(&bytes)).unwrap();
                     let restored = |list| {
                         crate::with_translation_setting(&WALK_ASKED, Some(true), || {
                             crate::with_translation_setting(&RESTORE, list, || translate(&bytes))
@@ -828,7 +1065,7 @@ mod tests {
                     };
                     assert!(restored(sites).unwrap().dxil == stock.dxil, "unrelated edit in {hash:016x}");
                     assert!(restored(&[]).unwrap().dxil != stock.dxil, "no change in {hash:016x}");
-                    if walk(hash).is_some() {
+                    if sites.len() > 1 {
                         for cut in sites.chunks(1) {
                             assert!(restored(cut).is_err(), "{cut:x?} left out passes for {hash:016x}");
                         }
@@ -847,7 +1084,8 @@ mod tests {
         crate::emit::set_host_max_wave(32);
         for (hash, words) in [(CONES, 1), (PROBES, 1), (THIN_PROBES, 1), (PROBE_PLACES, 0), (EXTRA_PROBE_PLACES, 0)] {
             let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
-            let stock = crate::emit::translate_pc(&bytes).unwrap();
+            let stock =
+                crate::with_translation_setting(&MEANS_ASKED, Some(false), || crate::emit::translate_pc(&bytes)).unwrap();
             let walked =
                 crate::with_translation_setting(&WALK_ASKED, Some(true), || crate::emit::translate_pc(&bytes)).unwrap();
             let count = |plan: &crate::emit::PcTranslatePlan, kind| {

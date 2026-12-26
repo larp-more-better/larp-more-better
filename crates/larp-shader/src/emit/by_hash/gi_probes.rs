@@ -38,6 +38,10 @@ pub(in crate::emit) fn stable_probes() -> bool {
     settings().stable_probes
 }
 
+pub(in crate::emit) fn clean_gather() -> bool {
+    settings().clean_gather
+}
+
 #[cfg(test)]
 fn with_settings<R>(s: Settings, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&OVERRIDE, Some(s), f)
