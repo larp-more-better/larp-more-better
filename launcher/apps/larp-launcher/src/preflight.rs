@@ -620,8 +620,48 @@ pub fn parse_pipelines_in_flight(text: &str) -> Vec<String> {
     hashes
 }
 
+/// The game files whose data would not unpack, or ended early, in this
+/// `play.log.err`: the first ones first, each once.
+pub fn damaged_game_files(log: impl std::io::BufRead) -> Vec<String> {
+    // HRESULTs of ERROR_INVALID_DATA and ERROR_HANDLE_EOF. Others (no
+    // memory, a read refused) do not speak of the file's contents.
+    const BAD_CONTENTS: [&str; 2] = ["hr=0x8007000d", "hr=0x80070026"];
+    let mut files: Vec<String> = Vec::new();
+    for line in log.split(b'\n').map_while(|line| line.ok()) {
+        let line = String::from_utf8_lossy(&line);
+        if !line.contains("dstorage: request failed")
+            || !BAD_CONTENTS.iter().any(|hr| line.contains(hr))
+        {
+            continue;
+        }
+        let name = line
+            .split_once("archive=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(name, _)| name);
+        if let Some(name) = name
+            && !name.is_empty()
+            && !files.iter().any(|f| f == name)
+        {
+            files.push(name.to_owned());
+        }
+    }
+    files
+}
+
+/// What the crash card says about `files` ([`damaged_game_files`]).
+fn damaged_files_advice(files: &[String]) -> String {
+    const NAMED: usize = 3;
+    let mut names = files[..files.len().min(NAMED)].join(", ");
+    if files.len() > NAMED {
+        names.push_str(&format!(" and {} more", files.len() - NAMED));
+    }
+    format!(
+        "Some game data could not be unpacked, from: {names}. These files are probably damaged or incomplete, which can crash the game. Copy them again from your own dump of the game and compare the file sizes. If a fresh copy fails too, test the PC's memory and disk."
+    )
+}
+
 /// Decode a non-zero game exit code and inspect `logs/pipelines-in-flight.txt`
-/// to produce an actionable recovery card for Stage 2 UI.
+/// and `logs/play.log.err` to produce an actionable recovery card for Stage 2 UI.
 pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let code = exit_code as u32;
     let code_hex = format!("0x{code:08X}");
@@ -700,7 +740,30 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
                 && !v["clean_launch"].as_bool().unwrap_or(false)
         });
 
+    let damaged = inside(root, Path::new("logs/play.log.err"))
+        .ok()
+        .and_then(|p| fs::File::open(p).ok())
+        .map(|f| damaged_game_files(std::io::BufReader::new(f)))
+        .unwrap_or_default();
+
     let mut summary = summary;
+    if !damaged.is_empty() {
+        let advice = damaged_files_advice(&damaged);
+        if matches!(code, 0x80000003 | 0xC0000005) {
+            // The game's own checks and bad pointers: neither the shader
+            // cache nor the settings repair its files.
+            summary = advice;
+            actions.retain(|a| {
+                !matches!(
+                    a,
+                    CrashAction::ClearShaderCache | CrashAction::RestoreLastSettings
+                )
+            });
+        } else {
+            summary.push(' ');
+            summary.push_str(&advice);
+        }
+    }
     if mods_active {
         actions.insert(0, CrashAction::CleanLaunchMods);
         summary.push_str(
@@ -1192,6 +1255,65 @@ mod tests {
         assert!(diag.summary.contains("Relaunch Without Mods"));
         Ok(())
     }
+
+    /// Lines of a player's log whose game stopped at the same place each
+    /// time, and failures that say nothing about a file's contents.
+    const DAMAGED_LOG: &str = concat!(
+        "2026-12-22T13:05:17.724901Z  WARN larp_hle::modules::dstorage: dstorage: request failed: zlib options=0x1 offset=220262768 source_size=3021687 read=Some(3021687) archive=\"data.rpf\" destination_size=8650752 intermediate_size=0 tag=0 name=\"\" hr=0x8007000d\n",
+        "2026-12-22T13:05:22.601076Z  WARN larp_hle::modules::dstorage: dstorage: request failed: BCPack: unused BC7 control code options=0xe offset=195237120 source_size=965633 read=None archive=\"ttdb_terrain_1_7.ttpf\" destination_size=1048576 intermediate_size=0 tag=0 name=\"\" hr=0x8007000d\n",
+        "2026-12-22T13:05:23.601076Z  WARN larp_hle::modules::dstorage: dstorage: request failed: BCPack: unused BC7 control code options=0xe offset=195237120 source_size=965633 read=None archive=\"ttdb_terrain_1_7.ttpf\" destination_size=1048576 intermediate_size=0 tag=0 name=\"\" hr=0x8007000d\n",
+        "2026-12-22T13:05:24.000000Z  WARN larp_hle::modules::dstorage: dstorage: request failed: allocating source scratch options=0x1 offset=1 source_size=1 read=Some(0) archive=\"healthy.rpf\" destination_size=1 intermediate_size=0 tag=0 name=\"\" hr=0x8007000e\n",
+        "2026-12-22T13:05:24.000000Z  WARN larp_hle::modules::dstorage: dstorage: request failed: zlib options=0x9 offset=0 source_size=1 read=None destination_size=1 intermediate_size=0 tag=0 name=\"\" hr=0x8007000d\n",
+        "2026-12-22T13:05:24.293667Z  WARN larp_hle::modules::dstorage: dstorage: request failed: source range past EOF options=0x1 offset=67024896 source_size=177989 read=Some(0) archive=\"octa_imposters.ttpf\" destination_size=524288 intermediate_size=0 tag=0 name=\"\" hr=0x80070026\n",
+    );
+
+    #[test]
+    fn damaged_game_files_are_named_once_and_only_for_bad_contents() {
+        assert_eq!(
+            damaged_game_files(DAMAGED_LOG.as_bytes()),
+            ["data.rpf", "ttdb_terrain_1_7.ttpf", "octa_imposters.ttpf"]
+        );
+        // A line that is not UTF-8 does not end the search.
+        let mut log = b"title said \xff\xfe\n".to_vec();
+        log.extend_from_slice(DAMAGED_LOG.as_bytes());
+        assert_eq!(damaged_game_files(&log[..]).len(), 3);
+        assert_eq!(damaged_game_files(&b""[..]), [""; 0]);
+
+        let files: Vec<String> = ["a", "b", "c", "d", "e"].map(str::to_owned).into();
+        assert!(damaged_files_advice(&files).contains("from: a, b, c and 2 more."));
+        assert!(damaged_files_advice(&files[..3]).contains("from: a, b, c."));
+    }
+
+    #[test]
+    fn a_crash_with_damaged_game_files_says_so_instead_of_clearing_the_cache() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("logs"))?;
+        let clean = decode_crash(0x80000003u32 as i32, root);
+        assert!(clean.actions.contains(&CrashAction::ClearShaderCache));
+        assert!(!clean.summary.contains("unpacked"));
+
+        fs::write(root.join("logs/play.log.err"), DAMAGED_LOG)?;
+        for code in [0x80000003u32, 0xC0000005] {
+            let diag = decode_crash(code as i32, root);
+            assert!(
+                diag.summary.starts_with("Some game data"),
+                "{}",
+                diag.summary
+            );
+            assert!(
+                diag.summary
+                    .contains("data.rpf, ttdb_terrain_1_7.ttpf, octa_imposters.ttpf.")
+            );
+            assert_eq!(diag.actions, [CrashAction::CreateBugReport]);
+        }
+        // A lost graphics card keeps its own advice, with this after it.
+        let dxgi = decode_crash(0x887A0005u32 as i32, root);
+        assert!(dxgi.summary.contains("shader heap") && dxgi.summary.contains("data.rpf"));
+        assert!(dxgi.actions.contains(&CrashAction::ClearShaderCache));
+        Ok(())
+    }
+
     #[test]
     fn device_removed_crash_hint_uses_min_nvidia_driver_floor() {
         let dir = tempfile::tempdir().unwrap();
