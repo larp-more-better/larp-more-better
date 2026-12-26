@@ -35,6 +35,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). |
 | `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto | Routes the `PadHaptics` submix to the USB DualSense actuators. The `Pad` mix group feeds the built-in speaker (#132). Set `LARP_DS_SPEAKER=0` to silence the speaker independently. |
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. |
+| `LARP_DS_BT_HAPTICS_BUFFER` | `8`–`255` | `64` | Buffer value in the Bluetooth DualSense haptics report. Lower values reduce buffering. Raise it if haptics cut out on a link that stalls. For the desktop launcher, set `LARP_DS_BT_HAPTICS_BUFFER = "64"` under `[overrides]` in `lmb.toml`. For the legacy launcher, use `env.ini`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
 

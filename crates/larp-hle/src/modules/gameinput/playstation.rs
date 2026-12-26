@@ -1106,12 +1106,18 @@ pub(super) const HAPTICS_SAMPLES: usize = 64;
 
 /// The Bluetooth DualSense haptics report (0x32, 142 bytes ending in its
 /// CRC): a control packet with a running `counter`, then the samples; padded
-/// to `length`. The layout is Sdore's SAxense research.
-pub(super) fn haptics_report(counter: u8, samples: &[i8; HAPTICS_SAMPLES], length: usize) -> Vec<u8> {
+/// to `length`. The layout is Sdore's SAxense research. `buffer` configures
+/// how much the pad queues before playback.
+pub(super) fn haptics_report(
+    counter: u8,
+    samples: &[i8; HAPTICS_SAMPLES],
+    length: usize,
+    buffer: u8,
+) -> Vec<u8> {
     let mut r = vec![0u8; 142];
     r[0] = 0x32;
     r[1] = counter << 4;
-    r[2..11].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, counter]);
+    r[2..11].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, buffer, counter]);
     r[11] = 0x92;
     r[12] = HAPTICS_SAMPLES as u8;
     for (to, &sample) in r[13..].iter_mut().zip(samples) {
@@ -2670,16 +2676,19 @@ mod tests {
     #[test]
     fn the_bluetooth_haptics_report_frames_its_samples_and_crc() {
         let samples: [i8; HAPTICS_SAMPLES] = std::array::from_fn(|i| i as i8 - 32);
-        let r = haptics_report(0x1A, &samples, 547);
+        let r = haptics_report(0x1A, &samples, 547, 64);
         assert_eq!(r.len(), 547);
         assert_eq!(r[0], 0x32);
         assert_eq!(r[1], 0xA0);
-        assert_eq!(&r[2..13], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 0x1A, 0x92, 64]);
+        assert_eq!(&r[2..13], &[0x91, 7, 0xFE, 0, 0, 0, 0, 64, 0x1A, 0x92, 64]);
         assert!(r[13..77].iter().zip(samples).all(|(&byte, sample)| byte == sample as u8));
         assert!(r[77..138].iter().all(|&b| b == 0));
         assert_eq!(&r[138..142], &crc32(&[&[0xA2], &r[..138]]).to_le_bytes());
         assert!(r[142..].iter().all(|&b| b == 0));
-        assert_eq!(haptics_report(0, &samples, 0).len(), 142);
+        let r = haptics_report(0, &samples, 0, 255);
+        assert_eq!(r.len(), 142);
+        assert_eq!(r[9], 255);
+        assert_eq!(&r[138..142], &crc32(&[&[0xA2], &r[..138]]).to_le_bytes());
     }
 
     #[test]

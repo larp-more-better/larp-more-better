@@ -31,8 +31,10 @@
 //! stream is open, its output reports leave the rumble-emulation bits clear
 //! (`super::playstation`) and the motors the title asks for play here as a
 //! low hum. Over Bluetooth, which has no audio endpoint, the actuators get
-//! 3 kHz samples in HID report 0x32. Both links are low-passed below the
-//! pad's fold-back (`super::band`) with the PS5 feel on.
+//! 3 kHz samples in HID report 0x32. Its buffer field is configurable via
+//! `LARP_DS_BT_HAPTICS_BUFFER` (8 to 255, 64 by default). Lower values reduce
+//! buffering and higher values tolerate longer Bluetooth stalls. Both links
+//! are low-passed below the pad's fold-back (`super::band`) with the PS5 feel on.
 //!
 //! `dualsense-ps5.dll` in a mods folder does all of this itself: with it,
 //! nothing here is placed.
@@ -809,6 +811,15 @@ impl Hum {
     }
 }
 
+const BT_BUFFER_DEFAULT: u8 = 64;
+const BT_BUFFER_MIN: u8 = 8;
+
+/// The pad's haptics buffer field, from `LARP_DS_BT_HAPTICS_BUFFER`.
+fn bluetooth_buffer(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(BT_BUFFER_DEFAULT, |value| value.clamp(BT_BUFFER_MIN.into(), u8::MAX.into()) as u8)
+}
+
 const BT_STEP: usize = 16;
 const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
 
@@ -1213,8 +1224,8 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
 mod player {
     use super::{
         BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, GAIN, Hum, LOG, RATE, ROUTED, SPEAKER,
-        SPEAKER_GAIN, STOPPING, bluetooth_samples, clear_rings, interleave, lock, lock_speaker,
-        motors, set_playing,
+        SPEAKER_GAIN, STOPPING, bluetooth_buffer, bluetooth_samples, clear_rings, interleave, lock,
+        lock_speaker, motors, set_playing,
     };
     use super::super::band::Band;
     use super::super::playstation::{BluetoothHaptics, haptics_report};
@@ -1565,7 +1576,8 @@ mod player {
         let (mut counter, mut failed, mut ticks) = (0u8, 0u32, 0u32);
         let mut flowing = false;
         let mut next = Instant::now();
-        tracing::info!("haptics: playing on the Bluetooth DualSense's actuators (report 0x32)");
+        let buffer = bluetooth_buffer(std::env::var("LARP_DS_BT_HAPTICS_BUFFER").ok().as_deref());
+        tracing::info!(buffer, "haptics: playing on the Bluetooth DualSense's actuators (report 0x32)");
         while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
             let now = Instant::now();
             if next > now {
@@ -1599,7 +1611,7 @@ mod player {
             let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
             hum.add(&mut frames, motors(), 1.0 / gain);
             let samples = bluetooth_samples(&mut band, &frames, gain);
-            failed = if link.send(&haptics_report(counter, &samples, link.length())) {
+            failed = if link.send(&haptics_report(counter, &samples, link.length(), buffer)) {
                 0
             } else {
                 failed + 1
@@ -1655,6 +1667,16 @@ mod tests {
         assert!((light - 128.0 / 255.0).abs() < 1e-6);
         set_motors((0, 0));
         assert_eq!(motors(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_bluetooth_buffer_defaults_to_64_and_stays_in_range() {
+        for raw in [None, Some(""), Some("fast"), Some("-1")] {
+            assert_eq!(bluetooth_buffer(raw), 64);
+        }
+        assert_eq!(bluetooth_buffer(Some(" 32 ")), 32);
+        assert_eq!(bluetooth_buffer(Some("0")), 8);
+        assert_eq!(bluetooth_buffer(Some("999")), 255);
     }
 
     #[test]
