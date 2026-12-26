@@ -1,10 +1,14 @@
 use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, Weak};
 
 const CLASS_DWORDS: u32 = larp_shader_abi::pc::PC_CBV_ALIGNMENT_BYTES / 4;
 const LIST_DWORDS: u32 = 4096;
+/// Cap the persistent-record cushion on large buffers at 8 MiB so transient
+/// emit pages can use 120 MiB of a 128 MiB buffer (while keeping 3/4 on small ones).
+const PERSISTENT_RESERVE_CAP_DWORDS: u32 = 8 << 18;
 
 #[cfg(test)]
 thread_local! {
@@ -12,10 +16,148 @@ thread_local! {
 }
 
 #[derive(Default)]
+struct FreePool {
+    /// Coalesced, disjoint, non-empty free intervals: `start_dword -> len_dwords`.
+    free: BTreeMap<u32, u32>,
+    /// Secondary size index `(len_dwords, start_dword)` for O(log N) best-fit lookup.
+    by_size: BTreeSet<(u32, u32)>,
+}
+
+impl FreePool {
+    fn insert(&mut self, start: u32, len: u32) {
+        self.free.insert(start, len);
+        self.by_size.insert((len, start));
+    }
+
+    fn remove(&mut self, start: u32, len: u32) {
+        let removed = self.free.remove(&start);
+        debug_assert_eq!(removed, Some(len));
+        let removed_idx = self.by_size.remove(&(len, start));
+        debug_assert!(removed_idx);
+    }
+
+    fn take_best_below(&mut self, dwords: u32, most: u32) -> Option<u32> {
+        let (avail, start) = self
+            .by_size
+            .range((dwords, 0)..)
+            .copied()
+            .find(|&(_, start)| start.checked_add(dwords).is_some_and(|end| end <= most))?;
+        self.remove(start, avail);
+        if avail > dwords {
+            self.insert(start + dwords, avail - dwords);
+        }
+        Some(start)
+    }
+
+    fn take_best_top(&mut self, dwords: u32) -> Option<u32> {
+        let (avail, start) = self.by_size.range((dwords, 0)..).next().copied()?;
+        self.remove(start, avail);
+        let taken = start + (avail - dwords);
+        if avail > dwords {
+            self.insert(start, avail - dwords);
+        }
+        Some(taken)
+    }
+
+    fn coalesce(&mut self, mut start: u32, mut len: u32) -> (u32, u32) {
+        if let Some((&prev_start, &prev_len)) = self.free.range(..start).next_back()
+            && prev_start.checked_add(prev_len) == Some(start)
+        {
+            self.remove(prev_start, prev_len);
+            start = prev_start;
+            len += prev_len;
+        }
+        if let Some(end) = start.checked_add(len)
+            && let Some(&next_len) = self.free.get(&end)
+        {
+            self.remove(end, next_len);
+            len += next_len;
+        }
+        (start, len)
+    }
+}
+
+/// Two-ended coalescing allocator inside `[CLASS_DWORDS .. cap)`.
+///
+/// Transient emit pages (`reserve_list`) grow upward from the bottom while
+/// persistent records (`publish` / `PcListRecords`) grow downward from the top,
+/// so long-lived small records never pin or shatter freed 1 MiB emit pages.
+#[derive(Default)]
 struct Space {
-    free: Vec<Vec<u32>>,
-    end: u32,
+    bottom: FreePool,
+    top: FreePool,
+    bottom_end: u32,
+    top_start: u32,
+    cap: u32,
+    high_water: u32,
     live: u32,
+}
+
+impl Space {
+    fn new(cap: u32) -> Self {
+        Self {
+            bottom: FreePool::default(),
+            top: FreePool::default(),
+            bottom_end: CLASS_DWORDS,
+            top_start: cap,
+            cap,
+            high_water: CLASS_DWORDS,
+            live: 0,
+        }
+    }
+
+    fn update_high_water(&mut self) {
+        let used = self.bottom_end + (self.cap - self.top_start);
+        self.high_water = self.high_water.max(used);
+    }
+
+    fn alloc_bottom(&mut self, dwords: u32, most: u32) -> Option<u32> {
+        let limit = most.min(self.top_start);
+        let dword = if let Some(reused) = self.bottom.take_best_below(dwords, limit) {
+            reused
+        } else {
+            let dword = self.bottom_end;
+            let end = dword.checked_add(dwords).filter(|&end| end <= limit)?;
+            self.bottom_end = end;
+            self.update_high_water();
+            dword
+        };
+        self.live += dwords;
+        Some(dword)
+    }
+
+    fn alloc_top(&mut self, dwords: u32) -> Option<u32> {
+        let dword = if let Some(reused) = self.top.take_best_top(dwords) {
+            reused
+        } else {
+            let start = self.top_start.checked_sub(dwords).filter(|&start| start >= self.bottom_end)?;
+            self.top_start = start;
+            self.update_high_water();
+            start
+        };
+        self.live += dwords;
+        Some(dword)
+    }
+
+    fn release_bottom(&mut self, start: u32, released: u32) {
+        let (m_start, m_len) = self.bottom.coalesce(start, released);
+        if m_start.checked_add(m_len) == Some(self.bottom_end) {
+            self.bottom_end = m_start.max(CLASS_DWORDS);
+        } else {
+            self.bottom.insert(m_start, m_len);
+        }
+        self.live -= released;
+    }
+
+    fn release_top(&mut self, start: u32, released: u32) {
+        let (m_start, m_len) = self.top.coalesce(start, released);
+        if m_start == self.top_start {
+            self.top_start = m_start + m_len;
+        } else {
+            self.top.insert(m_start, m_len);
+        }
+        self.live -= released;
+    }
 }
 
 /// The backing buffer for immutable b6 records. A record keeps
@@ -44,7 +186,7 @@ impl PcMaterialRecords {
     pub(crate) unsafe fn over_card(
         card: *mut u32, gpu: u64, dwords: u32, memory: Box<dyn Any + Send + Sync>,
     ) -> Arc<Self> {
-        let space = Mutex::new(Space { end: CLASS_DWORDS, ..Space::default() });
+        let space = Mutex::new(Space::new(dwords));
         Arc::new(Self { card, gpu, dwords, space, refused: AtomicU64::new(0), _memory: memory })
     }
 
@@ -63,11 +205,11 @@ impl PcMaterialRecords {
     }
 
     fn room(self: &Arc<Self>, len: usize) -> Option<Arc<RecordRoom>> {
-        self.room_within(len, self.dwords, false)
+        self.room_from(len, self.dwords, true)
     }
 
-    fn room_within(self: &Arc<Self>, len: usize, most: u32, larger: bool) -> Option<Arc<RecordRoom>> {
-        let room = self.free_room(len, most, larger);
+    fn room_from(self: &Arc<Self>, len: usize, most: u32, from_top: bool) -> Option<Arc<RecordRoom>> {
+        let room = self.free_room(len, most, from_top);
         if room.is_none() {
             self.refuse(len, most);
         }
@@ -91,35 +233,20 @@ impl PcMaterialRecords {
         });
     }
 
-    fn free_room(self: &Arc<Self>, len: usize, most: u32, larger: bool) -> Option<Arc<RecordRoom>> {
-        let (class, mut dwords) = Self::class_of(len);
+    fn free_room(self: &Arc<Self>, len: usize, most: u32, from_top: bool) -> Option<Arc<RecordRoom>> {
+        let (_, dwords) = Self::class_of(len);
         let mut space = self.space();
-        let reused = space.free.get_mut(class).and_then(Vec::pop);
-        let dword = match reused {
-            Some(dword) => dword,
-            None => {
-                let dword = space.end;
-                match dword.checked_add(dwords).filter(|end| *end <= most) {
-                    Some(end) => {
-                        space.end = end;
-                        dword
-                    }
-                    None if larger => {
-                        let (above, free) = space.free.iter_mut().enumerate().skip(class).find(|(_, free)| !free.is_empty())?;
-                        dwords = above as u32 * CLASS_DWORDS;
-                        free.pop()?
-                    }
-                    None => return None,
-                }
-            }
-        };
-        space.live += dwords;
+        let dword = if from_top { space.alloc_top(dwords)? } else { space.alloc_bottom(dwords, most)? };
         drop(space);
-        Some(Arc::new(RecordRoom { records: Arc::clone(self), dword, dwords }))
+        Some(Arc::new(RecordRoom { records: Arc::clone(self), dword, dwords, from_top }))
+    }
+
+    pub(crate) fn list_share_dwords(&self) -> u32 {
+        self.dwords - (self.dwords / 4).min(PERSISTENT_RESERVE_CAP_DWORDS)
     }
 
     pub(crate) fn reserve_list(self: &Arc<Self>, dwords: u32) -> Option<(Arc<RecordRoom>, super::emit::EmitPage)> {
-        let room = self.room_within(dwords as usize, self.dwords / 4 * 3, true)?;
+        let room = self.room_from(dwords as usize, self.list_share_dwords(), false)?;
         let card = std::ptr::NonNull::new(self.card)?;
         let page = unsafe { super::emit::EmitPage::over(card, self.gpu, room.dword, room.dwords) };
         Some((room, page))
@@ -153,7 +280,7 @@ impl PcMaterialRecords {
 
     pub fn usage_bytes(&self) -> (u64, u64) {
         let space = self.space();
-        (u64::from(space.end) * 4, u64::from(space.live) * 4)
+        (u64::from(space.high_water) * 4, u64::from(space.live) * 4)
     }
 
     #[cfg(all(test, feature = "runtime-shader-compiler"))]
@@ -234,6 +361,7 @@ pub struct RecordRoom {
     records: Arc<PcMaterialRecords>,
     dword: u32,
     dwords: u32,
+    from_top: bool,
 }
 
 impl RecordRoom {
@@ -261,13 +389,12 @@ impl RecordRoom {
 
 impl Drop for RecordRoom {
     fn drop(&mut self) {
-        let class = (self.dwords / CLASS_DWORDS) as usize;
         let mut space = self.records.space();
-        if space.free.len() <= class {
-            space.free.resize_with(class + 1, Vec::new);
+        if self.from_top {
+            space.release_top(self.dword, self.dwords);
+        } else {
+            space.release_bottom(self.dword, self.dwords);
         }
-        space.free[class].push(self.dword);
-        space.live -= self.dwords;
     }
 }
 
@@ -394,5 +521,119 @@ mod usage_tests {
         assert_eq!(VramSnapshot::of([&small]).refused, 4);
         let line = VramSnapshot { live: 3 << 19, peak: 2 << 20, cap: 64 << 20, refused: 4 }.to_string();
         assert_eq!(line, "pc_records_live_mib=1.500 pc_records_peak_mib=2.000 pc_records_cap_mib=64.000 pc_records_refused=4");
+    }
+
+    #[test]
+    fn coalesced_smaller_rooms_satisfy_large_list_page_without_refusal() {
+        const CAP_DWORDS: u32 = 1 << 25; // 128 MiB
+        const PAGE_LARGE: u32 = 1 << 18; // 1 MiB
+        const LIST_ROOM: usize = LIST_DWORDS as usize; // 16 KiB
+
+        let records = buffer(CAP_DWORDS);
+        let mut rooms = Vec::new();
+        // Fill almost the entire buffer from the top with 16 KiB rooms.
+        while records.live_dwords() + LIST_DWORDS <= CAP_DWORDS - CLASS_DWORDS {
+            rooms.push(records.room(LIST_ROOM).expect("fits in buffer"));
+        }
+        assert!(records.room(PAGE_LARGE as usize).is_none(), "buffer is full");
+        let refusals_before = VramSnapshot::of([&records]).refused;
+        assert_eq!(refusals_before, 1);
+
+        // Drop a contiguous run of 64 smaller rooms (1 MiB total) in the middle of the top pool.
+        let middle = rooms.len() / 2;
+        rooms.drain(middle..middle + 64);
+
+        let large_room = records.room(PAGE_LARGE as usize).expect("coalesced smaller rooms satisfy 1 MiB allocation");
+        assert_eq!(large_room.dwords, PAGE_LARGE);
+        assert_eq!(VramSnapshot::of([&records]).refused, refusals_before, "no additional refusal");
+        drop((large_room, rooms));
+        assert_eq!(records.live_dwords(), 0);
+    }
+
+    #[test]
+    fn list_share_caps_persistent_reserve_at_8_mib_on_large_buffers() {
+        for (cap, want_share) in [
+            (1 << 25, 120 << 18), // 128 MiB -> 120 MiB share (8 MiB persistent reserve)
+            (1 << 24, 56 << 18),  // 64 MiB -> 56 MiB share
+            (1 << 23, 24 << 18),  // 32 MiB -> 24 MiB share (boundary)
+            (1 << 22, 12 << 18),  // 16 MiB -> 12 MiB share (3/4)
+            (16_384, 12_288),     // small test buffer -> exact 3/4
+        ] {
+            let records = buffer(cap);
+            assert_eq!(records.list_share_dwords(), want_share, "cap={cap}");
+        }
+
+        // Verify the reserved 8 MiB at the top stays usable for publish() even after
+        // filling the entire 120 MiB emit-page share.
+        const CAP_DWORDS: u32 = 1 << 25;
+        const PAGE_LARGE: u32 = 1 << 18;
+        let records = buffer(CAP_DWORDS);
+        let max_pages = (records.list_share_dwords() - CLASS_DWORDS) / PAGE_LARGE;
+        let pages: Vec<_> = (0..max_pages).map(|_| records.reserve_list(PAGE_LARGE).unwrap().0).collect();
+        assert!(records.reserve_list(PAGE_LARGE).is_none(), "emit share is full");
+        let kept = records.publish(vec![7; CLASS_DWORDS as usize].into()).expect("8 MiB top reserve stays available");
+        drop((kept, pages));
+        assert_eq!(records.live_dwords(), 0);
+    }
+
+    #[test]
+    fn persistent_records_do_not_fragment_transient_list_pages() {
+        const CAP_DWORDS: u32 = 1 << 25; // 128 MiB
+        const PAGE_LARGE: u32 = 1 << 18; // 1 MiB
+
+        let records = buffer(CAP_DWORDS);
+        let max_pages = (records.list_share_dwords() - CLASS_DWORDS) / PAGE_LARGE;
+        let mut persistent = Vec::new();
+        // Interleave 1 MiB transient emit pages with long-lived 256 B persistent records.
+        for _ in 0..4 {
+            let mut wave = Vec::new();
+            for _ in 0..32 {
+                let (page_room, _) = records.reserve_list(PAGE_LARGE).expect("transient emit page");
+                wave.push(page_room);
+                persistent.push(records.publish(vec![1; CLASS_DWORDS as usize].into()).expect("persistent record"));
+            }
+            drop(wave);
+        }
+        assert_eq!(VramSnapshot::of([&records]).refused, 0);
+
+        // Every single 1 MiB slot inside the 120 MiB share must remain contiguous and reusable.
+        let full_share: Vec<_> = (0..max_pages)
+            .map(|_| records.reserve_list(PAGE_LARGE).expect("full 120 MiB share stays unfragmented").0)
+            .collect();
+        assert_eq!(VramSnapshot::of([&records]).refused, 0);
+        drop((full_share, persistent));
+        assert_eq!(records.live_dwords(), 0);
+        let space = records.space();
+        assert_eq!((space.bottom_end, space.top_start), (CLASS_DWORDS, CAP_DWORDS));
+        assert!(space.bottom.free.is_empty() && space.top.free.is_empty());
+    }
+
+    #[test]
+    fn splitting_a_larger_free_interval_returns_the_remainder_and_tail_shrink_keeps_high_water() {
+        let records = buffer(16 * CLASS_DWORDS);
+        let class = u64::from(CLASS_DWORDS) * 4;
+        let a = records.publish(vec![1; 4 * CLASS_DWORDS as usize].into()).unwrap();
+        let b = records.publish(vec![2; CLASS_DWORDS as usize].into()).unwrap();
+        assert_eq!(records.usage_bytes(), (6 * class, 5 * class));
+
+        // Free `a` (4 classes at the top) while `b` pins `top_start`; `a` stays in the top free map.
+        drop(a);
+        assert_eq!(records.usage_bytes(), (6 * class, class));
+
+        // Allocate 1 class: splits `a` [12*CLASS, 16*CLASS) into [15*CLASS, 16*CLASS) live and [12*CLASS, 15*CLASS) free.
+        let s1 = records.publish(vec![3; CLASS_DWORDS as usize].into()).unwrap();
+        let s2 = records.publish(vec![4; 3 * CLASS_DWORDS as usize].into()).unwrap();
+        assert_eq!(s1.material_id(), 15 * CLASS_DWORDS);
+        assert_eq!(s2.material_id(), 12 * CLASS_DWORDS);
+        assert_eq!(records.usage_bytes(), (6 * class, 5 * class));
+
+        // Dropping everything shrinks both ends back while preserving high_water.
+        drop((s1, s2, b));
+        assert_eq!(records.usage_bytes(), (6 * class, 0));
+        let space = records.space();
+        assert_eq!((space.bottom_end, space.top_start), (CLASS_DWORDS, 16 * CLASS_DWORDS));
+        assert_eq!(space.high_water, 6 * CLASS_DWORDS);
+        assert!(space.bottom.free.is_empty() && space.bottom.by_size.is_empty());
+        assert!(space.top.free.is_empty() && space.top.by_size.is_empty());
     }
 }
