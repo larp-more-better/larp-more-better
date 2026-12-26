@@ -6725,7 +6725,9 @@ impl State {
         if !ok {
             return false;
         }
-        if let Some(target) = p.vignette_cb {
+        if p.pc_meta().is_none()
+            && let Some(target) = p.vignette_cb
+        {
             self.apply_vignette_cb_override(list, p, compute, target);
         }
         true
@@ -15336,7 +15338,7 @@ const COMPOSITE_CB4_PATCH_START: usize = 592;
 /// Exclusive byte end in PostFX CB4 (through `CB1(800)` gradient min floor at `0x320..0x324`).
 #[cfg(test)]
 const COMPOSITE_CB4_PATCH_END: usize = 804;
-const COMPOSITE_CB4_PATCH_LEN: usize = 212;
+pub(super) const COMPOSITE_CB4_PATCH_LEN: usize = 212;
 
 /// Mathematically proven identity constants for `CB4(592..804)` in all 12 `PS_Composite*_97148495`
 /// shaders when Vignette (Dark Edges) is off:
@@ -15389,7 +15391,7 @@ const fn build_composite_cb4_patch_bytes() -> [u8; COMPOSITE_CB4_PATCH_LEN] {
     out
 }
 
-const COMPOSITE_CB4_PATCH_BYTES: [u8; COMPOSITE_CB4_PATCH_LEN] = build_composite_cb4_patch_bytes();
+pub(super) const COMPOSITE_CB4_PATCH_BYTES: [u8; COMPOSITE_CB4_PATCH_LEN] = build_composite_cb4_patch_bytes();
 
 #[cold]
 fn append_composite_override_table(
