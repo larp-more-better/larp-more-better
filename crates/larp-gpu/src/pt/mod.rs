@@ -3,6 +3,7 @@ mod camera;
 mod config;
 mod frontdoor;
 mod gpu;
+mod screen_ao;
 pub mod lights;
 pub mod plants;
 pub mod probe_step1;
@@ -562,7 +563,7 @@ pub fn warm_targets(size: [u32; 2]) {
             if switches::rtao_half_res_enabled() {
                 ao_trace_pass_for(&host.device).is_some() && ao_apply_pass_for(&host.device).is_some()
             } else {
-                standalone_pass_for(&host.device).is_some()
+                screen_ao::pass(&host.device).or_else(|| standalone_pass_for(&host.device)).is_some()
             }
         }
         config::Owner::GiOnly => real_bounce_pass_for(&host.device).is_some(),
@@ -1099,8 +1100,23 @@ fn dispatch(
     exposure: Option<LiveExposure>,
     hit_scene: Option<scene::PinnedHitScene>,
 ) -> Result<ID3D12Resource, Refusal> {
+    let half = owner == config::Owner::Rtao && switches::rtao_half_res_enabled();
+    // Only the built-in screen pass can omit the RT read. A live override
+    // may trace rays, so always use the original pinned scene path for it.
+    if owner == config::Owner::Rtao
+        && !half
+        && frame.standalone.is_some()
+        && frame.lane == Lane::Indirect
+        && frame.params.gi_override == config::Override::None
+        && let Some(pass) = screen_ao::pass(&crate::host::host().ok_or(Refusal::Dispatch)?.device)
+        && live_shaders::active()
+            .and_then(|live| live.pt("pt_standalone_ao"))
+            .is_none()
+    {
+        return screen_ao::dispatch(list, frame, reads, pass);
+    }
     let upscaled = crate::rt::pt_upscale_scene_full(list, scene).ok_or(Refusal::TlasUnready)?;
-    if owner == config::Owner::Rtao && switches::rtao_half_res_enabled() {
+    if half {
         return dispatch_half_res_rtao(
             list,
             frame,

@@ -3789,3 +3789,6 @@ fn a_new_owner_releases_only_the_outputs_it_does_not_trace() {
         },
     );
 }
+
+#[cfg(screen_ao_shader)]
+mod screen_ao;
