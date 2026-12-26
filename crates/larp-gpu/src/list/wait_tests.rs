@@ -16,7 +16,7 @@ use super::{
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
 use crate::queue::{Releaser, release_held};
-use crate::queues::{COMPUTE, GRAPHICS, for_kind};
+use crate::queues::{GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
@@ -190,11 +190,12 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         unsafe { transmute(producer_list.slot(69)) };
     write(producer_list.0, WORDS.address(), 0x1234_0001, 0, 0);
 
-    let compute_before = queue_state(host, COMPUTE).signalled;
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let work = compute_host_queue();
+    let compute_before = queue_state(host, work).signalled;
+    let gate = QueueGate::new(host, work, TIMEOUT);
     submit(&producer, &producer_list);
 
-    let compute = queue_state(host, COMPUTE);
+    let compute = queue_state(host, work);
     let graphics = queue_state(host, GRAPHICS);
     assert!(
         compute.signalled > compute_before,
@@ -204,13 +205,15 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         graphics.signalled > graphics_before,
         "pending masked write did not release the consumer"
     );
+    if work != GRAPHICS {
+        assert!(
+            compute_before < graphics.waited_for_other
+                && graphics.waited_for_other <= compute.signalled,
+            "consumer did not wait for the producer's fence: {compute:?}, {graphics:?}",
+        );
+    }
     assert!(
-        compute_before < graphics.waited_for_other
-            && graphics.waited_for_other <= compute.signalled,
-        "consumer did not wait for the producer's fence: {compute:?}, {graphics:?}",
-    );
-    assert!(
-        compute.completed < graphics.waited_for_other,
+        compute.completed <= compute_before,
         "producer finished before the gate opened"
     );
     assert!(
@@ -231,17 +234,12 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
-#[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn wait32_mask_on_guest_queues() {
     let _serial = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
-    assert_eq!(
-        for_kind(COMPUTE_KIND),
-        COMPUTE,
-        "test requires separate host queues"
-    );
     let consumer = queue(DIRECT);
 
     static LEGACY: GuestWords = GuestWords::new(0xabcd_0001);
@@ -390,6 +388,14 @@ fn native_test_host() -> &'static Host {
     host
 }
 
+/// The host queue the title's compute queues' submissions run on: its own
+/// or, with `LARP_ONE_QUEUE`, the graphics queue.
+fn compute_host_queue() -> usize {
+    for_kind(COMPUTE_KIND)
+}
+
+/// The consumer went to the graphics queue (at `before` until then) behind
+/// `producer`, held at a mark of [`compute_host_queue`].
 fn check_native_order(host: &Host, before: u64, producer: u64, gate: &QueueGate) {
     // Do not pump here: a signal alone must wake the helper.
     let deadline = Instant::now() + TIMEOUT;
@@ -401,8 +407,10 @@ fn check_native_order(host: &Host, before: u64, producer: u64, gate: &QueueGate)
         graphics.signalled > before,
         "consumer still held: {graphics:?}"
     );
-    assert_eq!(graphics.waited_for_other, producer);
-    assert!(queue_state(host, COMPUTE).completed < producer);
+    if compute_host_queue() != GRAPHICS {
+        assert_eq!(graphics.waited_for_other, producer);
+    }
+    assert!(queue_state(host, compute_host_queue()).completed < producer);
     assert!(graphics.completed < graphics.signalled);
     assert!(gate.is_closed());
 }
@@ -417,12 +425,12 @@ fn native_fence_wait_signal_first() {
     let a = fence();
     let b = fence();
     let forwarded = fence();
-    let before = queue_state(host, GRAPHICS).signalled;
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let gate = QueueGate::new(host, compute_host_queue(), TIMEOUT);
     submit(&producer, &list(COMPUTE_KIND, false));
     signal(&producer, &a, 3);
     submit(&producer, &list(COMPUTE_KIND, false));
-    let mark = queue_state(host, COMPUTE).signalled;
+    let mark = queue_state(host, compute_host_queue()).signalled;
+    let before = queue_state(host, GRAPHICS).signalled;
     signal(&producer, &b, 9);
     signal(&producer, &b, 2);
     // Neither a later lower fetch_max nor a second, older wait may
@@ -434,7 +442,7 @@ fn native_fence_wait_signal_first() {
     if crate::perf_flags::native_fence_wait() {
         check_native_order(host, before, mark, &gate);
         let after = crate::host::late_fence_met(forwarded.0, 1, &mut None).unwrap();
-        assert_eq!(after[COMPUTE], mark);
+        assert_eq!(after[compute_host_queue()], mark);
     } else {
         release_held(false, Releaser::Fence);
         assert_eq!(queue_state(host, GRAPHICS).signalled, before);
@@ -462,9 +470,11 @@ fn native_fence_wait_signal_wakes_parked_consumer() {
     let before = queue_state(host, GRAPHICS).signalled;
     wait(&consumer, &target, 5);
     submit(&consumer, &list(DIRECT, false));
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    assert_eq!(queue_state(host, GRAPHICS).signalled, before);
+    let gate = QueueGate::new(host, compute_host_queue(), TIMEOUT);
     submit(&producer, &list(COMPUTE_KIND, false));
-    let mark = queue_state(host, COMPUTE).signalled;
+    let mark = queue_state(host, compute_host_queue()).signalled;
+    let before = queue_state(host, GRAPHICS).signalled;
     signal(&producer, &target, 4);
     let blocked = queue(COMPUTE_KIND);
     let blocker = fence();
@@ -498,8 +508,7 @@ fn native_fence_wait_address_write() {
     let producer = queue(COMPUTE_KIND);
     let consumer = queue(DIRECT);
     let target = fence();
-    let before = queue_state(host, GRAPHICS).signalled;
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let gate = QueueGate::new(host, compute_host_queue(), TIMEOUT);
     let commands = list(COMPUTE_KIND, false);
     defer_write(
         commands.0,
@@ -508,7 +517,8 @@ fn native_fence_wait_address_write() {
         8,
     );
     submit(&producer, &commands);
-    let mark = queue_state(host, COMPUTE).signalled;
+    let mark = queue_state(host, compute_host_queue()).signalled;
+    let before = queue_state(host, GRAPHICS).signalled;
     wait(&consumer, &target, 6);
     submit(&consumer, &list(DIRECT, false));
     if crate::perf_flags::native_fence_wait() {
@@ -575,7 +585,7 @@ fn native_fence_wait_holds_for_earlier_title_store() {
     let consumer = queue(DIRECT);
     let target = fence();
     static WORD: GuestWords = GuestWords::new(0);
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let gate = QueueGate::new(host, compute_host_queue(), TIMEOUT);
     let commands = list(COMPUTE_KIND, false);
     defer_write(commands.0, WORD.address(), Written::Value(42), 8);
     submit(&producer, &commands);
@@ -603,7 +613,7 @@ fn native_fence_wait_write_keeps_last_reference() {
     let producer = queue(COMPUTE_KIND);
     let consumer = queue(DIRECT);
     let target = fence();
-    let gate = QueueGate::new(host, COMPUTE, TIMEOUT);
+    let gate = QueueGate::new(host, compute_host_queue(), TIMEOUT);
     let commands = list(COMPUTE_KIND, false);
     defer_write(
         commands.0,

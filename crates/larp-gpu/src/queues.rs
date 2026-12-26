@@ -63,6 +63,9 @@
 //!
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
+//!
+//! On a GeForce RTX 30 card everything runs on [`GRAPHICS`] unless
+//! `LARP_ONE_QUEUE=0` says otherwise ([`one_by_default`]).
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
 
@@ -91,19 +94,34 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
-fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
+/// `LARP_ONE_QUEUE`: with `1` the title's compute queues' submissions run
+/// on the graphics host queue too, in the order they are submitted; with
+/// `0` they have their own. Else it goes by the card (`auto`,
+/// [`one_by_default`]).
+fn parse_one_queue(value: Option<&str>, auto: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => auto,
+    }
+}
+
+/// Whether one host queue is the default on `card`, an NVIDIA card's name
+/// on native Windows. On an RTX 3060 Ti the second queue ([`COMPUTE_TYPE`],
+/// a direct one like the first) saved nothing: the graphics queue stood
+/// still for 2.3 ms of a 40 ms frame behind waits for its 2.5 ms of work.
+/// Other series are not measured.
+fn one_by_default(card: Option<&str>) -> bool {
+    card.is_some_and(|card| card.to_ascii_uppercase().contains("GEFORCE RTX 30"))
 }
 
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let card = crate::host::host().and_then(|host| host.native_nvidia_name());
+        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref(), one_by_default(card.as_deref()));
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!("host queues: one (LARP_ONE_QUEUE=1, or by default on this card); the title's compute queues' submissions run on the graphics host queue");
         }
         on
     })
@@ -491,7 +509,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_prelude_split, recent_compute};
+    use super::{one_by_default, parse_one_queue, parse_prelude_split, recent_compute};
 
     #[test]
     fn async_prelude_split_requires_compute_within_four_frames() {
@@ -515,10 +533,32 @@ mod tests {
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
-        assert!(parse_one_queue(Some("1")));
-        assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
-        assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
+        for auto in [false, true] {
+            assert!(parse_one_queue(Some("1"), auto));
+            assert!(parse_one_queue(Some(" 1 \r\n"), auto));
+            assert!(!parse_one_queue(Some("0 "), auto));
+            for unsaid in [None, Some("auto"), Some(""), Some("true")] {
+                assert_eq!(parse_one_queue(unsaid, auto), auto, "{unsaid:?}");
+            }
+        }
+    }
+
+    /// One queue by itself only on the cards it was measured on.
+    #[test]
+    fn one_queue_is_the_default_on_geforce_rtx_30_only() {
+        for card in ["NVIDIA GeForce RTX 3060 Ti", "NVIDIA GeForce RTX 3080 Laptop GPU", "NVIDIA GeForce RTX 3050"] {
+            assert!(one_by_default(Some(card)), "{card}");
+        }
+        for card in [
+            "NVIDIA GeForce RTX 2070 SUPER",
+            "NVIDIA GeForce RTX 4070 SUPER",
+            "NVIDIA GeForce RTX 5070 Ti",
+            "Quadro RTX 3000",
+            "NVIDIA RTX 3000 Ada Generation Laptop GPU",
+            "AMD Radeon RX 6800",
+        ] {
+            assert!(!one_by_default(Some(card)), "{card}");
+        }
+        assert!(!one_by_default(None), "not NVIDIA, or under Wine");
     }
 }

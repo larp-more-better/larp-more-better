@@ -24893,28 +24893,25 @@ impl Host {
     /// (used to scope `#249`'s `ptxas` OOM workaround away from Ada/Ampere `#1201`).
     pub(crate) fn is_nvidia_blackwell(&self) -> bool {
         static BLACKWELL: OnceLock<bool> = OnceLock::new();
-        *BLACKWELL.get_or_init(|| {
-            if on_wine() {
-                return false;
-            }
-            let Some(adapter) = self.adapter.as_ref() else {
-                return false;
-            };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
-                return false;
-            };
-            if desc.VendorId != 0x10de {
-                return false;
-            }
-            let len = desc
-                .Description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.Description.len());
-            let name = String::from_utf16_lossy(&desc.Description[..len]);
-            is_nvidia_blackwell_description(&name)
-        })
+        *BLACKWELL.get_or_init(|| self.native_nvidia_name().is_some_and(|name| is_nvidia_blackwell_description(&name)))
+    }
+
+    /// The adapter's name, if it is an NVIDIA one on native Windows.
+    pub(crate) fn native_nvidia_name(&self) -> Option<String> {
+        if on_wine() {
+            return None;
+        }
+        // SAFETY: plain DXGI descriptor query on live adapter.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        if desc.VendorId != 0x10de {
+            return None;
+        }
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..len]))
     }
 
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
