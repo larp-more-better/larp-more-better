@@ -27819,20 +27819,35 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// device-removed data on). A list stopped at a barrier waits for the work
+/// before it, and before any barriers that come right ahead of that one.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
-        .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
-    let mut text = format!(", commands {from}..{to} between its barriers:");
+    // `ResourceBarrier`, and `Barrier` of the enhanced barriers.
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        matches!(*op, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER | D3D12_AUTO_BREADCRUMB_OP_BARRIER)
+    };
+    let waits = barrier(&history[done]);
+    // The end of the work ahead of the barriers it stopped at, or `done`.
+    let ahead = if waits { history[..done].iter().rposition(|op| !barrier(op)).map_or(0, |w| w + 1) } else { done };
+    let from = history[..ahead].iter().rposition(barrier).map_or(0, |b| b + 1);
+    let (to, first) = if waits {
+        // Any of that work may still run: the last twelve commands, each
+        // with its marker.
+        (ahead, ahead.saturating_sub(24))
+    } else {
+        // From just before the command the GPU had not finished: the first
+        // twelve after the barrier named draws long done when a list of 79
+        // mesh draws stopped at its 45th.
+        let to = history[done..].iter().position(barrier).map_or(history.len(), |b| done + b);
+        (to, done.saturating_sub(4))
+    };
+    let mut text = if waits {
+        format!(", waiting at a barrier for commands {from}..{to}:")
+    } else {
+        format!(", commands {from}..{to} between its barriers:")
+    };
     let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in from.max(first)..to {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
             continue;
@@ -27846,6 +27861,70 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    const MARK: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const DISPATCH: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+    const OLD: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    const NEW: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+
+    fn markers(at: &[u32]) -> Vec<(u32, String)> {
+        at.iter().map(|&at| (at, format!("m{at}"))).collect()
+    }
+
+    #[test]
+    fn a_stopped_lists_commands_are_those_between_barriers_of_either_kind() {
+        for barrier in [OLD, NEW] {
+            // Two dispatches, a barrier, two that may overlap, a barrier, one more.
+            let history = [
+                MARK, DISPATCH, MARK, DISPATCH, barrier, MARK, DISPATCH, MARK, DISPATCH, barrier, MARK, DISPATCH,
+            ];
+            let markers = markers(&[0, 2, 5, 7, 10]);
+            for done in [6, 8] {
+                assert_eq!(
+                    in_flight(&history, &markers, done),
+                    ", commands 5..9 between its barriers:; command 6 (op 6): m5; command 8 (op 6): m7",
+                    "{barrier:?}, stopped at {done}"
+                );
+            }
+            assert_eq!(
+                in_flight(&history, &markers, 9),
+                ", waiting at a barrier for commands 5..9:; command 6 (op 6): m5; command 8 (op 6): m7",
+                "{barrier:?}"
+            );
+        }
+    }
+
+    /// A player's report stopped at the second of three barriers in a row,
+    /// and named only that barrier.
+    #[test]
+    fn a_list_stopped_in_a_run_of_barriers_names_the_work_before_them() {
+        let history = [MARK, DISPATCH, NEW, MARK, DISPATCH, OLD, NEW, OLD, MARK, DISPATCH];
+        for done in [5, 6, 7] {
+            assert_eq!(
+                in_flight(&history, &markers(&[0, 3, 8]), done),
+                ", waiting at a barrier for commands 3..5:; command 4 (op 6): m3",
+                "stopped at {done}"
+            );
+        }
+        // Barriers that open a list wait for nothing in it.
+        assert_eq!(in_flight(&[OLD, NEW, MARK, DISPATCH], &markers(&[2]), 1), ", waiting at a barrier for commands 0..0:");
+    }
+
+    /// Of many commands before the barrier, the last twelve are named.
+    #[test]
+    fn a_list_stopped_at_a_barrier_names_the_last_commands_before_it() {
+        let mut history = [MARK, DISPATCH].repeat(40);
+        history.push(NEW);
+        let text = in_flight(&history, &markers(&(0..40).map(|k| 2 * k).collect::<Vec<_>>()), 80);
+        assert!(text.starts_with(", waiting at a barrier for commands 0..80:; command 57 (op 6): m56;"), "{text}");
+        assert!(text.ends_with("; command 79 (op 6): m78"), "{text}");
+        assert_eq!(text.matches("(op 6)").count(), 12);
+    }
 }
 
 pub(crate) fn transition(
