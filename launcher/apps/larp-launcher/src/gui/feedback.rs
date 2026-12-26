@@ -80,6 +80,7 @@ pub(super) enum Destructive {
     RemoveMfgUnlocker,
     RemoveSm86Fg,
     RollBackUpdate,
+    ResetSettings,
 }
 
 impl Destructive {
@@ -97,6 +98,7 @@ impl Destructive {
             Self::RemoveMfgUnlocker => "remove the MFG Unlocker".into(),
             Self::RemoveSm86Fg => "remove SM86 frame generation".into(),
             Self::RollBackUpdate => "roll back the last update and its settings".into(),
+            Self::ResetSettings => "reset all settings (a snapshot is kept)".into(),
         }
     }
 
@@ -217,6 +219,7 @@ impl AppState {
             MFG_REMOVE => Destructive::RemoveMfgUnlocker,
             SM86_REMOVE => Destructive::RemoveSm86Fg,
             UPDATE_ROLLBACK => Destructive::RollBackUpdate,
+            SETTINGS_RESET => Destructive::ResetSettings,
             BACKUP..900 => {
                 Destructive::RestoreSaves(self.backups.get((id - BACKUP) as usize)?.clone())
             }
@@ -262,6 +265,7 @@ impl AppState {
                 );
                 return self.require_settings_writer();
             }
+            Destructive::ResetSettings => return self.require_settings_writer(),
             Destructive::RollBackUpdate => {
                 self.ensure_update_allowed()?;
                 ensure!(
