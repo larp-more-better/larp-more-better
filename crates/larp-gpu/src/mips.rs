@@ -3532,8 +3532,7 @@ fn compact_look() {
     static COOLDOWN: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(Default::default);
     let Some(host) = crate::host::host_if_initialized() else { return };
     let Some((sparse, free)) = sparse_heaps() else { return };
-    let (order, dropped) = with_mips(|m| compact(m, &sparse));
-    drop(dropped);
+    let order = movable_in(&sparse);
     if order.is_empty() {
         return;
     }
@@ -3660,38 +3659,69 @@ fn sparse_heaps() -> Option<(Vec<u64>, u64)> {
     (!sparse.is_empty() && free != 0).then_some((sparse, free))
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) -> (Vec<Group>, Vec<Stored>) {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    let dropped = m.store.drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
-    COMPACTED[2].fetch_add(dropped.len() as u64, Relaxed);
-    (shown_in(m, rank), dropped)
-}
+/// The slots a look reads under one hold of the handles' lock. The title's
+/// threads and the submission (once a frame) take the same lock, and there
+/// are tens of thousands of slots.
+const COMPACT_SCAN_SLOTS: usize = 1024;
+/// The lock left free between two holds. A lock taken again at once is
+/// mostly taken before a waiter has woken.
+const COMPACT_SCAN_REST: std::time::Duration = std::time::Duration::from_millis(1);
 
-fn shown_in(m: &Mips, rank: impl Fn(u64) -> Option<usize>) -> Vec<Group> {
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
-    let mut blocked: HashSet<*const Hosted> = HashSet::new();
-    for (index, slot) in m.slots.iter().enumerate() {
-        let Some(r) = slot.record.as_ref() else { continue };
-        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
-        let Some(at) = rank(hosted.heap()) else { continue };
-        let key = Arc::as_ptr(hosted);
-        if !movable(r, hosted) {
-            blocked.insert(key);
-            continue;
-        }
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle_of(index as u32, slot.generation));
+/// The textures shown out of `sparse`, the emptiest heap's first; the kept
+/// ones there are dropped. Read in parts: what changes between two parts is
+/// found by [`still_movable`] before anything is exchanged.
+fn movable_in(sparse: &[u64]) -> Vec<Group> {
+    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    let dropped = with_mips(|m| m.store.drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some()));
+    COMPACTED[2].fetch_add(dropped.len() as u64, Relaxed);
+    drop(dropped);
+    let mut scan = Scan::default();
+    while with_mips(|m| scan.part(m, rank)) {
+        std::thread::sleep(COMPACT_SCAN_REST);
     }
-    let mut order: Vec<Group> = groups
-        .into_iter()
-        .filter(|(key, g)| !blocked.contains(key) && users_all_shown(&m.store, g))
-        .map(|(_, g)| g)
-        .collect();
+    let found = scan.found();
+    // Those turned away may be their textures' last holders: let go with
+    // the lock free.
+    let (mut order, _away) = with_mips(|m| found.into_iter().partition::<Vec<_>, _>(|g| users_all_shown(&m.store, g)));
     order.sort_by_key(|g| g.rank);
     order
+}
+
+/// A pass over the slots for the textures shown out of some heaps.
+#[derive(Default)]
+struct Scan {
+    at: usize,
+    groups: HashMap<*const Hosted, Group>,
+    blocked: HashSet<*const Hosted>,
+}
+
+impl Scan {
+    /// Reads the next [`COMPACT_SCAN_SLOTS`] slots; whether any are left.
+    fn part(&mut self, m: &Mips, rank: impl Fn(u64) -> Option<usize>) -> bool {
+        let from = self.at.min(m.slots.len());
+        self.at = (from + COMPACT_SCAN_SLOTS).min(m.slots.len());
+        for (index, slot) in (from..).zip(&m.slots[from..self.at]) {
+            let Some(r) = slot.record.as_ref() else { continue };
+            let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+            let Some(at) = rank(hosted.heap()) else { continue };
+            let key = Arc::as_ptr(hosted);
+            if !movable(r, hosted) {
+                self.blocked.insert(key);
+                continue;
+            }
+            self.groups
+                .entry(key)
+                .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+                .handles
+                .push(handle_of(index as u32, slot.generation));
+        }
+        self.at < m.slots.len()
+    }
+
+    fn found(self) -> Vec<Group> {
+        let Scan { groups, blocked, .. } = self;
+        groups.into_iter().filter(|(key, _)| !blocked.contains(key)).map(|(_, g)| g).collect()
+    }
 }
 
 pub(crate) fn compacted() -> [u64; 4] {
@@ -3728,6 +3758,65 @@ fn compaction_line() {
 #[cfg(test)]
 mod compaction_tests {
     use super::*;
+    fn test_shape() -> Arc<Shape> {
+        let resource: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 0, 0];
+        crate::texevents::handle_shape(&crate::resource::placed_desc_key(&resource), 0).expect("a layout of a 64x64 RGBA8 texture")
+    }
+
+    fn showing(shape: &Arc<Shape>, hosted: &Arc<Hosted>, movable: bool) -> Record {
+        let mut r = relocated_loaded_record(hosted.clone());
+        r.shown = Some((0, shape.clone(), hosted.clone()));
+        let l = r.loaded.as_mut().unwrap();
+        (l.sent, l.relocated_from) = (movable, None);
+        r
+    }
+
+    #[test]
+    fn a_look_reads_a_bounded_part_of_the_slots_under_one_hold_of_the_lock() {
+        let shape = test_shape();
+        let (shared, blocked_late, dense) = (Hosted::for_test(7), Hosted::for_test(8), Hosted::for_test(9));
+        for h in [&shared, &blocked_late, &dense] {
+            h.settle_for_test();
+        }
+        let mut m = Mips::default();
+        let mut shared_at = Vec::new();
+        let slots = COMPACT_SCAN_SLOTS * 3 + 5;
+        for i in 0..slots {
+            let (hosted, movable) = match i {
+                0 => (&shared, true),
+                1 => (&blocked_late, true),
+                _ if i == COMPACT_SCAN_SLOTS * 2 => (&shared, true),
+                _ if i == slots - 1 => (&blocked_late, false),
+                _ => (&dense, true),
+            };
+            let handle = insert(&mut m, showing(&shape, hosted, movable));
+            if Arc::ptr_eq(hosted, &shared) {
+                shared_at.push(handle);
+            }
+        }
+        let rank = |heap: u64| [8, 7].iter().position(|&h| h == heap);
+
+        let mut scan = Scan::default();
+        let mut holds = 1;
+        assert!(scan.part(&m, rank));
+        assert_eq!(scan.at, COMPACT_SCAN_SLOTS, "one hold reads no more than its part");
+        assert_eq!(scan.groups[&Arc::as_ptr(&shared)].handles, shared_at[..1]);
+        while scan.part(&m, rank) {
+            holds += 1;
+        }
+        assert_eq!(holds + 1, slots.div_ceil(COMPACT_SCAN_SLOTS), "every slot is read");
+
+        let found = scan.found();
+        assert_eq!(found.len(), 1, "one not movable in a later part stays where it is");
+        assert!(Arc::ptr_eq(&found[0].hosted, &shared));
+        assert_eq!(found[0].handles, shared_at, "handles in different parts are one group");
+        assert_eq!(found[0].rank, 1);
+
+        // Slots gone between two parts end the pass.
+        let mut scan = Scan { at: slots, ..Default::default() };
+        m.slots.truncate(3);
+        assert!(!scan.part(&m, rank));
+    }
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     fn desc(format: DXGI_FORMAT, samples: u32, dimension: D3D12_RESOURCE_DIMENSION, depth: u16, levels: u16) -> D3D12_RESOURCE_DESC {

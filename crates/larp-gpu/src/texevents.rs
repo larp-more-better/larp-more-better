@@ -760,6 +760,12 @@ impl Hosted {
         })
     }
 
+    /// As one whose copy the card finished long ago.
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self) {
+        self.sent.store(1, Relaxed);
+    }
+
     pub(crate) fn settled(&self) -> bool {
         self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
