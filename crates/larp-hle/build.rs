@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "../../build_paths.rs"]
+mod build_paths;
+
 const TARGET_TRIPLE_VARS: &[&str] = &["CC", "CFLAGS", "AR"];
 
 const DECODER_SOURCES: &[&str] = &[
@@ -385,12 +388,7 @@ fn archive(objects: &[PathBuf], lib: &Path) {
 }
 
 fn build_opus(compiler: Compiler, out_dir: &Path) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("third-party")
-        .join("opus-1.5.2");
-    let root = root.canonicalize().unwrap_or(root);
+    let root = build_paths::workspace_root().join("third-party").join("opus-1.5.2");
     println!("cargo:rerun-if-changed={}", root.display());
     assert!(
         root.join("include").join("opus.h").exists(),
