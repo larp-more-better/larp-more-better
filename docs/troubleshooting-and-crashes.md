@@ -82,6 +82,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** A required title texture database file is missing or incomplete inside your unpacked title folder, causing the title to hit an assertion breakpoint during startup.
 - **Fix:** Verify your unpacked title directory is complete and undamaged, and confirm `Larp\game-dir.txt` points to the root title directory containing `MicrosoftGame.config`.
 
+### `+0x3e425da` — Crashes After About an Hour of Play
+- **Registers:** `rax` ends in `fffe` (for example `0x1676fffe`)
+- **Exact Cause:** One of the title's own pools, of 16-byte elements, has no free element left. Why it fills up is not known yet.
+- **Fix:** Newer builds make the pool four times larger at startup (`LARP_SMALLPOOL_SCALE`, default `4`). If it still happens, send the logs: the `small pool:` lines in `play.log.err` show how fast it fills.
+
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
 - **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440`, `3840x1600`, `5120x1440`, and `5120x2160`), so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**

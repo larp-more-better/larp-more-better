@@ -57,6 +57,11 @@ fn log_on(value: Option<&str>) -> bool {
 /// `no`, `Ok(Some(n))` for 2 to [`MAX_SCALE`] (more is taken as
 /// [`MAX_SCALE`]), `Err` for anything else (then unchanged).
 fn parse_scale(value: Option<&str>) -> Result<Option<u32>, String> {
+    scale_of("LARP_JOBPOOL_SCALE", value)
+}
+
+/// [`parse_scale`] for the switch called `name`.
+pub(crate) fn scale_of(name: &str, value: Option<&str>) -> Result<Option<u32>, String> {
     let Some(v) = value.map(str::trim) else {
         return Ok(Some(DEFAULT_SCALE));
     };
@@ -64,7 +69,7 @@ fn parse_scale(value: Option<&str>) -> Result<Option<u32>, String> {
         return Ok(None);
     }
     match v.parse::<u32>() {
-        Err(_) => Err(format!("LARP_JOBPOOL_SCALE={v} is not a whole number from 0 to {MAX_SCALE}")),
+        Err(_) => Err(format!("{name}={v} is not a whole number from 0 to {MAX_SCALE}")),
         Ok(0 | 1) => Ok(None),
         Ok(n) => Ok(Some(n.min(MAX_SCALE))),
     }
@@ -146,17 +151,17 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
 /// Where the pool's numbers are: the title's global (a pointer), and in
 /// the pool its element size, count and contexts in use.
 #[derive(Debug, Clone, Copy)]
-struct Places {
-    global: usize,
-    element_size_at: usize,
-    count_at: usize,
-    in_use_at: usize,
+pub(crate) struct Places {
+    pub global: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
 }
 
 /// The pool's numbers, read from the title: its element size, its count
 /// and the contexts in use. `None` before boot makes it or after shutdown
 /// frees it.
-fn read_pool(at: Places) -> Option<[u32; 3]> {
+pub(crate) fn read_pool(at: Places) -> Option<[u32; 3]> {
     // SAFETY: the title's global, a pointer.
     let pool = unsafe { (at.global as *const usize).read_volatile() };
     if pool == 0 {

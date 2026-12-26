@@ -1352,6 +1352,7 @@ pub struct Hooks {
     pub aim_vignette: Option<AimVignette>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
+    pub small_pool: Option<SmallPool>,
     pub record_pools: Option<RecordPools>,
     pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
@@ -2384,6 +2385,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         in_use_at: 0x10,
         element_size: 0x9660,
     }),
+    small_pool: Some(SmallPool {
+        // The maker, up to where it hands the pool its element size (0x10).
+        maker: 0x5DC_1000,
+        maker_end: 0x5DC_1061,
+        lookup: 0x50C_EF40,
+        hash: 0xFD0C_01EF,
+        // `mov rcx, [rip + 0x5A90154]` at title+0x3E42545, in the take.
+        pool: 0x98D_26A0,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x10,
+        empty: 0xFFFE,
+    }),
     veh_free_list: Some(VehFreeList {
         first_fit: Function { rva: 0x262_6830, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
         last_fit: Function { rva: 0x262_6930, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2634,6 +2649,24 @@ pub struct JobPool {
     pub count_at: usize,
     pub in_use_at: usize,
     pub element_size: u32,
+}
+
+/// A pool of 16-byte elements the title takes from at title+0x3E42545 (`apps/larp` `smallpool.rs`):
+/// scaled at boot so it does not run out and hit `int3` at title+0x3E425DA. The call that looks its
+/// size up is found between `maker` and `maker_end` when the title is loaded, by the function it calls and the pool's hash.
+#[derive(Debug, Clone, Copy)]
+pub struct SmallPool {
+    pub maker: usize,
+    pub maker_end: usize,
+    pub lookup: usize,
+    pub hash: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+    /// The free list's index when nothing is free: 16 bits, so a pool holds fewer than this.
+    pub empty: u32,
 }
 
 /// The vehicles' GPU buffer pool's free list, its walks guarded against loops (`apps/larp` `vehfree.rs`).

@@ -461,6 +461,8 @@ pub fn run(
     // More parallel-for batch contexts (prevents `int3` at title+0x8F67E7, LARP_JOBPOOL_SCALE=4)
     // and vehicle pool free-list cycle/OOB guards (prevents 30 s watchdog freeze, LARP_VEH_FREELIST_GUARD).
     crate::jobpool::install(&hash, image.base());
+    // More elements in the 16-byte pool that runs out after about an hour (`int3` at title+0x3E425DA).
+    crate::smallpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);

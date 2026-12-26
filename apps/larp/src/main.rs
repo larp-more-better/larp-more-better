@@ -43,6 +43,7 @@ mod settings_schema;
 mod shader;
 mod shader_cert;
 mod bench_route;
+mod smallpool;
 mod spawn_spot;
 mod subrender;
 mod sunshadow;
