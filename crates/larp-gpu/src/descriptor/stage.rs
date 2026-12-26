@@ -139,6 +139,10 @@ const BLOCK: u32 = 256;
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+/// Frames between two notes of the use of one view ([`touch`]). A view bound
+/// at a steady interval of up to [`IDLE_FRAMES`] frames must never look idle:
+/// 3 is the most that holds for (`a_view_in_steady_use_is_never_let_go`).
+const TOUCH_FRAMES: u64 = 3;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -1216,8 +1220,8 @@ struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
-    /// The frame of its last use plus one (written at most once a frame,
-    /// [`touch`]); 0: it holds no view.
+    /// The frame of its last use plus one (written at most once every
+    /// [`TOUCH_FRAMES`] frames, [`touch`]); 0: it holds no view.
     used: AtomicU64,
     /// Its kept view, made and let go under this lock.
     kept: Mutex<Option<Arc<Kept>>>,
@@ -1891,17 +1895,19 @@ fn stage_fast_on() -> bool {
     })
 }
 
-/// A use at frame `now` noted in `used`: written at most once every 8 frames
-/// when `stage_fast_on()` (else once per frame) to avoid cross-core MESI
-/// invalidations on shared `TABLE`/`PLACED_TABLE` cache lines.
+/// A use at frame `now` noted in `used`: written at most once every
+/// [`TOUCH_FRAMES`] frames when `stage_fast_on()` (else once per frame) to
+/// avoid cross-core MESI invalidations on shared `TABLE`/`PLACED_TABLE` cache
+/// lines.
 #[inline]
 fn touch(used: &AtomicU64, now: u64) {
+    touch_every(used, now, if stage_fast_on() { TOUCH_FRAMES } else { 1 });
+}
+
+#[inline]
+fn touch_every(used: &AtomicU64, now: u64, frames: u64) {
     let prev = used.load(Relaxed);
-    if stage_fast_on() {
-        if now.wrapping_sub(prev) >= 8 || prev == 0 {
-            used.store(now, Relaxed);
-        }
-    } else if prev != now {
+    if prev == 0 || now.wrapping_sub(prev) >= frames {
         used.store(now, Relaxed);
     }
 }
@@ -3256,6 +3262,73 @@ mod mine_sweep_tests {
         assert_eq!(view.strong_count(), 0);
         assert!(!registered(&dead));
         assert!(registered(&live));
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    /// Binds one view of each of four pages every `period` frames, sweeping
+    /// as [`sweep`] does, and how often a view was let go and made again in
+    /// 1200 frames. `late`: the frame's binds come after its sweep.
+    fn lost(period: u64, late: bool, frames: u64) -> u64 {
+        let table = Box::new(Table([const { OnceLock::new() }; PAGES]));
+        let (ranged, cursor, mut retired) = (Mutex::new(None), AtomicUsize::new(0), Vec::new());
+        let entries: Vec<&Entry> = (0..4 * SWEEP_FRAMES as u32)
+            .map(|n| table.entry((n % 4) * PAGE as u32 + n / 4).unwrap())
+            .collect();
+        let mut made = 0;
+        for frame in 1..=1200 {
+            let sweep = |retired: &mut Vec<Ended>| {
+                if frame % SWEEP_FRAMES == 0 {
+                    sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, frame + 1, retired);
+                }
+            };
+            if late {
+                sweep(&mut retired);
+            }
+            for (phase, e) in entries.iter().enumerate() {
+                if (frame + phase as u64) % period != 0 {
+                    continue;
+                }
+                if e.key.load(Acquire) == 0 {
+                    e.key.store(1, Release);
+                    e.used.store(frame + 1, Relaxed);
+                    made += 1;
+                } else {
+                    touch_every(&e.used, frame + 1, frames);
+                }
+            }
+            if !late {
+                sweep(&mut retired);
+            }
+        }
+        made - entries.len() as u64
+    }
+
+    #[test]
+    fn a_view_in_steady_use_is_never_let_go() {
+        // (In a process of its own: a view let go moves [`MOVED`], which
+        // other tests watch.)
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_view_in_steady_use_is_never_let_go"),
+            None,
+            || {
+                for late in [false, true] {
+                    for period in 1..=IDLE_FRAMES {
+                        assert_eq!(lost(period, late, 1), 0, "noted each frame, bound every {period}");
+                        assert_eq!(lost(period, late, TOUCH_FRAMES), 0, "bound every {period}, late {late}");
+                    }
+                    // Views no longer in use still go.
+                    assert_ne!(lost(IDLE_FRAMES * 8, late, TOUCH_FRAMES), 0);
+                    // Notes further apart than that lose views bound in every frame.
+                    let every_8 = lost(1, late, 8);
+                    println!("noted every 8 frames, late {late}: {every_8} views made again");
+                    assert_ne!(every_8, 0);
+                }
+            },
+        );
     }
 }
 
