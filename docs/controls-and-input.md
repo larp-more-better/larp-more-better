@@ -4,7 +4,7 @@
 
 ## 1. Mouse & Keyboard (`LARP_CONTROLS=auto|mnk|pad`)
 
-Auto mode accepts keyboard, mouse and controller input together by default (`mixed_input = on` in `options.ini`). Customize keyboard bindings in `bindings.ini`.
+Auto mode accepts keyboard, mouse and controller input together by default (`mixed_input = on` in `options.ini`). Customize keyboard bindings under `[controls.bindings]` in `lmb.toml`.
 
 ### Capturing & Releasing the Mouse
 
@@ -31,28 +31,29 @@ Auto mode accepts keyboard, mouse and controller input together by default (`mix
 | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
 | **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
 | **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
-| **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `bindings.ini`)* | Left + Right Stick Click (`LS+RS`) |
+| **Focus / Special** | `CapsLock` | Left + Right Stick Click (`LS+RS`) |
 | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
-| **Quick Side Panel** | **`F10`** | Start + Select |
-| **Classic Menu** | **`Shift+F10`** | — |
+| **Toggles Keyboard Driving** | **`F5`** | — |
+| **Toggles Mouse Window Capture** | **`F6`** | — |
+| **Toggles First-Person View (build 1.0.2.1)** | **`F7`** | — |
+| **Cycles Vehicle Camera Auto-Center Modes (build 1.0.2.1): Off/On/Auto (1.5s)** | **`F8`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
-| **Borderless Window Toggle** | **`Alt + Enter`** | — |
-
-**F10** opens the Quick Side Panel. Use **Shift+F10** or **All settings** for the Classic Menu. Set `overlay_style = classic` in `settings.ini` or choose Classic in the desktop launcher to put the Classic Menu on F10.
+| **Quick Side Panel (Settings)** | **`F10`** | Start + Select |
+| **Take Screenshot** | **`F11`** | — |
+| **Toggles Borderless Window** | **`Alt + Enter`** | — |
 
 ### Controls profiles
-`F10` → Controls starts with a **Controls profile** row. **Modern PC (default)** is the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). **Classic PC** maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). A `profile = classic` file written before those keys existed stays Classic PC and takes them at the next start. Picking a preset replaces every binding (sensitivity and the other options stay); changing even one binding turns the profile into **Custom**. It is saved as `profile = modern|classic|custom` in `bindings.ini`; a file without that line is Modern PC when it binds nothing, Classic PC when it holds exactly that layout, and Custom otherwise, so existing files keep working unchanged. This Classic PC mapping is for the title's **Default** control scheme (not Classic).
+`F10` → Controls starts with a **Controls profile** row. **Modern PC (default)** is the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). **Classic PC** maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). Picking a preset replaces every binding (sensitivity and the other options stay); changing even one binding turns the profile into **Custom**. It is saved under `[controls.bindings]` in `lmb.toml`.
 
 ### Sharing `F10` settings (export / import)
-`F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
+`F10` → **Export Preset** writes every `F10` setting to `presets\exported-[DATE]-[TIME].toml`.
 
 ### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `bindings.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`. The handbrake key (`Space`) also presses its on-foot button (`X`) when you press it while an on-screen prompt asks for that button.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+- **Keyboard driving** (`keyboard_driving = true` under `[controls.bindings]` in `lmb.toml`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`. The handbrake key (`Space`) also presses its on-foot button (`X`) when you press it while an on-screen prompt asks for that button.
 
-- **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `bindings.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
+- **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` under `[controls.bindings]` in `lmb.toml`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
 
 - **Pilot-seat flight keys** (`flight_throttle_up/down`, `flight_yaw_left/right`, `flight_pitch_down/up`, `flight_roll_left/right`, `flight_fire`, `flight_gear`; unbound by default, the **Classic PC** profile binds the keys below): in the pilot's seat of a plane or helicopter the keys send the pad inputs of the game's aircraft scheme: throttle / climb `RT`, brake / descend `LT`, yaw left / right `X` / `B`, pitch and roll on the left stick, fire `RB`, landing gear `L3`. Classic PC profile defaults (the keys of upstream PRs #482 / #794 plus the numpad as alternates): `W` or `Num8` nose down, `S` or `Num5` nose up, `A` or `Num4` roll left, `D` or `Num6` roll right, `Q` or `Num7` yaw left, `E` or `Num9` yaw right, `Num+` / `Num-` throttle up / down (`LMB` / `RMB` are `RT` / `LT` as always), `Space` or `Num0` fire, `G` landing gear. NumLock must be on for the numpad keys. A key bound to flying does only that while flying; `LMB` / `RMB` stay `RT` / `LT`. `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`, off by default) flies pitch / roll with the mouse instead of turning the camera. Not yet verified in game: the aircraft pad mapping follows the scheme described in upstream PRs #482 and #794.
 
@@ -63,9 +64,11 @@ Mouse movement normally feeds the right stick as a *speed* (it springs back to t
 
 `left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. Circling the mouse turns the stick round its rim. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `LARP_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
 
-### Customizing keybinds and sensitivity
+### Customizing sensitivity and keybinds
 
-Edit the bundled `bindings.ini` beside `options.ini` or change the controls in F10. Set `LARP_BINDINGS_INI` in `env.ini` to use another bindings file. Existing `controls.ini` files are also supported.
+Configure sensitivity under `[controls]` in `lmb.toml`.
+
+Configure keybindings under `[controls.bindings]` in `lmb.toml`. Set `LARP_BINDINGS_INI` in `env.ini` to use another bindings file.
 
 ### Live button icons
 
