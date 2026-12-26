@@ -1,2 +1,4 @@
 index.sig binary
 fixture.pub binary
+*.sha256 text eol=lf
+*.json text eol=lf
