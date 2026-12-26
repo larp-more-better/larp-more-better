@@ -4697,12 +4697,12 @@ mod tests {
     fn worker_count_for_topology_uses_p_cores_on_hybrids_and_honors_override() {
         use larp_core::thread_policy::HybridTopology;
 
-        // Core Ultra 9 285K/275HX: 8P/8T + 16E = 24 LPs -> 6 workers (not 8!).
+        // Core Ultra 9 285K/275HX: 8P/8T + 16E = 24 LPs -> 8 workers.
         let mut cores_285k: Vec<(u8, u64)> = (0..8).map(|i| (1, 1u64 << i)).collect();
         cores_285k.extend((8..24).map(|lp| (0, 1u64 << lp)));
         let topo_285k = HybridTopology::from_masks(&cores_285k, &[(36 << 20, (1u64 << 24) - 1)], (1u64 << 24) - 1).unwrap();
-        assert_eq!(worker_count_for_topology(None, None, 8, Some(24), Some(&topo_285k)), 6);
-        assert_eq!(worker_count_for_topology(Some(8), None, 8, Some(24), Some(&topo_285k)), 8);
+        assert_eq!(worker_count_for_topology(None, None, 8, Some(24), Some(&topo_285k)), 8);
+        assert_eq!(worker_count_for_topology(Some(6), None, 8, Some(24), Some(&topo_285k)), 6);
 
         // Core Ultra 9 185H: 6P/12T + 8E + 2LP-E = 22 LPs -> 5 workers (not 8!).
         let mut cores_185h: Vec<(u8, u64)> = (0..6).map(|i| (1, 0b11u64 << (i * 2))).collect();

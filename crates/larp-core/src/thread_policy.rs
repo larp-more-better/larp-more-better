@@ -547,20 +547,17 @@ pub fn recommended_subrender_workers(logical_processors: usize) -> usize {
     }
 }
 
-/// Recording worker budget on hybrid CPUs sized from physical P-cores and P-LPs
-/// so `HIGHEST`-priority Subrender workers do not spill onto slower E-cores or
-/// L3-less LP-E cores at the frame join barrier:
+/// Recording worker budget on hybrid CPUs sized from physical P-cores:
 /// - `<= 6` P-cores (`12600K`/`13600K`/`14600KF`/`185H`/`285H`): `5` workers
-///   (leaves P-core headroom for Render + Main + Audio).
-/// - `8` P-cores without HT (`265`/`275HX`/`285K`, `p_lps < 16`): `6` workers
-///   (`6` Subrender + `1` Render + `1` Main = `8` P-cores exact).
-/// - `>= 8` P-cores with HT (`p_lps >= 16`, `12700K`..`14900K`) or `>= 10`
-///   physical P-cores: `8` workers.
+///   (leaves P-core headroom for Render + Main + Audio, so `HIGHEST`-priority
+///   workers do not spill onto slower E-cores or L3-less LP-E cores).
+/// - `>= 8` P-cores, with or without HT (`12700K`..`14900K`, `265K`/`285K`): `8`
+///   workers. On a 13700K with HT off, `8` gave 3% more fps than `6`.
 #[must_use]
-pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize, p_lps: usize) -> usize {
+pub fn recommended_hybrid_subrender_workers(p_phys_cores: usize) -> usize {
     if p_phys_cores <= 6 {
         5
-    } else if p_phys_cores >= 10 || (p_phys_cores >= 8 && p_lps >= 16) {
+    } else if p_phys_cores >= 8 {
         8
     } else {
         6
@@ -576,7 +573,7 @@ pub fn recommended_subrender_workers_for_topology(
     hybrid: Option<&HybridTopology>,
 ) -> usize {
     if let Some(topo) = hybrid.filter(|t| t.is_hybrid && t.p_phys_cores > 0) {
-        return recommended_hybrid_subrender_workers(topo.p_phys_cores, topo.p_lps.len());
+        return recommended_hybrid_subrender_workers(topo.p_phys_cores);
     }
     recommended_subrender_workers(logical_processors)
 }
@@ -3299,7 +3296,8 @@ mod tests {
             ("i5-14600KF (6P/12T + 8E)", 6, 2, 8, 0, 5),
             ("Core Ultra 9 185H (6P/12T + 8E + 2LP-E)", 6, 2, 8, 2, 5),
             ("Core Ultra 9 285H (6P/6T + 8E + 2LP-E no-HT)", 6, 1, 8, 2, 5),
-            ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 6),
+            ("Core Ultra 9 285K/275HX (8P/8T + 16E no-HT)", 8, 1, 16, 0, 8),
+            ("i7-13700K with HT off (8P/8T + 8E)", 8, 1, 8, 0, 8),
             ("i9-14900K (8P/16T + 16E)", 8, 2, 16, 0, 8),
             ("Ryzen 7 9800X3D (8C/16T uniform)", 8, 2, 0, 0, 8),
             ("Ryzen 5 5600X / i5-12400F (6C/12T uniform)", 6, 2, 0, 0, 8),
