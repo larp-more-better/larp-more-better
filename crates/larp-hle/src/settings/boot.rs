@@ -420,6 +420,10 @@ pub fn pipeline_env(
     env.push(("LARP_REFLEX", reflex.to_owned()));
     if changed(&effective.frame_warp) && effective.frame_warp.effective == "off" {
         env.push(("LARP_FRAME_WARP", "off".to_owned()));
+    } else if effective.frame_warp.effective == "on"
+        && !matches!(effective.frame_warp.status, FeatureStatus::OverriddenByEnv { .. })
+    {
+        env.push(("LARP_FRAME_WARP", "on".to_owned()));
     }
     let nr = &effective.dlss5_nr;
     if matches!(nr.status, FeatureStatus::Blocked { .. }) {
@@ -998,5 +1002,20 @@ mod tests {
         let stamps = raw_stamps(&doc);
         assert_eq!(stamps.len(), 1, "{stamps:?}");
         assert_eq!((stamps[0].key, stamps[0].value), ("async_compute_enabled", 1.0));
+    }
+
+    #[test]
+    fn pipeline_env_emits_frame_warp_on_for_canonical_latency_mode() {
+        let doc = LmbDoc::parse("[graphics]\nupscaler = \"dlss\"\nfg_multiplier = \"off\"\nlatency_mode = \"frame_warp\"\n");
+        let caps = SystemCaps {
+            gpu_vendor: GpuVendor::Nvidia,
+            nvidia_arch: NvidiaArch::Ada40,
+            ..fail_open_caps()
+        };
+        let effective = resolve_pipeline(&PipelineIntent::from_lmb(&doc), &caps);
+        assert_eq!(effective.frame_warp.effective, "on");
+        let env = pipeline_env(&effective, Path::new("."), None);
+        assert!(env.contains(&("LARP_FRAME_WARP", "on".to_owned())), "{env:?}");
+        assert!(env.contains(&("LARP_REFLEX", "on".to_owned())), "{env:?}");
     }
 }
