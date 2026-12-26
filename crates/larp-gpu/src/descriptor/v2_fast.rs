@@ -85,6 +85,9 @@ impl Drop for DescFastOverride {
 #[repr(align(64))]
 struct CachePaddedCursor(AtomicU32);
 
+/// How many words from its cursor a single slot is found when the cursor follows it there.
+const FAR_WORDS: usize = 16;
+
 /// Each claimed bit belongs to its allocator until that owner gives it back.
 /// Bits acquired during a multiword claim stay private until the claim succeeds.
 pub(crate) struct AtomicSlotPool {
@@ -93,6 +96,8 @@ pub(crate) struct AtomicSlotPool {
     kept_mask: Box<[AtomicU64]>,
     cursor: CachePaddedCursor,
     run_cursor: CachePaddedCursor,
+    /// Where [`Self::alloc_table`] looks first: the word its last table began in.
+    table_cursor: CachePaddedCursor,
     free: AtomicU32,
 }
 
@@ -120,6 +125,7 @@ impl AtomicSlotPool {
             kept_mask: (0..words).map(|_| AtomicU64::new(0)).collect(),
             cursor: CachePaddedCursor(AtomicU32::new(0)),
             run_cursor: CachePaddedCursor(AtomicU32::new(0)),
+            table_cursor: CachePaddedCursor(AtomicU32::new(0)),
             free: AtomicU32::new(total),
         }
     }
@@ -174,35 +180,117 @@ impl AtomicSlotPool {
 
     fn claim_run(&self, mut from: u32, n: u32) -> Option<u32> {
         while let Some(start) = self.find_run(from, n) {
-            let end = start + n;
-            let first = (start / 64) as usize;
-            let last = ((end - 1) / 64) as usize;
-            let mut w = first;
-            while w <= last {
-                let mask = word_mask(w, start, end);
-                let old = self.bits[w].load(Relaxed);
-                if old & mask != 0 || self.bits[w].compare_exchange(old, old | mask, Acquire, Relaxed).is_err() {
-                    break;
-                }
-                w += 1;
-            }
-            if w > last {
+            if self.take_run(start, n) {
                 self.free.fetch_sub(n, Relaxed);
-                self.run_cursor.0.store(end % self.total, Relaxed);
+                self.run_cursor.0.store((start + n) % self.total, Relaxed);
                 return Some(start);
-            }
-            for claimed in first..w {
-                self.bits[claimed].fetch_and(!word_mask(claimed, start, end), Release);
             }
             from = start + 1;
         }
         None
     }
 
+    /// Takes `n` slots from `start` on, or none of them. Another thread's change to other slots of a word
+    /// does not count as a refusal.
+    fn take_run(&self, start: u32, n: u32) -> bool {
+        let end = start + n;
+        let first = (start / 64) as usize;
+        for w in first..=((end - 1) / 64) as usize {
+            let mask = word_mask(w, start, end);
+            let mut old = self.bits[w].load(Relaxed);
+            loop {
+                if old & mask != 0 {
+                    if w > first {
+                        self.untake_run(start, w as u32 * 64 - start);
+                    }
+                    return false;
+                }
+                match self.bits[w].compare_exchange_weak(old, old | mask, Acquire, Relaxed) {
+                    Ok(_) => break,
+                    Err(now) => old = now,
+                }
+            }
+        }
+        true
+    }
+
+    /// Undoes [`Self::take_run`]: nothing was made at the slots yet.
+    fn untake_run(&self, start: u32, n: u32) {
+        let end = start + n;
+        for w in (start / 64) as usize..=((end - 1) / 64) as usize {
+            self.bits[w].fetch_and(!word_mask(w, start, end), Release);
+        }
+    }
+
+    /// The slots of a table that uses its first `low` slots and `high` more from `gap` past the first on
+    /// (`low` <= `gap`; no second run with `high` 0; runs of at most 64): the first's index. What lies between
+    /// the two runs is not taken, so other tables' runs go there: a table of 4 and 4 slots 32 apart costs 8
+    /// slots, not the 36 of one run. Each run is given back on its own ([`Self::release_with`]).
+    pub(crate) fn alloc_table(&self, low: u32, gap: u32, high: u32) -> Option<u32> {
+        let whole = if high == 0 { low } else { gap.saturating_add(high) };
+        if low == 0 || low > 64 || high > 64 || (high != 0 && low > gap) || whole > self.total {
+            return None;
+        }
+        let words = self.bits.len();
+        let cursor = self.table_cursor.0.load(Relaxed) as usize % words;
+        for offset in 0..words {
+            let w = (cursor + offset) % words;
+            let mut starts = self.table_starts(w, low, gap, high);
+            while starts != 0 {
+                let at = w as u32 * 64 + starts.trailing_zeros();
+                if self.take_run(at, low) {
+                    if high == 0 || self.take_run(at + gap, high) {
+                        self.free.fetch_sub(low + high, Relaxed);
+                        if offset != 0 {
+                            self.table_cursor.0.store(w as u32, Relaxed);
+                        }
+                        return Some(at);
+                    }
+                    self.untake_run(at, low);
+                }
+                // Another thread took some of them: what is free now, past this start.
+                starts &= starts - 1;
+                starts &= self.table_starts(w, low, gap, high);
+            }
+        }
+        None
+    }
+
+    /// The bits of word `w` at which `n` (1 to 64) free slots begin; the run may end in the next word.
+    fn run_starts(&self, w: usize, n: u32) -> u64 {
+        let word = |w: usize| self.bits.get(w).map_or(u64::MAX, |bits| bits.load(Relaxed));
+        let mut free = !(u128::from(word(w)) | (u128::from(word(w + 1)) << 64));
+        // A bit stands for `len` free slots from it on; what is shifted in past the two words is not free.
+        let mut len = 1;
+        while len < n && free != 0 {
+            let step = len.min(n - len);
+            free &= free >> step;
+            len += step;
+        }
+        free as u64
+    }
+
+    /// The bits of word `w` at which a table of [`Self::alloc_table`] finds both its runs free.
+    fn table_starts(&self, w: usize, low: u32, gap: u32, high: u32) -> u64 {
+        let first = self.run_starts(w, low);
+        if first == 0 || high == 0 {
+            return first;
+        }
+        let (skip, shift) = (w + (gap / 64) as usize, gap % 64);
+        let mut second = self.run_starts(skip, high) >> shift;
+        if shift != 0 {
+            second |= self.run_starts(skip + 1, high) << (64 - shift);
+        }
+        first & second
+    }
+
     fn claimed(&self, n: u32, word: usize, full: bool) {
         self.free.fetch_sub(n, Relaxed);
         if full {
             self.cursor.0.store(((word + 1) % self.bits.len()) as u32, Relaxed);
+        } else if word.abs_diff(self.cursor.0.load(Relaxed) as usize) >= FAR_WORDS {
+            // The words between are full of tables: the next one looks here first.
+            self.cursor.0.store(word as u32, Relaxed);
         }
     }
 
@@ -476,6 +564,121 @@ mod tests {
         short.mark_kept(2);
         short.clear_kept(2);
         assert_eq!(short.release_with(1, 64, |_| panic!("cleared kept bit")), 64);
+    }
+
+    #[test]
+    fn atomic_slot_pool_multiword_alloc_retries_unrelated_word_changes() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+
+        let pool = AtomicSlotPool::new(128);
+        assert_eq!(pool.alloc(128), Some(0));
+        // Leave one 34-slot run spanning words 0 and 1 ([50..84]).
+        assert_eq!(pool.release_with(50, 34, |_| {}), 34);
+        let stop = AtomicBool::new(false);
+        let barrier = Barrier::new(5);
+        std::thread::scope(|scope| {
+            for (word, bit) in [(0usize, 0u32), (0, 1), (1, 62), (1, 63)] {
+                let (pool, stop, barrier) = (&pool, &stop, &barrier);
+                let mask = 1u64 << bit;
+                scope.spawn(move || {
+                    barrier.wait();
+                    while !stop.load(Relaxed) {
+                        pool.bits[word].fetch_xor(mask, Relaxed);
+                    }
+                });
+            }
+            let _stop_guard = StopOnDrop(&stop);
+            barrier.wait();
+            for _ in 0..50_000 {
+                let at = pool.alloc(34).expect("unrelated word churn must not skip a free run");
+                assert_eq!(at, 50);
+                assert_eq!(pool.release_with(at, 34, |_| {}), 34);
+            }
+        });
+    }
+
+    #[test]
+    fn tables_of_two_runs_lie_inside_each_other_and_leave_no_slot_unused() {
+        let pool = AtomicSlotPool::new(4096);
+        // 4 and 4 slots 32 apart: eight such tables share 64 slots.
+        let tables: Vec<u32> = (0..512).map(|_| pool.alloc_table(4, 32, 4).expect("room")).collect();
+        let mut owner = vec![None; 4096];
+        for (i, &at) in tables.iter().enumerate() {
+            for slot in (at..at + 4).chain(at + 32..at + 36) {
+                assert_eq!(owner[slot as usize].replace(i), None, "slot {slot} of two tables");
+            }
+        }
+        assert_eq!(pool.free(), 0, "512 tables of 8 slots fill 4096");
+        assert_eq!(pool.alloc_table(4, 32, 4), None);
+        assert_eq!(pool.alloc(1), None);
+        for &at in &tables {
+            assert_eq!(pool.release_with(at, 4, |_| {}), 4);
+            assert_eq!(pool.release_with(at + 32, 4, |_| {}), 4, "the second run is still its table's own");
+        }
+        assert_eq!(pool.free(), 4096);
+
+        // The runs of the graphics programs' tables: 64 slots, then 16 past them, across words.
+        assert_eq!(pool.alloc(5), Some(0));
+        let first = pool.alloc_table(64, 64, 16).expect("room");
+        assert_eq!(first, 5);
+        assert_eq!(pool.alloc_table(40, 64, 0), Some(85), "right behind it, across the end of a word");
+        assert_eq!(pool.release_with(0, 4096, |_| {}), 5 + 80 + 40);
+
+        // Where only the way between two runs is taken, the table still fits around it.
+        let tight = AtomicSlotPool::new(48);
+        assert_eq!(tight.alloc_table(32, 32, 16), Some(0));
+        assert_eq!(tight.release_with(0, 4, |_| {}), 4);
+        assert_eq!(tight.release_with(32, 2, |_| {}), 2);
+        assert_eq!(tight.alloc_table(3, 32, 2), Some(0));
+        assert_eq!(tight.alloc_table(1, 32, 1), None, "nothing past the end is handed out");
+        assert_eq!(tight.alloc_table(1, 32, 0), Some(3));
+    }
+
+    #[test]
+    fn eight_threads_never_share_a_slot_of_their_tables() {
+        let total = 2048 + 13;
+        let pool = AtomicSlotPool::new(total);
+        let live: Vec<_> = (0..total).map(|_| AtomicBool::new(false)).collect();
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8u32 {
+                let (pool, live, barrier) = (&pool, &live, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for turn in 0..2048u32 {
+                        let (low, gap, high) =
+                            [(4, 32, 4), (32, 32, 16), (6, 32, 1), (64, 64, 16), (48, 64, 0), (16, 16, 0)][((turn + worker) % 6) as usize];
+                        let at = (0..1000)
+                            .find_map(|_| {
+                                let found = if gap == 16 { pool.alloc(low) } else { pool.alloc_table(low, gap, high) };
+                                if found.is_none() {
+                                    std::thread::yield_now();
+                                }
+                                found
+                            })
+                            .expect("room for all eight owners");
+                        let slots = || (at..at + low).chain(at + gap..at + gap + high);
+                        assert!(slots().all(|slot| slot < total));
+                        for slot in slots() {
+                            assert!(!live[slot as usize].swap(true, AcqRel), "overlap at {slot}");
+                        }
+                        for slot in slots() {
+                            assert!(live[slot as usize].swap(false, AcqRel));
+                        }
+                        assert_eq!(pool.release_with(at, low, |_| {}), low);
+                        if high != 0 {
+                            assert_eq!(pool.release_with(at + gap, high, |_| {}), high);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.free(), total);
     }
 
     #[test]

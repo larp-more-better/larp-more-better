@@ -1813,6 +1813,102 @@ pub(crate) mod drawstat {
     }
 }
 
+/// What a thread that records does when the dynamic slots are all held: it waits, for a bounded time, until
+/// lists that have run give some back.
+///
+/// A dispatch left out for want of slots is worse than a late one: a particle system is a chain of dispatches
+/// on the card, each reading what the one before it left (counts, lists of the living, arguments of the next
+/// dispatch), so the rest of the chain would run on what that memory held from before.
+///
+/// The slots come back on the thread that lands submissions, which needs nothing the recording thread holds;
+/// should it stand all the same, the wait ends after [`LONGEST`]. After a wait for nothing no thread waits
+/// again until something was given back: then the lists being recorded hold the slots themselves.
+mod slotwait {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// The longest one table waits.
+    const LONGEST: Duration = Duration::from_millis(400);
+
+    /// How often runs were given back, and that number when a wait last ended for nothing.
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    static IN_VAIN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static WAITING: AtomicU32 = AtomicU32::new(0);
+    static BACK: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+    /// What `take` gives, now or in time.
+    #[inline]
+    pub(super) fn take<T>(mut take: impl FnMut() -> Option<T>) -> Option<T> {
+        match take() {
+            Some(got) => Some(got),
+            None => wait(&mut take),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait<T>(take: &mut dyn FnMut() -> Option<T>) -> Option<T> {
+        let mut seen = GIVEN.load(Acquire);
+        if seen == IN_VAIN.load(Relaxed) {
+            return None;
+        }
+        let started = Instant::now();
+        WAITING.fetch_add(1, Relaxed);
+        let mut held = BACK.0.lock().unwrap_or_else(|e| e.into_inner());
+        let got = loop {
+            if let Some(got) = take() {
+                break Some(got);
+            }
+            let left = LONGEST.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                IN_VAIN.store(seen, Relaxed);
+                break None;
+            }
+            if GIVEN.load(Acquire) == seen {
+                // (Woken by `given_back`, or after a moment: that side takes no lock.)
+                held = BACK.1.wait_timeout(held, left.min(Duration::from_millis(2))).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            seen = GIVEN.load(Acquire);
+        };
+        drop(held);
+        WAITING.fetch_sub(1, Relaxed);
+        got
+    }
+
+    /// Tells the waiting threads, when dropped, that slots were given back.
+    pub(super) fn given_back() -> impl Drop {
+        struct Told;
+        impl Drop for Told {
+            fn drop(&mut self) {
+                GIVEN.fetch_add(1, Release);
+                if WAITING.load(Relaxed) != 0 {
+                    BACK.1.notify_all();
+                }
+            }
+        }
+        Told
+    }
+
+    #[test]
+    fn a_recording_thread_gets_slots_given_back_while_it_waits() {
+        let free = AtomicU32::new(0);
+        let got = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| take(|| (free.load(Acquire) != 0).then_some(7)));
+            std::thread::sleep(Duration::from_millis(30));
+            let told = given_back();
+            free.store(1, Release);
+            drop(told);
+            waiter.join().expect("the waiter")
+        });
+        assert_eq!(got, Some(7));
+        // Nothing comes back: the wait ends.
+        let started = Instant::now();
+        assert_eq!(take(|| None::<u32>), None);
+        assert!(started.elapsed() < LONGEST * 4);
+    }
+}
+
 // Keep the refusal count (high half) and lowest observed free count together
 // so the five-second meter cannot split a refusal from its sample.
 struct DynamicStats(AtomicU64);
@@ -1861,19 +1957,59 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
-        let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
-        if self.sampler || n == 0 || n > self.dynamic {
+        self.takes(n).then(|| self.asked(n, || self.dynamic_now(n))).flatten()
+    }
+
+    /// [`HostHeap::dynamic`] for a thread that records a list: with every slot held, it waits for lists that
+    /// have run to give some back ([`slotwait`]).
+    pub(crate) fn dynamic_in_time(&self, n: u32) -> Option<u32> {
+        self.takes(n).then(|| self.asked(n, || slotwait::take(|| self.dynamic_now(n)))).flatten()
+    }
+
+    /// The dynamic slots of a table that uses its first `low` ones and `high` more from `gap` past the first on
+    /// (none with `high` 0), waited for as in [`HostHeap::dynamic_in_time`]: the first's index, and whether the
+    /// two runs were taken apart. Then what lies between them is others' to take, and each run is given back on
+    /// its own; else the table holds one run, up to the end of what it uses.
+    pub(crate) fn dynamic_table(&self, low: u32, gap: u32, high: u32) -> Option<(u32, bool)> {
+        let whole = if high == 0 { low } else { gap + high };
+        if !self.takes(whole) {
             return None;
         }
+        self.asked(whole, || {
+            slotwait::take(|| match &self.fast_pool {
+                Some(pool) if low <= 64 && high <= 64 => {
+                    pool.alloc_table(low, gap, high).map(|first| (self.dynamic_base + first, high != 0))
+                }
+                _ => self.dynamic_now(whole).map(|first| (first, false)),
+            })
+        })
+    }
+
+    /// Whether this heap has dynamic slots, and `n` of them.
+    fn takes(&self, n: u32) -> bool {
+        !self.sampler && n != 0 && n <= self.dynamic
+    }
+
+    /// `n` consecutive slots that are free now, with no word of a refusal.
+    pub(crate) fn dynamic_now(&self, n: u32) -> Option<u32> {
+        if !self.takes(n) {
+            return None;
+        }
+        let found = match &self.fast_pool {
+            Some(pool) => pool.alloc(n),
+            None => self.dynamic_locked(n),
+        };
+        found.map(|first| self.dynamic_base + first)
+    }
+
+    /// What `take` gives for an ask of `n` slots, noted for the log.
+    fn asked<T>(&self, n: u32, take: impl FnOnce() -> Option<T>) -> Option<T> {
+        let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let found = if let Some(pool) = &self.fast_pool {
-            pool.alloc(n)
-        } else {
-            self.dynamic_locked(n)
-        };
+        let found = take();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         let free = self.fast_pool.as_ref().map_or_else(
@@ -1881,17 +2017,16 @@ impl HostHeap {
             v2_fast::AtomicSlotPool::free,
         );
         DYNAMIC_STATS.record(free, found.is_none());
-        if let Some(first) = found {
+        if found.is_some() {
             #[cfg(feature = "diagnostics")]
             drawstat::free_left(free);
-            Some(self.dynamic_base + first)
         } else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
-            None
         }
+        found
     }
 
     fn dynamic_locked(&self, n: u32) -> Option<u32> {
@@ -2627,6 +2762,8 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
+        // (Told once they are back, whichever way this ends.)
+        let _told = slotwait::given_back();
         if let Some(pool) = &self.fast_pool {
             let mut inline: [Option<ID3D12Resource>; 8] = Default::default();
             let mut inline_len = 0usize;

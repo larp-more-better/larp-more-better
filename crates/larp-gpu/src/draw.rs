@@ -2159,6 +2159,26 @@ fn static_view_table_layout(
     }
 }
 
+/// The slots a table of [`static_view_table_layout`] (its answer: `slots`, `backstep`) uses, as the two runs
+/// `HostHeap::dynamic_table` takes: how many from its first slot on, and how many from `srv_slots` past it on
+/// (0: one run). A program with a few views of each kind uses a few slots at the start of either range, and
+/// what lies between is no use to it.
+fn static_view_runs(
+    static_views: &[larp_shader::emit::StaticView],
+    srv_slots: u32,
+    (slots, backstep): (u32, u32),
+) -> (u32, u32) {
+    let used = |uav: bool| {
+        static_views.iter().filter(|sv| sv.uav == uav).map(|sv| u32::from(sv.reg) + 1).max().unwrap_or(0)
+    };
+    let (srvs, uavs) = (used(false), used(true));
+    if backstep == 0 && srvs != 0 && uavs != 0 && srvs <= srv_slots && slots == srv_slots + uavs {
+        (srvs, uavs)
+    } else {
+        (slots, 0)
+    }
+}
+
 #[derive(Default)]
 struct Scratch {
     /// Fallback buffer for stages with `> 32` user-data dwords ([`State::bind_stages`]).
@@ -4775,9 +4795,9 @@ fn take_single(
     if let Some(index) = singles.1.pop() {
         return Some(index);
     }
-    let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
+    let (first, n) = match host.dynamic_now(SINGLES_AT_ONCE) {
         Some(first) => (first, SINGLES_AT_ONCE),
-        None => (host.dynamic(1)?, 1),
+        None => (host.dynamic_in_time(1)?, 1),
     };
     dynamic.push((heap, first, n));
     #[cfg(feature = "diagnostics")]
@@ -7816,7 +7836,7 @@ impl State {
             *index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1) else {
+            let Some(index) = host.dynamic_in_time(1) else {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
@@ -10522,8 +10542,14 @@ impl State {
             host.dynamic_count(),
             host.total_slots(),
         );
-        let first = host.dynamic(alloc_slots)?;
-        self.dynamic.push((heap_id, first, alloc_slots));
+        let (low, high) = static_view_runs(static_views, srv_slots as u32, (alloc_slots, base_backstep));
+        let (first, apart) = host.dynamic_table(low, srv_slots as u32, high)?;
+        if apart {
+            self.dynamic.push((heap_id, first, low));
+            self.dynamic.push((heap_id, first + srv_slots as u32, high));
+        } else {
+            self.dynamic.push((heap_id, first, alloc_slots));
+        }
         let table_base = first - base_backstep;
 
         let tables = self.static_view_tables.get_or_insert_with(Box::default);
