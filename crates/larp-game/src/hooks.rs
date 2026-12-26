@@ -745,6 +745,12 @@ pub struct StreamPager {
     /// in (`larp_gpu::pager` `STREAMING_PAUSE`). `xmem_stream_pressure_frame_update_q`
     /// breaks into the debugger over a starved pool while the byte is over 1.
     pub pause: usize,
+    /// The two requests of the buffers the title saves the game into: the
+    /// save's own and the one it is packed into. Each keeps its streaming
+    /// handle at +4, the frame it is given up at (100 after it was asked
+    /// for) at +8, its memory at +0x10, its whole size at +0x20 and at +0x24
+    /// whether it comes from the pool.
+    pub save_buffers: [usize; 2],
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1599,6 +1605,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         // `sys_pause_update_q` at title+0x22264D0 (`or`/`and` of the byte at
         // +0x2226990/+0x22269A0); the kind 2 request at +0x23D5232.
         pause: 0x744_6278,
+        // Asked for at title+0x289B5C0, looked at and given up at
+        // +0x289B630, both from the save's steps at +0x289A590.
+        save_buffers: [0x78B_24B8, 0x78C_CD88],
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,

@@ -102,6 +102,19 @@
 //! release: at once where the pause held it under, with the use where it
 //! lent past ([`repaid`]), never under the use.
 //!
+//! **A save's buffers.** To save the game the title asks the pool for two
+//! buffers, one after the other (about 1.5 MB, one virtual chunk each), and
+//! gives the save up where one is not in within 100 frames: "Couldn't
+//! autosave" or "Couldn't save", over a paused game. A lowered budget is
+//! reached all the time, and the title then gives back about once a second:
+//! until it does, every load it asks for is refused, however small, and as
+//! it asks for a few a frame, it may not even come to the buffer in time.
+//! So while such a request waits ([`Locked::save_requests`]) hand-outs are
+//! lent for as in the streaming pause, in the card's room, but the budget is
+//! not held under the lowered one for it. Where the card has no room, a map
+//! that is the very buffer waited for still raises the budget by what it
+//! counts ([`Locked::lend_to_save`]): it takes nothing of the card.
+//!
 //! **The GPU side.** Nothing of the arena is on the card: a buffer whose
 //! memory lies in it has a piece of the layer's buffers (`crate::pieces`),
 //! made from its bytes there and released when the memory comes back here
@@ -165,6 +178,9 @@ pub struct Title {
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
     pub pause: usize,
+    /// The requests of the buffers the title saves the game into
+    /// ([`Locked::save_requests`]); 0: none known.
+    pub save_buffers: [usize; 2],
 }
 
 /// The bit of `g_sys_pause_q` held while the title holds the game until
@@ -786,6 +802,15 @@ impl Locked {
         self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
     }
 
+    /// What the title waits for while hand-outs are lent for, for the log.
+    fn held_for(&self) -> &'static str {
+        if self.streaming_pause() {
+            "the title holds the game for the streaming around a point"
+        } else {
+            "the title waits for the memory to save the game into"
+        }
+    }
+
     /// A hand-out of `asked` bytes does not fit under the budget as the
     /// hand-out's settle left it. The budget is settled again first
     /// ([`Locked::settle`]): a look at the card or a change of the pause
@@ -814,8 +839,9 @@ impl Locked {
             Pause::Blind => {
                 if PAUSE_SAID.fetch_or(SAID_BLIND, Relaxed) & SAID_BLIND == 0 {
                     tracing::info!(
-                        "streamed memory: the title holds the game for the streaming around a point and its pool is \
-                         full at {} MB, with no figures of the card's memory: nothing is lent in this pause",
+                        "streamed memory: {} and its pool is full at {} MB, with no figures of the card's memory: \
+                         nothing is lent in this pause",
+                        self.held_for(),
                         mb(self.used())
                     );
                 }
@@ -831,14 +857,52 @@ impl Locked {
                 budget_mb = mb(self.budget()),
                 own_mb = mb(OWN.load(Relaxed)),
                 card_room_mb = mb(room),
-                "streamed memory: the title holds the game for the streaming around a point and its pool is full at \
-                 {} MB: hand-outs past the budget are lent in this pause up to {} MB, its use and the card's room \
-                 (so that it does not take the pool for deadlocked)",
+                "streamed memory: {} and its pool is full at {} MB: hand-outs past the budget are lent in this pause \
+                 up to {} MB, its use and the card's room (so that it does not take the pool for deadlocked, or \
+                 give up the save)",
+                self.held_for(),
                 mb(self.used()),
                 mb(ceiling)
             );
         }
         self.set_budget(to);
+        LOANS.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// What the buffers count that the title waits for to save the game into:
+    /// those of its requests ([`Title::save_buffers`]) that come from the
+    /// pool (+0x24), are asked for and not in (the handle at +4) and have no
+    /// memory yet (+0x10). A request given up has no handle.
+    fn save_requests(&self) -> impl Iterator<Item = u64> {
+        const ASKED: u32 = 1 << 28;
+        const IN: u32 = 1 << 30;
+        self.0.save_buffers.into_iter().filter(|&at| at != 0).filter_map(|at| {
+            // SAFETY: the title's request, aligned to eight bytes in its
+            // mapped image; its fields are read as they stand.
+            let (handle, memory, bytes, streamed) = unsafe {
+                (
+                    ((at + 4) as *const u32).read_volatile(),
+                    ((at + 0x10) as *const u64).read_volatile(),
+                    ((at + 0x20) as *const u32).read_volatile(),
+                    ((at + 0x24) as *const u8).read_volatile(),
+                )
+            };
+            (streamed != 0 && handle & (ASKED | IN) == ASKED && memory == 0).then(|| round64k(u64::from(bytes)))
+        })
+    }
+
+    /// Raises a lowered budget to what a save's buffer that counts `asked`
+    /// needs and no more, at most to the title's own; false where it would
+    /// pass that, or where no budget was lowered.
+    fn lend_to_save(&self, asked: u64) -> bool {
+        let Some(need) = self.used().checked_add(asked).map(round64k) else {
+            return false;
+        };
+        if LOWERED.load(Relaxed) == 0 || need > OWN.load(Relaxed) {
+            return false;
+        }
+        self.set_budget(need);
         LOANS.fetch_add(1, Relaxed);
         true
     }
@@ -909,7 +973,8 @@ impl Locked {
         }
         let budget = self.budget();
         let mb = |b: u64| b >> 20;
-        let paused = self.streaming_pause();
+        let streaming = self.streaming_pause();
+        let paused = streaming || self.save_requests().next().is_some();
         let was_paused = PAUSE_ACTIVE.swap(paused, Relaxed);
         if !paused {
             if was_paused {
@@ -922,8 +987,8 @@ impl Locked {
             if PAUSE_SAID.swap(0, Relaxed) != 0 {
                 tracing::info!(
                     loans = LOANS.load(Relaxed),
-                    "streamed memory: the title's streaming pause is over with the budget at {} MB (in use {} MB); \
-                     it goes back to {} MB{}",
+                    "streamed memory: the title's streaming pause or wait to save is over with the budget at {} MB \
+                     (in use {} MB); it goes back to {} MB{}",
                     mb(budget),
                     mb(self.used()),
                     mb(lowered),
@@ -945,6 +1010,8 @@ impl Locked {
             return Pause::Blind;
         };
         let ceiling = self.pause_ceiling(look, room);
+        // For a save the budget is only ever raised.
+        let ceiling = if streaming { ceiling } else { ceiling.max(lowered) };
         let used = self.used();
         // In 64 KiB, as every budget: the ceiling down to one, the use up.
         let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
@@ -1789,7 +1856,10 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Option<RefusalKind> {
     // As the budget stands before any loan of this map's (for the map, or
     // for a new small page of it): a map refused after them takes them back.
     let before = t.loans();
-    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
+    if t.used().wrapping_add(total) > t.budget()
+        && !t.lend(total)
+        && !(virtuals == 1 && physicals == 0 && t.save_requests().any(|b| b == total) && t.lend_to_save(total))
+    {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return Some(RefusalKind::Budget);
@@ -2854,6 +2924,8 @@ mod tests {
     static T_PEAK: AtomicU64 = AtomicU64::new(0);
     static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
     static T_PAUSE: AtomicU8 = AtomicU8::new(0);
+    /// The two requests of a save's buffers, 40 bytes each.
+    static T_SAVES: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
     static SERIAL: Mutex<()> = Mutex::new(());
 
     thread_local! {
@@ -2933,11 +3005,15 @@ mod tests {
             peak: T_PEAK.as_ptr() as usize,
             categories: T_CATEGORIES.as_ptr() as usize,
             pause: T_PAUSE.as_ptr() as usize,
+            save_buffers: [T_SAVES[0].as_ptr() as usize, T_SAVES[1].as_ptr() as usize],
         });
         T_USED.store(used, Relaxed);
         T_BUDGET.store(lowered, Relaxed);
         T_STARVED.store(0, Relaxed);
         T_PAUSE.store(0, Relaxed);
+        for i in 0..T_SAVES.len() {
+            save_buffer(i, 0x0FFF_FFFF, 0, 0, 0);
+        }
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(lowered, Relaxed);
         CEILING.store(0, Relaxed);
@@ -3033,6 +3109,151 @@ mod tests {
             map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&size.to_le_bytes());
         }
         map
+    }
+
+    /// The request `i` of a save's buffer as the title keeps it: its handle
+    /// at +4, its memory at +0x10, its whole size at +0x20 and at +0x24
+    /// whether it comes from the pool.
+    fn save_buffer(i: usize, handle: u32, memory: u64, bytes: u32, streamed: u8) {
+        T_SAVES[i][0].store(u64::from(handle) << 32, Relaxed);
+        T_SAVES[i][2].store(memory, Relaxed);
+        T_SAVES[i][4].store(u64::from(bytes) | u64::from(streamed) << 32, Relaxed);
+    }
+
+    /// An arena of the test's own while `f` runs.
+    fn with_arena(pages: u32, f: impl FnOnce()) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: a new reservation, the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), pages as usize * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, pages));
+        f();
+        *state() = None;
+        // SAFETY: the test's reservation; nothing in it is handed out now.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The size of a save's buffer in a launch of the title, and what it
+    /// counts in the pool.
+    const SAVE: u32 = 1_559_536;
+    const SAVE_COUNTS: u64 = 24 * PAGE as u64;
+    /// A request the title waits for: asked for, not in.
+    const ASKED_FOR: u32 = 0x1000_0007;
+
+    /// While the game runs and the pool stands at its lowered budget, a save
+    /// that waits for a buffer has the loads the title asks for before it
+    /// lent for too, in the card's room: the title asks for a few a frame,
+    /// and for the buffer only once those before it are in. The save gets no
+    /// further loans once it has its memory, and the loan is repaid.
+    #[test]
+    fn a_save_that_waits_is_lent_for_with_the_loads_before_it() {
+        for i in 0..T_SAVES.len() {
+            let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+            with_arena(64, || {
+                let page = PAGE as u64;
+                // SAFETY: maps of the title's shape, the test's own for the calls.
+                let asks = |map: &mut Vec<u8>| unsafe { alloc_map(map.as_mut_ptr()) };
+                let (mut load, mut buffer) = (map_of_kinds(&[page], &[2 * page]), map_of(&[u64::from(SAVE)]));
+                assert!(!asks(&mut load), "nothing waits to save");
+                save_buffer(i, ASKED_FOR, 0, SAVE, 1);
+                assert!(asks(&mut load), "a load before buffer {i}");
+                assert!(asks(&mut buffer), "buffer {i}");
+                let held = 2000 * MIB + 3 * page + SAVE_COUNTS;
+                assert_eq!(T_USED.load(Relaxed), held);
+
+                save_buffer(i, 0x5000_0007, 0x1000, SAVE, 1);
+                assert!(!asks(&mut map_of(&[u64::from(SAVE)])), "the save has its memory");
+                assert_eq!(T_BUDGET.load(Relaxed), held, "down to the use");
+                // SAFETY: as above.
+                unsafe { free_map(load.as_mut_ptr()) };
+                // SAFETY: as above.
+                unsafe { free_map(buffer.as_mut_ptr()) };
+                assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB, "the loan is repaid");
+            });
+        }
+    }
+
+    /// With no room on the card, or no figures of it, only the very buffer a
+    /// save waits for is lent for: it takes nothing of the card. The budget
+    /// goes up by it alone, and never under the lowered one for a save.
+    #[test]
+    fn a_full_card_lends_a_save_its_buffer_alone() {
+        for room in [Some(0), None] {
+            let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+            crate::cardmem::set_room(room);
+            with_arena(64, || {
+                let save = u64::from(SAVE);
+                let refused = |mut map: Vec<u8>, what: &str| {
+                    // SAFETY: a map of the title's shape, the test's own for the call.
+                    assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "{what}");
+                    assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB, "{what}");
+                };
+                save_buffer(0, ASKED_FOR, 0, SAVE, 1);
+                // Under the lowered budget the title keeps what it had.
+                T_USED.store(1900 * MIB, Relaxed);
+                Locked::take().settle();
+                assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+                T_USED.store(2000 * MIB, Relaxed);
+                refused(map_of(&[save - PAGE as u64]), "another size");
+                refused(map_of_kinds(&[], &[save]), "the card's memory");
+                refused(map_of(&[save - PAGE as u64, PAGE as u64]), "two chunks");
+                let mut buffer = map_of(&[save]);
+                // SAFETY: as above.
+                assert!(unsafe { alloc_map(buffer.as_mut_ptr()) }, "the buffer");
+                assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB + SAVE_COUNTS, "lent for the buffer alone");
+                save_buffer(0, 0x5000_0007, 0x1000, SAVE, 1);
+                // SAFETY: as above.
+                unsafe { free_map(buffer.as_mut_ptr()) };
+                assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB, "the loan is repaid");
+            });
+        }
+    }
+
+    /// Nothing is lent for a request that is not asked for, is in already,
+    /// has its memory or does not come from the pool.
+    #[test]
+    fn a_request_that_does_not_wait_for_the_pool_lends_nothing() {
+        let _serial = title_of_statics(2000 * MIB, 2000 * MIB);
+        with_arena(64, || {
+            for (handle, memory, streamed, what) in [
+                (0x0FFF_FFFF, 0, 1, "nothing asked for"),
+                (0x5000_0007, 0, 1, "in already"),
+                (ASKED_FOR, 0x1000, 1, "has its memory"),
+                (ASKED_FOR, 0, 0, "not from the pool"),
+            ] {
+                save_buffer(0, handle, memory, SAVE, streamed);
+                // SAFETY: a map of the title's shape, the test's own for the call.
+                assert!(!unsafe { alloc_map(map_of(&[u64::from(SAVE)]).as_mut_ptr()) }, "{what}");
+            }
+            assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+            assert_eq!(LOANS.load(Relaxed), 0);
+        });
+    }
+
+    /// A save's buffer never takes the pool past the title's own budget, and
+    /// where no budget was lowered the title is left to itself.
+    #[test]
+    fn a_save_is_lent_for_up_to_the_titles_own_budget() {
+        let own = 3977 * MIB;
+        let _serial = title_of_statics(own - SAVE_COUNTS + PAGE as u64, 2000 * MIB);
+        with_arena(64, || {
+            save_buffer(0, ASKED_FOR, 0, SAVE, 1);
+            let mut buffer = map_of(&[u64::from(SAVE)]);
+            // SAFETY: a map of the title's shape, the test's own for the call.
+            assert!(!unsafe { alloc_map(buffer.as_mut_ptr()) }, "one page past the title's own");
+            T_USED.store(own - SAVE_COUNTS, Relaxed);
+            // SAFETY: as above.
+            assert!(unsafe { alloc_map(buffer.as_mut_ptr()) }, "right up to it");
+            // SAFETY: as above.
+            unsafe { free_map(buffer.as_mut_ptr()) };
+
+            LOWERED.store(0, Relaxed);
+            T_USED.store(2000 * MIB, Relaxed);
+            T_BUDGET.store(2000 * MIB, Relaxed);
+            // SAFETY: as above.
+            assert!(!unsafe { alloc_map(buffer.as_mut_ptr()) }, "no budget lowered");
+            assert_eq!(T_BUDGET.load(Relaxed), 2000 * MIB);
+        });
     }
 
     /// In the streaming pause, a map whose estimate is lent for, of which a

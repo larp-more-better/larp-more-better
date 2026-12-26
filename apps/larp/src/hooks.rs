@@ -1490,6 +1490,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             peak: base + p.peak,
             categories: base + p.categories,
             pause: base + p.pause,
+            save_buffers: p.save_buffers.map(|at| base + at),
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
