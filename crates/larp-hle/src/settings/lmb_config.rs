@@ -1662,6 +1662,15 @@ pub fn write_achievements_config(
     );
 }
 
+fn is_frame_warp_enabled(doc: &LmbDocument) -> bool {
+    if let Some(lm) = doc.get_str("graphics", "latency_mode") {
+        return lm.trim().eq_ignore_ascii_case("frame_warp");
+    }
+    doc.get_str("graphics", "frame_warp")
+        .and_then(|s| parse_tolerant_bool(&s))
+        .unwrap_or(false)
+}
+
 /// Reads legacy `menu_style.ini`-compatible values out of `lmb.toml`.
 pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -1713,10 +1722,8 @@ pub fn read_menu_values(doc: &LmbDocument) -> BTreeMap<String, String> {
         let saved = if preset.is_empty() { "default" } else { preset };
         out.insert("dlss_preset".to_owned(), saved.to_owned());
     }
-    if let Some(fw) = doc.get_str("graphics", "frame_warp") {
-        if parse_tolerant_bool(&fw) == Some(true) {
-            out.insert("frame_warp".to_owned(), "on".to_owned());
-        }
+    if is_frame_warp_enabled(doc) {
+        out.insert("frame_warp".to_owned(), "on".to_owned());
     }
     if let Some(b) = doc.get_bool("graphics", "dlss_nr") {
         if b {
@@ -1872,7 +1879,20 @@ pub fn set_menu_value(doc: &mut LmbDocument, key: &str, to: Option<&str>) {
         }
         "frame_warp" => {
             let on = to.and_then(parse_tolerant_bool).unwrap_or(false);
-            doc.set("graphics", "frame_warp", LmbValue::Str(if on { "on" } else { "off" }.to_owned()));
+            if doc.canonical().is_some() {
+                // Canonical views map `Group::Latency` back via `frame_warp` + `reflex`.
+                doc.set("graphics", "frame_warp", LmbValue::Str(if on { "on" } else { "off" }.to_owned()));
+            } else {
+                doc.remove("graphics", "frame_warp");
+                if on {
+                    doc.set("graphics", "latency_mode", LmbValue::Str("frame_warp".to_owned()));
+                } else if doc
+                    .get_str("graphics", "latency_mode")
+                    .is_some_and(|lm| lm.trim().eq_ignore_ascii_case("frame_warp"))
+                {
+                    doc.set("graphics", "latency_mode", LmbValue::Str("reflex".to_owned()));
+                }
+            }
         }
         "hdr_brightness" => {
             let brightness = to.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| hdr_brightness_choice(*v).is_some());
@@ -2165,10 +2185,7 @@ pub fn build_startup_plan(doc: &LmbDocument, bench: bool) -> LmbStartupPlan {
         .unwrap_or_else(|| "dlss".to_owned())
         .trim()
         .to_ascii_lowercase();
-    let frame_warp_on = doc
-        .get_str("graphics", "frame_warp")
-        .and_then(|s| parse_tolerant_bool(&s))
-        .unwrap_or(false);
+    let frame_warp_on = is_frame_warp_enabled(doc);
     // Legacy `frame_generator = "skodar"` aliases the unified Streamline DLSS-G backend.
     plan.skodar_at_start = false;
 
@@ -4118,5 +4135,52 @@ frame_rate = 90
         let mut want = larp_settings_core::toml::LmbDoc::parse(SPARSE);
         want.set("display", "vsync", larp_settings_core::toml::LmbValue::Bool(true));
         assert_eq!(saved.to_toml(), want.to_toml());
+    }
+
+    #[test]
+    fn frame_warp_toggle_persists_across_migration_and_restart() {
+        // 1. Raw document path: updates canonical latency_mode and removes legacy frame_warp.
+        let mut raw = LmbDocument::parse("[graphics]\nlatency_mode = \"reflex\"\n");
+        set_menu_value(&mut raw, "frame_warp", Some("on"));
+        assert_eq!(raw.get_str("graphics", "latency_mode").as_deref(), Some("frame_warp"));
+        assert_eq!(raw.get_str("graphics", "frame_warp"), None);
+        assert_eq!(read_menu_values(&raw).get("frame_warp").map(String::as_str), Some("on"));
+        assert!(build_startup_plan(&raw, false).menu_vars.contains(&("LARP_FRAME_WARP", "on".to_owned())));
+        set_menu_value(&mut raw, "frame_warp", Some(""));
+        assert_eq!(raw.get_str("graphics", "latency_mode").as_deref(), Some("reflex"));
+        assert_eq!(read_menu_values(&raw).get("frame_warp"), None);
+
+        // 2. Canonical view path: from_file_text -> set_menu_value -> to_file_text -> migrate -> reload.
+        let mut doc = LmbDocument::from_file_text("[graphics]\nlatency_mode = \"reflex\"\n");
+        set_menu_value(&mut doc, "frame_warp", Some("on"));
+        let saved = doc.to_file_text();
+        let mut migrated = larp_settings_core::toml::LmbDoc::parse(&saved);
+        larp_settings_core::toml::migrate_in_place(&mut migrated);
+        assert_eq!(migrated.get("graphics", "latency_mode").and_then(|v| v.scalar_text()).as_deref(), Some("frame_warp"));
+        let reloaded = LmbDocument::from_file_text(&migrated.to_toml());
+        assert_eq!(
+            read_menu_values(&reloaded).get("frame_warp").map(String::as_str),
+            Some("on")
+        );
+        let plan = build_startup_plan(&reloaded, false);
+        assert!(plan.menu_vars.contains(&("LARP_FRAME_WARP", "on".to_owned())));
+
+        // Toggling Frame Warp off on canonical view returns latency_mode to reflex.
+        let mut turned_off = reloaded;
+        set_menu_value(&mut turned_off, "frame_warp", Some(""));
+        let mut off_migrated = larp_settings_core::toml::LmbDoc::parse(&turned_off.to_file_text());
+        larp_settings_core::toml::migrate_in_place(&mut off_migrated);
+        assert_eq!(off_migrated.get("graphics", "latency_mode").and_then(|v| v.scalar_text()).as_deref(), Some("reflex"));
+        let off_reloaded = LmbDocument::from_file_text(&off_migrated.to_toml());
+        assert_eq!(read_menu_values(&off_reloaded).get("frame_warp"), None);
+        assert!(!build_startup_plan(&off_reloaded, false)
+            .menu_vars
+            .iter()
+            .any(|(k, v)| *k == "LARP_FRAME_WARP" && v == "on"));
+
+        // Toggling Frame Warp off while already on reflex_boost/off preserves that mode.
+        let mut boost = LmbDocument::parse("[graphics]\nlatency_mode = \"reflex_boost\"\n");
+        set_menu_value(&mut boost, "frame_warp", Some(""));
+        assert_eq!(boost.get_str("graphics", "latency_mode").as_deref(), Some("reflex_boost"));
     }
 }
