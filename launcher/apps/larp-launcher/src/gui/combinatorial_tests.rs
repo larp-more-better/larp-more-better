@@ -142,7 +142,7 @@ fn all_registry_rows_keep_their_canonical_locations_defaults_and_domains() -> Re
     let mut a = app(dir.path())?;
     let default = LmbDoc::new();
     assert!(ROW + ROWS.len() as u32 <= TITLE);
-    assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
+    assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len() + larp_settings_core::keybinds::BINDINGS.len());
     for def in REGISTRY {
         let row = ROWS.iter().enumerate().find(|(_, row)| {
             matches!(row.source, SearchHit::Setting(candidate) if candidate.id == def.id)
@@ -815,7 +815,7 @@ fn beer_rr_sits_beside_ray_reconstruction_on_the_graphics_page_and_is_searchable
     let mut a = app(dir.path())?;
     let idx = key("rr_raw");
     assert_eq!(idx, key("ray_reconstruction") + 1);
-    assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len());
+    assert_eq!(ROWS.len(), REGISTRY.len() + RAW_BLOCK_REGISTRY.len() + larp_settings_core::keybinds::BINDINGS.len());
 
     a.goto(Page::Graphics);
     let shown = a.items();

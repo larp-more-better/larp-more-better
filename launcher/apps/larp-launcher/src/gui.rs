@@ -131,7 +131,7 @@ const MOD_OPEN_ROOT: u32 = 91;
 const MOD_CLEAN_LAUNCH: u32 = 92;
 const MOD_FILTER_BASE: u32 = 93;
 const ROW: u32 = 100;
-const TITLE: u32 = 300;
+const TITLE: u32 = 450;
 const RESTORE: u32 = 500;
 const PAGE_SIZE: usize = 7;
 const GUARD: u32 = 600;
@@ -1293,7 +1293,7 @@ impl AppState {
     fn overridden(&self, i: usize) -> bool {
         match ROWS[i].source {
             SearchHit::Setting(def) => frontier::override_for(def, &self.cfg.overrides).is_some(),
-            SearchHit::RawBlock(_) => false,
+            SearchHit::RawBlock(_) | SearchHit::Binding(_) => false,
         }
     }
     fn enabled(&self, i: usize) -> bool {
@@ -1418,6 +1418,7 @@ impl AppState {
                             || matches.iter().any(|hit| match (*hit, row.source) {
                                 (SearchHit::Setting(a), SearchHit::Setting(b)) => a.id == b.id,
                                 (SearchHit::RawBlock(a), SearchHit::RawBlock(b)) => a.key == b.key,
+                                (SearchHit::Binding(a), SearchHit::Binding(b)) => a.key == b.key,
                                 _ => false,
                             }))
                 })

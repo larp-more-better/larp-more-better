@@ -125,6 +125,12 @@ fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u6
 }
 
 fn should_bypass_auto_center() -> bool {
+    // GTA V mouse flight: while Mouse1 is held the chase camera always swings
+    // back behind the aircraft, whatever the vehicle auto-center setting says
+    // (the mouse is steering the plane, not the camera).
+    if crate::modules::gameinput::mouse::gta5_mouse_flight_engaged() {
+        return false;
+    }
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
     should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
 }

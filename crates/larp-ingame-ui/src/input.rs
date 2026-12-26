@@ -51,6 +51,24 @@ impl Key {
             Key::Other(code) => NAMED_KEYS + code as usize,
         }
     }
+
+    /// Win32 virtual-key code for the in-game key-binding capture.
+    pub fn vk(self) -> u8 {
+        match self {
+            Key::F9 => 0x78,
+            Key::F10 | Key::ShiftF10 => 0x79,
+            Key::Up => 0x26,
+            Key::Down => 0x28,
+            Key::Left => 0x25,
+            Key::Right => 0x27,
+            Key::Enter => 0x0D,
+            Key::Escape => 0x1B,
+            Key::Tab | Key::BackTab => 0x09,
+            Key::M => 0x4D,
+            Key::X => 0x58,
+            Key::Other(code) => code,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,6 +225,12 @@ pub enum Action {
     Device(Device),
     Search,
     Type(u8),
+    /// Key captured while the Key bindings editor waits for a new key (Win32 VK).
+    CaptureKey(u8),
+    /// Esc during key capture: leave capture mode without changing the binding.
+    CancelCapture,
+    /// Backspace on a focused binding row: clear it to `none`.
+    ClearBinding,
 }
 
 /// The backspace byte [`Action::Type`] carries to remove the query's last character.
@@ -297,6 +321,10 @@ pub struct RouteCtx {
     pub sheet_open: bool,
     pub pause: GamePauseState,
     pub searching: bool,
+    /// The in-game Key bindings editor is waiting for the new key.
+    pub capturing: bool,
+    /// The in-game Key bindings editor is open (for Backspace = clear).
+    pub keybinds_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,6 +703,14 @@ impl InputController {
     }
 
     fn press_key(&mut self, key: Key, t: f64, ctx: RouteCtx, out: &mut Actions) -> Verdict {
+        if ctx.capturing {
+            if key == Key::Escape {
+                out.push(Action::CancelCapture);
+            } else {
+                out.push(Action::CaptureKey(key.vk()));
+            }
+            return Verdict::Consume;
+        }
         match key {
             Key::F9 => {
                 out.push(Action::CycleHud);
@@ -688,6 +724,10 @@ impl InputController {
         }
         if !ctx.sheet_open {
             return Verdict::Pass;
+        }
+        if ctx.keybinds_open && key == Key::Other(0x08) {
+            out.push(Action::ClearBinding);
+            return Verdict::Consume;
         }
         if ctx.searching
             && let Some(c) = typed(key)
@@ -910,16 +950,22 @@ mod tests {
         sheet_open: false,
         pause: GamePauseState::Playing,
         searching: false,
+        capturing: false,
+        keybinds_open: false,
     };
     const OPEN: RouteCtx = RouteCtx {
         sheet_open: true,
         pause: GamePauseState::Playing,
         searching: false,
+        capturing: false,
+        keybinds_open: false,
     };
     const PAUSED: RouteCtx = RouteCtx {
         sheet_open: false,
         pause: GamePauseState::NativePauseMenu,
         searching: false,
+        capturing: false,
+        keybinds_open: false,
     };
 
     fn pad(t: f64, button: PadButton, down: bool) -> InputEvent {
@@ -1244,6 +1290,8 @@ mod tests {
                 sheet_open: false,
                 pause,
                 searching: false,
+                capturing: false,
+                keybinds_open: false,
             };
             let mut c = InputController::new();
             let (r, a) = c.route(key(0.0, Key::F10, true), ctx);
@@ -1261,6 +1309,27 @@ mod tests {
             assert_eq!(r.verdict, Verdict::Consume);
             assert_eq!(a.as_slice().last(), Some(&Action::CycleHud));
         }
+    }
+
+    #[test]
+    fn key_capture_routes_raw_keys_and_escape_cancels() {
+        let ctx = RouteCtx {
+            sheet_open: true,
+            pause: GamePauseState::Playing,
+            searching: false,
+            capturing: true,
+            keybinds_open: true,
+        };
+        let mut c = InputController::new();
+        let (_, a) = c.route(key(0.0, Key::Other(0x41), true), ctx);
+        assert_eq!(a.as_slice(), &[Action::CaptureKey(0x41)]);
+        let (_, a) = c.route(key(0.01, Key::Enter, true), ctx);
+        assert_eq!(a.as_slice(), &[Action::CaptureKey(0x0D)]);
+        let (_, a) = c.route(key(0.02, Key::Escape, true), ctx);
+        assert_eq!(a.as_slice(), &[Action::CancelCapture]);
+        let open_kb = RouteCtx { capturing: false, ..ctx };
+        let (_, a) = c.route(key(0.03, Key::Other(0x08), true), open_kb);
+        assert_eq!(a.as_slice(), &[Action::ClearBinding]);
     }
 
     #[test]
@@ -1300,6 +1369,8 @@ mod tests {
             sheet_open: false,
             pause: GamePauseState::Cutscene,
             searching: false,
+            capturing: false,
+            keybinds_open: false,
         };
         let mut c = InputController::new();
         let (r, a) = c.route(key(0.0, Key::ShiftF10, true), cutscene);

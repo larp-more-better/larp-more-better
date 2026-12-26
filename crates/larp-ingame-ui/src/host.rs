@@ -87,6 +87,19 @@ pub trait OverlayHost {
         when: When,
     ) -> Result<When, HostError>;
     fn persist_setting(&mut self, id: SettingId, value: u16) -> Result<(), HostError>;
+    /// Current value of one `[controls.bindings]` action for the Key bindings editor.
+    fn key_binding(&self, _key: &str) -> Option<Line<48>> {
+        None
+    }
+    /// Rebind `key` to the virtual-key code `vk` (raw Win32 VK, e.g. 0x41 for A).
+    /// Returns the new display text on success.
+    fn set_key_binding(&mut self, _key: &str, _vk: u16) -> Result<Option<Line<48>>, HostError> {
+        Err(HostError::Unavailable)
+    }
+    /// Clear one binding (writes `none`). Returns the new display text on success.
+    fn clear_key_binding(&mut self, _key: &str) -> Result<Option<Line<48>>, HostError> {
+        Err(HostError::Unavailable)
+    }
     fn undo_last(&mut self, restored: &[(SettingId, u16)]);
     fn current_display_info(&self) -> DisplayInfo;
     fn trigger_toast(&mut self, kind: ToastKind);

@@ -2582,6 +2582,12 @@ pub fn read_controls_entries(doc: &LmbDocument) -> (BTreeMap<String, String>, BT
     if let Some(b) = doc.get_bool("controls", "shift_sprint_toggle") {
         controls.insert("shift_sprint_toggle".to_owned(), if b { "1" } else { "0" }.to_owned());
     }
+    if let Some(s) = doc.get_str("controls", "flight_mouse") {
+        let t = s.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            controls.insert("flight_mouse".to_owned(), t);
+        }
+    }
     for (k, v) in doc.section_entries("controls.bindings") {
         if let Some(s) = v.as_str() {
             bindings.insert(k.to_owned(), s);
@@ -2667,9 +2673,74 @@ pub fn set_control_entry(doc: &mut LmbDocument, key: &str, value: Option<&str>) 
     }
 }
 
+/// Writes one canonical key binding to `[controls.bindings]`, removing case-insensitive
+/// shadowing aliases of that action and stamping `preset = "custom"` / `bindings_rev = 2`
+/// so the value wins in `parse_lmb_controls_doc` and survives launcher / F10 saves.
+pub fn set_control_binding_doc(
+    doc: &mut LmbDocument,
+    def: &larp_settings_core::keybinds::BindDef,
+    value: Option<&str>,
+) {
+    let strikes = |k: &str| -> bool {
+        k.eq_ignore_ascii_case(def.key)
+            || def.aliases.iter().any(|a| k.eq_ignore_ascii_case(a))
+    };
+    let doomed: Vec<String> = doc
+        .section_entries("controls.bindings")
+        .into_iter()
+        .map(|(k, _)| k.to_owned())
+        .filter(|k| strikes(k))
+        .collect();
+    for k in doomed {
+        doc.remove("controls.bindings", &k);
+    }
+    let text = value
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.split(',')
+                .map(|part| part.trim().to_ascii_uppercase())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "none".to_owned());
+    doc.set(
+        "controls.bindings",
+        def.key,
+        LmbValue::Str(text),
+    );
+    doc.set("controls", "preset", LmbValue::Str("custom".to_owned()));
+    doc.set("controls", "bindings_rev", LmbValue::Int(2));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f10_key_binding_edit_strips_legacy_alias_and_round_trips() {
+        let mut doc = LmbDocument::parse(
+            "[controls]\npreset = \"custom\"\n[controls.bindings]\nA = \"Shift, Enter\"\nlook_behind = \"C\"\n",
+        );
+        let def = larp_settings_core::keybinds::find("sprint").expect("sprint binding");
+        set_control_binding_doc(&mut doc, def, Some("Shift"));
+        let text = doc.to_file_text();
+        let back = LmbDocument::parse(&text);
+        let (_, bindings) = read_controls_entries(&back);
+        assert_eq!(bindings.get("sprint").map(String::as_str), Some("SHIFT"), "{text}");
+        assert!(!bindings.contains_key("A") && !bindings.contains_key("a"), "{text}");
+        assert_eq!(back.get_str("controls", "preset").as_deref(), Some("custom"));
+        assert_eq!(back.get_i64("controls", "bindings_rev"), Some(2));
+        let snapshot = back.canonical_doc();
+        let look = larp_settings_core::keybinds::find("look_behind").expect("look_behind binding");
+        assert_eq!(larp_settings_core::keybinds::effective(&snapshot, look), "C");
+        let mut doc = back;
+        set_control_binding_doc(&mut doc, def, None);
+        let (_, bindings) = read_controls_entries(&doc);
+        assert_eq!(bindings.get("sprint").map(String::as_str), Some("none"));
+    }
 
     #[test]
     fn dlss_auto_leaves_startup_unset_and_preset_m_stays_explicit() {

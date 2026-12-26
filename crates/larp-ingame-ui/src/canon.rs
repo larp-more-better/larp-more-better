@@ -32,7 +32,8 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::Resolution => Some(&Canon { section: "display", key: "resolution", tokens: &["match_monitor", "5120x2160", "3840x2160", "5120x1440", "3840x1600", "3440x1440", "2560x1600", "2560x1440", "2560x1080", "1920x1200", "1920x1080", "1664x936", "1280x720"] }),
         SettingId::Vsync => Some(&Canon { section: "display", key: "vsync", tokens: &["off", "on"] }),
         SettingId::RtGiUltra => Some(&Canon { section: "graphics", key: "rt_gi_ultra", tokens: &["off", "on"] }),
-        SettingId::ControlPreset => Some(&Canon { section: "controls", key: "preset", tokens: &["default", "vodka", "classic", "custom"] }),
+        SettingId::ControlPreset => Some(&Canon { section: "controls", key: "preset", tokens: &["default", "vodka", "classic", "legacy", "custom"] }),
+        SettingId::FlightMouse => Some(&Canon { section: "controls", key: "flight_mouse", tokens: &["off", "stick", "plane"] }),
         SettingId::FirstPerson => Some(&Canon { section: "controls", key: "first_person", tokens: &["off", "on"] }),
         SettingId::TouchpadMap => Some(&Canon { section: "controls", key: "ds_touchpad_map", tokens: &["off", "on"] }),
         SettingId::PadFirstPerson => Some(&Canon { section: "controls", key: "pad_first_person", tokens: &["off", "square_dpad_down", "stick_clicks", "steam_grip"] }),
@@ -187,12 +188,13 @@ mod tests {
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
     const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
-    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
+    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 6] = [
         SettingId::LookSensitivity,
         SettingId::InvertY,
         SettingId::WheelInvert,
         SettingId::VehicleAutoCenter,
         SettingId::RawTweaks,
+        SettingId::KeyBindings,
     ];
 
     fn takes(when: Core) -> When {
@@ -334,6 +336,7 @@ mod tests {
         let tier = |hit: &SearchHit| match hit {
             SearchHit::Setting(def) => def.tier,
             SearchHit::RawBlock(_) => Tier::RawBlock,
+            SearchHit::Binding(_) => Tier::Standard,
         };
         for wanted in [Tier::Standard, Tier::Experimental, Tier::RawBlock] {
             assert!(hits.iter().any(|hit| tier(hit) == wanted), "{wanted:?}");
@@ -343,6 +346,7 @@ mod tests {
             let (section, key) = match hit {
                 SearchHit::Setting(def) => (def.section, def.key),
                 SearchHit::RawBlock(raw) => ("raw_block", raw.key),
+                SearchHit::Binding(def) => ("controls.bindings", def.key),
             };
             if NOT_A_ROW_OF_ITS_OWN.contains(&(section, key)) {
                 continue;
