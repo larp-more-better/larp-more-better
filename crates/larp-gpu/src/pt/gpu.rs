@@ -497,7 +497,7 @@ pub(super) struct Counted {
     words: *mut u8,
     counters: ID3D12Resource,
     readback: Option<(ID3D12Resource, *const u8)>,
-    state: Mutex<(Use, u64)>,
+    state: Mutex<(Use, Option<u64>)>,
     sample: Option<Mutex<Option<super::Packed53Context>>>,
 }
 
@@ -604,6 +604,7 @@ pub(super) struct Slot {
     shown_views: Mutex<Option<ID3D12DescriptorHeap>>,
     /// Cached persistent Identity views for this slot (zero per-dispatch `Create*View`).
     identity_handles: Mutex<Option<Arc<PtIdentityHandles>>>,
+    direct_handles: Mutex<Option<Arc<PtIdentityHandles>>>,
     /// Lazy diagnostic & scene metadata buffers (allocated ONLY when hit-probe or real-bounce is active).
     diag: Mutex<Option<Arc<DiagBuffers>>>,
     pub(super) counted: Arc<Counted>,
@@ -654,7 +655,7 @@ impl Counted {
                 .uav_buffer(Pool::Sharpen, bytes)
                 .ok_or("no counter buffer")?,
             readback: readback.map(|(buffer, data)| (buffer, data.cast_const())),
-            state: Mutex::new((Use::Idle, 0)),
+            state: Mutex::new((Use::Idle, None)),
             sample: telemetry.then(|| Mutex::new(None)),
         })
     }
@@ -747,8 +748,9 @@ impl Counted {
             return None;
         }
         state.0 = Use::Idle;
+        let epoch = state.1?;
         self.finish_packed53_sample();
-        if state.1 != crate::diag_counters::epoch() {
+        if epoch != crate::diag_counters::epoch() {
             return None;
         }
         self.counts()
@@ -768,6 +770,10 @@ impl Counted {
     }
 
     pub(super) fn lend_at(self: &Arc<Self>, list: &HostList, epoch: u64) {
+        self.lend_with_epoch(list, Some(epoch));
+    }
+
+    fn lend_with_epoch(self: &Arc<Self>, list: &HostList, epoch: Option<u64>) {
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (Use::Pending, epoch);
         let submission = Submission(self.clone());
         list.after_signal(move |fence| submission.sent(fence));
@@ -894,6 +900,7 @@ impl Slot {
             output,
             shown_views: Mutex::new(None),
             identity_handles: Mutex::new(None),
+            direct_handles: Mutex::new(None),
             diag: Mutex::new(None),
             counted: Arc::new(Counted::new_with_sample(host, reads_back, telemetry)?),
         })
@@ -927,7 +934,7 @@ impl Slot {
         reads: [Source<'_>; OUTPUT],
         sun: Option<&mut SunRecords>,
     ) -> Option<[D3D12_GPU_DESCRIPTOR_HANDLE; HANDLES]> {
-        if let Some(handles) = self.try_bind_identity_views(host, list, reads, sun) {
+        if let Some(handles) = self.try_bind_identity_views(host, list, reads, sun, None) {
             return Some(handles);
         }
         self.bind_own_views(list.list(), reads)
@@ -939,6 +946,7 @@ impl Slot {
         list: &HostList,
         reads: [Source<'_>; OUTPUT],
         sun: Option<&mut SunRecords>,
+        direct: Option<&ID3D12Resource>,
     ) -> Option<[D3D12_GPU_DESCRIPTOR_HANDLE; HANDLES]> {
         crate::descriptor::with_identity_heap(|pc| {
             // Reclaim completed retired slots at most once per frame (non-blocking).
@@ -954,13 +962,23 @@ impl Slot {
             let extents = reads.map(|r| resource_extent(r.resource));
 
             // Fast path: reuse cached persistent handles with zero Create*View calls.
-            let cached = self
-                .identity_handles
+            let cache = if direct.is_some() {
+                &self.direct_handles
+            } else {
+                &self.identity_handles
+            };
+            let matches_output = |set: &PtIdentityHandles| {
+                direct.is_none_or(|out| {
+                    set.output
+                        .matches(out, Lane::Indirect.format(), self.output.size)
+                })
+            };
+            let cached = cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let handles = if let Some(ref existing) = cached
-                && existing.heap_epoch == epoch
+                && existing.heap_epoch == epoch && matches_output(existing)
                 && existing
                     .reads
                     .iter()
@@ -971,7 +989,34 @@ impl Slot {
             } else {
                 // Slow path (first use, resize, resource rotation, or heap epoch change):
                 // Prepare replacements first; roll back any partial batch on exhaustion.
-                let output_view = self.output.ensure_identity_uav(pc).ok()?;
+                let output_view = if let Some(out) = direct {
+                    if let Some(hit) = cached
+                        .as_ref()
+                        .filter(|set| set.heap_epoch == epoch && matches_output(set))
+                    {
+                        Arc::clone(&hit.output)
+                    } else {
+                        let fmt = Lane::Indirect.format();
+                        let handle = pc
+                            .alloc_pt_view(ViewKind::UavTex2D, |cpu| {
+                                write_uav(&self.output.device, out, fmt, cpu);
+                            })
+                            .ok()?;
+                        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                            ptr: pc.gpu_handle(handle.index()),
+                        };
+                        Arc::new(PtIdentityView::new(
+                            handle,
+                            gpu,
+                            out.clone(),
+                            fmt,
+                            self.output.size,
+                            pc.shared_pool_arc(),
+                        ))
+                    }
+                } else {
+                    self.output.ensure_identity_uav(pc).ok()?
+                };
                 let mut next_reads: Vec<Arc<PtIdentityView>> = Vec::with_capacity(OUTPUT);
                 let mut newly_allocated: Vec<Arc<PtIdentityView>> = Vec::new();
                 for (i, read) in reads.iter().enumerate() {
@@ -1023,8 +1068,7 @@ impl Slot {
                     output: output_view,
                 });
                 let old = {
-                    let mut guard = self
-                        .identity_handles
+                    let mut guard = cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     guard.replace(Arc::clone(&next))
@@ -1060,6 +1104,32 @@ impl Slot {
         list: &ID3D12GraphicsCommandList,
         reads: [Source<'_>; OUTPUT],
     ) -> Option<[D3D12_GPU_DESCRIPTOR_HANDLE; HANDLES]> {
+        self.bind_private_output(list, reads, self.texture())
+    }
+
+    pub(super) fn bind_direct(
+        &self,
+        host: &Host,
+        list: &HostList,
+        reads: [Source<'_>; OUTPUT],
+        out: &ID3D12Resource,
+    ) -> Option<[D3D12_GPU_DESCRIPTOR_HANDLE; HANDLES]> {
+        if self.output.lane != Lane::Indirect
+            || reads.iter().any(|r| r.resource == out)
+            || resource_extent(out) != self.output.size
+        {
+            return None;
+        }
+        self.try_bind_identity_views(host, list, reads, None, Some(out))
+            .or_else(|| self.bind_private_output(list.list(), reads, out))
+    }
+
+    fn bind_private_output(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        reads: [Source<'_>; OUTPUT],
+        out: &ID3D12Resource,
+    ) -> Option<[D3D12_GPU_DESCRIPTOR_HANDLE; HANDLES]> {
         let heap = {
             let mut guard = self.shown_views.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -1085,7 +1155,7 @@ impl Slot {
         }
         write_uav(
             device,
-            self.texture(),
+            out,
             self.output.lane.format(),
             handle_at(device, &heap, OUTPUT),
         );
@@ -1140,6 +1210,12 @@ impl Slot {
     pub(super) fn read_diag_if_present(&self) -> Option<[u32; super::scene::PT_DIAG_WORDS]> {
         let guard = self.diag.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().and_then(|d| d.read_diag())
+    }
+
+    pub(super) fn lend_screen(self: &Arc<Self>, list: &HostList) {
+        // Keep the slot fenced but never map stale stats from its previous use.
+        list.hold(Box::new(self.clone()));
+        self.counted.lend_with_epoch(list, None);
     }
 
     pub(super) fn lend(self: &Arc<Self>, list: &HostList) {
@@ -1405,6 +1481,16 @@ impl Dispatch<'_> {
     }
 
     pub(super) fn encode(&self, list: &HostList) {
+        self.encode_output(list, false, true);
+    }
+
+    pub(super) fn encode_screen(&self, list: &HostList, direct: bool) {
+        debug_assert_eq!(self.scene.near, 0);
+        self.encode_output(list, direct, false);
+    }
+
+    fn encode_output(&self, list: &HostList, direct: bool, counted: bool) {
+        debug_assert!((!direct && counted) || self.slot.output.lane == Lane::Indirect);
         self.scene.trace_after_builds(list);
         let slot = self.slot;
         let list = list.list();
@@ -1423,13 +1509,22 @@ impl Dispatch<'_> {
             words[51..53].copy_from_slice(&live.planar_bytes);
         }
         slot.counted.put(&words);
-        slot.counted.clear(list);
+        if counted {
+            slot.counted.clear(list);
+        }
         unsafe {
-            list.ResourceBarrier(&[transition(slot.texture(), READ, uav)]);
+            if !direct {
+                list.ResourceBarrier(&[transition(slot.texture(), READ, uav)]);
+            }
             list.SetComputeRootSignature(root);
             list.SetPipelineState(pso);
             list.SetComputeRootConstantBufferView(0, slot.counted.constants());
-            let [near, far] = self.scene.root_addresses();
+            let [near, far] = if counted {
+                self.scene.root_addresses()
+            } else {
+                // Screen AO never reads either scene SRV. Root descriptors must be non-null.
+                [slot.counted.constants(); 2]
+            };
             list.SetComputeRootShaderResourceView(1, near);
             list.SetComputeRootShaderResourceView(2, far);
             list.SetComputeRootUnorderedAccessView(3, slot.counted.counters());
@@ -1467,9 +1562,13 @@ impl Dispatch<'_> {
                 }
             }
             list.Dispatch(self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1);
-            list.ResourceBarrier(&[transition(slot.texture(), uav, READ)]);
+            if !direct {
+                list.ResourceBarrier(&[transition(slot.texture(), uav, READ)]);
+            }
         }
-        slot.counted.copy(list);
+        if counted {
+            slot.counted.copy(list);
+        }
     }
 }
 

@@ -2948,6 +2948,21 @@ impl Drop for DirectUavRestore<'_> {
     }
 }
 
+// Borrow the eligible destination for descriptor preparation without consuming
+// the direct pass. Call direct_light_output only after binding succeeds.
+pub(crate) fn direct_light_candidate() -> Option<(ID3D12Resource, DXGI_FORMAT)> {
+    let ptr = DIRECT_LIGHT_OUTPUT.get()?;
+    // SAFETY: the thread-local pointer lives inside DirectOutputScope. Return
+    // an owned COM reference, never a borrow across the recording callback.
+    unsafe {
+        let slot = &*ptr;
+        if slot.used {
+            return None;
+        }
+        Some(((*slot.resource).clone(), slot.format))
+    }
+}
+
 pub(crate) fn direct_light_output<R>(
     list: &HostList,
     run: impl FnOnce(&ID3D12Resource, DXGI_FORMAT) -> R,
@@ -5515,4 +5530,37 @@ void test_guard() {
         t.submitted_hit(HitOp::Pt);
         assert_eq!(eval(&mut t), Some(false));
     }
+}
+
+#[cfg(all(test, screen_ao_shader))]
+pub(crate) fn test_direct_output<T>(
+    target: &ID3D12Resource,
+    output_format: DXGI_FORMAT,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    let layout = barriers::LAYOUT_SHADER_RESOURCE;
+    let [mut to_uav, mut back_uav] = barriers::around(
+        target,
+        [0, 1, 0, 1, 0, 1],
+        layout,
+        barriers::ACCESS_SHADER_RESOURCE,
+    );
+    to_uav.sync[1] = barriers::SYNC_COMPUTE_SHADING;
+    to_uav.access[1] = barriers::ACCESS_UNORDERED_ACCESS;
+    to_uav.layout[1] = barriers::LAYOUT_UNORDERED_ACCESS;
+    back_uav.sync[0] = barriers::SYNC_COMPUTE_SHADING;
+    back_uav.access[0] = barriers::ACCESS_UNORDERED_ACCESS;
+    back_uav.layout[0] = barriers::LAYOUT_UNORDERED_ACCESS;
+    let mut direct_slot = DirectOutputSlot {
+        resource: target as *const ID3D12Resource,
+        format: output_format,
+        to_uav,
+        back: back_uav,
+        used: false,
+    };
+    let value = {
+        let _scope = DirectOutputScope::push(Some(&raw mut direct_slot));
+        run()
+    };
+    (value, direct_slot.used)
 }
