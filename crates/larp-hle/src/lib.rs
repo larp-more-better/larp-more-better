@@ -43,6 +43,7 @@ pub mod recguard;
 pub mod runtime;
 pub mod scriptevents;
 pub mod mapmouse;
+pub mod minigame_stick;
 pub mod native_pause;
 pub mod hal_bridge;
 pub mod settings;

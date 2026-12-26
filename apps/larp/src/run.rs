@@ -567,6 +567,7 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    larp_hle::minigame_stick::install(&hash, image.base());
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };

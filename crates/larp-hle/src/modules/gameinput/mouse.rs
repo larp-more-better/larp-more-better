@@ -5523,6 +5523,10 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+fn minigame_holds_right_stick(key_held: bool, minigame: bool, in_play: bool) -> bool {
+    key_held || (minigame && in_play)
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     if !mnk_enabled() {
@@ -5567,7 +5571,12 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let right_drag_held = drag_ok
+        && minigame_holds_right_stick(
+            any_bound_vk_held(keys, mb, &cfg.right_drag_vks),
+            crate::minigame_stick::active(),
+            captured && !ui_or_wheel,
+        );
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -7056,6 +7065,14 @@ mod tests {
         assert!((o.0 - o.1).abs() < 1e-6 && o.0.hypot(o.1) > DRAG_DEAD_ZONE);
         let full = drag_output((1.0, 0.0));
         assert!((full.0 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_minigame_holds_the_right_stick_without_a_key_only_in_play() {
+        assert!(minigame_holds_right_stick(false, true, true));
+        assert!(!minigame_holds_right_stick(false, true, false));
+        assert!(!minigame_holds_right_stick(false, false, true));
+        assert!(minigame_holds_right_stick(true, false, false));
     }
 
     #[test]
