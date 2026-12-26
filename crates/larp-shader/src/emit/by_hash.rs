@@ -63,18 +63,52 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// More rules like [`CODE`]'s, only for a Radeon host.
+///
+/// The sun-shadow depth pass `2f03a2df10503cef` packs two 4-bit values into the tile flags that the
+/// tile classifier `9991e29feaa26e3e` reads: `s8 | (s20 << 4)`. Both are at most 15, so masking `s20`
+/// before `s_load_dwordx8 s[16:23]` (0x1334) replaces it, and adding instead of or-ing, gives the
+/// same flags. On Radeon the title's form is reported to give wrong flags. From vodka v0.9.0,
+/// there from @frizzynero's Whiskey v0.1.1 (GPL-3.0).
+const AMD_CODE: &[Code] = &[
+    Code {
+        len: SUN_TILES.0,
+        fnv: SUN_TILES.1,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15 (s_lshl_b32 s9, s20, 4 in the title's code)
+        every_host: true,
+    },
+    Code {
+        len: SUN_TILES.0,
+        fnv: SUN_TILES.1,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8 (s_or_b32 s46, s8, s9 in the title's code)
+        every_host: true,
+    },
+];
+
+/// The code length and [`code_key`] of `2f03a2df10503cef`.
+const SUN_TILES: (usize, u64) = (7424, 0x7c6d_ae8c_1b0c_607b);
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] (and [`AMD_CODE`]) for a program's GFX10 code as stored, on this host, in
+/// the tables' order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    rules_for_key(code.len(), code_key(code))
+}
+
+fn rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    let amd: &[Code] = if super::host_is_amd() { AMD_CODE } else { &[] };
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
+        .chain(amd)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -2329,6 +2363,26 @@ mod water_fallback_tests {
             UsedResource { dwords: 4, ..id },
         ] {
             assert_eq!(water_ray_view(color, 4, &[wrong]), None);
+        }
+    }
+
+    #[test]
+    fn sun_tile_flags_are_packed_the_same_way_only_on_amd() {
+        let rules_on = |amd| {
+            let was = crate::emit::lower::TEST_HOST_AMD.replace(Some(amd));
+            let rules: Vec<&Code> = rules_for_key(SUN_TILES.0, SUN_TILES.1).collect();
+            crate::emit::lower::TEST_HOST_AMD.set(was);
+            rules
+        };
+        assert!(rules_on(false).is_empty());
+        let rules = rules_on(true);
+        assert_eq!(rules.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(), [(0x1330, 0x1334), (0x1354, 0x1358)]);
+        let end = [0xBF81_0000]; // s_endpgm
+        let code: Vec<u8> = rules.iter().flat_map(|r| r.words).chain(&end).flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        assert_eq!(text, ["s_and_b32 s9, s20, 15", "s_lshl4_add_u32 s46, s9, s8", "s_endpgm"]);
+        for (low, high) in (0..16u32).flat_map(|low| (0..16u32).map(move |high| (low, high))) {
+            assert_eq!(((high & 15) << 4) + low, low | (high << 4));
         }
     }
 
