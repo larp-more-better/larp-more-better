@@ -13,71 +13,145 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct Space {
+struct FreePool {
     /// Coalesced, disjoint, non-empty free intervals: `start_dword -> len_dwords`.
     free: BTreeMap<u32, u32>,
-    /// Secondary size index `(len_dwords, start_dword)` for fast best-fit lookup.
+    /// Secondary size index `(len_dwords, start_dword)` for O(log N) best-fit lookup.
     by_size: BTreeSet<(u32, u32)>,
-    end: u32,
-    high_water: u32,
-    live: u32,
 }
 
-impl Space {
-    fn insert_free(&mut self, start: u32, len: u32) {
+impl FreePool {
+    fn insert(&mut self, start: u32, len: u32) {
         self.free.insert(start, len);
         self.by_size.insert((len, start));
     }
 
-    fn remove_free(&mut self, start: u32, len: u32) {
+    fn remove(&mut self, start: u32, len: u32) {
         let removed = self.free.remove(&start);
         debug_assert_eq!(removed, Some(len));
         let removed_idx = self.by_size.remove(&(len, start));
         debug_assert!(removed_idx);
     }
 
-    fn alloc(&mut self, dwords: u32, most: u32) -> Option<u32> {
-        let found = self
+    fn take_best_below(&mut self, dwords: u32, most: u32) -> Option<u32> {
+        let (avail, start) = self
             .by_size
             .range((dwords, 0)..)
             .copied()
-            .find(|&(_, start)| start.checked_add(dwords).is_some_and(|end| end <= most));
-        let dword = if let Some((avail, start)) = found {
-            self.remove_free(start, avail);
-            if avail > dwords {
-                self.insert_free(start + dwords, avail - dwords);
-            }
-            start
-        } else {
-            let dword = self.end;
-            let end = dword.checked_add(dwords).filter(|&end| end <= most)?;
-            self.end = end;
-            self.high_water = self.high_water.max(end);
-            dword
-        };
-        self.live += dwords;
-        Some(dword)
+            .find(|&(_, start)| start.checked_add(dwords).is_some_and(|end| end <= most))?;
+        self.remove(start, avail);
+        if avail > dwords {
+            self.insert(start + dwords, avail - dwords);
+        }
+        Some(start)
     }
 
-    fn release(&mut self, mut start: u32, released: u32) {
-        let mut len = released;
+    fn take_best_top(&mut self, dwords: u32) -> Option<u32> {
+        let (avail, start) = self.by_size.range((dwords, 0)..).next().copied()?;
+        self.remove(start, avail);
+        let taken = start + (avail - dwords);
+        if avail > dwords {
+            self.insert(start, avail - dwords);
+        }
+        Some(taken)
+    }
+
+    fn coalesce(&mut self, mut start: u32, mut len: u32) -> (u32, u32) {
         if let Some((&prev_start, &prev_len)) = self.free.range(..start).next_back()
             && prev_start.checked_add(prev_len) == Some(start)
         {
-            self.remove_free(prev_start, prev_len);
+            self.remove(prev_start, prev_len);
             start = prev_start;
             len += prev_len;
         }
         if let Some(end) = start.checked_add(len)
             && let Some(&next_len) = self.free.get(&end)
         {
-            self.remove_free(end, next_len);
+            self.remove(end, next_len);
             len += next_len;
         }
-        if start.checked_add(len) == Some(self.end) {
-            self.end = start.max(CLASS_DWORDS);
+        (start, len)
+    }
+}
+
+/// Two-ended coalescing allocator inside `[CLASS_DWORDS .. cap)`.
+///
+/// Transient emit pages (`reserve_list`) grow upward from the bottom while
+/// persistent records (`publish` / `PcListRecords`) grow downward from the top,
+/// so long-lived small records never pin or shatter freed 1 MiB emit pages.
+#[derive(Default)]
+struct Space {
+    bottom: FreePool,
+    top: FreePool,
+    bottom_end: u32,
+    top_start: u32,
+    cap: u32,
+    high_water: u32,
+    live: u32,
+}
+
+impl Space {
+    fn new(cap: u32) -> Self {
+        Self {
+            bottom: FreePool::default(),
+            top: FreePool::default(),
+            bottom_end: CLASS_DWORDS,
+            top_start: cap,
+            cap,
+            high_water: CLASS_DWORDS,
+            live: 0,
+        }
+    }
+
+    fn update_high_water(&mut self) {
+        let used = self.bottom_end + (self.cap - self.top_start);
+        self.high_water = self.high_water.max(used);
+    }
+
+    fn alloc_bottom(&mut self, dwords: u32, most: u32) -> Option<u32> {
+        let limit = most.min(self.top_start);
+        let dword = if let Some(reused) = self.bottom.take_best_below(dwords, limit) {
+            reused
         } else {
-            self.insert_free(start, len);
+            let dword = self.bottom_end;
+            let end = dword.checked_add(dwords).filter(|&end| end <= limit)?;
+            self.bottom_end = end;
+            self.update_high_water();
+            dword
+        };
+        self.live += dwords;
+        Some(dword)
+    }
+
+    fn alloc_top(&mut self, dwords: u32) -> Option<u32> {
+        let dword = if let Some(reused) = self.top.take_best_top(dwords) {
+            reused
+        } else {
+            let start = self.top_start.checked_sub(dwords).filter(|&start| start >= self.bottom_end)?;
+            self.top_start = start;
+            self.update_high_water();
+            start
+        };
+        self.live += dwords;
+        Some(dword)
+    }
+
+    fn release_bottom(&mut self, start: u32, released: u32) {
+        let (m_start, m_len) = self.bottom.coalesce(start, released);
+        if m_start.checked_add(m_len) == Some(self.bottom_end) {
+            self.bottom_end = m_start.max(CLASS_DWORDS);
+        } else {
+            self.bottom.insert(m_start, m_len);
+        }
+        self.live -= released;
+    }
+
+    fn release_top(&mut self, start: u32, released: u32) {
+        let (m_start, m_len) = self.top.coalesce(start, released);
+        if m_start == self.top_start {
+            self.top_start = m_start + m_len;
+        } else {
+            self.top.insert(m_start, m_len);
         }
         self.live -= released;
     }
@@ -109,7 +183,7 @@ impl PcMaterialRecords {
     pub(crate) unsafe fn over_card(
         card: *mut u32, gpu: u64, dwords: u32, memory: Box<dyn Any + Send + Sync>,
     ) -> Arc<Self> {
-        let space = Mutex::new(Space { end: CLASS_DWORDS, high_water: CLASS_DWORDS, ..Space::default() });
+        let space = Mutex::new(Space::new(dwords));
         Arc::new(Self { card, gpu, dwords, space, refused: AtomicU64::new(0), _memory: memory })
     }
 
@@ -128,11 +202,11 @@ impl PcMaterialRecords {
     }
 
     fn room(self: &Arc<Self>, len: usize) -> Option<Arc<RecordRoom>> {
-        self.room_within(len, self.dwords)
+        self.room_from(len, self.dwords, true)
     }
 
-    fn room_within(self: &Arc<Self>, len: usize, most: u32) -> Option<Arc<RecordRoom>> {
-        let room = self.free_room(len, most);
+    fn room_from(self: &Arc<Self>, len: usize, most: u32, from_top: bool) -> Option<Arc<RecordRoom>> {
+        let room = self.free_room(len, most, from_top);
         if room.is_none() {
             self.refuse(len, most);
         }
@@ -156,14 +230,16 @@ impl PcMaterialRecords {
         });
     }
 
-    fn free_room(self: &Arc<Self>, len: usize, most: u32) -> Option<Arc<RecordRoom>> {
+    fn free_room(self: &Arc<Self>, len: usize, most: u32, from_top: bool) -> Option<Arc<RecordRoom>> {
         let (_, dwords) = Self::class_of(len);
-        let dword = self.space().alloc(dwords, most)?;
-        Some(Arc::new(RecordRoom { records: Arc::clone(self), dword, dwords }))
+        let mut space = self.space();
+        let dword = if from_top { space.alloc_top(dwords)? } else { space.alloc_bottom(dwords, most)? };
+        drop(space);
+        Some(Arc::new(RecordRoom { records: Arc::clone(self), dword, dwords, from_top }))
     }
 
     pub(crate) fn reserve_list(self: &Arc<Self>, dwords: u32) -> Option<(Arc<RecordRoom>, super::emit::EmitPage)> {
-        let room = self.room_within(dwords as usize, self.dwords / 4 * 3)?;
+        let room = self.room_from(dwords as usize, self.dwords / 4 * 3, false)?;
         let card = std::ptr::NonNull::new(self.card)?;
         let page = unsafe { super::emit::EmitPage::over(card, self.gpu, room.dword, room.dwords) };
         Some((room, page))
@@ -278,6 +354,7 @@ pub struct RecordRoom {
     records: Arc<PcMaterialRecords>,
     dword: u32,
     dwords: u32,
+    from_top: bool,
 }
 
 impl RecordRoom {
@@ -305,7 +382,12 @@ impl RecordRoom {
 
 impl Drop for RecordRoom {
     fn drop(&mut self) {
-        self.records.space().release(self.dword, self.dwords);
+        let mut space = self.records.space();
+        if self.from_top {
+            space.release_top(self.dword, self.dwords);
+        } else {
+            space.release_bottom(self.dword, self.dwords);
+        }
     }
 }
 
@@ -441,27 +523,57 @@ mod usage_tests {
         const LIST_ROOM: usize = LIST_DWORDS as usize; // 16 KiB
 
         let records = buffer(CAP_DWORDS);
-        let share_dwords = CAP_DWORDS / 4 * 3;
-        // Fill almost the entire 96 MiB share with 16 KiB rooms.
         let mut rooms = Vec::new();
-        while records.live_dwords() + LIST_DWORDS <= share_dwords - CLASS_DWORDS {
-            rooms.push(records.room(LIST_ROOM).expect("fits within 96 MiB share"));
+        // Fill almost the entire buffer from the top with 16 KiB rooms.
+        while records.live_dwords() + LIST_DWORDS <= CAP_DWORDS - CLASS_DWORDS {
+            rooms.push(records.room(LIST_ROOM).expect("fits in buffer"));
         }
-        assert!(records.reserve_list(PAGE_LARGE).is_none(), "share is full");
+        assert!(records.room(PAGE_LARGE as usize).is_none(), "buffer is full");
         let refusals_before = VramSnapshot::of([&records]).refused;
         assert_eq!(refusals_before, 1);
 
-        // Drop a contiguous run of 64 smaller rooms (1 MiB total) in the middle of the buffer.
-        // Without coalescing, the subsequent 1 MiB reserve_list fails permanently even with live < share.
+        // Drop a contiguous run of 64 smaller rooms (1 MiB total) in the middle of the top pool.
         let middle = rooms.len() / 2;
         rooms.drain(middle..middle + 64);
-        assert!(records.live_dwords() + PAGE_LARGE <= share_dwords);
 
-        let (page_room, page) = records.reserve_list(PAGE_LARGE).expect("coalesced smaller rooms satisfy 1 MiB page");
-        assert_eq!(page.left(), PAGE_LARGE);
+        let large_room = records.room(PAGE_LARGE as usize).expect("coalesced smaller rooms satisfy 1 MiB allocation");
+        assert_eq!(large_room.dwords, PAGE_LARGE);
         assert_eq!(VramSnapshot::of([&records]).refused, refusals_before, "no additional refusal");
-        drop((page_room, rooms));
+        drop((large_room, rooms));
         assert_eq!(records.live_dwords(), 0);
+    }
+
+    #[test]
+    fn persistent_records_do_not_fragment_transient_list_pages() {
+        const CAP_DWORDS: u32 = 1 << 25; // 128 MiB
+        const PAGE_LARGE: u32 = 1 << 18; // 1 MiB
+        const SHARE_DWORDS: u32 = CAP_DWORDS / 4 * 3; // 96 MiB
+        let max_pages = (SHARE_DWORDS - CLASS_DWORDS) / PAGE_LARGE;
+
+        let records = buffer(CAP_DWORDS);
+        let mut persistent = Vec::new();
+        // Interleave 1 MiB transient emit pages with long-lived 256 B persistent records.
+        for _ in 0..4 {
+            let mut wave = Vec::new();
+            for _ in 0..32 {
+                let (page_room, _) = records.reserve_list(PAGE_LARGE).expect("transient emit page");
+                wave.push(page_room);
+                persistent.push(records.publish(vec![1; CLASS_DWORDS as usize].into()).expect("persistent record"));
+            }
+            drop(wave);
+        }
+        assert_eq!(VramSnapshot::of([&records]).refused, 0);
+
+        // Every single 1 MiB slot inside the 96 MiB share must remain contiguous and reusable.
+        let full_share: Vec<_> = (0..max_pages)
+            .map(|_| records.reserve_list(PAGE_LARGE).expect("full 96 MiB share stays unfragmented").0)
+            .collect();
+        assert_eq!(VramSnapshot::of([&records]).refused, 0);
+        drop((full_share, persistent));
+        assert_eq!(records.live_dwords(), 0);
+        let space = records.space();
+        assert_eq!((space.bottom_end, space.top_start), (CLASS_DWORDS, CAP_DWORDS));
+        assert!(space.bottom.free.is_empty() && space.top.free.is_empty());
     }
 
     #[test]
@@ -472,24 +584,24 @@ mod usage_tests {
         let b = records.publish(vec![2; CLASS_DWORDS as usize].into()).unwrap();
         assert_eq!(records.usage_bytes(), (6 * class, 5 * class));
 
-        // Free `a` (4 classes) while `b` pins the tail; `a` stays in the free map.
+        // Free `a` (4 classes at the top) while `b` pins `top_start`; `a` stays in the top free map.
         drop(a);
         assert_eq!(records.usage_bytes(), (6 * class, class));
 
-        // Allocate 1 class: splits `a` into [CLASS, 2*CLASS) live and [2*CLASS, 5*CLASS) free (3 classes).
+        // Allocate 1 class: splits `a` [12*CLASS, 16*CLASS) into [15*CLASS, 16*CLASS) live and [12*CLASS, 15*CLASS) free.
         let s1 = records.publish(vec![3; CLASS_DWORDS as usize].into()).unwrap();
         let s2 = records.publish(vec![4; 3 * CLASS_DWORDS as usize].into()).unwrap();
-        assert_eq!(s1.material_id(), CLASS_DWORDS);
-        assert_eq!(s2.material_id(), 2 * CLASS_DWORDS);
+        assert_eq!(s1.material_id(), 15 * CLASS_DWORDS);
+        assert_eq!(s2.material_id(), 12 * CLASS_DWORDS);
         assert_eq!(records.usage_bytes(), (6 * class, 5 * class));
 
-        // Dropping everything shrinks `space.end` back to CLASS_DWORDS while preserving high_water.
+        // Dropping everything shrinks both ends back while preserving high_water.
         drop((s1, s2, b));
         assert_eq!(records.usage_bytes(), (6 * class, 0));
         let space = records.space();
-        assert_eq!(space.end, CLASS_DWORDS);
+        assert_eq!((space.bottom_end, space.top_start), (CLASS_DWORDS, 16 * CLASS_DWORDS));
         assert_eq!(space.high_water, 6 * CLASS_DWORDS);
-        assert!(space.free.is_empty());
-        assert!(space.by_size.is_empty());
+        assert!(space.bottom.free.is_empty() && space.bottom.by_size.is_empty());
+        assert!(space.top.free.is_empty() && space.top.by_size.is_empty());
     }
 }
