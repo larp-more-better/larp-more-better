@@ -51,6 +51,37 @@ fn ray_noise<T: Words>(words: &mut T, x: T::W, y: T::W, frame: T::W, render: T::
     [v[0], v[1]].map(|axis| words.with(LShr, axis, 8))
 }
 
+const DRAW_FRAMES_LOG: u32 = 3;
+const DRAW_STEPS: [u32; 2] = [0xc13f_a9a9, 0x91e1_0da5];
+
+fn draw_shift<T: Words>(words: &mut T, seed: T::W) -> T::W {
+    let cycle = words.with(WordOp::LShr, seed, DRAW_FRAMES_LOG);
+    let [x, y] = DRAW_STEPS.map(|step| {
+        let place = words.with(WordOp::Mul, cycle, step);
+        words.with(WordOp::LShr, place, 25)
+    });
+    let y = words.with(WordOp::Shl, y, 7);
+    words.op(WordOp::Or, y, x)
+}
+
+fn moved_draw<T: Words>(words: &mut T, draw: T::W, shift: T::W) -> T::W {
+    let [x, y] = [0x7f, 0x3f80].map(|texels| {
+        let own = words.with(WordOp::And, draw, texels);
+        let step = words.with(WordOp::And, shift, texels);
+        let sum = words.op(WordOp::Add, own, step);
+        words.with(WordOp::And, sum, texels)
+    });
+    let leaf = words.with(WordOp::And, draw, !0x3fff);
+    let texel = words.op(WordOp::Or, x, y);
+    words.op(WordOp::Or, texel, leaf)
+}
+
+fn walked_place<T: Words>(words: &mut T, own: T::W, frame: T::W) -> T::W {
+    let step = words.with(WordOp::And, frame, Walk::ROUND - 1);
+    let place = words.op(WordOp::Add, own, step);
+    words.with(WordOp::And, place, Walk::PLACES - 1)
+}
+
 #[derive(Default, Debug, Eq, PartialEq)]
 pub(super) struct Sites {
     hash: u64,
@@ -85,6 +116,10 @@ impl Sites {
         self.keep == RrRaw::HASHED.keep
     }
 
+    fn walks(&self) -> bool {
+        self.hash != CULL && !self.hashed() && self.keep & WALKS != 0
+    }
+
     pub(super) fn verify(&self) -> Result<(), Stop> {
         #[cfg(test)]
         if !RESTORE.get().is_empty() && self.seen == 0 {
@@ -94,6 +129,8 @@ impl Sites {
             MATERIAL => 0xff,
             OPAQUE if !self.hashed() => 7,
             OPAQUE | OPAQUE_SSR | ALPHA | WATER | WATER_SSR | CULL => 3,
+            PROBE_PLACES | EXTRA_PROBE_PLACES => 7,
+            hash if repeated_draw(hash).is_some() && self.walks() => 2,
             _ => 0,
         };
         if self.seen != expected {
@@ -104,17 +141,81 @@ impl Sites {
 }
 
 impl Lower<'_> {
-    fn raw_read(&mut self, at: usize, reg: Reg) -> Result<V, Why> {
-        let value = self
-            .x
+    fn raw_value(&self, at: usize, reg: Reg) -> Result<Value, Why> {
+        self.x
             .p
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
             .find(|i| i.machine.offset == at)
             .and_then(|i| i.read(reg))
-            .ok_or("raw reflection operand")?;
+            .ok_or("raw reflection operand")
+    }
+
+    fn raw_read(&mut self, at: usize, reg: Reg) -> Result<V, Why> {
+        let value = self.raw_value(at, reg)?;
         self.i32_of(value)
+    }
+
+    fn raw_put_bits(&mut self, value: Value, bits: V) {
+        self.vals.insert(value, Val::I32(bits));
+        self.floats.remove(&value);
+        self.lane_bits.remove(&value);
+    }
+
+    pub(super) fn raw_before(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        let inst = &self.x.p.blocks[b].insts[i];
+        if !self.raw.applies(inst) {
+            return Ok(());
+        }
+        let at = inst.machine.offset;
+        if self.raw.walks()
+            && let Some(walk) = walk(self.raw.hash)
+        {
+            return self.raw_walk(at, walk).map_err(|why| unsupported(at, why));
+        }
+        Ok(())
+    }
+
+    fn raw_walk(&mut self, at: usize, walk: Walk) -> Result<(), Why> {
+        if at == walk.seed.0 {
+            let seed = self.raw_value(at, walk.seed.1)?;
+            let start = self.s.m.i32(Walk::START);
+            self.raw_put_bits(seed, start);
+            self.raw.seen |= 1;
+            return Ok(());
+        }
+        let Some(index) = walk.places.iter().position(|place| place.0 == at) else {
+            return Ok(());
+        };
+        let drawn = self.raw_value(at, walk.places[index].1)?;
+        let own = self.i32_of(drawn)?;
+        let frame = match walk.frame {
+            Frame::Held(at, reg) => self.raw_read(at, reg)?,
+            Frame::Constant { load, byte } => self.raw_constant(load, byte)?,
+        };
+        let place = walked_place(&mut RayWords(self), own, frame);
+        self.raw_put_bits(drawn, place);
+        if self.i32_of(drawn)? == place {
+            self.raw.seen |= 2 << index;
+        }
+        Ok(())
+    }
+
+    fn raw_draw(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if inst.name() != "v_or3_b32" {
+            return Err("raw reflection repeated draw");
+        }
+        let word = self.host_word(RootType::Other(USER_SUN_RR), 0, 0);
+        let seed = self.host_word(RootType::Other(USER_SUN_SEED), 0, 0);
+        self.raw.seen |= 2;
+        let shift = draw_shift(&mut RayWords(self), seed);
+        let c = self.cur;
+        let m = &mut self.s.m;
+        let (on, still) = (m.i32(RR_ON), m.i32(0));
+        let on = m.cmp(c, pred::EQ, word, on);
+        let shift = m.select(c, on, shift, still);
+        Ok(moved_draw(&mut RayWords(self), r, shift))
     }
 
     fn raw_constant(&mut self, at: usize, byte: i32) -> Result<V, Why> {
@@ -146,6 +247,9 @@ impl Lower<'_> {
     pub(super) fn raw_cycle(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
         if !self.raw.applies(inst) {
             return Ok(r);
+        }
+        if self.raw.walks() && repeated_draw(self.raw.hash) == Some(inst.machine.offset) {
+            return self.raw_draw(inst, r);
         }
         if self.raw.hashed() || self.raw.hash != OPAQUE
             || inst.machine.offset != 0x1930 || inst.name() != "v_and_or_b32"
@@ -506,25 +610,136 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
+    struct Cpu;
+
+    impl Words for Cpu {
+        type W = u32;
+
+        fn word(&mut self, value: u32) -> u32 {
+            value
+        }
+
+        fn op(&mut self, op: WordOp, a: u32, b: u32) -> u32 {
+            match op {
+                WordOp::Add => a.wrapping_add(b),
+                WordOp::Mul => a.wrapping_mul(b),
+                WordOp::Shl => a << b,
+                WordOp::LShr => a >> b,
+                WordOp::Or => a | b,
+                WordOp::Xor => a ^ b,
+                WordOp::And => a & b,
+            }
+        }
+    }
+
     #[test]
-    fn rr_hashed_noise_is_uniform_and_breaks_the_eight_frame_repeat() {
-        struct Cpu;
-        impl Words for Cpu {
-            type W = u32;
-            fn word(&mut self, value: u32) -> u32 { value }
-            fn op(&mut self, op: WordOp, a: u32, b: u32) -> u32 {
-                match op {
-                    WordOp::Add => a.wrapping_add(b),
-                    WordOp::Mul => a.wrapping_mul(b),
-                    WordOp::Shl => a << b,
-                    WordOp::LShr => a >> b,
-                    WordOp::Or => a | b,
-                    WordOp::Xor => a ^ b,
-                    WordOp::And => a & b,
+    fn the_draw_starts_where_the_title_does_and_lands_far_from_its_latest_places() {
+        assert_eq!(draw_shift(&mut Cpu, 0), 0);
+        for seed in 0..64 {
+            assert_eq!(draw_shift(&mut Cpu, seed), draw_shift(&mut Cpu, seed & !7), "{seed}");
+        }
+        let place = |cycle: u32| {
+            let shift = draw_shift(&mut Cpu, cycle * 8);
+            assert!(shift < 1 << 14, "{cycle}");
+            [shift & 0x7f, shift >> 7]
+        };
+        let apart = |a: u32, b: u32| {
+            let along = a.abs_diff(b);
+            along.min(128 - along)
+        };
+        for cycle in (0..4096).chain(u32::MAX / 8 - 64..=u32::MAX / 8) {
+            let [x, y] = place(cycle);
+            for before in cycle.saturating_sub(8)..cycle {
+                let [u, v] = place(before);
+                let far = apart(x, u).max(apart(y, v));
+                assert!(far >= 16, "{before} and {cycle} are {far} texels apart");
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_draw_reads_the_same_leaf_from_the_shifted_place() {
+        for cycle in [0, 1, 2, 7, 100, 4095] {
+            let shift = draw_shift(&mut Cpu, cycle * 8);
+            let (right, down) = (shift & 127, shift >> 7);
+            for leaf in 0..8 {
+                for (x, y) in (0..128).flat_map(|y| (0..128).map(move |x| (x, y))) {
+                    let index = |x: u32, y: u32| leaf << 14 | (y & 127) << 7 | (x & 127);
+                    let moved = moved_draw(&mut Cpu, index(x, y), shift);
+                    assert_eq!(moved, index(x + right, y + down), "{cycle} {leaf} {x} {y}");
                 }
             }
         }
+    }
 
+    #[test]
+    fn a_round_of_the_walk_looks_from_every_part_of_the_tile() {
+        let spot = |place: u32| [0x3f41_3fa9, 0x3f11_e10d].map(|step| (0.5 + place as f32 * f32::from_bits(step)).fract());
+        for own in 0..Walk::PLACES {
+            for start in 0..32 {
+                let mut parts = [0; 4];
+                for frame in start..start + Walk::ROUND {
+                    let [x, y] = spot(walked_place(&mut Cpu, own, frame));
+                    parts[usize::from(x >= 0.5) + 2 * usize::from(y >= 0.5)] += 1;
+                }
+                assert!(parts.iter().all(|&looks| (2..=6).contains(&looks)), "{own} {start} {parts:?}");
+                let again = walked_place(&mut Cpu, own, start + Walk::ROUND);
+                assert_eq!(walked_place(&mut Cpu, own, start), again, "{own} {start}");
+            }
+            assert_eq!(walked_place(&mut Cpu, own, 0), own);
+        }
+    }
+
+    #[test]
+    fn the_walk_stands_where_the_title_draws_and_counts_the_frames_it_draws_with() {
+        let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("Skipping the sites of the walk without the title corpus");
+            return;
+        };
+        for hash in [PROBE_PLACES, EXTRA_PROBE_PLACES] {
+            let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+            let program = crate::emit::translated_program(&crate::Container::parse(&bytes).unwrap()).unwrap();
+            let code: Vec<(usize, String)> = crate::gfx10::decode(&program.code)
+                .unwrap()
+                .iter()
+                .map(|inst| (inst.offset, inst.text(program.wave64)))
+                .collect();
+            let made = |before: usize, reg: &str| {
+                let written = |text: &str| text.split_once(' ').is_some_and(|(_, to)| to.starts_with(&format!("{reg},")));
+                let (at, text) = code.iter().rev().find(|(at, text)| *at < before && written(text)).unwrap();
+                (*at, text.as_str())
+            };
+            let name = |reg| match reg {
+                Reg::S(at) => format!("s{at}"),
+                Reg::V(at) => format!("v{at}"),
+                Reg::Scc => unreachable!(),
+            };
+            let walk = walk(hash).unwrap();
+            for (at, reg) in walk.places {
+                let (_, text) = made(at, &name(reg));
+                assert!(text.contains("_and_b32 ") && text.contains(" 63"), "{hash:016x} {at:#x}: {text}");
+            }
+            let seed = name(walk.seed.1);
+            let (added, text) = made(walk.seed.0, &seed);
+            assert!(text.starts_with("s_add_i32 "), "{hash:016x}: {text}");
+            let (mixed, text) = made(added, &seed);
+            let frame = text.strip_prefix(&format!("s_mul_i32 {seed}, ")).and_then(|from| from.split_once(',')).unwrap().0;
+            let (loaded, text) = made(mixed, frame);
+            let constants = |text: &str| text.split_once(", ").unwrap().1.split_once(", ").unwrap().0.to_owned();
+            assert!(text.starts_with("s_buffer_load_dword "), "{hash:016x}: {text}");
+            match walk.frame {
+                Frame::Held(at, reg) => assert_eq!(made(at, &name(reg)).0, loaded, "{hash:016x}"),
+                Frame::Constant { load, byte } => {
+                    let like = &code.iter().find(|(at, _)| *at == load).unwrap().1;
+                    assert_eq!(constants(like), constants(text), "{hash:016x}");
+                    assert!(text.ends_with(&format!("{byte:#08x}")), "{hash:016x}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rr_hashed_noise_is_uniform_and_breaks_the_eight_frame_repeat() {
         let mut bins = [[0usize; 64]; 2];
         let mut covariance = [[0.0f64; 64]; 2];
         let mut pairs = 0usize;
@@ -579,6 +794,70 @@ mod tests {
             assert_eq!(Sites::current(), Sites::default(), "{hash:016x}");
             with_rr_raw(RrRaw::default(), || assert_eq!(Sites::current().hash, hash));
             assert_eq!(Sites::current(), Sites::default(), "{hash:016x}");
+        }
+    }
+
+    #[test]
+    fn the_light_edits_touch_only_their_own_sites() {
+        let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("Skipping the sites of the light without the title corpus");
+            return;
+        };
+        if crate::emit::shader_opt() != 0 {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("LARP_SHADER_OPT", "0")
+                .arg("the_light_edits_touch_only_their_own_sites")
+                .output()
+                .unwrap();
+            let said = [&child.stdout, &child.stderr].map(|text| String::from_utf8_lossy(text).into_owned());
+            assert!(child.status.success() && said[0].contains("1 passed"), "{}{}", said[0], said[1]);
+            return;
+        }
+        let placed: [(u64, &'static [usize]); 2] =
+            [(PROBE_PLACES, &[0x1d0, 0x270, 0x788]), (EXTRA_PROBE_PLACES, &[0x10a0, 0x1100, 0x2a15c])];
+        let repeated = REPEATED_DRAWS.iter().map(|draw| (draw.0, std::slice::from_ref(&draw.1)));
+        crate::with_translation_setting(&TEST_HOST_WAVE, Some(32), || {
+            with_static_view_promo(true, || {
+                for (hash, sites) in placed.into_iter().chain(repeated) {
+                    let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+                    let stock = translate(&bytes).unwrap();
+                    let restored = |list| {
+                        crate::with_translation_setting(&WALK_ASKED, Some(true), || {
+                            crate::with_translation_setting(&RESTORE, list, || translate(&bytes))
+                        })
+                    };
+                    assert!(restored(sites).unwrap().dxil == stock.dxil, "unrelated edit in {hash:016x}");
+                    assert!(restored(&[]).unwrap().dxil != stock.dxil, "no change in {hash:016x}");
+                    if walk(hash).is_some() {
+                        for cut in sites.chunks(1) {
+                            assert!(restored(cut).is_err(), "{cut:x?} left out passes for {hash:016x}");
+                        }
+                    }
+                }
+            })
+        });
+    }
+
+    #[test]
+    fn the_bindless_light_takes_the_two_words_of_the_moved_draw() {
+        let Some(dir) = std::env::var_os("LARP_CORPUS_DXBC_DIR").map(std::path::PathBuf::from) else {
+            eprintln!("Skipping the bindless light without the title corpus");
+            return;
+        };
+        crate::emit::set_host_max_wave(32);
+        for (hash, words) in [(CONES, 1), (PROBES, 1), (THIN_PROBES, 1), (PROBE_PLACES, 0), (EXTRA_PROBE_PLACES, 0)] {
+            let bytes = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+            let stock = crate::emit::translate_pc(&bytes).unwrap();
+            let walked =
+                crate::with_translation_setting(&WALK_ASKED, Some(true), || crate::emit::translate_pc(&bytes)).unwrap();
+            let count = |plan: &crate::emit::PcTranslatePlan, kind| {
+                plan.pass_cbv_words.iter().filter(|word| word.root == RootType::Other(kind) && word.slot == 0).count()
+            };
+            for kind in [USER_SUN_RR, USER_SUN_SEED] {
+                assert_eq!((count(&stock, kind), count(&walked, kind)), (0, words), "{hash:016x} {kind:#x}");
+            }
+            assert!(stock.dxil != walked.dxil, "{hash:016x}");
+            assert_eq!(stock.source_bindings, walked.source_bindings, "{hash:016x}");
         }
     }
 
