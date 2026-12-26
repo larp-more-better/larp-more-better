@@ -411,8 +411,8 @@ fn workers(h: &Host, auto: &str) -> usize {
         }
     } else {
         match h.logical {
-            0..=12 => 5,
-            13..=15 => 6,
+            // Same rule as the engine's `recommended_subrender_workers`, which this overrides.
+            0..=11 => 5,
             _ => 8,
         }
     }
@@ -2571,6 +2571,14 @@ mod tests {
             custom_rate("75") && custom_rate("1000") && !custom_rate("0") && !custom_rate("1001")
         );
         assert_eq!(workers(&Host::default(), "on"), 5);
+        // Uniform CPUs: 4C/8T keeps the title's 5, 6C/12T and up get 8.
+        for (logical, expected) in [(8, 5), (11, 5), (12, 8), (15, 8), (16, 8)] {
+            let host = Host {
+                logical,
+                ..Default::default()
+            };
+            assert_eq!(workers(&host, "on"), expected, "{logical}");
+        }
         // 6P+8E+2LP-E Core Ultra 9 285H (no-HT): 6 P-cores, 6 P-LPs -> 5 workers
         assert_eq!(
             workers(
@@ -4144,7 +4152,7 @@ fn option_domains_and_overrides() -> Result<()> {
     let (got, warnings) = scoped_env(d.path(), &l, &Map::new(), &Map::new(), &env, &h)?;
     assert_eq!(got["LARP_FRAME_RATE"], "165");
     assert_eq!(got["OTHER"], "x=y");
-    assert_eq!(got["LARP_SUBRENDER_WORKERS"], "5");
+    assert_eq!(got["LARP_SUBRENDER_WORKERS"], "8");
     assert_eq!(got["LARP_UNKNOWN"], "works");
     assert_eq!(got["LARP_TABLE_MEMO"], "9");
     assert_eq!(got["LARP_RT_OWN_COMPACTION"], "0");
