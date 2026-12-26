@@ -145,6 +145,7 @@ fn interior(ins: Instruction, windows: &[(u32, u32)]) -> bool {
 // function seeds and the first decoded INT3 of the trailing alignment.
 // Never accept arbitrary gap addresses, including under --allow-unpinned.
 const RETAIL_LEAVES: &[(u32, u32)] = &[
+    (0x83ca10, 0x83ca35), // pinned controller-effect leaf; trailing INT3 alignment begins at +0x25
     (0x4f6c90, 0x4f6cc7),
     (0x1b50880, 0x1b508c9),
     (0x22470e0, 0x22476a7),

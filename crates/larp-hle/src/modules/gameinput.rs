@@ -27,6 +27,8 @@ use crate::{HleExport, HleModule};
 mod band;
 mod feedback;
 mod feel;
+pub mod feel_native;
+mod feel_rules;
 pub(crate) use feel::ps5_feel_choice;
 pub mod mouse;
 mod overlay;

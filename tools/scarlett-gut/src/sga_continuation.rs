@@ -119,6 +119,18 @@ fn continuation(src: u32, bytes: &[u8], start: u32) -> Result<(Vec<u8>, Fragment
             Code::Mov_r8_imm8 if i.op0_register() == Register::DL => {}
             Code::And_rm32_imm32 if i.op0_register() == Register::ECX => {}
             Code::Shr_rm32_imm8 if i.op0_register() == Register::EAX => {}
+            // The pinned DualSense vehicle lookup's displaced entry only
+            // changes volatile ECX and arithmetic flags; no unwind operation.
+            Code::Dec_rm32 | Code::Cmp_rm32_imm8
+                if src == 0x83ca10 && i.op0_register() == Register::ECX => {}
+            // Both pinned shake continuations multiply a volatile XMM register
+            // by a RIP-relative scalar after the separately modeled RSP save.
+            // extra::relocate preserves the scalar address.
+            Code::VEX_Vmulss_xmm_xmm_xmmm32
+                if matches!(src, 0x112d920 | 0x2234860)
+                    && i.op0_register() == Register::XMM0
+                    && i.op1_register() == Register::XMM1
+                    && i.memory_base() == Register::RIP => {}
             Code::Movzx_r32_rm8 | Code::Sub_r64_rm64
                 if i.op0_register().full_register() == Register::RAX => {}
 
@@ -561,7 +573,7 @@ mod tests {
         let entries: Vec<extra::Extra> = serde_json::from_str(include_str!(
             "../manifests/cut10_runtime_entry_detours.json"
         ))?;
-        assert_eq!(entries.len(), 272);
+        assert_eq!(entries.len(), 275);
         assert!(entries.windows(2).all(|w| w[0].rva < w[1].rva));
         let mut count = 0;
         for item in entries {
@@ -573,7 +585,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 227);
+        assert_eq!(count, 230);
         for bad in [
             &[0x48, 0x2b, 0x1a][..],         // sub rbx,[rdx]
             &[0x81, 0xe4, 0xff, 0x0f, 0, 0], // and esp,4095

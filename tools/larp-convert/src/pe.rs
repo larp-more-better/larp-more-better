@@ -622,12 +622,12 @@ pub fn check_direct_title(
             ensure!(symbols.len() == 23 && symbols.iter().collect::<BTreeSet<_>>().len() == 23
                 && symbols.iter().all(|s| matches!(s, Import::Name(name) if name.starts_with("Bink"))),
                 "expected 23 distinct named Bink imports");
-            if pc_cut1 { 657 } else { 655 }
+            if pc_cut1 { 657 } else { 658 }
         } else {
-            632
+            635
         }
     } else if readonly {
-        594
+        597
     } else {
         207
     };

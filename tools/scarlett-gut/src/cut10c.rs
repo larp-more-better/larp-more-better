@@ -79,7 +79,17 @@ pub fn select(opts: &PatchOptions, data: &[u8]) -> Result<Option<Set>> {
         opts.entry_shim && opts.bake_subrender_arrays,
         "Cut 10c requires direct boot and expanded subrender"
     );
-    Ok(Some(serde_json::from_slice(TEMPLATES)?))
+    let mut set: Set = serde_json::from_slice(TEMPLATES)?;
+    // The independently pinned offline Cut 1 plan must keep its original
+    // table and adapters. Current native plans enable all three feel routes.
+    let feel_routes = [0x83ca10, 0x112d920, 0x2234860];
+    let feel_count = feel_routes.iter().filter(|&&rva| all.iter().any(|entry| entry.rva == rva)).count();
+    ensure!(feel_count == 0 || feel_count == feel_routes.len(), "incomplete native feel routes");
+    if feel_count == 0 {
+        set.cells.retain(|(name, _)| name != "haptic_gain");
+        set.writes.retain(|write| write.site != 0x5ad0dd4);
+    }
+    Ok(Some(set))
 }
 
 // Stable descriptor order, eight-byte aligned values, cache-line aligned table.
@@ -333,7 +343,7 @@ mod tests {
             }
         }
         let rows: Vec<Extra> = serde_json::from_slice(CALLS)?;
-        assert_eq!(bodies, 152);
+        assert_eq!(bodies, 153);
         assert_eq!(hal.len(), 93);
         assert_eq!(hal, rows.iter().map(|x| x.rva).collect());
         let inventory = include_str!("../manifests/cut10_runtime_remaining.csv")
@@ -409,8 +419,8 @@ mod tests {
             .filter(|r| r.kind == "cut10c")
             .filter_map(|r| r.target_rva)
             .collect();
-        assert_eq!(starts.len(), 152);
-        assert_eq!(plan.extra_continuations.len(), 228);
+        assert_eq!(starts.len(), 153);
+        assert_eq!(plan.extra_continuations.len(), 231);
         starts.extend(plan.extra_continuations.values().copied());
         let mut image = vec![0u8; p.size_of_image as usize];
         for name in [".nvi", ".nvpd"] {
@@ -534,7 +544,7 @@ mod tests {
         }
         assert!(starts.is_empty());
         eprintln!(
-            "RtlVirtualUnwind: {} records, {count} instruction boundaries, 152 adapters, 228 extra continuations, SGA and shim",
+            "RtlVirtualUnwind: {} records, {count} instruction boundaries, 153 adapters, 231 extra continuations, SGA and shim",
             records.len() - 299257
         );
         Ok(())

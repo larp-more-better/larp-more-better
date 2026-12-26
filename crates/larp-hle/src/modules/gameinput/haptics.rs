@@ -133,6 +133,7 @@ static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 pub static GAIN: AtomicU32 = AtomicU32::new(0);
+static PS5_GAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 pub static SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
@@ -316,6 +317,10 @@ pub fn set_gain_db(raw: Option<&str>, ps5_gain: bool) {
     GAIN.store(gain.to_bits(), Ordering::Release);
 }
 
+pub fn ps5_gain_active() -> bool {
+    PS5_GAIN_ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn set_speaker_gain_db(raw: Option<&str>) {
     let gain = speaker_gain_from_text(raw);
     SPEAKER_GAIN.store(gain.to_bits(), Ordering::Release);
@@ -335,6 +340,7 @@ pub fn set_police_radio(on: bool) {
 
 #[cfg(windows)]
 pub fn gain_from_env(ps5_gain: bool) -> f32 {
+    PS5_GAIN_ACTIVE.store(ps5_gain, Ordering::Release);
     decibels_to_gain(
         std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
         default_gain_db(ps5_gain),
@@ -779,7 +785,7 @@ fn dualsense_mod_loaded() -> bool {
 }
 
 #[cfg(windows)]
-fn yields_to_mod() -> bool {
+pub(super) fn yields_to_mod() -> bool {
     DEFERRED.load(Ordering::Acquire) || dualsense_mod_loaded()
 }
 

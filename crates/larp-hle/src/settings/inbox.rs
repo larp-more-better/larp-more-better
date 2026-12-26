@@ -3174,7 +3174,7 @@ fn apply_live_or_reset_setting(
             SettingResult::ok(key, raw, ApplyStatus::Now, Some(lower))
         }
         CoreId::DsHapticsGain => {
-            crate::modules::gameinput::haptics::set_gain_db(Some(&lower), false);
+            crate::modules::gameinput::haptics::set_gain_db(Some(&lower), crate::modules::gameinput::haptics::ps5_gain_active());
             if let Err(err) = persist_if_asked(s, def, norm, persist) {
                 return SettingResult::bad(key, raw, err);
             }

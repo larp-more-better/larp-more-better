@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 const TABLE: usize = 1216;
 const SIZE: usize = TABLE + 65535 * 8;
-const SCHEMA: [(&str, u64, u64); 35] = [
+const SCHEMA: [(&str, u64, u64); 36] = [
     ("hud", 0x0, 0xffffffffffffffff),
     ("output", 0x0, 0xffffffffffffffff),
     ("display", 0x0, 0x1),
@@ -40,10 +40,11 @@ const SCHEMA: [(&str, u64, u64); 35] = [
     ("particle0", 0x295e8, 0x2b7b0),
     ("particle1", 0x295fc, 0x2b818),
     ("particle2", 0x29610, 0x2b880),
+    ("haptic_gain", 0xf613181b, 0xffffffff),
 ];
 static PUBLISHED: OnceLock<usize> = OnceLock::new();
 
-fn valid(v: &[u64; 35]) -> bool {
+fn valid(v: &[u64; 36]) -> bool {
     let pair = |x: u64| x as u32 != 0 && x >> 32 != 0;
     let grown = v[20] == 1;
     let threads = v[16];
@@ -61,16 +62,17 @@ fn valid(v: &[u64; 35]) -> bool {
             threads <= 5 && v[18] == 4
         })
         && matches!(v[22], 2 | 6)
-        && SCHEMA[26..]
+        && SCHEMA[26..35]
             .iter()
-            .zip(&v[26..])
+            .zip(&v[26..35])
             .all(|((_, stock, max), x)| x == if grown { max } else { stock })
+        && matches!(v[35], 0xf613181b | 0xe42af179)
 }
 
 fn template() -> Vec<u8> {
     let mut b = vec![0; SIZE];
     b[..8].copy_from_slice(b"NVIBC001");
-    for (i, val) in [1, SIZE as u32, 64, 32, 35, TABLE as u32, 65535, 8]
+    for (i, val) in [1, SIZE as u32, 64, 32, 36, TABLE as u32, 65535, 8]
         .into_iter()
         .enumerate()
     {
@@ -85,7 +87,7 @@ fn template() -> Vec<u8> {
     b
 }
 
-fn populate(b: &mut [u8], values: &[u64; 35]) -> bool {
+fn populate(b: &mut [u8], values: &[u64; 36]) -> bool {
     if !valid(values) || b != template() {
         return false;
     }
@@ -98,7 +100,7 @@ fn populate(b: &mut [u8], values: &[u64; 35]) -> bool {
 
 /// # Safety
 /// Before any title code runs, supply exclusive access to the verified
-/// image's mapped .nvbc section and 35 readable, non-aliasing u64s.
+/// image's mapped .nvbc section and 36 readable, non-aliasing u64s.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn nvi_hal_configure_boot_v1(
     section: *mut u8,
@@ -120,7 +122,7 @@ pub unsafe extern "system" fn nvi_hal_configure_boot_v1(
     PUBLISHED.get_or_init(|| {
         // Safety contract covers both complete ranges, before publication.
         let data = unsafe { core::slice::from_raw_parts_mut(section, SIZE) };
-        let input = unsafe { &*values.cast::<[u64; 35]>() };
+        let input = unsafe { &*values.cast::<[u64; 36]>() };
         ok = populate(data, input);
         if ok { section as usize } else { 0 }
     });
@@ -155,14 +157,18 @@ mod tests {
         v[20] = 1;
         assert!(!populate(&mut b, &v));
         v[16..20].copy_from_slice(&[8, 255, 9, 0]);
-        for (i, (_, _, cap)) in SCHEMA.iter().enumerate().skip(26) {
+        for (i, (_, _, cap)) in SCHEMA.iter().enumerate().skip(26).take(9) {
             v[i] = *cap;
         }
-        for i in 2..35 {
+        for i in 2..36 {
             let mut bad = v;
             bad[i] = SCHEMA[i].2 + 1;
             assert!(!populate(&mut b, &bad));
         }
+        v[35] = 0;
+        assert!(!populate(&mut b, &v));
+        v[35] = 0xe42af179;
+        assert!(valid(&v));
         assert_eq!(b, template());
         assert!(populate(&mut b, &v));
         assert_eq!(b[40], 1);
