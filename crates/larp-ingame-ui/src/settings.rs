@@ -290,9 +290,17 @@ pub enum SettingId {
     HdrGradeHueCorrection,
     HdrRenodxUpgrade,
     MotionBlurScale,
+    GyroMode,
+    GyroSpace,
+    GyroSensitivityX,
+    GyroSensitivityY,
+    GyroDeadzone,
+    GyroTightening,
+    GyroTouchPause,
+    GyroCalibrate,
 }
 
-pub const SETTING_COUNT: usize = 207;
+pub const SETTING_COUNT: usize = 215;
 
 impl SettingId {
     pub const ALL: [SettingId; SETTING_COUNT] = [
@@ -503,6 +511,14 @@ impl SettingId {
         SettingId::HdrGradeHueCorrection,
         SettingId::HdrRenodxUpgrade,
         SettingId::MotionBlurScale,
+        SettingId::GyroMode,
+        SettingId::GyroSpace,
+        SettingId::GyroSensitivityX,
+        SettingId::GyroSensitivityY,
+        SettingId::GyroDeadzone,
+        SettingId::GyroTightening,
+        SettingId::GyroTouchPause,
+        SettingId::GyroCalibrate,
     ];
 
     pub const fn index(self) -> usize {
@@ -568,6 +584,7 @@ pub enum Control {
     Toggle,
     Choice,
     Slider,
+    Action,
 }
 
 /// Where a row lives in `lmb.toml` and the token each option index stands for.
@@ -3066,6 +3083,94 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
             "Changes apply straight away.",
         ],
     },
+    SettingSpec {
+        id: SettingId::GyroMode,
+        label: "Gyro activation",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Off", "Always", "Only while aiming", "Only on foot"],
+        default: 0,
+        blurb: ["Choose when controller motion turns the camera.", "Restart once when enabling gyro from an Off launch."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSpace,
+        label: "Gyro space",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Choice,
+        options: &["Player space", "World space", "Local yaw", "Local roll", "Local yaw + roll", "Laser pointer"],
+        default: 0,
+        blurb: ["Select which controller axes steer the camera.", "Laser follows pointing direction and ignores the filters."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSensitivityX,
+        label: "Gyro horizontal sensitivity",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: crate::gyro::SENSITIVITY_LABELS,
+        default: 20,
+        blurb: ["Horizontal camera turn per degree of controller rotation.", "2× turns the camera twice as far as the controller."],
+    },
+    SettingSpec {
+        id: SettingId::GyroSensitivityY,
+        label: "Gyro vertical sensitivity",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: crate::gyro::SENSITIVITY_LABELS,
+        default: 20,
+        blurb: ["Vertical camera turn per degree of controller rotation.", "Does not change mouse or right-stick sensitivity."],
+    },
+    SettingSpec {
+        id: SettingId::GyroDeadzone,
+        label: "Gyro deadzone",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0°/s", "0.1°/s", "0.2°/s", "0.3°/s", "0.4°/s", "0.5°/s", "0.75°/s", "1°/s", "1.25°/s", "1.5°/s", "2°/s", "2.5°/s", "3°/s", "4°/s", "5°/s", "7.5°/s", "10°/s"],
+        default: 0,
+        blurb: ["Subtracts this much angular speed to suppress small drift.", "Leave at zero unless the calibrated controller drifts."],
+    },
+    SettingSpec {
+        id: SettingId::GyroTightening,
+        label: "Gyro tightening",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Slider,
+        options: &["0°/s", "0.1°/s", "0.2°/s", "0.3°/s", "0.4°/s", "0.5°/s", "0.75°/s", "1°/s", "1.25°/s", "1.5°/s", "2°/s", "2.5°/s", "3°/s", "4°/s", "5°/s", "7.5°/s", "10°/s"],
+        default: 9,
+        blurb: ["Softens slow movements below this angular speed.", "Fast deliberate turns keep their full speed."],
+    },
+    SettingSpec {
+        id: SettingId::GyroTouchPause,
+        label: "Touchpad pauses gyro",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Toggle,
+        options: OFF_ON,
+        default: 1,
+        blurb: ["Rest a finger on the touchpad to pause gyro movement.", "Lift to resume. This does not change the touchpad click."],
+    },
+    SettingSpec {
+        id: SettingId::GyroCalibrate,
+        label: "Recalibrate gyro",
+        home: Tab::Controls,
+        advanced: false,
+        when: When::Now,
+        control: Control::Action,
+        options: &["Calibrate"],
+        default: 0,
+        blurb: ["Lay the controller still on a stable surface.", "Press confirm to measure the current controller."],
+    },
 ];
 
 /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
@@ -3088,6 +3193,9 @@ pub fn rr_controls(settings: &Settings, id: SettingId) -> bool {
 pub fn row_disabled_reason(settings: &Settings, id: SettingId) -> Option<&'static str> {
     let upscaler = settings.known(SettingId::Upscaler);
     match id {
+        SettingId::GyroCalibrate if !settings.is_on(SettingId::GyroMode) => Some("Enable gyro first"),
+        SettingId::GyroDeadzone | SettingId::GyroTightening
+            if settings.known(SettingId::GyroSpace) == Some(5) => Some("Not used by Laser"),
         SettingId::RrMode if !rr_active(settings) => Some("Needs DLSS RR"),
         SettingId::DlssPreset if rr_controls(settings, id)
             || upscaler.is_some_and(|u| u != value::UPSCALER_DLSS) => Some("DLSS only"),
@@ -3327,6 +3435,27 @@ impl Rows {
             }
         }
         Self { ids, len }
+    }
+
+    /// Controls and search results share the same gyro visibility rules.
+    pub(crate) fn for_settings(mut self, settings: &Settings) -> Self {
+        if !settings.is_on(SettingId::GyroMode) {
+            let mut len = 0;
+            for i in 0..self.len {
+                let id = self.ids[i];
+                if !matches!(
+                    id,
+                    SettingId::GyroSpace | SettingId::GyroSensitivityX | SettingId::GyroSensitivityY
+                    | SettingId::GyroDeadzone | SettingId::GyroTightening | SettingId::GyroTouchPause
+                    | SettingId::GyroCalibrate
+                ) {
+                    self.ids[len] = id;
+                    len += 1;
+                }
+            }
+            self.len = len;
+        }
+        self
     }
 
     pub fn as_slice(&self) -> &[SettingId] {

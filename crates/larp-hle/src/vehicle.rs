@@ -405,6 +405,26 @@ pub fn seat() -> Seat {
     seat
 }
 
+/// Unlike `seat()`, fail closed while the local player or seat data is
+/// not ready. Either vehicle-membership bit vetoes motion, even if a seat
+/// pointer is not populated yet (entering, passenger, boat or aircraft).
+pub(crate) fn gyro_on_foot() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base==0 || !in_play(base) {return false;}
+    // SAFETY: same build, local ped and checked ECS tables as seat().
+    unsafe {
+        let player=((base+LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player+0x30) as *const u8).read()!=ENTITY_TYPE_PED {return false;}
+        let handle=((player+0x9c) as *const u32).read_unaligned();
+        let Some((primary,len))=ped_comp_with_size(base,handle,PED_COMP_VEHICLE) else {return false};
+        if len<0x14 || ((primary+0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0 {return false;}
+        if let Some((alt,len))=ped_comp_with_size(base,handle,PED_COMP_VEH_ALT) {
+            if len<=0xdb2 || ((alt+0xdb2) as *const u8).read() & 1 != 0 {return false;}
+        }
+        true
+    }
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;

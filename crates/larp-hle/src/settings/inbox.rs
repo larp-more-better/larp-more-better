@@ -2037,6 +2037,25 @@ fn apply_live_or_reset_setting(
     expect: &mut ResetExpectations,
 ) -> SettingResult {
     let lower = norm.to_ascii_lowercase();
+    if let Some(&(id, _)) = larp_ingame_ui::gyro::VARS.iter().find(|(id, _)| {
+        id.canon().is_some_and(|c| c.section == def.section && c.key == def.key)
+    }) {
+        if let Err(err) = check_ui_lock(s, id, def) {
+            return SettingResult::bad(key, raw, err);
+        }
+        let Some(index) = larp_ingame_ui::gyro::choice_index(id, norm) else {
+            return SettingResult::bad(key, raw, "invalid gyro setting");
+        };
+        if persist && let Err(err) = persist_canonical_entry(Some(s), def.section, def.key, typed_registry_value(def, norm)) {
+            return SettingResult::bad(key, raw, err);
+        }
+        larp_ingame_ui::gyro::set_choice(id, index);
+        s.store.canon_edits.insert(id.index(), u16::from(index));
+        if id == UiSettingId::GyroMode && index != 0 && !larp_ingame_ui::gyro::enabled_at_boot() {
+            return SettingResult::start(key, raw, Some(norm.to_owned()));
+        }
+        return SettingResult::ok(key, raw, ApplyStatus::Now, Some(norm.to_owned()));
+    }
     match def.id {
         // ---- 10 FrameReset settings ----
         CoreId::Upscaler => {
@@ -3543,10 +3562,22 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 112);
-        assert_eq!(live_count, 68);
+        assert_eq!(REGISTRY.len(), 119);
+        assert_eq!(live_count, 75);
         assert_eq!(reset_count, 20);
         assert_eq!(restart_count, 24);
+
+        for (key, expected) in [
+            ("controls.gyro_mode", CoreId::GyroMode),
+            ("controls.gyro_space", CoreId::GyroSpace),
+            ("controls.gyro_sensitivity_x", CoreId::GyroSensitivityX),
+            ("controls.gyro_sensitivity_y", CoreId::GyroSensitivityY),
+            ("controls.gyro_deadzone", CoreId::GyroDeadzone),
+            ("controls.gyro_tightening", CoreId::GyroTightening),
+            ("controls.gyro_touch_pause", CoreId::GyroTouchPause),
+        ] {
+            assert!(matches!(resolve_key(key), ResolvedKey::Registry(d) if d.id == expected && d.when == CoreWhen::Live));
+        }
 
         for def in REGISTRY {
             let full = format!("{}.{}", def.section, def.key);

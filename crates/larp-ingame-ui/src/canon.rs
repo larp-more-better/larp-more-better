@@ -176,6 +176,13 @@ pub(crate) const fn of(id: SettingId) -> Option<&'static Canon> {
         SettingId::RawTimecycleQuality => Some(&Canon { section: "raw_block", key: "timecycle_quality", tokens: &["", "low", "medium", "high", "ultra"] }),
         SettingId::RawManualMipBias => Some(&Canon { section: "raw_block", key: "manual_mip_bias", tokens: &["", "-2", "-1", "-0.5", "0", "0.5", "1"] }),
         SettingId::MotionBlurScale => Some(&Canon { section: "graphics", key: "motion_blur_scale", tokens: &["0.25", "0.5", "0.75", "1", "1.5", "2"] }),
+        SettingId::GyroMode => Some(&Canon { section: "controls", key: "gyro_mode", tokens: &["off", "always", "aiming", "on_foot"] }),
+        SettingId::GyroSpace => Some(&Canon { section: "controls", key: "gyro_space", tokens: &["player", "world", "local_yaw", "local_roll", "local_yaw_roll", "laser"] }),
+        SettingId::GyroSensitivityX => Some(&Canon { section: "controls", key: "gyro_sensitivity_x", tokens: crate::gyro::SENSITIVITY_TOKENS }),
+        SettingId::GyroSensitivityY => Some(&Canon { section: "controls", key: "gyro_sensitivity_y", tokens: crate::gyro::SENSITIVITY_TOKENS }),
+        SettingId::GyroDeadzone => Some(&Canon { section: "controls", key: "gyro_deadzone", tokens: &["0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.75", "1", "1.25", "1.5", "2", "2.5", "3", "4", "5", "7.5", "10"] }),
+        SettingId::GyroTightening => Some(&Canon { section: "controls", key: "gyro_tightening", tokens: &["0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.75", "1", "1.25", "1.5", "2", "2.5", "3", "4", "5", "7.5", "10"] }),
+        SettingId::GyroTouchPause => Some(&Canon { section: "controls", key: "gyro_touch_pause", tokens: &["off", "on"] }),
         SettingId::GraphicsPreset => Some(&Canon { section: "meta", key: "profile", tokens: &["custom", "ps5_pro", "series_x", "series_s", "low_spec_8gb", "high_end_pc", "", "", "", ""] }),
         _ => None,
     }
@@ -191,12 +198,13 @@ mod tests {
     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
 
     const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
-    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
+    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 6] = [
         SettingId::LookSensitivity,
         SettingId::InvertY,
         SettingId::WheelInvert,
         SettingId::VehicleAutoCenter,
         SettingId::RawTweaks,
+        SettingId::GyroCalibrate,
     ];
 
     fn takes(when: Core) -> When {
