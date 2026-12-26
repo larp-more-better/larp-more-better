@@ -3929,6 +3929,7 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
     larp_hle::dlssfg::set_camera_source(camera);
+    larp_hle::dlssfg::set_driver_source(|| larp_hle::vehicle::seat() == larp_hle::vehicle::Seat::Driver);
     true
 }
 

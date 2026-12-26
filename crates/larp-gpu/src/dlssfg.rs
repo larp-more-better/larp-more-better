@@ -653,10 +653,14 @@ pub struct Camera {
     pub aspect: f32,
 }
 
+mod drive;
+pub use drive::set_driver_source;
+
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 pub(crate) struct TitleFrameInputs {
+    driving: bool,
     camera: Option<Camera>,
     late_input: Option<framewarp::Input>,
 }
@@ -664,6 +668,7 @@ pub(crate) struct TitleFrameInputs {
 impl TitleFrameInputs {
     pub(crate) fn capture() -> Self {
         Self {
+            driving: drive::driving(),
             camera: CAMERA_SOURCE.get().and_then(|read| read()),
             late_input: framewarp::sample(),
         }
@@ -1084,6 +1089,7 @@ struct InputCopies {
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
+    driving: bool,
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -1511,6 +1517,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         );
     }
     let inputs = Inputs {
+        driving: TITLE_FRAME_INPUTS.get().map_or_else(drive::driving, |inputs| inputs.driving),
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -5151,6 +5158,8 @@ pub(crate) struct ForStreamline {
     /// motion left to the motion vectors).
     pub camera: bool,
     pub history: StreamlineHistory,
+    drive_previous: Option<View>,
+    driving: bool,
     earlier: Option<View>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
@@ -5198,7 +5207,7 @@ fn inputs_gap() -> bool {
 
 /// The view of the last frame given to Streamline, and whether it was the
 /// title's camera.
-static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+static SL_EARLIER: Mutex<Option<StreamlineHistory>> = Mutex::new(None);
 
 struct PresentViews {
     /// View passed to Frame Generation (projection-only by default, or the
@@ -5305,6 +5314,7 @@ impl View {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StreamlineHistory {
+    driver_pose: Option<View>,
     view: View,
     camera: bool,
     epoch: u64,
@@ -5313,15 +5323,15 @@ pub(crate) struct StreamlineHistory {
 impl StreamlineHistory {
     pub(crate) fn commit(self) {
         if let Some(mut slot) = current_inputs(&SL_EARLIER, &INPUT_EPOCH, self.epoch) {
-            *slot = Some((self.view, self.camera));
+            *slot = Some(self);
         }
     }
 }
 
-fn take_streamline_frame<T>(
+fn take_streamline_frame<T, H>(
     submitted: &Mutex<Option<Option<T>>>,
-    earlier: &Mutex<Option<(View, bool)>>,
-) -> (Option<T>, Option<(View, bool)>) {
+    earlier: &Mutex<Option<H>>,
+) -> (Option<T>, Option<H>) {
     let inputs = held(submitted).take().flatten();
     let previous = held(earlier).take();
     (inputs, previous)
@@ -5351,7 +5361,9 @@ fn fg_reprojection(view: &View, earlier: Option<&View>, reset: bool) -> [[[f32; 
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let epoch = INPUT_EPOCH.load(Acquire);
     // Taking the old view makes a dropped candidate equivalent to a gap.
-    let (inputs, previous) = take_streamline_frame(&SUBMITTED, &SL_EARLIER);
+    let (inputs, last) = take_streamline_frame(&SUBMITTED, &SL_EARLIER);
+    let last = last.filter(|h| h.epoch == epoch);
+    let previous = last.map(|h| (h.view, h.camera));
     let inputs = inputs.filter(|_| enabled && INPUT_EPOCH.load(Acquire) == epoch)?;
     let gap = inputs_gap();
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
@@ -5371,6 +5383,16 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     let earlier = eligible_streamline_earlier(previous, camera, inputs.reset || gap);
+    let driver_pose = if inputs.driving && fg_camera_mode() == FgCameraMode::Projection {
+        inputs.camera.as_ref().and_then(|c| View::of(c, &inputs))
+    } else {
+        None
+    };
+    // Only an accepted, contiguous Streamline pair may supply motion.
+    let drive_previous = driver_pose
+        .zip(last.and_then(|h| h.driver_pose))
+        .zip(earlier)
+        .and_then(|((now, prev), lens)| drive::previous_eye(&now, &prev, lens));
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -5380,7 +5402,9 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         camera,
-        history: StreamlineHistory { view, camera, epoch },
+        history: StreamlineHistory { view, camera, epoch, driver_pose },
+        drive_previous,
+        driving: inputs.driving,
         earlier,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
@@ -5404,7 +5428,8 @@ impl ForStreamline {
         let view = &self.history.view;
         let [right, up, forward, at] = view.axes();
         let reset = self.reset || reset_history;
-        let earlier = self.earlier.as_ref().filter(|_| self.camera);
+        let earlier = if self.camera { self.earlier.as_ref() } else { self.drive_previous.as_ref() };
+        drive::report(self.driving, self.history.driver_pose.is_some(), self.drive_previous.as_ref().filter(|_| !reset && !self.camera));
         let [clip_to_prev, prev_to_clip] = fg_reprojection(view, earlier, reset);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -6230,6 +6255,7 @@ mod xefg_keep_tests {
 
     fn submitted(copies: Arc<InputCopies>) -> Inputs {
         Inputs {
+            driving: false,
             copies,
             render: [1, 1],
             vectors_size: [1, 1],
@@ -6312,7 +6338,9 @@ mod xefg_keep_tests {
             render: [2560, 1440],
             vectors_size: [2560, 1440],
             camera: false,
-            history: StreamlineHistory { view, camera: false, epoch: 0 },
+            history: StreamlineHistory { view, camera: false, epoch: 0, driver_pose: None },
+            drive_previous: None,
+            driving: false,
             earlier: Some(earlier),
             jitter: [0.25, -0.5],
             vectors_scale: [2560.0, 1440.0],
@@ -6344,6 +6372,24 @@ mod xefg_keep_tests {
         assert!((c.camera_fov - 1.0).abs() < 1e-6);
         assert!((c.camera_aspect_ratio - (2560.0 / 1440.0)).abs() < 1e-5);
         assert_eq!(c.camera_motion_included, abi::TRUE);
+
+        // Exercise the actual Streamline constants through a drive, forced reset,
+        // and fallback, on the same frame resources as the stock projection test.
+        let mut frame = frame;
+        let mut moved = view;
+        moved.to_world[3][2] = 1.25;
+        frame.driving = true;
+        frame.drive_previous = drive::previous_eye(&moved, &view, view);
+        let driving = frame.constants(false);
+        assert_ne!(driving.clip_to_prev_clip, FG_IDENTITY);
+        assert_ne!(driving.prev_clip_to_clip, FG_IDENTITY);
+        assert_eq!(driving.camera_pos, c.camera_pos);
+        assert_eq!(driving.mvec_scale, c.mvec_scale);
+        assert_eq!(driving.camera_view_to_clip, c.camera_view_to_clip);
+        assert_eq!(frame.constants(true).clip_to_prev_clip, FG_IDENTITY);
+        frame.drive_previous = None;
+        frame.driving = false;
+        assert_eq!(frame.constants(false).clip_to_prev_clip, FG_IDENTITY);
 
         let mut real = frame;
         real.camera = true;
