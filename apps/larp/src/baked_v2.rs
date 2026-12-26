@@ -1985,7 +1985,7 @@ fn controller(image: &LoadedImage, t: &mut Targets, o: &Originals, values: &mut 
     pad::TRAMPOLINE.store(o.get(0x4e59960), Release);
     pad::RADIO_ORIGINAL.store(o.get(0xb99f80), Release);
     pad::RADIO_BASE.store(image.base(), Release);
-    pad::GAIN.store(pad::gain_from_env(ps5_feel).to_bits(), Release);
+    pad::configure_startup_feel(ps5_feel, ps5_feel);
     pad::SPEAKER_GAIN.store(pad::speaker_gain_from_env().to_bits(), Release);
     pad::SPEAKER.store(set("LARP_DS_SPEAKER") != pad::HapticsSetting::Off, Release);
     pad::RADIO.store(set("LARP_DS_POLICE_RADIO") != pad::HapticsSetting::Off, Release);
@@ -3120,7 +3120,7 @@ mod tests {
             map::helper_status()
         );
         println!(
-            "mapped offline fixture: {} RX pages, {} registrations, 35 published cells, unchanged .text",
+            "mapped offline fixture: {} RX pages, {} registrations, 36 published cells, unchanged .text",
             text_pages,
             boot.count()
         );

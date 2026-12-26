@@ -3,11 +3,15 @@ uv run --offline --with pefile --with capstone python scripts/gen_cut10c.py
 GNU binutils assemble snippets. No assembler or Python needed by the patcher.
 """
 from pathlib import Path
+import argparse
 import csv, hashlib, json, re, subprocess, tempfile
 import capstone, pefile
 
 root = Path("manifests")
-pe = pefile.PE("../re-db/scarlett.exe", fast_load=True)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--title", default="../re-db/scarlett.exe", help="Pinned local title input")
+args = parser.parse_args()
+pe = pefile.PE(args.title, fast_load=True)
 pin = hashlib.sha256(pe.__data__).hexdigest()
 assert pin == "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
 cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
@@ -33,7 +37,7 @@ def asm(source):
     return dict(code=raw.read_bytes().hex(),fix=fix)
 
 def save(name, obj):
-    (root/name).write_text(json.dumps(obj,indent=2)+"\n")
+    (root/name).write_text(json.dumps(obj,indent=2)+"\n", encoding="utf-8", newline="\n")
 
 fixed=json.loads((root/"static_byte_patches.json").read_text())
 for d in json.loads((root/"m6_2_readbacks_detours.json").read_text()):
@@ -55,6 +59,7 @@ for size,cap in sizes.items():
     cells[f"size_{size:x}"]=(size,cap)
 for i,(old,new) in enumerate([(0x295e8,0x2b7b0),(0x295fc,0x2b818),(0x29610,0x2b880)]):
     cells[f"particle{i}"]=(old,new)
+cells["haptic_gain"]=(0xf613181b,0xffffffff)
 
 cookies=[0x325219d,0x32b2e09,0x32b439b,0x1065e98,0x354c846,0x1065707,0x1dc3de,
          0x5d448d7,0x32b5cb1,0x1d18650,0x5c0c668,0x5c0c6a4,0x5c0c6e0,0x200ec63,
@@ -112,7 +117,10 @@ def raw(b):
 def cells_for(f):
     r=site
     x,y,*_=list(cs.disasm(data(r,40),r))+[None,None]
-    if f=="virtual HUD" or f=="alias cap" and x.mnemonic=="lea":
+    if f=="pad haptics gain":
+        assert r==0x5ad0dd4 and data(r,5)==bytes.fromhex("ba1b1813f6")
+        emit(r,5,"call stub","mov edx,[rip+haptic_gain];ret")
+    elif f=="virtual HUD" or f=="alias cap" and x.mnemonic=="lea":
         delta=x.address+x.size+x.disp
         if f=="virtual HUD":
             assert delta in (0x92d7924,0x92d7928)
@@ -264,6 +272,6 @@ for row in csv.DictReader((root/"cut10_runtime_remaining.csv").open()):
         stock="jmp 2f;1: "+raw(data(site,n))+";2:"
         emit(site,n,"call stub",saved(args=args,result=result,guard=guard,stock=stock)+";ret")
 
-assert len(set(w["site"] for w in writes))==222
+assert len(set(w["site"] for w in writes))==223
 save("cut10c_calls.json",calls)
 save("cut10c_templates.json",dict(cells=list(cells.items()),writes=writes))

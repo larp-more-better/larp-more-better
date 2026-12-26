@@ -338,13 +338,28 @@ pub fn set_police_radio(on: bool) {
     RADIO_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+// Both native and legacy boot select these mixer values before starting the
+// player. This remains a startup choice (as in the legacy implementation).
+#[cfg(any(windows, test))]
+fn configure_feel_state(
+    band: &AtomicBool,
+    gain_active: &AtomicBool,
+    gain: &AtomicU32,
+    ps5_feel: bool,
+    ps5_gain: bool,
+    raw_gain: Option<&str>,
+) {
+    band.store(ps5_feel, Ordering::Release);
+    gain_active.store(ps5_gain, Ordering::Release);
+    gain.store(decibels_to_gain(raw_gain, default_gain_db(ps5_gain)).to_bits(), Ordering::Release);
+}
+
 #[cfg(windows)]
-pub fn gain_from_env(ps5_gain: bool) -> f32 {
-    PS5_GAIN_ACTIVE.store(ps5_gain, Ordering::Release);
-    decibels_to_gain(
+pub fn configure_startup_feel(ps5_feel: bool, ps5_gain: bool) {
+    configure_feel_state(
+        &BAND, &PS5_GAIN_ACTIVE, &GAIN, ps5_feel, ps5_gain,
         std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
-        default_gain_db(ps5_gain),
-    )
+    );
 }
 
 #[cfg(windows)]
@@ -973,11 +988,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    BAND.store(ps5_feel, Ordering::Relaxed);
-    GAIN.store(
-        gain_from_env(feel.gain).to_bits(),
-        Ordering::Relaxed,
-    );
+    configure_startup_feel(ps5_feel, feel.gain);
     let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
     SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -1683,6 +1694,29 @@ mod tests {
         }
         assert!(last.chunks_exact(2).all(|pair| pair[0] >= 126 && pair[1] <= -126));
         assert_eq!(BT_BLOCK, 512);
+    }
+
+    #[test]
+    fn startup_feel_configures_usb_band_and_gain_together() {
+        let band = AtomicBool::new(false);
+        let gain_active = AtomicBool::new(false);
+        let gain = AtomicU32::new(0);
+        let configure = |feel, selected_gain, raw| {
+            configure_feel_state(&band, &gain_active, &gain, feel, selected_gain, raw);
+        };
+        configure(true, true, None);
+        assert!(band.load(Ordering::Acquire));
+        assert!(gain_active.load(Ordering::Acquire));
+        assert_eq!(f32::from_bits(gain.load(Ordering::Acquire)), 1.0);
+        configure(false, false, None);
+        assert!(!band.load(Ordering::Acquire));
+        assert!(!gain_active.load(Ordering::Acquire));
+        assert_eq!(f32::from_bits(gain.load(Ordering::Acquire)), decibels_to_gain(None, DEFAULT_GAIN_DB));
+        // Legacy feel can be requested while its gain site is unavailable.
+        configure(true, false, Some("-6"));
+        assert!(band.load(Ordering::Acquire));
+        assert!(!gain_active.load(Ordering::Acquire));
+        assert_eq!(f32::from_bits(gain.load(Ordering::Acquire)), decibels_to_gain(Some("-6"), DEFAULT_GAIN_DB));
     }
 
     #[test]

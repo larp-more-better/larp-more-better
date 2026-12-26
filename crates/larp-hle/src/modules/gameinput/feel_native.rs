@@ -20,12 +20,12 @@ type Submit = extern "system" fn(i32, i32, i32, i32) -> usize;
 /// reenter an installed callback. `submit` receives duration, heavy, light,
 /// and delay, and preserves the title's timing for both motors.
 #[derive(Clone, Copy)]
-pub struct Bindings {
-    pub find_engine: Lookup,
-    pub stock_lookup: Lookup,
-    pub stock_shake: Shake,
-    pub stock_tracks: Tracks,
-    pub submit: Submit,
+struct Bindings {
+    find_engine: Lookup,
+    stock_lookup: Lookup,
+    stock_shake: Shake,
+    stock_tracks: Tracks,
+    submit: Submit,
 }
 
 /// Callbacks to publish together, only after the native HAL has validated all
@@ -49,7 +49,7 @@ fn requested(
 }
 
 #[cfg(windows)]
-pub fn requested_at_startup() -> bool {
+fn requested_at_startup() -> bool {
     let locked = super::script::physical_input_locked();
     if locked
         || super::haptics::yields_to_mod()
@@ -120,29 +120,6 @@ impl Feel {
 static NATIVE_FEEL: OnceLock<Feel> = OnceLock::new();
 #[cfg(windows)]
 static NATIVE_BASE: OnceLock<usize> = OnceLock::new();
-
-/// Publish validated, non-recursive operations once, and return the native
-/// controller callbacks. All three native routes must be available together.
-/// No addresses are inferred here; the native boot plan must own and verify
-/// them before invoking this function. Do not install these against 0.9.1's
-/// original HAL, which lacks the corresponding entries.
-#[cfg(windows)]
-pub fn bind(bindings: Bindings) -> Option<Callbacks> {
-    if !requested_at_startup() {
-        return None;
-    }
-    NATIVE_FEEL
-        .set(Feel {
-            bindings,
-            selected: true,
-        })
-        .ok()?;
-    Some(Callbacks {
-        lookup,
-        shake,
-        tracks,
-    })
-}
 
 #[cfg(windows)]
 extern "system" fn title_find(key: u32) -> usize {
@@ -295,6 +272,13 @@ mod tests {
             assert!(!requested(value, true, true, false, true));
         }
         assert!(!requested(Some("off"), true, true, false, false));
+    }
+
+    #[test]
+    fn no_real_dualsense_means_no_startup_binding() {
+        for value in [None, Some("auto"), Some("on")] {
+            assert!(!requested(value, true, false, false, false));
+        }
     }
 
     #[test]
