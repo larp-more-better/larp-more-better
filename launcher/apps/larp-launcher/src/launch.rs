@@ -794,6 +794,54 @@ LARP_CUSTOM_FLAG = "keep"
     Ok(())
 }
 
+// These runtimes read movies = "off" as SKIP_BINK=all, including gameplay
+// videos. Inherited values take precedence over their menu mapping. Match
+// the 0.9.1 intro-only behavior without rewriting the user's configuration.
+fn legacy_startup_movies(version: &str, cfg: &LmbConfig, vars: &mut Map<String>) {
+    let Some(v) = legacy::parse_engine_version(version) else {
+        return;
+    };
+    if !matches!((v.major, v.minor, v.patch), (0, 8, 0 | 1) | (0, 9, 0))
+        || !cfg.graphics.movies.trim().eq_ignore_ascii_case("off")
+    {
+        return;
+    }
+    for (key, value) in [("LARP_SKIP_BINK", "0"), ("LARP_SKIP_INTRO", "1")] {
+        // An empty override explicitly unsets the variable.
+        if !cfg.overrides.keys().any(|k| k.trim().eq_ignore_ascii_case(key)) {
+            vars.entry(key.into()).or_insert_with(|| value.into());
+        }
+    }
+}
+
+#[test]
+fn startup_movies_off_protects_gameplay_on_older_runtimes() -> Result<()> {
+    let cfg = LmbConfig::parse("[graphics]\nmovies = \"off\"\n")?;
+    for version in ["v0.8.0", "0.8.1", "v0.9.0"] {
+        let mut vars = Map::new();
+        legacy_startup_movies(version, &cfg, &mut vars);
+        assert_eq!(vars["LARP_SKIP_BINK"], "0");
+        assert_eq!(vars["LARP_SKIP_INTRO"], "1");
+    }
+    for version in ["v0.9.1", "v0.9.2", "unknown"] {
+        let mut vars = Map::new();
+        legacy_startup_movies(version, &cfg, &mut vars);
+        assert!(vars.is_empty());
+    }
+    let mut cfg = cfg;
+    let mut vars = Map::new();
+    cfg.graphics.movies = "all".into();
+    legacy_startup_movies("0.8.1", &cfg, &mut vars);
+    assert!(vars.is_empty());
+    cfg.graphics.movies = "off".into();
+    cfg.overrides.insert("larp_skip_intro".into(), String::new());
+    vars.insert("LARP_SKIP_BINK".into(), "all".into());
+    legacy_startup_movies("0.8.1", &cfg, &mut vars);
+    assert_eq!(vars.len(), 1);
+    assert_eq!(vars["LARP_SKIP_BINK"], "all");
+    Ok(())
+}
+
 #[test]
 fn play_uses_verified_engine_capabilities_and_migrates_under_its_launch_lock() -> Result<()> {
     for version in ["v0.8.0", "v0.7.0-ux-preview", "v0.6.3"] {
@@ -1255,6 +1303,7 @@ fn prepare(
                 .or_insert_with(|| cache_dir.to_string_lossy().into_owned());
         }
         let (mut vars, mut warnings) = frontier::v07_env(root, &cfg, &host)?;
+        legacy_startup_movies(&r.version, &cfg, &mut vars);
         let mod_inv = mods::inventory::scan(root, &cfg, host.local.as_deref());
         let clean_launch = cfg.mods.clean_launch;
         let mods_active = mod_inv.mods_active(clean_launch);
