@@ -198,6 +198,7 @@ fn pc_static_raw_recycles_exact_records_after_the_list_retires() {
     if relayed(test, &[&VERIFIED, &STAGED]) {
         return;
     }
+    use_manual_raw_records();
     let code = Box::leak(with_code(CS, &constants_code(true)).into_boxed_slice());
     let Some((mut scene, _)) = Dispatches::new(code, |fed| {
         write_title(fed + STATIC_INPUT, &[0xdead_beef, 17, 19, 0xbad0_cafe]);

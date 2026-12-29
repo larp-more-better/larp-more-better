@@ -149,6 +149,7 @@ impl Scene {
 
     fn batch(&mut self, views: &[Views], draws: &[usize]) -> (Runs, u64) {
         let mut pipeline = graphics_pipeline(MATERIAL_PS);
+        pipeline.native_plan = crate::pipeline::native_plan::NativePlan::new(&self.meta);
         pipeline.pc_meta = Some(Arc::new(self.meta.clone()));
         let rows: Vec<_> = views.iter().flat_map(mesh_rows).collect();
         let items: Vec<_> = draws.iter().enumerate().map(|(nth, &at)| {
@@ -759,6 +760,8 @@ fn every_mesh_draw_reads_its_own_record_across_batches_title_draws_and_list_rese
         graphics_pipeline(MATERIAL_PS)
     };
     made.mesh = true;
+    // The mesh shader fixture's original bindings differ from the synthetic draw record.
+    made.native_plan = crate::pipeline::native_plan::NativePlan::new(&scene.meta);
     made.pc_meta = Some(Arc::new(scene.meta.clone()));
     let pipeline = crate::pipeline::test_pipeline(shaders, made);
     let rows: Vec<_> = views.iter().flat_map(mesh_rows).collect();

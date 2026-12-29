@@ -425,6 +425,17 @@ fn relayed(test: &str, modes: &[&[(&str, &str)]]) -> bool {
     true
 }
 
+// These tests insert exact records themselves with a deliberately small cap.
+// Model an inactive ring page so the fixture's unindexed writes don't also
+// populate the same cache at the normal production cap under Z1.
+fn use_manual_raw_records() {
+    use std::sync::atomic::AtomicU64;
+    crate::descriptor::use_ring_descriptor_pages(|_, _, _, publish| {
+        publish(&AtomicU64::new(0), &AtomicU64::new(0));
+        true
+    });
+}
+
 fn counted(state: &State, counts: &[Count]) -> Vec<u64> {
     let tally = state.native_tally();
     counts.iter().map(|&count| tally.of(count)).collect()
@@ -548,6 +559,7 @@ fn pc_native_rotating_zero_tail_ranges_make_no_descriptors_and_an_interior_slice
     if relayed(test, &[&VERIFIED, &STAGED]) {
         return;
     }
+    use_manual_raw_records();
 
     const AT: u64 = 0xe00c;
     const STRIDE: u64 = 0x100;

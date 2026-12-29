@@ -227,6 +227,9 @@ fn pc_native_typed_views_past_the_windows_reach_are_read_raw_through_views_of_th
     assert_eq!(IdentityHeap::window_at(AT), (0, AT as u32));
     assert!(AT + BYTES > rig.identity().fed_window(0).unwrap().bytes, "no one window holds the view");
     rig.world.buffer(rig.world.handle(RAW), false, rig.fed + AT, BYTES as u32 / 4, UINT);
+    // The heap can eagerly publish for a different shader family than this draw.
+    let eager = HostHeap::publishes_z1();
+    assert_eq!(fact_of(&rig, RAW).unwrap().raw.known(), eager);
     let (list, mut state) = rig.list();
     for out in 0..2 {
         let views = rig.views(0, out);
@@ -239,13 +242,15 @@ fn pc_native_typed_views_past_the_windows_reach_are_read_raw_through_views_of_th
     let raw = meta.routes.iter().enumerate().position(|(at, (_, kind))| {
         *kind == Some(ViewKind::RawBuffer) && meta.plan.binding_reads[at] as usize == read
     }).expect("the raw buffer read");
+    if eager {
+        assert_eq!(settles(), [0; Settled::COUNT], "the view was published before either draw");
+    } else {
+        assert_eq!(settles(), [0, 0, 0, 0, 1, 0, 0], "its raw views are made once, at the first draw");
+    }
     if meta.raw_read_policy(raw).zero_tail {
-        assert_eq!(settled(Settled::AliasLearned), 0, "the view was published before either draw");
         let rec = state.pc.as_deref().unwrap();
         assert!(rec.work[Z1_PUBLISHED_EXACT] > 0);
         assert_eq!(rec.work[Z1_TRANSIENT_CREATES], 0);
-    } else {
-        assert_eq!(settles(), [0, 0, 0, 0, 1, 0, 0], "its raw views are made once, at the first draw");
     }
     assert!(fact_of(&rig, RAW).is_some_and(|fact| fact.raw.known()), "and stay with what is published of it");
     rig.run(list, state);
@@ -305,6 +310,7 @@ fn pc_native_constants_too_wide_for_their_record_words_are_published_and_read_wi
     let code: &'static [u8] = Box::leak(with_code(CS, &constants_code(true)).into_boxed_slice());
     let write = |fed: u64| write_title(fed + AT[0], &std::array::from_fn::<_, 0x200, _>(|index| word(AT[0] + 4 * index as u64)));
     let Some((mut scene, pipeline)) = Dispatches::new(code, write) else { return };
+    certify_below_outputs(scene.fed);
     let handle = scene.world.handle(LISTED);
     scene.world.constants(handle, scene.fed + AT[0], LISTED_BYTES);
     let [tag, entry, generation, ..] = record_at(&scene.world, LISTED).0;
@@ -519,6 +525,7 @@ fn pc_native_promoted_cbv_binds_direct_or_zero_padded_and_detects_a_wrong_va() {
         write_title(fed + AT, &std::array::from_fn::<_, 0x200, _>(|i| word(4 * i as u64)));
     }));
     let Some((mut scene, pipeline)) = scene else { return };
+    certify_below_outputs(scene.fed);
     let meta = pipeline.pc_meta().unwrap();
     let bank = meta.cbv_banks.iter().position(|span| span.promotion.is_some()).expect("fixed read promoted");
     assert_eq!(meta.plan.bank_min[bank], (PAST + 4).next_multiple_of(16));
@@ -1042,6 +1049,7 @@ fn pc_fixed_ranges_keep_one_pinned_view_that_needs_no_lock_and_is_never_evicted(
     if relayed(test, &[&VERIFIED]) {
         return;
     }
+    use_manual_raw_records();
     const POOLS: u64 = 24;
     const BYTES: u64 = 20;
     let Some(rig) = Rig::new() else { return };

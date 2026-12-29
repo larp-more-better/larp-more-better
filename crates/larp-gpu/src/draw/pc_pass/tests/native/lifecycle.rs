@@ -124,6 +124,7 @@ fn pc_native_one_packet_keeps_slot_generations_ring_lists_and_held_copies_in_ste
     if relayed(test, &[&VERIFIED, &STAGED]) {
         return;
     }
+    use_manual_raw_records();
     let Some(mut life) = Lifecycle::new() else { return };
     let ring_now = || Some(crate::descriptor::ring_upload_revision());
 
