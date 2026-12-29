@@ -33177,8 +33177,9 @@ mod logical_list_tests {
         let draw_rs = include_str!("draw.rs");
         let route_block = draw_rs.split("if pc.is_none() {").nth(1).unwrap().split("let bound = match pc").next().unwrap();
         assert!(route_block.contains("list.note_open_textures("));
-        assert!(draw_rs.contains("        let _ = fast_bind;
-        list.note_open_textures("));
+        assert!(draw_rs.lines().zip(draw_rs.lines().skip(1)).any(|(bind, note)| {
+            bind == "        let _ = fast_bind;" && note.starts_with("        list.note_open_textures(")
+        }));
     }
 
     #[test]
