@@ -416,11 +416,21 @@ pub(super) fn triggers() -> Triggers {
         _ => {}
     }
     let intensity = current_trigger_strength();
-    let effects = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
+    let effects = off_the_map(
+        per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS)),
+        crate::mapmouse::is_map_active(),
+    );
     Triggers {
         left: super::ps5_trigger::scale_encoded(effects.left, intensity),
         right: super::ps5_trigger::scale_encoded(effects.right, intensity),
     }
+}
+
+/// Releases lingering weapon/pedal adaptive trigger resistance while the
+/// pause map is open (so L2/R2 map zoom is unobstructed) without clearing
+/// the title's stored effects, restoring them automatically when the map closes.
+fn off_the_map(triggers: Triggers, map_open: bool) -> Triggers {
+    if map_open { Triggers::default() } else { triggers }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -3152,5 +3162,19 @@ mod tests {
         assert!(!should_send_audio_path(true, Some(AudioPath::Jack), wanted));
         assert!(should_send_audio_path(true, Some(AudioPath::Speaker), wanted));
         assert!(!should_send_audio_path(false, None, wanted));
+    }
+
+    #[test]
+    fn adaptive_triggers_release_on_map_open_and_restore_on_close() {
+        let active = Triggers {
+            left: title_presets::resistance(title_presets::VEH_BRAKE_HEAVY),
+            right: title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER),
+        };
+        let on_map = off_the_map(active, true);
+        assert_eq!(on_map, Triggers::default());
+        let sent_release = resolve_trigger_transition(active, on_map);
+        assert_eq!(sent_release.left, effect_off());
+        assert_eq!(sent_release.right, effect_off());
+        assert_eq!(off_the_map(active, false), active);
     }
 }
