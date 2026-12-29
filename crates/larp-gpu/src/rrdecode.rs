@@ -589,6 +589,9 @@ fn pass() -> Option<&'static Pass> {
                 if let Some(host) = crate::host::made_host() {
                     frontdoor::prewarm_pipelines(&host.device);
                 }
+                // The wet pass takes about two seconds to compile. Left to its first
+                // use, it held up the frame that first showed a wet surface.
+                let _ = wet_pass();
             });
         if spawned.is_err() {
             let _ = MADE.set(None);
