@@ -5,7 +5,10 @@ use larp_launcher::{
     mods, nv_heap, pagefile, preflight, preset_library, report, saves, sm86_fg,
     steam_shortcut as steam, store, updater,
 };
-use larp_settings::{legacy, lmb_config::LmbConfig};
+use larp_settings::{
+    legacy,
+    lmb_config::{LmbConfig, MetaConfig},
+};
 use larp_settings_core::{
     pipeline::EffectivePipeline,
     presets::{self, BUILTIN_PRESETS, Preset},
@@ -219,6 +222,7 @@ const QUAR_DISMISS: u32 = 2092;
 const ADVANCED_TOGGLE: u32 = 2093;
 const PRESET_UNDO: u32 = 2094;
 const PRESET_KEEP: u32 = 2095;
+const SETTINGS_RESET: u32 = 2096;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
@@ -1649,6 +1653,28 @@ impl AppState {
             Ok(())
         })
     }
+    /// Every setting as on the first start. What is not a choice stays: where the game and its
+    /// shader cache are, what the cache was built for, that the setup is done, and whether the
+    /// game's program may be a custom one.
+    fn reset_settings(&mut self) -> Result<()> {
+        self.save_now("All settings reset", |cfg| {
+            let old = std::mem::take(&mut cfg.meta);
+            let custom = cfg.launcher.allow_custom_binary;
+            *cfg = LmbConfig::default();
+            cfg.launcher.allow_custom_binary = custom;
+            cfg.meta = MetaConfig {
+                schema_version: cfg.meta.schema_version,
+                profile: std::mem::take(&mut cfg.meta.profile),
+                console: std::mem::take(&mut cfg.meta.console),
+                ..old
+            };
+            Ok(())
+        })?;
+        let undo = self.undo.take();
+        self.goto(Page::Home);
+        self.toast("All settings reset".into(), undo);
+        Ok(())
+    }
     fn preset(&mut self, i: usize) -> Result<()> {
         let preset = self.presets.get(i).context("Preset unavailable")?.clone();
         self.apply_template(&preset)
@@ -1966,7 +1992,7 @@ impl AppState {
             SAVE_SOURCE..900 => self.writable() && idle,
             DESKTOP | UNDO | PRESET_IMPORT | CACHE_PICK | CACHE_PORTABLE | CACHE_RESET
             | MOD_VISE_MASTER | MOD_VISE_MENU | MOD_VISE_ZIP | MOD_ADD | MOD_CLEAN_LAUNCH
-            | ACH_RESET => self.writable(),
+            | ACH_RESET | SETTINGS_RESET => self.writable(),
             ACH_SET_ENABLED..=ACH_SET_PROGRESS_TOASTS => self.writable(),
             PRESET..=14 | RESTORE..CRASH | CHOICE..NATIVE_SETUP_BROWSE_SOURCE => self.writable(),
             MOD_CONFLICT_FIX..MOD_CONFLICT_END => self.writable(),
@@ -3509,6 +3535,7 @@ impl AppState {
                     ))
                 })?;
             }
+            SETTINGS_RESET => self.reset_settings()?,
             ACH_RESET => {
                 let tid = self.title_id();
                 let res = achievements::reset_progress_with_backup(&root, &tid)?;

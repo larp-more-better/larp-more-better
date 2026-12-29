@@ -2412,6 +2412,13 @@ impl AppState {
     }
     fn history(&mut self, p: &mut Painter, x: f32, y: f32) {
         self.back(p, x, y, "Snapshots");
+        self.confirmable(
+            p,
+            SETTINGS_RESET,
+            Rect::new(x + 1032., y + 101., 200., BTN_MD),
+            "Reset all settings",
+            false,
+        );
         let rows: Vec<_> = self
             .snapshots
             .iter()

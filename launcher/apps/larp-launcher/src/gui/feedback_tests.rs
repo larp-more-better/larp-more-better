@@ -761,6 +761,7 @@ fn action_text(action: &Destructive) -> String {
         Destructive::RemoveMfgUnlocker => "remove the MFG Unlocker",
         Destructive::RemoveSm86Fg => "remove SM86 frame generation",
         Destructive::RollBackUpdate => "roll back",
+        Destructive::ResetSettings => "reset all settings",
     };
     verb.into()
 }
@@ -828,6 +829,45 @@ fn resetting_achievements_needs_a_second_click() -> Result<()> {
     frame(&mut a)?;
     confirm_click(&mut a, ACH_RESET)?;
     assert!(!unlocked(&a));
+    Ok(())
+}
+
+#[test]
+fn resetting_all_settings_needs_a_second_click_and_keeps_the_game_and_its_cache() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut a = app(d.path())?;
+    a.save_now("Changed", |c| {
+        c.meta.game_dir = "/games/six".into();
+        c.meta.cache_epoch = "epoch".into();
+        c.meta.smart_prewarm_offered = true;
+        c.launcher.allow_custom_binary = true;
+        c.ui.perf_overlay = "full".into();
+        c.controls.invert_y = true;
+        c.display.resolution = "2560x1440".into();
+        Ok(())
+    })?;
+    let setup_done = a.cfg.meta.setup_done;
+    let before = a.saved.clone();
+    a.goto(Page::Snapshots);
+    let kept = before.clone();
+    cancels(&mut a, SETTINGS_RESET, &move |a| a.saved == kept)?;
+    frame(&mut a)?;
+    confirm_click(&mut a, SETTINGS_RESET)?;
+    assert_eq!(a.page, Page::Home);
+
+    let mut fresh = LmbConfig::default();
+    fresh.meta.game_dir = "/games/six".into();
+    fresh.meta.cache_epoch = "epoch".into();
+    fresh.meta.smart_prewarm_offered = true;
+    fresh.meta.setup_done = setup_done;
+    fresh.launcher.allow_custom_binary = true;
+    let after = store::load_lmb(d.path())?;
+    assert_eq!(after.document().to_toml(), fresh.document().to_toml());
+
+    frame(&mut a)?;
+    click(&mut a, UNDO)?;
+    let back = store::load_lmb(d.path())?;
+    assert_eq!(back.document().to_toml(), before.document().to_toml());
     Ok(())
 }
 
