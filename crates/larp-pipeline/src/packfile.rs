@@ -3155,12 +3155,16 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_sparse_index_is_read_without_reserving_for_its_claimed_size() {
+    fn a_huge_index_is_read_without_reserving_for_its_claimed_size() {
         let dir = TempDir::new("sparse-index");
         let path = dir.0.join("blobs.index");
         let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
         let claimed = 256u64 << 30;
-        file.set_len(claimed).unwrap();
+        // Extending a regular file to 256 GiB can reserve that much disk
+        // space on Windows. The first zero record is invalid, so supply
+        // the first complete read while keeping the huge length claim.
+        let first_chunk_end = FILE_HEADER_LEN + (INDEX_CHUNK_RECORDS * INDEX_RECORD_LEN) as u64;
+        file.set_len(first_chunk_end).unwrap();
         assert!(try_load_index(&file, claimed, claimed).unwrap().is_none());
     }
 
