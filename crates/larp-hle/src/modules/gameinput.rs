@@ -1094,6 +1094,8 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
+            #[cfg(windows)]
+            raise_poll_priority();
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
@@ -3287,5 +3289,34 @@ mod bench_lock_tests {
         assert_ne!(stand_in.buttons, 0);
         assert_eq!(stand_in.left_y, 1.0);
         assert!(title_keys.len() < held.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn poll_thread_priority_raises_to_above_normal() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let prio = std::thread::spawn(|| {
+            raise_poll_priority();
+            // SAFETY: queries priority of the current dedicated test thread.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(prio, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Raises the dedicated `gameinput: poll` thread priority on Windows so heavy
+/// title CPU load or shader/pipeline compilation does not starve 2 ms input polling.
+#[cfg(windows)]
+fn raise_poll_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: GetCurrentThread() returns a valid pseudo-handle for this thread.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+        tracing::warn!("gameinput: could not raise poll thread priority to ABOVE_NORMAL");
     }
 }
