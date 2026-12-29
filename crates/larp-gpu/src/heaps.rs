@@ -647,16 +647,36 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     }
 }
 
-fn release_heap(kind: Kind, heap: Heap) {
-    crate::hostmem::heap_of_pieces_gone(kind.place(), heap.size);
+/// Keeps a detached `Heap` alive until in-flight GPU submissions complete
+/// (`crate::host::retire`) before destroying its `ID3D12Heap` and returning
+/// its bytes to `hostmem` / `cardmem` accounting (#1159).
+struct RetiredHeap {
+    kind: Kind,
+    heap: Option<Heap>,
+}
+
+impl Drop for RetiredHeap {
+    fn drop(&mut self) {
+        if let Some(heap) = self.heap.take() {
+            finalize_heap_release(self.kind, heap.size, heap.ledgered, || drop(heap));
+        }
+    }
+}
+
+fn finalize_heap_release(kind: Kind, size: u64, ledgered: bool, drop_heap: impl FnOnce()) {
+    let credit = if ledgered { size } else { 0 };
+    drop_heap();
+    crate::hostmem::heap_of_pieces_gone(kind.place(), size);
     HEAPS_RELEASED.fetch_add(1, Ordering::Relaxed);
     RELEASED[kind as usize].fetch_add(1, Ordering::Relaxed);
     if !kind.on_card() {
-        PC_RELEASED_BYTES[kind as usize].fetch_add(heap.size, Ordering::Relaxed);
+        PC_RELEASED_BYTES[kind as usize].fetch_add(size, Ordering::Relaxed);
     }
-    let credit = if heap.ledgered { heap.size } else { 0 };
-    drop(heap);
     crate::cardmem::credit(credit);
+}
+
+fn release_heap(kind: Kind, heap: Heap) {
+    crate::host::retire(RetiredHeap { kind, heap: Some(heap) });
 }
 
 fn card_spares() -> usize {
@@ -1814,5 +1834,21 @@ mod lifetime_heap_tests {
             lock_pool(&table, Kind::Card).refused_at.is_none(),
             "recovered allocation must leave refused_at == None"
         );
+    }
+
+    #[test]
+    fn finalize_heap_release_drops_heap_before_updating_counters() {
+        let kind = Kind::Card;
+        let size = 64 << 20;
+        let before_total = HEAPS_RELEASED.load(Ordering::Relaxed);
+        let before_kind = RELEASED[kind as usize].load(Ordering::Relaxed);
+        let mut saw_before_counters = false;
+        finalize_heap_release(kind, size, false, || {
+            saw_before_counters = HEAPS_RELEASED.load(Ordering::Relaxed) == before_total
+                && RELEASED[kind as usize].load(Ordering::Relaxed) == before_kind;
+        });
+        assert!(saw_before_counters, "ID3D12Heap must drop before release counters advance");
+        assert!(HEAPS_RELEASED.load(Ordering::Relaxed) > before_total);
+        assert!(RELEASED[kind as usize].load(Ordering::Relaxed) > before_kind);
     }
 }
