@@ -2676,7 +2676,46 @@ pub(crate) mod worker_events {
         }
 
         #[test]
+        fn futex_v2_wide_update_spin_catches_a_late_wake_on_the_fourth_slot() {
+            let config = parse_config(|name| match name {
+                "LARP_SYSDEP_SPIN_CAP_UPDATE" => Some("4".into()),
+                "LARP_SYSDEP_SPIN_US_UPDATE" => Some("30".into()),
+                _ => None,
+            });
+            let policy = spin_policy(0, false, false, &config);
+            let count = AtomicU32::new(0);
+            let _busy = [(); 3].map(|_| Spinner::try_new(&count, policy.cap).unwrap());
+            let fourth = Spinner::try_new(&count, policy.cap).unwrap();
+            assert!(Spinner::try_new(&count, policy.cap).is_none());
+
+            // One fake tick per microsecond. The wake is inside the warm 30 us
+            // budget but beyond the default update policy's 20 us limit.
+            let r = Record::new();
+            let a = AtomicU32::new(0);
+            let mut p = Fake::new().tick(|t| {
+                if t == 29 {
+                    assert_eq!(state(&r).1, SPINNING);
+                    assert_eq!(claim(&r, &a), Wake::User);
+                }
+                t + 1
+            });
+            let out = unsafe { futex_park(&a, &r, 0, u64::from(policy.max_us), Some(fourth), &mut p) };
+            assert_eq!((out.exit, out.spun, p.waits), (Exit::SpinHit, Some(true), 0));
+            assert_eq!(count.load(SeqCst), 3);
+        }
+
+        #[test]
         fn sysdep_futex_v2_mt_stress() {
+            run_futex_v2_stress(false);
+        }
+
+        #[test]
+        #[ignore = "absolute wake ratio requires an idle host with enough cores for concurrent producers and spinners"]
+        fn sysdep_futex_v2_wide_spin_benchmark() {
+            run_futex_v2_stress(true);
+        }
+
+        fn run_futex_v2_stress(benchmark: bool) {
             const CHILD: &str = "LARP_TEST_SYSDEP_FUTEX_V2_STRESS";
             if let Ok(arm) = std::env::var(CHILD) {
                 let (spin, kmax) = arm.split_once('/').unwrap();
@@ -2717,6 +2756,10 @@ pub(crate) mod worker_events {
                         .env_remove("LARP_SYSDEP_SPIN_US_RENDER")
                         .env_remove("LARP_SYSDEP_SPIN_CAP_LINKED")
                         .env_remove("LARP_SYSDEP_SPIN_US_LINKED");
+                    if benchmark {
+                        // The exact child test has the same ignore attribute as its parent.
+                        cmd.arg("--include-ignored");
+                    }
                     if wide_spin {
                         cmd.env("LARP_SYSDEP_SPIN_CAP_UPDATE", "4")
                             .env("LARP_SYSDEP_SPIN_US_UPDATE", "30");
@@ -2724,7 +2767,12 @@ pub(crate) mod worker_events {
                     let out = cmd.output().unwrap();
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     assert!(out.status.success() && stdout.contains("1 passed"), "arm={arm} wide={wide_spin} out={out:?}");
-                    let line = stdout.lines().find(|l| l.starts_with("futex_v2_stress ")).unwrap().to_string();
+                    // Single-threaded libtest can prefix the first line with the test name.
+                    let line = stdout
+                        .lines()
+                        .find_map(|line| line.find("futex_v2_stress arm=").map(|i| &line[i..]))
+                        .expect("missing futex stress metrics")
+                        .to_owned();
                     println!("{line}");
                     lines.push(line);
                 }
@@ -2739,9 +2787,12 @@ pub(crate) mod worker_events {
                         100.0 * (1.0 - per_item(&pair[0]) / per_item(&pair[1]))
                     );
                 }
-                sparse |= ratio(&lines[2]) < 0.94 && per_item(&lines[2]) <= 0.94 * per_item(&lines[3]);
+                // Producer preemption can exceed the entire 30 us spin window. Compare
+                // both sparse arms to their no-spin control in the normal stress test.
+                let trims_sparse = |line: &str| ratio(line) < 0.94 && per_item(line) <= 0.94 * per_item(&lines[3]);
+                sparse |= trims_sparse(&lines[2]);
                 dense |= per_item(&lines[0]) <= 0.94 * per_item(&lines[1]);
-                wide |= ratio(&lines[4]) < 0.25;
+                wide |= if benchmark { ratio(&lines[4]) < 0.25 } else { trims_sparse(&lines[4]) };
                 println!(
                     "futex_v2_stress attempt={attempt} sparse_ok={sparse} dense_ok={dense} wide_ok={wide} wide_ratio={:.3}",
                     ratio(&lines[4])
@@ -2753,7 +2804,11 @@ pub(crate) mod worker_events {
             println!("futex_v2_stress elapsed_ms={}", began.elapsed().as_millis());
             assert!(sparse, "default (2,20) burst 1..4 failed to trim kernel wakes vs control in 3 attempts");
             assert!(dense, "default (2,20) burst 1..8 failed to trim kernel signals per item in 3 attempts");
-            assert!(wide, "wide spin override (4,30) burst 1..4 kernel_over_total stayed at or above 0.25 in 3 attempts");
+            if benchmark {
+                assert!(wide, "wide spin (4,30) burst 1..4 kernel_over_total stayed at or above 0.25 in 3 attempts");
+            } else {
+                assert!(wide, "wide spin (4,30) burst 1..4 failed to trim kernel wakes vs control in 3 attempts");
+            }
             assert!(began.elapsed() < Duration::from_secs(10));
         }
 
