@@ -4202,11 +4202,15 @@ impl WatchIndex {
     fn collect_meeting(&self, joined_changes: &[(u64, u64)], out: &mut Vec<u32>) {
         if !self.small.is_empty() {
             let max_len = self.max_small;
+            let mut previous_end = 0;
             for &(c_start, c_end) in joined_changes {
                 if c_end == 0 {
                     continue;
                 }
-                let lo = c_start.saturating_sub(max_len);
+                // Any earlier start that still overlaps this change also
+                // overlapped the previous one. Joined changes are disjoint.
+                let lo = c_start.saturating_sub(max_len).max(previous_end);
+                previous_end = c_end;
                 for (&(_w_start, w_end), at) in self.small.range((lo, 0)..(c_end, 0)) {
                     if w_end > c_start {
                         at.extend_to(out);
@@ -4216,11 +4220,15 @@ impl WatchIndex {
         }
         if !self.med.is_empty() {
             let max_len = self.max_med;
+            let mut previous_end = 0;
             for &(c_start, c_end) in joined_changes {
                 if c_end == 0 {
                     continue;
                 }
-                let lo = c_start.saturating_sub(max_len);
+                // Any earlier start that still overlaps this change also
+                // overlapped the previous one. Joined changes are disjoint.
+                let lo = c_start.saturating_sub(max_len).max(previous_end);
+                previous_end = c_end;
                 for (&(_w_start, w_end), at) in self.med.range((lo, 0)..(c_end, 0)) {
                     if w_end > c_start {
                         at.extend_to(out);
@@ -16710,6 +16718,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod heap_pass_tests {
     use super::*;
+
+    #[test]
+    fn watch_index_emits_a_shared_range_once_across_fragmented_changes() {
+        let mut index = WatchIndex::default();
+        for slot in 0..1024 {
+            index.insert((0, WATCH_MED_MAX), slot);
+        }
+        index.insert((0, WATCH_SMALL_MAX), 1024);
+        index.insert((4096, 9000), 1025); // Starts exactly at the first change's end.
+        index.insert((4096, 8192), 1026); // Entirely in the gap.
+        let changes = joined((0..512).map(|i| (8192 * i, 8192 * i + 4096)).collect());
+        let mut got = Vec::new();
+        index.collect_meeting(&changes, &mut got);
+        got.sort_unstable();
+        assert_eq!(got, (0..1026).collect::<Vec<_>>());
+    }
 
     #[test]
     fn watch_index_matches_linear_across_tiers_and_edges() {
