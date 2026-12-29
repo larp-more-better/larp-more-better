@@ -2395,13 +2395,16 @@ fn acquire_legacy_scope_lock(dir: &Path) -> Option<std::fs::File> {
 }
 
 fn file_has_magic(path: &Path, magic: &[u8]) -> bool {
+    check_file_magic(path, magic).unwrap_or(false)
+}
+
+fn check_file_magic(path: &Path, magic: &[u8]) -> std::io::Result<bool> {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path)?;
     let mut buf = [0u8; 16];
     let slice = &mut buf[..magic.len()];
-    file.read_exact(slice).is_ok() && slice == magic
+    file.read_exact(slice)?;
+    Ok(slice == magic)
 }
 
 fn is_two_hex_dir(name: &str) -> bool {
@@ -2537,7 +2540,7 @@ fn inspect_legacy_hex_dir(dir: &Path) -> Option<bool> {
 /// - Contains no symlinks or unexpected files/subdirs anywhere inside it
 ///   (only exact file/directory patterns emitted by `blobs.rs` and
 ///   `PackfileStore`).
-fn is_owned_native_blob_scope(dir: &Path) -> bool {
+fn is_owned_native_blob_scope(dir: &Path, stats: &mut PruneStats) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -2591,8 +2594,16 @@ fn is_owned_native_blob_scope(dir: &Path) -> bool {
                 }
                 "blobs.lock" => {}
                 _ if is_packfile_shard_name(name) => {
-                    if !file_has_magic(&path, PACK_SHARD_MAGIC) {
-                        return false;
+                    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+                    // On Windows a locked shard can deny the header read before
+                    // the lock probe. Count it, but never trust an unread header.
+                    match check_file_magic(&path, PACK_SHARD_MAGIC) {
+                        Ok(true) => {}
+                        Err(e) if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) => {
+                            stats.skipped_locked += 1;
+                            return false;
+                        }
+                        _ => return false,
                     }
                 }
                 _ if is_packfile_creating_shard_name(name) || is_packfile_rebuild_name(name) => {}
@@ -2710,7 +2721,7 @@ fn prune_stale_native_scopes(
         if path == active_scope {
             continue;
         }
-        if !is_owned_native_blob_scope(&path) {
+        if !is_owned_native_blob_scope(&path, &mut stats) {
             continue;
         }
         siblings.push((scope_last_modified(&path), parsed.driver, name.to_owned(), path));
@@ -2738,7 +2749,7 @@ fn prune_stale_native_scopes(
             stats.skipped_locked += 1;
             continue;
         };
-        if !is_owned_native_blob_scope(&quarantine) {
+        if !is_owned_native_blob_scope(&quarantine, &mut stats) {
             drop(quarantine_locks);
             let _ = std::fs::rename(&quarantine, &stale_dir);
             continue;
@@ -2993,6 +3004,20 @@ mod prune_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_or_invalid_shard_headers_are_not_counted_as_locks() {
+        let root = temp_root("bad-shard-header");
+        write_pack_data(&root, 100, 10);
+        let mut stats = PruneStats::default();
+        for bytes in [&b""[..], &[0u8; 16][..]] {
+            write_scope_file(&root, "blobs.shard-w0.bin", bytes, 10);
+            assert!(!is_owned_native_blob_scope(&root, &mut stats));
+            assert_eq!(stats.skipped_locked, 0);
+        }
+        assert!(root.join("blobs.shard-w0.bin").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 
