@@ -90,6 +90,29 @@ class FrameTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
             self.assertEqual(list(Path(folder).iterdir()), [log])
 
+    def test_dotted_output_stems_stay_distinct(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
+            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_text("\n".join(lines), encoding="utf-8")
+            for stem in ["run-0.8.1", "run-0.8.2", "plain.csv"]:
+                with self.subTest(stem=stem):
+                    result = subprocess.run(
+                        [sys.executable, frame_report.__file__, log,
+                         "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", Path(folder) / stem],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), [
+                "plain.csv", "plain.json",
+                "run-0.8.1.csv", "run-0.8.1.json",
+                "run-0.8.2.csv", "run-0.8.2.json",
+                "run.log",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

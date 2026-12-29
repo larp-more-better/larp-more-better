@@ -105,6 +105,13 @@ def summarize(rows):
     )
 
 
+def output_paths(output):
+    """Append the extensions, so dots in a stem such as run-0.8.1 are kept."""
+    if output.suffix.lower() in (".csv", ".json"):
+        output = output.with_suffix("")
+    return tuple(output.with_name(output.name + ext) for ext in (".csv", ".json"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -123,13 +130,14 @@ if __name__ == "__main__":
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
-    if any(args.output.with_suffix(ext).exists() for ext in (".csv", ".json")):
+    csv_path, json_path = output_paths(args.output)
+    if csv_path.exists() or json_path.exists():
         parser.error("Choose a new output name")
-    with args.output.with_suffix(".csv").open("x", newline="", encoding="utf-8") as dest:
+    with csv_path.open("x", newline="", encoding="utf-8") as dest:
         writer = csv.DictWriter(dest, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
     out = json.dumps(result, indent=2)
-    with args.output.with_suffix(".json").open("x", encoding="utf-8") as dest:
+    with json_path.open("x", encoding="utf-8") as dest:
         dest.write(out + "\n")
     print(out)
