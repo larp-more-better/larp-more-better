@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use larp_gpu::shader_cache::pc::PC_SHADER_MAGIC;
-use larp_shader_abi::pc::pc_exact_raw_dword_bounds;
+use larp_shader_abi::pc::{PcTargetPolicy, pc_exact_raw_dword_bounds};
 use serde_json::Value;
 
 const RTX_5090_POLICY: &str = "0x1fa366";
@@ -45,7 +45,7 @@ fn an_offline_profile_keys_like_windows_or_is_refused() {
     }
     let keys = json(&output);
     assert_eq!(keys["feature_policy"], RTX_5090_POLICY);
-    assert_eq!(keys["raw_check"], "LoopG1G2");
+    assert_eq!(keys["raw_check"], format!("{:?}", PcTargetPolicy::NATIVE.raw_check));
     assert_eq!((&keys["exact_raw_dword_bounds"], &keys["static_views"]), (&true.into(), &true.into()));
     assert_eq!(keys["record_format"].as_str().map(str::as_bytes), Some(&PC_SHADER_MAGIC[..]));
 }
