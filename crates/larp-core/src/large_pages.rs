@@ -2252,6 +2252,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unset_switches_probe_the_guest_slab_privilege_instead_of_disabling_it() {
+        use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+
         if std::env::var_os(ENV).is_some() || std::env::var_os(GUEST_ENV).is_some() {
             return;
         }
@@ -2263,6 +2265,13 @@ mod tests {
                 assert_eq!(proof.large_slots, proof.total_4k_slots, "{proof:?}");
                 unsafe { track_guest_slab(ptr.as_ptr() as usize, len) };
                 assert!(unsafe { release_guest_slab(ptr.as_ptr() as usize) });
+            }
+            Err(GuestPageFallback::AllocationFailed(ERROR_NO_SYSTEM_RESOURCES)) => {
+                // A granted privilege cannot guarantee a contiguous 2 MiB physical page.
+                let probe = cached_privilege_probe().expect("guest slab must probe the privilege");
+                assert!(probe.privilege_granted);
+                assert_eq!(probe.large_page_min_bytes, DEFAULT_LARGE_PAGE_BYTES);
+                assert!(!can_auto_promote_arena(DEFAULT_LARGE_PAGE_BYTES));
             }
             Err(reason) => {
                 assert!(matches!(reason, GuestPageFallback::PrivilegeUnavailable(_)), "{reason:?}");
