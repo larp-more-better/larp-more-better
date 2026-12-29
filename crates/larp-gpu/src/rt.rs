@@ -11886,6 +11886,16 @@ mod live_parts_tests {
 
     #[test]
     fn refused_blas_propagates_only_to_snapshot_dependent_tlas_by_job_index() {
+        // This test exercises refit ownership, which is off by default on Windows.
+        crate::cardmem::isolated_gpu_test_env(
+            concat!(module_path!(), "::refused_blas_propagates_only_to_snapshot_dependent_tlas_by_job_index"),
+            None,
+            &[("LARP_RT_TL_REFIT", Some("1"))],
+            check_refused_blas_ownership,
+        );
+    }
+
+    fn check_refused_blas_ownership() {
         use super::{Slots, live_table_contains_any, plan_size_slots, strip_dependent_tlas_builds_by_index};
 
         let (slots, total) = plan_size_slots(&[true, false, true, false, true]);

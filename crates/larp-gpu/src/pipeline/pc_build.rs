@@ -1002,11 +1002,21 @@ mod tests {
         const BASE: [PcVariant; 2] = [PcVariant::Stock, PcVariant::RectMesh];
         if let Some(dir) = std::env::var_os(CHILD) {
             crate::shader_replace::open().unwrap();
+            let mode = std::env::var("LARP_TEST_PC_QUAD_MODE").unwrap();
+            if mode == "bake" {
+                // Other tests can initialize the parent's GPU feature policy.
+                // Bake under the same offline defaults as the fresh readers.
+                let mut writer = cache::PcPackWriter::open(std::path::Path::new(&dir)).unwrap();
+                for variant in BASE {
+                    cache::pack_pc_pass_tuple(&mut writer, FAMILY, variant, &[VS, PS]).unwrap();
+                }
+                writer.flush().unwrap();
+                return;
+            }
             crate::shader_cache::use_shader_cache(dir.into());
             crate::shader_cache::require_writable_packfile().unwrap();
             let policies = PcPolicies { sampler: cache::pack_sampler_policy(), feature: cache::pack_feature_policy() };
             let stages = [shader("vertex", VS), shader("pixel", PS)];
-            let mode = std::env::var("LARP_TEST_PC_QUAD_MODE").unwrap();
             let passes = BASE.map(|v| resolve(&stages, pass_key(FAMILY, &stages, v), &policies).unwrap());
             assert_eq!(crate::shader_cache::counts(), (2, 0));
             for pass in passes {
@@ -1028,20 +1038,14 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("larp-pc-quad-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut writer = cache::PcPackWriter::open(&dir).unwrap();
-        for variant in BASE {
-            cache::pack_pc_pass_tuple(&mut writer, FAMILY, variant, &[VS, PS]).unwrap();
-        }
-        writer.flush().unwrap();
-        drop(writer);
-        for mode in ["refuse", "fill", "reopen"] {
+        for mode in ["bake", "refuse", "fill", "reopen"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, &dir)
                 .env("LARP_TEST_PC_QUAD_MODE", mode)
                 .env("LARP_SHADER_REPLACE", "0")
                 .env("LARP_PACKFILE_CACHE", "1");
-            if mode == "fill" {
+            if matches!(mode, "bake" | "fill") {
                 child.env_remove("LARP_SHADER_PACK_ONLY");
             } else {
                 child.env("LARP_SHADER_PACK_ONLY", "1");

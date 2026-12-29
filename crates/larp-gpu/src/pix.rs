@@ -44,7 +44,11 @@ pub(crate) fn gpu_capturer_loaded() -> bool {
 
 /// The newest version folder of PIX's installation.
 fn installed() -> Option<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Microsoft PIX");
+    let programs = std::env::var_os("ProgramFiles");
+    // Windows can restore ProgramFiles when starting the test child.
+    #[cfg(test)]
+    let programs = std::env::var_os("LARP_TEST_PIX_PROGRAMS").or(programs);
+    let root = PathBuf::from(programs?).join("Microsoft PIX");
     std::fs::read_dir(root)
         .ok()?
         .filter_map(|e| e.ok())
@@ -97,7 +101,7 @@ mod rt_default_tests {
         std::fs::create_dir_all(&version).unwrap();
         let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         std::fs::copy(system.join("version.dll"), version.join("WinPixGpuCapturer.dll")).unwrap();
-        let mut env = vec![("LARP_PIX", pix.then_some("1")), ("ProgramFiles", programs.to_str())];
+        let mut env = vec![("LARP_PIX", pix.then_some("1")), ("LARP_TEST_PIX_PROGRAMS", programs.to_str())];
         env.extend(FLAGS.map(|flag| (flag, flags)));
         crate::cardmem::isolated_gpu_test_env(name, None, &env, test);
         std::fs::remove_dir_all(&programs).unwrap();

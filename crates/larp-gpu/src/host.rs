@@ -1803,8 +1803,18 @@ mod retire_together_tests {
         true
     }
 
+    // Retirement waits on process-wide submission counters. No unrelated
+    // lists should hold these objects past the end of the tested scope.
     #[test]
     fn a_pass_holds_its_objects_until_the_outermost_scope_ends() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_pass_holds_its_objects_until_the_outermost_scope_ends"),
+            None,
+            check_outermost_scope,
+        );
+    }
+
+    fn check_outermost_scope() {
         let (inner, outer) = retire_together(|| {
             let inner = retire_together(|| vec![retired(), retired()]);
             let elsewhere = std::thread::spawn(retired).join().unwrap();
@@ -1819,6 +1829,14 @@ mod retire_together_tests {
 
     #[test]
     fn a_pass_that_unwinds_still_retires_what_it_held() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::a_pass_that_unwinds_still_retires_what_it_held"),
+            None,
+            check_unwinding_scope,
+        );
+    }
+
+    fn check_unwinding_scope() {
         let seen = Mutex::new(None);
         let unwound = std::panic::catch_unwind(|| {
             retire_together(|| {
@@ -26667,6 +26685,14 @@ fn drained(drain: crate::present_queue::DrainOutcome, frame: u64, size: Option<(
 #[cfg(test)]
 #[test]
 fn a_lost_window_and_deferred_resizes_reach_the_real_writer_only_while_the_cap_is_off() {
+    crate::slfg::tests::isolated_writer_test(
+        concat!(module_path!(), "::a_lost_window_and_deferred_resizes_reach_the_real_writer_only_while_the_cap_is_off"),
+        check_window_writer,
+    );
+}
+
+#[cfg(test)]
+fn check_window_writer() {
     use crate::present_queue::DrainOutcome::TimedOut;
     let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::pacing::testing::reset();

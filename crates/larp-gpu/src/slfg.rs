@@ -3890,8 +3890,26 @@ pub(crate) mod tests {
         assert_eq!(confirmed, (true, fg(0, 0), (0, Some(138_000))));
     }
 
+    // The allocation counters need the real async writer and its INFO sites.
+    // Logging is initialized once, so fix the filter in a fresh child process.
+    pub(crate) fn isolated_writer_test(name: &str, test: impl FnOnce()) {
+        crate::cardmem::isolated_gpu_test_env(
+            name,
+            None,
+            &[("LARP_LOG", Some("info")), ("LARP_LOG_SYNC", None)],
+            test,
+        );
+    }
+
     #[test]
     fn switching_on_the_present_reaches_the_real_writer_only_while_the_cap_is_off() {
+        isolated_writer_test(
+            concat!(module_path!(), "::switching_on_the_present_reaches_the_real_writer_only_while_the_cap_is_off"),
+            check_present_writer,
+        );
+    }
+
+    fn check_present_writer() {
         use crate::pacing::{CapRequest, Refresh};
         larp_core::logging::init();
         let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3988,6 +4006,13 @@ pub(crate) mod tests {
 
     #[test]
     fn status_changes_a_raised_most_and_a_resize_refusal_reach_the_real_writer_only_while_the_cap_is_off() {
+        isolated_writer_test(
+            concat!(module_path!(), "::status_changes_a_raised_most_and_a_resize_refusal_reach_the_real_writer_only_while_the_cap_is_off"),
+            check_status_writer,
+        );
+    }
+
+    fn check_status_writer() {
         use crate::pacing::CapRequest;
         let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::pacing::testing::reset();

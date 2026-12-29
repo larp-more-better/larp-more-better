@@ -5879,7 +5879,9 @@ mod tests {
                     .env(CHILD, mode)
                     .env("LARP_KEEP_DRAWN_PIPELINES", "0")
                     .env("LARP_PRELOAD", if mode == "preload" { "1" } else { "0 " })
-                    .env_remove("LARP_KEEP_LASTING_PIPELINES")
+                    // Test the commit guard with retention enabled even on low-RAM hosts.
+                    // The default physical-memory policy is covered separately.
+                    .env("LARP_KEEP_LASTING_PIPELINES", "1")
                     .env_remove("LARP_SHADOW_WAIT")
                     .env_remove("LARP_CULL_FIRST");
                 if mode == "off" {
