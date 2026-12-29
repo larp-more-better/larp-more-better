@@ -225,7 +225,7 @@ fn name_direct_main_thread() {}
 fn is_native_ultrawide(res: (u32, u32)) -> bool {
     matches!(
         res,
-        (1920, 1200) | (2560, 1080) | (2560, 1600) | (3440, 1440) | (3840, 1600) | (5120, 1440) | (5120, 2160)
+        (1920, 1200) | (2560, 1080) | (2560, 1600) | (3440, 1440) | (3840, 1080) | (3840, 1600) | (5120, 1440) | (5120, 2160)
     )
 }
 
@@ -475,6 +475,7 @@ pub fn run(
         if is_native_ultrawide(res) {
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+            crate::wide_hud::turn_on(&rva_hash_hex, res, series_s);
         }
     } else if series_s {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
@@ -517,6 +518,10 @@ pub fn run(
         capture_ped: crate::spawn_spot::ped_detour_allowed(&deferred_mods),
     };
     let trace_jobs = v2.initialize(&image, &hal, options, || dlss(&rva_hash_hex, &image))?;
+    if let Some((stage, output)) = crate::wide_hud::layout() {
+        v2.wide_interface(stage, crate::hooks::ui_pool_bytes_for_layout(stage, output))?;
+        crate::wide_hud::install(&rva_hash_hex, image.base(), stage, output);
+    }
     crate::spawn_spot::start_route(image.base());
     crate::hooks::start_empty_wake_gate();
     crate::hooks::start_ready_wake_cap();
@@ -1281,7 +1286,7 @@ mod output_tests {
 
     #[test]
     fn native_ultrawide_output_routing() {
-        for size in [(1920, 1200), (2560, 1080), (2560, 1600), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)] {
+        for size in [(1920, 1200), (2560, 1080), (2560, 1600), (3440, 1440), (3840, 1080), (3840, 1600), (5120, 1440), (5120, 2160)] {
             assert!(is_native_ultrawide(size), "{size:?}");
         }
         for size in [(3840, 2160), (2560, 1440), (1920, 1080)] {

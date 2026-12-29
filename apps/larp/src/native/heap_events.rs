@@ -674,6 +674,7 @@ pub(crate) extern "system" fn flipping() -> u64 {
     // Simulation-to-render handoff before RAGE's T_render wait: closes Reflex
     // SimulationEnd (1) early and publishes the tick's frame number to T_render.
     larp_hle::reflex::frame_built();
+    crate::arcade_intro::frame();
     view_guard::flipped();
     let slab = crate::constant_slab::retire();
     if let Some((t, image)) = TABLE.get() {

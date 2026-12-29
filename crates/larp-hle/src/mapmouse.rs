@@ -291,6 +291,26 @@ unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
     }
 }
 
+/// [`install_virtual_hud_reticle`] for the native build, whose title calls
+/// out at both places already: what to run before each. `None` without a
+/// wide interface or for another build.
+pub fn baked_reticle(base: usize) -> Option<[(u32, callhook::Before); 2]> {
+    // What ends the function's first part is the call that is another there.
+    const TO_CALL: usize = MAP_SET_CURSOR_X_SITE - MAP_SET_CURSOR_NORM;
+    if !larp_gpu::hud_layout::virtual_hud()
+        || larp_core::NATIVE_OUTPUT.get().is_none()
+        || !bytes_match(base, MAP_SET_CURSOR_NORM, &MAP_SET_CURSOR_NORM_TO_X[..TO_CALL])
+        || !bytes_match(base, UI_BIND_FLOAT, &UI_BIND_FLOAT_TO_READ)
+    {
+        return None;
+    }
+    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
+    Some([
+        (MAP_SET_CURSOR_X_SITE as u32, map_set_cursor_x_before),
+        (UI_BIND_FLOAT_SITE as u32, ui_bind_float_before),
+    ])
+}
+
 fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers.
     unsafe {

@@ -136,6 +136,9 @@ fn common_help(source: SearchHit) -> Option<&'static str> {
         PerfOverlay => {
             "Show the frame rate and performance details during play, or hide them for a clear view."
         }
+        HudPlacement => {
+            "For ultrawide screens. Centered keeps the HUD, minimap and menus in the 16:9 middle; Screen Edges spreads them over the whole width. No effect on a 16:9 screen."
+        }
         Monitor => "Choose the screen where the game opens.",
         Movies => "Off skips the intro on the next launch. In-game videos still play.",
         PrewarmTier => {

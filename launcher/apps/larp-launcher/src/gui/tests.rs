@@ -4945,7 +4945,7 @@ fn common_defaults_and_search_reach_every_advanced_setting() -> Result<()> {
             }
         }
     }
-    assert_eq!(common, 24);
+    assert_eq!(common, 25);
     assert!(
         ROWS[key("stream_budget")]
             .about

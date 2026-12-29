@@ -4,6 +4,9 @@
 
 mod advisor;
 mod agility;
+mod arcade;
+mod arcade_intro;
+mod arcade_sight;
 #[path = "native/async_lend.rs"]
 pub(crate) mod async_lend;
 #[path = "native/async_order_ring.rs"]
@@ -18,6 +21,7 @@ mod constant_uploads;
 mod copyback;
 mod direct;
 mod cpu_guard;
+mod credits_movie;
 #[path = "native/char_graph.rs"]
 mod char_graph;
 #[path = "native/heap_events.rs"]
@@ -26,6 +30,7 @@ mod heap_events;
 mod hooks;
 mod frustum;
 mod host_name;
+mod hud_center;
 #[path = "native/jobpool.rs"]
 mod jobpool;
 #[path = "native/letterbox.rs"]
@@ -62,11 +67,13 @@ mod thread_policy;
 mod title_opt;
 #[path = "native/tupdate_trace.rs"]
 mod tupdate_trace;
+mod ui_shape;
 #[path = "native/vehfree.rs"]
 mod vehfree;
 mod vehlock;
 #[path = "native/weather.rs"]
 mod weather;
+mod wide_hud;
 #[path = "native/worker_poll.rs"]
 mod worker_poll;
 mod xbox_rip;

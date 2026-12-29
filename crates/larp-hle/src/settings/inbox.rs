@@ -3545,10 +3545,10 @@ bad_line_without_equals
         let live_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Live).count();
         let reset_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::FrameReset).count();
         let restart_count = REGISTRY.iter().filter(|d| d.when == CoreWhen::Restart).count();
-        assert_eq!(REGISTRY.len(), 112);
+        assert_eq!(REGISTRY.len(), 113);
         assert_eq!(live_count, 67);
         assert_eq!(reset_count, 20);
-        assert_eq!(restart_count, 25);
+        assert_eq!(restart_count, 26);
 
         for def in REGISTRY {
             let full = format!("{}.{}", def.section, def.key);
