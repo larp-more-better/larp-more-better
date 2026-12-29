@@ -3076,7 +3076,7 @@ impl Presenting {
                 self.warp_read = self.shown_sent;
             }
         }
-        self.present(host, on_present_queue, frame_id, staged.map(|s| (buffer, s)));
+        self.present(host, on_present_queue, frame_id, matches!(shown, Shown::Generated(_)), staged.map(|s| (buffer, s)));
     }
 
     fn restore_warp(&mut self, slot: usize, warp: Option<WarpBatch>) {
@@ -3090,9 +3090,11 @@ impl Presenting {
         host: &Host,
         on_present_queue: bool,
         frame_id: u64,
+        generated: bool,
         staged: Option<(ID3D12Resource, ID3D12Resource)>,
     ) -> bool {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        crate::antilag::frame_type(generated);
         let (sync_interval, flags) = paced_present_sync_and_flags(crate::host::present_sync_and_flags(false));
         if let Some(own) = self.present_queue.as_deref() {
             let turn = own.present();

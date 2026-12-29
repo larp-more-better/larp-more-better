@@ -78,6 +78,7 @@ pub mod tableslots;
 pub mod bvh;
 pub use crate::upscaler::control as dlss;
 pub mod upscaler;
+pub mod antilag;
 pub mod dlssfg;
 mod present_queue;
 mod gbuffer;

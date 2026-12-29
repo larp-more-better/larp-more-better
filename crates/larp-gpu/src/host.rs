@@ -25987,6 +25987,9 @@ impl Host {
         if streamline || xefg {
             crate::dlssfg::flush_carried(self, &p.swap_chain);
         }
+        if !streamline && !xefg {
+            crate::antilag::end_of_frame();
+        }
         if !streamline
             && !xefg
             && crate::dlssfg::present(
@@ -26378,6 +26381,9 @@ impl Host {
                         turn.copy_to_back(&self.device, g, &buffer, staging)
                     });
                     if copied {
+                        if !xefg && !generating {
+                            crate::antilag::frame_type(false);
+                        }
                         larp_core::flight::note_present_call();
                         let hr = turn.present_swap_chain(|| p.swap_chain.Present(sync_interval, flags));
                         presented(hr);
@@ -26388,6 +26394,9 @@ impl Host {
                         return held;
                     }
                 } else {
+                    if !xefg && !generating {
+                        crate::antilag::frame_type(false);
+                    }
                     larp_core::flight::note_present_call();
                     let hr = self.with_present(|| p.swap_chain.Present(sync_interval, flags));
                     presented(hr);
