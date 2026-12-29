@@ -6948,10 +6948,31 @@ mod created_contents_tests {
     #[repr(C, align(65536))]
     struct Memory([[f32; 4]; PAGE_WORDS]);
 
-    fn seeded(texel: [f32; 4]) -> u64 {
-        let mut memory = Box::new(Memory([[0.0; 4]; PAGE_WORDS]));
+    fn seeded_page(texel: [f32; 4]) -> Box<Memory> {
+        // A by-value 64 KiB-aligned temporary can fault on the Windows
+        // debug test stack. Initialize the aligned page in place instead.
+        let mut page = Box::<Memory>::new_uninit();
+        // SAFETY: Memory contains only f32 components, and all-zero bits
+        // represent 0.0. The write covers the entire allocation.
+        let mut memory = unsafe {
+            page.as_mut_ptr().write_bytes(0, 1);
+            page.assume_init()
+        };
         memory.0[0] = texel;
-        Box::into_raw(memory) as u64
+        memory
+    }
+
+    fn seeded(texel: [f32; 4]) -> u64 {
+        Box::into_raw(seeded_page(texel)) as u64
+    }
+
+    #[test]
+    fn seed_page_is_aligned_and_only_the_first_texel_is_set() {
+        let seed = [1.0, -2.0, 3.0, -4.0];
+        let page = seeded_page(seed);
+        assert_eq!(page.0.as_ptr() as usize % 65536, 0);
+        assert_eq!(page.0[0], seed);
+        assert!(page.0[1..].iter().all(|texel| *texel == [0.0; 4]));
     }
 
     fn created_at(address: u64, format: u32, flags: u32) -> crate::object::This {
