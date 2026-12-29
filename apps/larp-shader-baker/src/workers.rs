@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 use anyhow::{Context, Result};
 
@@ -18,35 +18,42 @@ pub fn in_order<T: Sync, R: Send>(
     mut sink: impl FnMut(usize, R) -> Result<()>,
 ) -> Result<()> {
     let threads = threads.clamp(1, items.len().max(1));
-    let next = AtomicUsize::new(0);
+    // Bound all work between dispatch and the ordered sink, including
+    // completed variants waiting for an earlier result.
+    let limit = threads * RESULTS_IN_FLIGHT;
+    let (submit, inbox) = sync_channel::<(usize, SyncSender<R>)>(limit);
+    let inbox = Mutex::new(inbox);
     std::thread::scope(|scope| {
-        let (send, results) = sync_channel(threads * RESULTS_IN_FLIGHT);
         for _ in 0..threads {
-            let send = send.clone();
-            let (next, work) = (&next, &work);
+            let (inbox, work) = (&inbox, &work);
             std::thread::Builder::new()
                 .stack_size(STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(index) else { return };
-                        if send.send((index, work(item))).is_err() {
+                        let job = inbox.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((index, reply)) = job else { return };
+                        if reply.send(work(&items[index])).is_err() {
                             return;
                         }
                     }
                 })
                 .context("starting a shader worker")?;
         }
-        drop(send);
-        let mut waiting = BTreeMap::new();
-        let mut due = 0;
-        for (index, result) in results {
-            waiting.insert(index, result);
-            while let Some(result) = waiting.remove(&due) {
-                sink(due, result)?;
-                due += 1;
+        let mut waiting = VecDeque::new();
+        let mut next = 0;
+        for due in 0..items.len() {
+            while next < items.len() && waiting.len() < limit {
+                // A dedicated reply lets later workers finish out of order
+                // without preventing the oldest result from being returned.
+                let (reply, result) = sync_channel(1);
+                submit.send((next, reply)).map_err(|_| anyhow::anyhow!("shader workers stopped"))?;
+                waiting.push_back(result);
+                next += 1;
             }
+            let result = waiting.pop_front().expect("the next job is scheduled");
+            sink(due, result.recv().context("shader worker stopped before returning a result")?)?;
         }
+        drop(submit);
         Ok(())
     })
 }
@@ -75,6 +82,23 @@ mod tests {
             Ok(())
         });
         assert_eq!(failed.unwrap_err().to_string(), "stop");
+    }
+
+    #[test]
+    fn limits_the_distance_to_the_ordered_sink() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let items: Vec<usize> = (0..4096).collect();
+        let received = AtomicUsize::new(0);
+        let threads = 4;
+        in_order(&items, threads, |&i| {
+            assert!(i < received.load(Ordering::Acquire) + threads * RESULTS_IN_FLIGHT);
+            i
+        }, |i, item| {
+            assert_eq!(i, item);
+            received.store(i + 1, Ordering::Release);
+            Ok(())
+        }).unwrap();
+        assert_eq!(received.load(Ordering::Acquire), items.len());
     }
 
     #[test]
