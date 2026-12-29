@@ -393,6 +393,205 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Diagnostic pointers may be stale. Let Windows check the source range and
+/// discard partial reads instead of faulting again inside the exception handler.
+fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if address == 0 || address.checked_add(bytes.len()).is_none() {
+        return false;
+    }
+    let mut copied = 0;
+    // SAFETY: the destination is a writable slice. Windows validates the source range.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == bytes.len()
+}
+
+fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    diagnostic_read(address, &mut bytes).then_some(bytes)
+}
+
+/// The break of the frame pools' "no room" in retail `1.0.2.1` (`b99f876b74d4a77f`),
+/// the bytes there, the place the function reads a pool's state at, and its bytes.
+/// Ported from `paales/Darner` (`94172d25ee`, trustno1-coder, GPL-3.0-or-later).
+const POOL_BREAK: (usize, [u8; 5]) = (0x31f50, [0xcc, 0x48, 0x89, 0xe9, 0xe8]);
+const POOL_STATE_READ: (usize, [u8; 11]) = (
+    0x31ee0,
+    [0x48, 0x8d, 0x05, 0x59, 0xc4, 0x77, 0x07, 0x4e, 0x8b, 0x34, 0xe0],
+);
+/// Where the function resumes with the state in `r14` (behind the read and the test of
+/// its flag, which was set on the way to the break), and the six pools' states.
+const POOL_GOES_ON: usize = 0x31ef4;
+const POOL_STATES: usize = 0x77a_e340;
+/// How long [`pool_not_set_up_yet`] waits for the set-up.
+const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`pool_goes_on`] found a breakpoint to be.
+#[derive(Debug, PartialEq, Eq)]
+enum PoolBreak {
+    /// Not the frame pools' break with a pool that was never set up: nothing done.
+    Other,
+    /// That break, and the pool's word stayed 0 for the whole wait.
+    NeverSetUp,
+    /// That break, and the word is written now: `r14` takes `state` and the thread
+    /// resumes at `at`.
+    GoesOn { state: u64, at: u64 },
+}
+
+/// [`pool_not_set_up_yet`] for a breakpoint at `at` with the title's `r12` (the pool)
+/// and `r14` (its word as the function read it): `site` names the module and offset
+/// there ([`module_of`]), `read` reads memory ([`diagnostic_read`]), `most` is how long
+/// the word is waited for.
+fn pool_goes_on(
+    at: usize,
+    r12: u64,
+    r14: u64,
+    site: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    most: std::time::Duration,
+) -> PoolBreak {
+    // A word that was read as written is a pool with no room: the title's own matter.
+    if r14 != 0 || r12 >= 6 {
+        return PoolBreak::Other;
+    }
+    let Some(site) = site() else { return PoolBreak::Other };
+    if !site.starts_with("larp-image-b99f876b74d4a77f") || !site.ends_with("+0x31f50") {
+        return PoolBreak::Other;
+    }
+    let Some(base) = at.checked_sub(POOL_BREAK.0) else { return PoolBreak::Other };
+    let (mut here, mut code) = ([0u8; 5], [0u8; 11]);
+    if !read(at, &mut here)
+        || here != POOL_BREAK.1
+        || !read(base + POOL_STATE_READ.0, &mut code)
+        || code != POOL_STATE_READ.1
+    {
+        return PoolBreak::Other;
+    }
+    let word = base + POOL_STATES + r12 as usize * 8;
+    let state = || {
+        let mut bytes = [0u8; 8];
+        read(word, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    };
+    match pool_written(state, most) {
+        Some(state) => PoolBreak::GoesOn { state, at: (base + POOL_GOES_ON) as u64 },
+        None => PoolBreak::NeverSetUp,
+    }
+}
+
+/// A pool's word once it is written (not 0), read with `state` a millisecond apart for
+/// at most `most`: `None` when it stays 0 that long or cannot be read.
+fn pool_written(state: impl Fn() -> Option<u64>, most: std::time::Duration) -> Option<u64> {
+    let started = std::time::Instant::now();
+    loop {
+        match state()? {
+            0 if started.elapsed() < most => std::thread::sleep(std::time::Duration::from_millis(1)),
+            0 => return None,
+            now => return Some(now),
+        }
+    }
+}
+
+/// At startup, a thread can allocate from a frame pool (`+0x31ee0`) before the title's
+/// set-up (`+0xcc8570`) has written its state word at `+0x77ae340`, hitting `int3` at
+/// `+0x31f50` with `r14 == 0`. Waits for the set-up word to become non-zero and resumes
+/// behind the read with the new state in `r14`. A pool that was set up and full is left
+/// untouched.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn pool_not_set_up_yet(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let started = std::time::Instant::now();
+    let site = || module_of(at);
+    match pool_goes_on(at, context.R12, context.R14, site, diagnostic_read, POOL_WAIT) {
+        PoolBreak::Other => false,
+        PoolBreak::NeverSetUp => {
+            tracing::warn!(
+                pool = context.R12,
+                "the title asked a frame pool that was never set up, and it still is not: its stop stands"
+            );
+            false
+        }
+        PoolBreak::GoesOn { state, at } => {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    pool = context.R12,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "the title asked a frame pool before its set-up had written it: waited for the set-up, and the allocation goes on"
+                );
+            }
+            (context.R14, context.Rip) = (state, at);
+            true
+        }
+    }
+}
+
+/// Title `int3`s always stepped over: a break only for a debugger, after which the
+/// title's own code jumps directly to its normal return (`int3; jmp short`).
+/// `b99f876b74d4a77f+0x2279daa`: after three or more slow frames that none of its listed
+/// jobs explains, the frame-stall watchdog breaks then jumps to its normal return.
+/// Ported from `paales/Darner` (`973d06ffa8`, trustno1-coder, GPL-3.0-or-later).
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("larp-image-b99f876b74d4a77f", "+0x2279daa")];
+
+/// Whether `site` (`module+0xoffset`, [`module_of`]) is one of [`ALWAYS_STEPPED_OVER`],
+/// with the short jump (`0xeb`) after its `int3` (`0xcc`) that makes it only a break.
+fn always_stepped_over(site: &str, code: [u8; 2]) -> bool {
+    code == [0xcc, 0xeb]
+        && ALWAYS_STEPPED_OVER
+            .iter()
+            .any(|(image, offset)| site.starts_with(image) && site.ends_with(offset))
+}
+
+/// Steps over the known frame-stall watchdog `int3; jmp short` at `+0x2279daa`, logging
+/// once per site.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let Some(code) = diagnostic_bytes::<2>(at) else {
+        return false;
+    };
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    if !always_stepped_over(site.as_str(), code) {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(
+            site = site.as_str(),
+            "the title's frame-stall break (int3) was stepped over, as a debugger would"
+        );
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -401,6 +600,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_BREAKPOINT
+        && (unsafe { pool_not_set_up_yet(info) } || unsafe { step_over_frame_stall(info) })
+    {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
@@ -1466,5 +1671,98 @@ mod console_insn_handler_tests {
         let (verdict, ctx, text) = dispatch(EXCEPTION_ILLEGAL_INSTRUCTION, &clwb_rax);
         assert_eq!(verdict, EXCEPTION_CONTINUE_EXECUTION);
         assert_eq!(ctx.0.Rip, text.0.as_ptr() as u64 + 4);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_recovery_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    #[test]
+    fn pool_break_waits_for_setup_word_and_rejects_full_or_foreign_breaks() {
+        let base: usize = 0x1_4000_0000;
+        let at = base + POOL_BREAK.0;
+        let pool_idx: u64 = 2;
+        let word_addr = base + POOL_STATES + pool_idx as usize * 8;
+        let state_word = AtomicU64::new(0);
+        let calls = AtomicU64::new(0);
+
+        let read = |addr: usize, out: &mut [u8]| -> bool {
+            if addr == at && out.len() == POOL_BREAK.1.len() {
+                out.copy_from_slice(&POOL_BREAK.1);
+                true
+            } else if addr == base + POOL_STATE_READ.0 && out.len() == POOL_STATE_READ.1.len() {
+                out.copy_from_slice(&POOL_STATE_READ.1);
+                true
+            } else if addr == word_addr && out.len() == 8 {
+                if calls.fetch_add(1, Ordering::Relaxed) >= 2 {
+                    state_word.store(0x1234_5678_9abc_def0, Ordering::Release);
+                }
+                out.copy_from_slice(&state_word.load(Ordering::Acquire).to_le_bytes());
+                true
+            } else {
+                false
+            }
+        };
+
+        let site = || Some("larp-image-b99f876b74d4a77f.dll+0x31f50".to_owned());
+        assert_eq!(
+            pool_goes_on(at, pool_idx, 0, site, read, Duration::from_millis(50)),
+            PoolBreak::GoesOn {
+                state: 0x1234_5678_9abc_def0,
+                at: (base + POOL_GOES_ON) as u64,
+            }
+        );
+
+        // Non-zero r14 means the pool was already set up and actually ran out of room.
+        assert_eq!(
+            pool_goes_on(at, pool_idx, 0x100, site, read, Duration::from_millis(10)),
+            PoolBreak::Other
+        );
+        // Out-of-range pool index or different module/offset is ignored.
+        assert_eq!(
+            pool_goes_on(at, 6, 0, site, read, Duration::from_millis(10)),
+            PoolBreak::Other
+        );
+        assert_eq!(
+            pool_goes_on(
+                at,
+                pool_idx,
+                0,
+                || Some("other.dll+0x31f50".to_owned()),
+                read,
+                Duration::from_millis(10)
+            ),
+            PoolBreak::Other
+        );
+        // Pool word that stays zero past the timeout returns NeverSetUp.
+        let always_zero = |addr: usize, out: &mut [u8]| -> bool {
+            if addr == at && out.len() == POOL_BREAK.1.len() {
+                out.copy_from_slice(&POOL_BREAK.1);
+                true
+            } else if addr == base + POOL_STATE_READ.0 && out.len() == POOL_STATE_READ.1.len() {
+                out.copy_from_slice(&POOL_STATE_READ.1);
+                true
+            } else if addr == word_addr && out.len() == 8 {
+                out.fill(0);
+                true
+            } else {
+                false
+            }
+        };
+        assert_eq!(
+            pool_goes_on(at, pool_idx, 0, site, always_zero, Duration::from_millis(5)),
+            PoolBreak::NeverSetUp
+        );
+    }
+
+    #[test]
+    fn frame_stall_step_over_requires_exact_site_and_int3_jmp_short() {
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0xcc, 0xeb]));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0xcc, 0x90]));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x31f50", [0xcc, 0xeb]));
+        assert!(!always_stepped_over("larp-image-0000000000000000.dll+0x2279daa", [0xcc, 0xeb]));
     }
 }
