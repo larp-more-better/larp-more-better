@@ -619,7 +619,8 @@ fn drain_deferred_trims() {
             (l.figures, l.looked)
         };
         if RELEASED_LOOK.load(std::sync::atomic::Ordering::Acquire) != looked {
-            crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+            let (most, small_excess) = spare_limit(figures, crate::texheap::empty_bytes());
+            crate::texheap::keep_empty_after_look(most, small_excess);
             RELEASED_LOOK.store(looked, std::sync::atomic::Ordering::Release);
         }
     }
@@ -664,8 +665,25 @@ pub(crate) fn spare_least() -> u64 {
     spare_least_for(crate::texheap::block())
 }
 
+#[cfg(test)]
 pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
-    spare_bytes_with(figures, kept, spare_least(), non_local_counts())
+    spare_limit(figures, kept).0
+}
+
+fn spare_limit(figures: Option<Figures>, empty: u64) -> (u64, bool) {
+    let small = crate::texheap::small_card(spill_dedicated()) && !crate::host::is_uma_if_ready();
+    spare_limit_for(figures, empty, spare_least(), non_local_counts(), small)
+}
+
+/// On a small discrete card keep at most four reusable empty blocks after
+/// a streaming burst, or two when the other idle pools are trimming.
+/// Only wholly empty blocks count here, never space in a live texture heap.
+fn spare_limit_for(figures: Option<Figures>, empty: u64, least: u64, non_local_counts: bool, small: bool) -> (u64, bool) {
+    let mut most = spare_bytes_with(figures, empty, least, non_local_counts);
+    if small {
+        most = most.min(if figures.is_some_and(|f| f.idle_trim_due()) { least } else { 2 * least });
+    }
+    (most, small && empty > most)
 }
 
 fn spare_bytes_with(figures: Option<Figures>, kept: u64, least: u64, non_local_counts: bool) -> u64 {
@@ -2446,6 +2464,27 @@ mod ledger_tests {
             assert_eq!(placement_cap(budget, false, None, false), budget / 10 * 8);
             assert_eq!(placement_cap(budget, true, Some(0), true), budget / 4 * 3);
         }
+    }
+
+    #[test]
+    fn eight_gib_empty_heaps_are_bounded_without_a_scan_within_the_warm_reserve() {
+        let block = crate::texheap::block_for(8 * GIB);
+        let least = super::spare_least_for(block);
+        let budget = 7 * GIB;
+        let limit = |used, empty, small| {
+            super::spare_limit_for(Some(figures(budget, used, [0, 0])), empty, least, true, small)
+        };
+        let calm = 4 * GIB;
+        let threshold = budget * 85 / 100;
+        assert_eq!(limit(calm, 4 * block, true), (128 * MB, false));
+        assert_eq!(limit(calm, 16 * block, true), (128 * MB, true));
+        assert_eq!(limit(threshold, 4 * block, true), (128 * MB, false));
+        assert_eq!(limit(threshold + 1, 4 * block, true), (64 * MB, true));
+        assert_eq!(limit(budget, 2 * block, true), (64 * MB, false));
+        // The same DXGI budget on a larger adapter retains the old policy.
+        assert_eq!(limit(calm, 16 * block, false), (super::SPARE_MOST, false));
+        let tight_shared = Some(figures(budget, budget / 4 * 3, [16 * GIB, 16 * GIB]));
+        assert_eq!(super::spare_limit_for(tight_shared, 4 * block, least, true, true), (64 * MB, true));
     }
 
     #[test]

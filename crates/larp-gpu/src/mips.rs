@@ -3375,21 +3375,23 @@ fn sample_kept_ram() {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
+/// Only textures with no remaining users count here. On small adapters leave
+/// more room for live resources instead of caching a larger return trip.
+/// An explicit launch limit takes precedence over the automatic ceiling.
 fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -> u64 {
     cap.unwrap_or_else(|| {
         if large_card {
             KEPT_LARGE_CARD
-        } else if dedicated != 0 && dedicated < crate::heaps::TINY_CARD {
-            TINY_CARD_KEPT_LIMIT
+        } else if crate::heaps::low_end(dedicated) {
+            KEPT_MIN
         } else {
-            (target / 24).clamp(128 << 20, 512 << 20)
+            (target / 24).clamp(KEPT_MIN, 512 << 20)
         }
     })
 }
 
 const KEPT_LARGE_CARD: u64 = 768 << 20;
-const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
+const KEPT_MIN: u64 = 128 << 20;
 
 /// `LARP_MIPS_PRECREATE` (default ON): pre-create host D3D12 textures for
 /// mip handles and loaded handles on the detiling worker (`dstorage` / placing
@@ -3511,10 +3513,12 @@ mod kept_cap_tests {
     }
 
     #[test]
-    fn cards_under_seven_gib_keep_at_most_192_mib_unless_a_cap_is_set() {
-        assert_eq!(kept_limit(4830 << 20, None, false, 6 << 30), 192 << 20);
-        assert_eq!(kept_limit(4830 << 20, None, false, (7 << 30) - 1), 192 << 20);
-        assert_eq!(kept_limit(6750 << 20, None, false, 7 << 30), (6750u64 << 20) / 24);
+    fn small_cards_keep_at_most_128_mib_unless_a_cap_is_set() {
+        for dedicated in [6 << 30, 7 << 30, 8188 << 20, 8 << 30, (10 << 30) - 1] {
+            assert_eq!(kept_limit(6750 << 20, None, false, dedicated), 128 << 20);
+            assert_eq!(kept_limit(6750 << 20, Some(320 << 20), false, dedicated), 320 << 20);
+        }
+        assert_eq!(kept_limit(6750 << 20, None, false, 10 << 30), (6750u64 << 20) / 24);
         assert_eq!(kept_limit(4830 << 20, None, false, 0), (4830u64 << 20) / 24);
         assert_eq!(kept_limit(2048 << 20, None, false, 0), 128 << 20);
         assert_eq!(kept_limit(4830 << 20, Some(64 << 20), false, 6 << 30), 64 << 20);

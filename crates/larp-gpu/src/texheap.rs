@@ -1037,16 +1037,23 @@ pub(crate) fn empty_bytes() -> u64 {
 
 /// Gives the pools' empty heaps back to the driver until they hold `most`
 /// bytes or fewer together, the heap empty the longest first, whichever
-/// pool holds it. The ceiling is `crate::cardmem::spare_bytes`'s, said once
+/// pool holds it. The ceiling is `crate::cardmem`'s, said once
 /// a frame. Trims are serialized so two callers cannot both release heaps
 /// counted in the same empty reserve.
 pub(crate) fn keep_empty(most: u64) {
+    keep_empty_after_look(most, false);
+}
+
+/// Reuse the empty-byte sample from the budget look. Only a small card
+/// with excess blocks needs a pass over the heaps while under target.
+pub(crate) fn keep_empty_after_look(most: u64, small_excess: bool) {
     EMPTY_CEILING.store(most, Ordering::Relaxed);
     let state = crate::cardmem::look_state();
-    if holds_empty_heaps(state, crate::cardmem::large_card_now()) {
+    let large = crate::cardmem::large_card_now();
+    if holds_empty_heaps(state, large, small_excess) {
         return;
     }
-    release_empty(most, idle_release_ms(state, crate::cardmem::large_card_now()));
+    release_empty(most, idle_release_ms(state, large));
 }
 
 fn idle_release_ms(state: crate::cardmem::LookState, large: bool) -> u64 {
@@ -1057,8 +1064,8 @@ pub(crate) fn drain_spare(most: u64) -> u64 {
     release_empty(most, u64::MAX)
 }
 
-fn holds_empty_heaps(state: crate::cardmem::LookState, large: bool) -> bool {
-    !large && state == crate::cardmem::LookState::UnderTarget
+fn holds_empty_heaps(state: crate::cardmem::LookState, large: bool, small_excess: bool) -> bool {
+    !large && !small_excess && state == crate::cardmem::LookState::UnderTarget
 }
 
 fn release_empty(most: u64, idle_ms: u64) -> u64 {
@@ -1335,14 +1342,16 @@ mod compaction_tests {
     }
 
     #[test]
-    fn the_anti_thrash_law_holds_empty_heaps_only_under_the_target_on_a_smaller_card() {
+    fn under_target_only_small_cards_over_the_empty_block_limit_break_the_hold() {
         use crate::cardmem::LookState;
-        assert!(holds_empty_heaps(LookState::UnderTarget, false));
+        assert!(holds_empty_heaps(LookState::UnderTarget, false, false));
+        assert!(!holds_empty_heaps(LookState::UnderTarget, false, true));
         for state in [LookState::Unknown, LookState::PastTarget, LookState::PastBudget] {
-            assert!(!holds_empty_heaps(state, false), "{state:?}");
+            assert!(!holds_empty_heaps(state, false, false), "{state:?}");
+            assert!(!holds_empty_heaps(state, false, true), "{state:?}");
         }
         for state in [LookState::Unknown, LookState::UnderTarget, LookState::PastTarget, LookState::PastBudget] {
-            assert!(!holds_empty_heaps(state, true), "{state:?}");
+            assert!(!holds_empty_heaps(state, true, false), "{state:?}");
         }
     }
 
@@ -1484,9 +1493,9 @@ mod relocate_tests {
     }
 
     fn rows_of(at: *const u8, row: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> Vec<u8> {
-        let tight = SIDE as usize * 4;
+        let tight = row.Footprint.Width as usize * 4;
         let pitch = row.Footprint.RowPitch as usize;
-        (0..SIDE as usize)
+        (0..row.Footprint.Height as usize)
             .flat_map(|y| unsafe { std::slice::from_raw_parts(at.add(row.Offset as usize + y * pitch), tight) }.to_vec())
             .collect()
     }
@@ -1495,7 +1504,8 @@ mod relocate_tests {
         let (row, total) = footprint(host, texture);
         let upload = buffer(host, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
         let at = mapped(&upload);
-        let (tight, pitch) = (SIDE as usize * 4, row.Footprint.RowPitch as usize);
+        let (tight, pitch) = (row.Footprint.Width as usize * 4, row.Footprint.RowPitch as usize);
+        assert_eq!(pattern.len(), tight * row.Footprint.Height as usize);
         for (y, line) in pattern.chunks_exact(tight).enumerate() {
             unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), at.add(row.Offset as usize + y * pitch), tight) };
         }
@@ -1621,6 +1631,55 @@ mod relocate_tests {
             heaps.truncate(count as usize);
             heaps
         }
+    }
+
+    #[test]
+    #[ignore = "run alone on an 8 GiB D3D12 adapter with at least 600 MiB free"]
+    fn d3d12_small_card_1080p_burst_keeps_live_pixels() {
+        let host = crate::host::host().expect("a D3D12 device");
+        let mib = 1 << 20;
+        let card = 8192 * mib;
+        let budget = 7168 * mib;
+        let calm = 4096 * mib;
+        eprintln!("adapter={} MiB, debug layer={}", host.adapter_memory() / mib, host.debug_layer());
+        assert_eq!(block_for(host.adapter_memory()), SMALL_CARD_BLOCK);
+        let sample = |used| {
+            crate::cardmem::use_test_card([card, budget, used]);
+            crate::frame::begin_next();
+            crate::cardmem::look_then_drain();
+        };
+        sample(calm);
+        let desc = D3D12_RESOURCE_DESC { Width: 1920, Height: 1080, ..side_desc() };
+        let make = || texture(host, &desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap().0;
+        let live = make();
+        let pattern: Vec<u8> = (0u32..1920 * 1080)
+            .flat_map(|pixel| pixel.wrapping_mul(0x9e37_79b1).to_le_bytes())
+            .collect();
+        fill(host, &live, &pattern);
+        let mut burst = Vec::new();
+        while blocks().unwrap()[0] < 17 {
+            burst.push(make());
+            assert!(burst.len() < 100);
+        }
+        drop(burst);
+        let check = |phase: &str, empty| {
+            let [count, pooled, _, spare] = blocks().unwrap();
+            assert_eq!((count, spare), (1 + empty, empty));
+            assert_eq!(pooled, count * SMALL_CARD_BLOCK);
+            let [_, local, _, shared] = host.video_memory().expect("DXGI usage");
+            eprintln!("{phase}: backing={} MiB, DXGI local={} MiB, shared={} MiB", pooled / mib, local / mib, shared / mib);
+        };
+        // Under target, the old policy leaves every unused block in the pool.
+        keep_empty(128 * mib);
+        check("previous hold", 16);
+        sample(calm);
+        check("new calm", 4);
+        sample(budget * 86 / 100);
+        check("new pressure", 2);
+        let copy = make();
+        assert!(copied_and_read(host, &live, &copy) == pattern, "the live 1080p texture changed");
+        assert_eq!(blocks().unwrap()[0], 3, "no heap growth for the copy");
+        assert_eq!(host.log_messages(), None, "D3D12 validation error");
     }
 
     #[test]

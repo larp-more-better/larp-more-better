@@ -838,8 +838,29 @@ unsafe impl Send for SpareUav {}
 
 const TRANSIENT_SPARES_MAX: usize = 32;
 const TRANSIENT_SPARES_MAX_BYTES: u64 = 64 << 20;
+const TRANSIENT_MAX_POOLED: u64 = 32 << 20;
 static TRANSIENT_SRV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
 static TRANSIENT_UAV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// A fresh scratch, decoded-input, instance or live-table buffer. On small cards
+/// use four size classes per doubling instead of one. Never round below a 64 KiB
+/// placement unit, or above the old power-of-two capacity.
+fn rt_pool_capacity(need: u64, dedicated: u64) -> u64 {
+    const UNIT: u64 = 64 << 10;
+    let size = need.max(UNIT);
+    let Some(upper) = size.checked_next_power_of_two() else { return size };
+    if crate::heaps::low_end(dedicated) {
+        size.next_multiple_of((upper / 8).max(UNIT))
+    } else {
+        upper
+    }
+}
+
+/// Per pool, leave enough idle space for one maximum-size reusable buffer.
+/// This only limits what survives GPU completion, never a build's working set.
+fn transient_spare_limit(dedicated: u64) -> u64 {
+    if crate::heaps::low_end(dedicated) { TRANSIENT_MAX_POOLED } else { TRANSIENT_SPARES_MAX_BYTES }
+}
 
 impl Drop for PooledUav {
     fn drop(&mut self) {
@@ -849,9 +870,10 @@ impl Drop for PooledUav {
             return;
         }
         let pool = if self.srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
+        let limit = transient_spare_limit(crate::heaps::dedicated());
         let excess = {
             let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if g.0.len() < TRANSIENT_SPARES_MAX && g.1.saturating_add(self.cap) <= TRANSIENT_SPARES_MAX_BYTES {
+            if g.0.len() < TRANSIENT_SPARES_MAX && g.1.saturating_add(self.cap) <= limit {
                 g.1 += self.cap;
                 g.0.push(SpareUav { resource, gpu: self.gpu, cap: self.cap });
                 None
@@ -867,7 +889,7 @@ impl Drop for PooledUav {
 /// transitions `UAV -> NON_PIXEL_SHADER_RESOURCE` and decays to `COMMON` after execute),
 /// or build scratch (`srv_decay = false`, remains `UNORDERED_ACCESS`).
 fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<PooledUav> {
-    let need = size.max(256).next_multiple_of(256);
+    let need = size.max(256).checked_next_multiple_of(256)?;
     if !crate::perf_flags::rt_transient_pool() {
         let res = buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
         // SAFETY: live buffer.
@@ -894,8 +916,8 @@ fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<
     if let Some(s) = reused {
         return Some(PooledUav { resource: Some(s.resource), gpu: s.gpu, cap: s.cap, srv_decay, poolable: true });
     }
-    let poolable = need <= (32 << 20);
-    let cap = if poolable { need.next_power_of_two().max(64 << 10) } else { need };
+    let poolable = need <= TRANSIENT_MAX_POOLED;
+    let cap = if poolable { rt_pool_capacity(need, crate::heaps::dedicated()) } else { need };
     let initial = if srv_decay { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
     let res = buffer(cap, initial, what)?;
     // SAFETY: live buffer.
@@ -1710,7 +1732,7 @@ fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usi
         Some(s) => s,
         None => {
             let host = host()?;
-            let cap = need.next_power_of_two().max(64 << 10);
+            let cap = rt_pool_capacity(need, crate::heaps::dedicated());
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -1991,7 +2013,7 @@ pub(super) fn upload_live(table: &[u64], offsets: &[u32]) -> Option<(Arc<LiveBuf
         Some(s) => s,
         None => {
             let host = host()?;
-            let cap = need.next_power_of_two().max(64 << 10);
+            let cap = rt_pool_capacity(need, crate::heaps::dedicated());
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -11268,6 +11290,43 @@ mod live_parts_tests {
         runs.give(8, 16);
         assert_eq!(runs.resume, 0);
         assert_eq!(runs.take(32), Some(0));
+    }
+
+    #[test]
+    fn rt_pool_capacity_preserves_every_requested_byte_on_small_cards() {
+        use super::{TRANSIENT_MAX_POOLED, rt_pool_capacity};
+
+        let small = 8 << 30;
+        let page = 64 << 10;
+        let mut previous = 0;
+        for need in (0..=TRANSIENT_MAX_POOLED).step_by(256) {
+            let cap = rt_pool_capacity(need, small);
+            assert!(cap >= need && cap >= page && cap >= previous);
+            assert!(cap.is_multiple_of(page));
+            assert!(cap <= need.next_power_of_two().max(page));
+            previous = cap;
+        }
+        // Immediately crossing a bin used to double a 16 MiB allocation.
+        let need = (16 << 20) + 256;
+        assert_eq!(rt_pool_capacity(need, small), 20 << 20);
+        assert_eq!(rt_pool_capacity(20 << 20, small), 20 << 20);
+        assert_eq!(rt_pool_capacity((20 << 20) + 256, small), 24 << 20);
+        for dedicated in [0, 10 << 30, 16 << 30] {
+            assert_eq!(rt_pool_capacity(need, dedicated), 32 << 20);
+        }
+        assert_eq!(rt_pool_capacity(u64::MAX, small), u64::MAX);
+    }
+
+    #[test]
+    fn transient_spare_limit_keeps_room_for_a_full_size_reusable_buffer() {
+        use super::{TRANSIENT_MAX_POOLED, transient_spare_limit};
+
+        for dedicated in [6 << 30, 8188 << 20, (10 << 30) - 1] {
+            assert_eq!(transient_spare_limit(dedicated), TRANSIENT_MAX_POOLED);
+        }
+        for dedicated in [0, 10 << 30, 16 << 30] {
+            assert_eq!(transient_spare_limit(dedicated), 64 << 20);
+        }
     }
 
     #[test]

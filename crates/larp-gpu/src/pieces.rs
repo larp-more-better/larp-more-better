@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`geometry_chunk`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: one drive
+//!   pieces' bytes rounded to chunks, not [`LARGE`] bytes a buffer: one drive
 //!   had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -137,9 +137,26 @@ const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// then waits for: `Host::copies_behind_tiles`). On small adapters a lone
+/// piece pins just 1 MiB per touched chunk. Adjacent tiles can still be
+/// mapped in a single run. The virtual buffer and piece ranges are unchanged.
+fn geometry_chunk(dedicated: u64) -> u64 {
+    if crate::heaps::low_end(dedicated) { 1 << 20 } else { 4 << 20 }
+}
+
+#[test]
+fn small_geometry_chunks_are_whole_tiles_and_partition_each_old_chunk() {
+    let old = geometry_chunk(0);
+    assert_eq!(old, 4 << 20);
+    assert_eq!(geometry_chunk(10 << 30), old);
+    for dedicated in [6 << 30, 8188 << 20, 8 << 30, (10 << 30) - 1] {
+        let chunk = geometry_chunk(dedicated);
+        assert_eq!(chunk, 1 << 20);
+        assert!(chunk.is_multiple_of(64 << 10));
+        assert!(old.is_multiple_of(chunk) && LARGE.is_multiple_of(chunk));
+    }
+}
+
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -863,7 +880,7 @@ impl State {
         // Bounded by the slot count, independent of the number of live pieces.
         let mut snapshot = VramSnapshot {
             reserved_units: self.reserved_units, live_bytes: self.live_bytes, live_pieces: self.pieces.len(),
-            sparse_mapped_bytes: crate::sparse::geometry_mapped_chunks() * CHUNK,
+            sparse_mapped_bytes: crate::sparse::geometry_mapped_chunks() * geometry_chunk(crate::heaps::dedicated()),
             ..VramSnapshot::default()
         };
         for buffer in self.buffers.values() {
@@ -1466,7 +1483,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 let sparse = if large {
                     let sparse = crate::sparse::Sparse::new(
                         size,
-                        CHUNK,
+                        geometry_chunk(host.adapter_memory()),
                         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                         crate::sparse::Class::Geometry,
                     );
