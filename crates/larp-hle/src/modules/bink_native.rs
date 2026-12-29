@@ -83,6 +83,7 @@ pub fn hal_table() -> [usize; 23] {
 const FROM_MEMORY: u32 = 0x0400_0000;
 const WILL_LOOP: u32 = 0x80;
 const HAS_ALPHA: u32 = 0x0010_0000;
+const FULL_RANGE: u32 = 0x10;
 const NOT_DECODED: u32 = u32::MAX;
 const ASYNC_THREAD_INFO: i32 = 0x400;
 const MAX_WORKERS: usize = 8;
@@ -117,16 +118,22 @@ const QUEUED_SECONDS: usize = 2;
 const MAX_QUEUED_SECONDS: usize = 8;
 const MIX_PERIOD: Duration = Duration::from_millis(5);
 
-// The title copies HBINK+0x60 into the first four constant vectors of its
-// video draw. The shader computes Cr * c0 + Cb * c1 + c2 + Y * c3 from R8
-// planes. Use full-range BT.709 for the title's SDR video, centered at 128.
-const VIDEO_COLOR: [[f32; 4]; 4] = {
-    let cr = [1.5748, -0.468_124, 0.0, 0.0];
-    let cb = [0.0, -0.187_324, 1.8556, 0.0];
-    let center = -128.0 / 255.0;
-    let bias = [center * cr[0], center * (cr[1] + cb[1]), center * cb[2], 0.0];
-    [cr, cb, bias, [1.0, 1.0, 1.0, 0.0]]
-};
+/// What the title multiplies a movie's planes by to get its picture: a row of red, green, blue and
+/// alpha for Cr, one for Cb, what is added, and one for Y. It copies these out of the movie it was
+/// given. The values are those of the title's own Bink player, which picks a table by the movie's flag.
+type Colours = [[f32; 4]; 4];
+const VIDEO_RANGE_COLOURS: Colours = [
+    [1.595_794_7, -0.813_476_56, 0.0, 0.0],
+    [0.0, -0.391_448_97, 2.017_822_3, 0.0],
+    [-0.874_069_4, 0.531_782_3, -1.085_910_7, 1.0],
+    [1.164_123_5, 1.164_123_5, 1.164_123_5, 0.0],
+];
+const FULL_RANGE_COLOURS: Colours = [
+    [1.402, -0.714_14, 0.0, 0.0],
+    [0.0, -0.344_14, 1.772, 0.0],
+    [-0.703_749, 0.531_215_1, -0.889_474_5, 1.0],
+    [1.0, 1.0, 1.0, 0.0],
+];
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -143,7 +150,7 @@ struct Header {
     reserved_24: [u32; 5],
     num_tracks: AtomicU32,
     reserved_3c: [u32; 9],
-    video_color: [[f32; 4]; 4],
+    video_color: Colours,
     reserved_a0: [u32; 31],
     paused: AtomicU32,
     reserved_120: [AtomicU32; 440],
@@ -344,17 +351,15 @@ impl Container {
         [(width, height), chroma, chroma, (width, height)]
     }
 
-    unsafe fn wanted_tracks(&self, wanted: u32, ids: *const u32) -> (u32, Option<usize>) {
+    unsafe fn wanted_track(&self, wanted: u32, ids: *const u32) -> Option<usize> {
         let wanted = wanted.min(self.tracks) as usize;
         if ids.is_null() {
-            return (wanted as u32, (wanted != 0).then_some(0));
+            return (wanted != 0).then_some(0);
         }
-        let mut found = (0..wanted).filter_map(|at| {
+        (0..wanted).find_map(|at| {
             let id = unsafe { ids.add(at).read_unaligned() };
             self.sounds.iter().position(|sound| sound.id == id)
-        });
-        let first = found.next();
-        (u32::from(first.is_some()) + found.count() as u32, first)
+        })
     }
 }
 
@@ -1144,7 +1149,7 @@ unsafe extern "system" fn BinkOpenWithOptions(
             )
         }
     };
-    let (sound_tracks, heard) = unsafe { container.wanted_tracks(wanted, ids) };
+    let heard = unsafe { container.wanted_track(wanted, ids) };
     let degraded = !container.decodes();
     tracing::info!(
         fourcc = container.name(),
@@ -1162,7 +1167,11 @@ unsafe extern "system" fn BinkOpenWithOptions(
         "native Bink movie"
     );
     let mut header: Box<Header> = Box::new(unsafe { std::mem::zeroed() });
-    header.video_color = VIDEO_COLOR;
+    header.video_color = if (container.video_flags | flags) & FULL_RANGE != 0 {
+        FULL_RANGE_COLOURS
+    } else {
+        VIDEO_RANGE_COLOURS
+    };
     header.width.store(container.width, Relaxed);
     header.height.store(container.height, Relaxed);
     header.frames.store(container.frames(), Relaxed);
@@ -1171,7 +1180,8 @@ unsafe extern "system" fn BinkOpenWithOptions(
     header.frame_rate.store(container.rate, Relaxed);
     header.frame_rate_div.store(container.rate_div, Relaxed);
     header.open_flags.store(flags, Relaxed);
-    header.num_tracks.store(sound_tracks, Relaxed);
+    // The movie's own count, heard or not: the title asks a silent movie for it.
+    header.num_tracks.store(container.tracks, Relaxed);
     let period = Duration::from_secs(u64::from(container.rate_div)) / container.rate;
     let clock = Clock { period, played: Duration::ZERO, since: None, advances: 0, skips: 0 };
     let capacity = container.spans.iter().map(|span| span.len as usize).max().unwrap_or(0);
@@ -1933,17 +1943,6 @@ mod tests {
         let head: [u32; 9] = std::array::from_fn(|at| field(handle, at * 4));
         assert_eq!(head, [32, 32, 7, 1, NOT_DECODED, 30, 1, 0, OPEN_FLAGS]);
         assert_eq!((field(handle, 0x38), field(handle, 0x11c)), (1, 0));
-        // Read the published handle just as the title does, including the plane order.
-        let rgb = |y: u8, cr: u8, cb: u8| {
-            std::array::from_fn::<_, 3, _>(|i| {
-                let c = |row: usize| f32::from_bits(field(handle, 0x60 + 16 * row + 4 * i));
-                (c(0) * cr as f32 + c(1) * cb as f32 + c(2) * 255.0 + c(3) * y as f32).round() as u8
-            })
-        };
-        assert_eq!(rgb(0, 128, 128), [0; 3]);
-        assert_eq!(rgb(255, 128, 128), [255; 3]);
-        assert_eq!(rgb(128, 192, 128), [229, 98, 128]);
-        assert_eq!(rgb(128, 128, 192), [128, 116, 247]);
 
         let screen = Screen::register(handle);
         assert!(screen.planes.iter().all(|plane| plane[0] != UNTOUCHED), "new planes are blanked");
@@ -1984,6 +1983,30 @@ mod tests {
             assert_eq!(disk.closed, 1);
             BinkClose(handle);
             assert_eq!((disk.closed, BinkDoFrame(handle), BinkWait(handle)), (1, 0, 0));
+        }
+    }
+
+    #[test]
+    fn the_title_finds_the_colours_of_a_movies_range() {
+        let _serial = serial_with_disk();
+        let mut bytes = movie(b"KB2n", (30, 1), 0, &[(true, grey(b"KB2n"))]);
+        for (video_flags, open_flags, white, black) in
+            [(0x4_0012u32, OPEN_FLAGS, 255.0, 0.0), (0, OPEN_FLAGS | 0x10, 255.0, 0.0), (0x4_0002, OPEN_FLAGS, 235.0, 16.0)]
+        {
+            bytes[36..40].copy_from_slice(&video_flags.to_le_bytes());
+            let mut disk = Disk { bytes: bytes.clone(), ..Disk::default() };
+            let handle = unsafe { BinkOpenWithOptions((&raw mut disk).cast(), null(), open_flags) };
+            let colours: Colours = unsafe { handle.cast::<u8>().add(0x60).cast::<Colours>().read() };
+            let shown = |[y, cr, cb]: [f32; 3]| -> [f32; 4] {
+                let at = |c: usize| (colours[0][c] * cr + colours[1][c] * cb + colours[3][c] * y) / 255.0 + colours[2][c];
+                std::array::from_fn(at)
+            };
+            let near = |shown: [f32; 4], wanted: [f32; 4]| shown.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.01);
+            assert!(near(shown([white, 128.0, 128.0]), [1.0; 4]));
+            assert!(near(shown([black, 128.0, 128.0]), [0.0, 0.0, 0.0, 1.0]));
+            assert!(shown([black, 200.0, 128.0])[0] > 0.2, "Cr is red");
+            assert!(shown([black, 128.0, 200.0])[2] > 0.2, "Cb is blue");
+            unsafe { BinkClose(handle) };
         }
     }
 
@@ -2209,7 +2232,7 @@ mod tests {
         unsafe {
             let handle = BinkOpenWithOptions(bytes.as_ptr().cast(), null(), FROM_MEMORY | OPEN_FLAGS);
             assert!(!handle.is_null());
-            assert_eq!([field(handle, 8), field(handle, 0x14), field(handle, 0x38)], [2, 24, 1]);
+            assert_eq!([field(handle, 8), field(handle, 0x14), field(handle, 0x38)], [2, 24, 2]);
             let screen = Screen::register(handle);
             BinkDoFrame(handle);
             BinkNextFrame(handle);
@@ -2544,12 +2567,12 @@ mod tests {
             unsafe { BinkClose(handle) };
             (tracks, heard())
         };
-        assert_eq!(plays(1, Some(9)), (1, vec![402; BLOCK]));
-        assert_eq!(plays(1, Some(7)), (1, vec![201; BLOCK]));
-        assert_eq!(plays(1, None), (1, vec![201; BLOCK]));
-        assert_eq!(plays(1, Some(5)), (0, vec![]));
-        assert_eq!(plays(0, Some(9)), (0, vec![]));
-        assert_eq!(plays(0, None), (0, vec![]));
+        assert_eq!(plays(1, Some(9)), (2, vec![402; BLOCK]));
+        assert_eq!(plays(1, Some(7)), (2, vec![201; BLOCK]));
+        assert_eq!(plays(1, None), (2, vec![201; BLOCK]));
+        assert_eq!(plays(1, Some(5)), (2, vec![]));
+        assert_eq!(plays(0, Some(9)), (2, vec![]));
+        assert_eq!(plays(0, None), (2, vec![]));
         assert_eq!(lock(&TITLE_SOUND).opened.len(), 3);
     }
 
