@@ -104,6 +104,12 @@ fn barrier(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D1
     }
 }
 
+// Several tests write the same UAV more than once and read back the last result.
+fn order_uav_writes(list: &HostList) {
+    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    unsafe { list.list().ResourceBarrier(&[barrier]) };
+}
+
 fn heap_of(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, flags: D3D12_DESCRIPTOR_HEAP_FLAGS) -> ID3D12DescriptorHeap {
     let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, Flags: flags, NodeMask: 0 };
     unsafe { device.CreateDescriptorHeap(&desc) }.expect("a descriptor heap")
@@ -663,13 +669,12 @@ fn pc_first_write_to_an_uploaded_buffer_loads_typed_and_adds_raw_in_one_buffer()
     assert!(sources.contains(&PcBindingSourceDesc::TableEntryRawAlias { table_slot, entry_idx }));
     let list = host.new_list().unwrap();
     let mut state = state_over(&world);
-    let stores_end = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     for (table, at, _) in tables {
         for _ in 0..2 {
             state.set_table(true, 2, world.handle(table));
             assert!(state.bind(&list, &pipeline, true));
             unsafe { list.list().Dispatch(1, 1, 1) };
-            unsafe { list.list().ResourceBarrier(&[stores_end.clone()]) };
+            order_uav_writes(&list);
             assert!(!uploaded(at), "a buffer shaders write leaves the uploaded ones");
             let seen = &state.pc.as_deref().unwrap().seen;
             let views = [ViewKind::UavTypedBufferUint, ViewKind::UavRawBuffer];
@@ -1294,6 +1299,7 @@ fn pc_replayed_rows_store_what_whole_packs_store() {
             }
             let table = tables.fill(&[records[view as usize]]);
             roots.bind(&mut state, &list, &pipeline, table);
+            order_uav_writes(&list);
         }
         list.mark_work();
         list.close();

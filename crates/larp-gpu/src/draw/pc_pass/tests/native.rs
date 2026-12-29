@@ -1279,6 +1279,7 @@ fn pc_native_draw_reads_the_table_the_title_binds_itself_after_a_staged_flush() 
         let staged = rig.views(0, step);
         if step % 2 == 0 {
             rig.draw(&list, &mut state, &staged);
+            order_uav_writes(&list);
         } else {
             rig.flush(&mut state, &staged);
         }

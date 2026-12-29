@@ -2438,6 +2438,9 @@ mod tests {
             assert!(last.is_some());
         }
         let last = last.unwrap();
+        // Budget atomics from separate clamps are unordered. Finish the
+        // first 32 charges before asking this particular record to fail.
+        crate::barriers::compute_uav(&list);
         let rejected = bound_split(&list, (&past_four, 0), SPLIT).expect("over-budget dispatch");
         let free = bound_split(&list, (&probes, 0), MOST_PARTS).expect("free probe dispatch");
         list.close();
@@ -2484,10 +2487,13 @@ mod tests {
         let fg_4k = upload_words(host, &[259_200, 1, 1, 0]);
         let fg_1440p = upload_words(host, &[115_200, 1, 1, 0]);
         let list = host.new_list().expect("list");
-        // Exhaust the shared list budget (1 << 27) with 32 clamped over-limit dispatches.
+        // After 32 charges at PART * 64, the remaining 2,048 threads cannot fit another.
         for _ in 0..32 {
             assert!(bound_split(&list, (&past_four, 0), SPLIT).is_some());
         }
+        // Budget atomics from separate clamps are unordered. Finish the
+        // first 32 charges before asking this particular record to fail.
+        crate::barriers::compute_uav(&list);
         let rejected = bound_split(&list, (&past_four, 0), SPLIT).expect("over-budget over-limit dispatch");
         // Valid bounded 2-part and 4-part dispatches (e.g. FinalGather) must still run.
         let valid_4k = bound_split(&list, (&fg_4k, 0), SPLIT).expect("valid 4-part dispatch");

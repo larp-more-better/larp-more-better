@@ -463,6 +463,7 @@ fn pc_native_packets_follow_a_slot_written_over_under_a_table_that_stands() {
     assert_eq!(state.native_record_words(false), new);
 
     overwrite_strided(&rig, 1);
+    order_uav_writes(&list);
     rig.draw(&list, &mut state, &views);
     assert_eq!(counted(&state, &RESCUES), [0, 1, 1, 1, 0, 1, 2], "no table moved");
     assert_ne!(state.native_record_words(false), new);
@@ -498,6 +499,7 @@ fn pc_native_packets_see_a_view_written_into_a_slot_that_named_none() {
     rig.world.buffer(rig.world.handle(EMPTY), false, rig.fed + RAW_AT, 4, Elements::Raw);
     overwrite_other(&rig);
     let views = Views { typed: From::Index(TYPED[1]), ..views };
+    order_uav_writes(&list);
     rig.draw(&list, &mut state, &views);
     assert_eq!(counted(&state, &RESCUES), [1, 0, 0, 1, 1, 0, 1]);
     assert_eq!((reasons(&state), checks(&state)), (vec![], checked(3)));
@@ -683,6 +685,7 @@ fn pc_native_bank_only_cbv_rescues_and_invalidates_across_published_ended_and_fa
     let dispatch_same = |list: &HostList, state: &mut State| {
         assert!(state.bind(list, pipeline, true));
         unsafe { list.list().Dispatch(1, 1, 1) };
+        order_uav_writes(list);
     };
     let mut places = Vec::new();
     let mut expected = Vec::new();
@@ -775,6 +778,7 @@ fn pc_native_indexed_ended_and_constant_early_returns_capture_generation() {
     assert_eq!(counted(&state, &RESCUES), [1, 0, 0, 0, 1, 0, 0], "indexed ENDED rescues");
 
     rig.world.buffer(rig.world.handle(ENDED_SLOT), false, rig.fed + RAW_AT, 4, Elements::Raw);
+    order_uav_writes(&list);
     rig.draw(&list, &mut state, &ended_views);
     assert_eq!(counted(&state, &RESCUES), [1, 0, 1, 0, 1, 0, 1], "overwriting indexed ENDED invalidates");
 
@@ -789,6 +793,7 @@ fn pc_native_indexed_ended_and_constant_early_returns_capture_generation() {
 
     rig.world.constants(rig.world.handle(SMALL_CBV), rig.fed + BLOCKS_AT[1], 16);
     overwrite_other(&rig);
+    order_uav_writes(&list);
     rig.draw(&list, &mut state, &cbv_views);
     assert_eq!(counted(&state, &[Count::RevisionRescuedClean, Count::RevisionRealChange]), [2, 2], "overwriting indexed holds_constant invalidates");
     assert_eq!((reasons(&state), checks(&state)), (vec![], checked(6)));
@@ -825,6 +830,7 @@ fn pc_native_same_key_republish_aba_and_stride_shift_invalidate_packet() {
 
     let (at, bytes) = rows(rig.fed, 0);
     rig.world.buffer(rig.world.handle(STRIDED), false, at, bytes / TITLE_STRIDE, Elements::Structured { stride: TITLE_STRIDE });
+    order_uav_writes(&list);
     rig.draw(&list, &mut state, &views);
     assert_eq!(counted(&state, &RESCUES), [0, 0, 4, 0, 0, 0, 4], "stride/buffer update must invalidate");
     assert_eq!((reasons(&state), checks(&state)), (vec![], checked(5)));
@@ -900,6 +906,7 @@ fn pc_native_wide_published_constant_early_return_captures_generation() {
     assert_eq!(counted(&state, &RESCUES), [1, 0, 0, 0, 1, 0, 0], "wide published Fact::CONSTANT rescues");
 
     scene.world.constants(scene.world.handle(WIDE_SLOT), scene.fed + AT[1], LISTED_BYTES);
+    order_uav_writes(&list);
     assert!(state.bind(&list, pipeline, true));
     unsafe { list.list().Dispatch(1, 1, 1) };
     assert_eq!(counted(&state, &RESCUES), [1, 0, 1, 0, 1, 0, 1], "overwriting wide published Fact::CONSTANT invalidates");
