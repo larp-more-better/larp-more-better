@@ -108,7 +108,10 @@ impl Opt {
             .and_then(|i| self.def.choices.get(i))
             .map_or(self.def.when, |c| self.def.when_for_choice(c.text));
         match base {
-            _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
+            _ if matches!(self.def.target, Target::HudPlacement) && larp_gpu::hud_layout::virtual_hud() => {
+                When::Start("the interface is laid out for it when the game starts")
+            }
+            _ if matches!(self.def.target, Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
                 if larp_gpu::hud_layout::live() {

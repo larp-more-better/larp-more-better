@@ -118,6 +118,53 @@ impl Default for WatchdogState {
     }
 }
 
+impl WatchdogState {
+    /// Records the displayed game clock (`hour * 3600 + minute * 60 + second`)
+    /// and returns whether it has advanced within [`CLOCK_RUNNING_WINDOW`].
+    fn clock_running(&mut self, sec_key: i32, now: Instant) -> bool {
+        if sec_key != self.last_clock_sec_key {
+            self.last_clock_sec_key = sec_key;
+            self.last_clock_adv_at = Some(now);
+        }
+        self.last_clock_adv_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW)
+    }
+
+    /// Advances orphaned-lock accumulation when `clock_running` is true and
+    /// returns the release reason once `policy`'s grace duration elapses.
+    fn step_lock_watchdog(
+        &mut self,
+        policy: Option<(f32, &'static str)>,
+        force_type: i32,
+        frozen: u8,
+        clock_running: bool,
+        elapsed_sec: f32,
+    ) -> Option<&'static str> {
+        if let Some((target_sec, why)) = policy {
+            if force_type != self.tracked_lock_type || frozen != self.tracked_frozen {
+                self.tracked_lock_type = force_type;
+                self.tracked_frozen = frozen;
+                self.lock_accum_sec = 0.0;
+            }
+            if clock_running {
+                self.lock_accum_sec += elapsed_sec;
+                if self.lock_accum_sec >= target_sec {
+                    self.lock_accum_sec = 0.0;
+                    self.tracked_lock_type = -2;
+                    self.tracked_frozen = 0;
+                    self.mission_ended_at = None;
+                    return Some(why);
+                }
+            }
+        } else {
+            self.lock_accum_sec = 0.0;
+            self.tracked_lock_type = -2;
+            self.tracked_frozen = 0;
+        }
+        None
+    }
+}
+
 static WATCHDOG: OnceLock<Mutex<WatchdogState>> = OnceLock::new();
 
 fn watchdog() -> &'static Mutex<WatchdogState> {
@@ -1331,7 +1378,6 @@ pub(crate) extern "system" fn hook_update_dynamic() {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -1360,14 +1406,7 @@ pub(crate) extern "system" fn hook_update_dynamic() {
             wd.last_tick_at = Some(now);
 
             let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let clock_running = wd.clock_running(sec_key, now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -1412,38 +1451,24 @@ pub(crate) extern "system" fn hook_update_dynamic() {
             let recent_save = wd
                 .last_save_at
                 .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-            if let Some((target_sec, why)) = watchdog_policy(
-                cur_ci,
-                on_mission,
-                active_presets,
-                release_in_flight,
-                script_trans_active,
+            release_reason = wd.step_lock_watchdog(
+                watchdog_policy(
+                    cur_ci,
+                    on_mission,
+                    active_presets,
+                    release_in_flight,
+                    script_trans_active,
+                    force_type,
+                    frozen,
+                    is_scripted_only_lock,
+                    recent_mission,
+                    recent_save,
+                ),
                 force_type,
                 frozen,
-                is_scripted_only_lock,
-                recent_mission,
-                recent_save,
-            ) {
-                if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
-                    wd.tracked_lock_type = force_type;
-                    wd.tracked_frozen = frozen;
-                    wd.lock_accum_sec = 0.0;
-                }
-                if clock_running {
-                    wd.lock_accum_sec += elapsed_sec;
-                    if wd.lock_accum_sec >= target_sec {
-                        wd.lock_accum_sec = 0.0;
-                        wd.tracked_lock_type = -2;
-                        wd.tracked_frozen = 0;
-                        wd.mission_ended_at = None;
-                        release_reason = Some(why);
-                    }
-                }
-            } else {
-                wd.lock_accum_sec = 0.0;
-                wd.tracked_lock_type = -2;
-                wd.tracked_frozen = 0;
-            }
+                clock_running,
+                elapsed_sec,
+            );
         }
 
         if let Some(target_rank) = sync_target {
@@ -1538,7 +1563,9 @@ mod tests {
     }
 
     use super::{
-        FREEROAM_TIMEOUT_SEC, MAX_SUBSEASONS, MAX_WEATHER_TYPES, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap, overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
+        CLOCK_RUNNING_WINDOW, Duration, FREEROAM_TIMEOUT_SEC, Instant, MAX_SUBSEASONS,
+        MAX_WEATHER_TYPES, POST_MISSION_GRACE_SEC, POST_SAVE_GRACE_SEC, RuntimeSeasonMap,
+        WatchdogState, overtime_will_complete, parse_enabled, should_fallback_unmapped_handoff,
         should_preserve_overtime_as_persist, should_reset_overrides_run, should_sync_season,
         watchdog_policy,
     };
@@ -1647,6 +1674,71 @@ mod tests {
             watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, false),
             Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"))
         );
+    }
+
+    /// Watchdog `clock_running` and orphaned-lock release rely strictly on
+    /// displayed clock advancement within `CLOCK_RUNNING_WINDOW`, with no
+    /// external pause/cheat flag gating.
+    #[test]
+    fn watchdog_clock_running_and_release_rely_strictly_on_clock_advancement() {
+        let mut wd = WatchdogState::default();
+        let t0 = Instant::now();
+        wd.mission_ended_at = Some(t0);
+        let policy = watchdog_policy(1, 0, 0, false, false, 5, 0, false, true, false);
+        assert_eq!(policy, Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed")));
+
+        // First observation seeds the clock; running stays true below CLOCK_RUNNING_WINDOW.
+        assert!(wd.clock_running(12 * 3600, t0));
+        assert!(wd.clock_running(12 * 3600, t0 + CLOCK_RUNNING_WINDOW - Duration::from_millis(1)));
+
+        // Accumulate 1.0 s (4 ticks of 0.25 s) while the displayed clock advances.
+        let mut now = t0;
+        let mut sec_key = 12 * 3600;
+        for _ in 0..4 {
+            now += Duration::from_millis(250);
+            sec_key += 1;
+            let running = wd.clock_running(sec_key, now);
+            assert!(running);
+            assert_eq!(wd.step_lock_watchdog(policy, 5, 0, running, 0.25), None);
+        }
+        assert_eq!(wd.lock_accum_sec.to_bits(), 1.0f32.to_bits());
+
+        // Once the displayed clock stalls for CLOCK_RUNNING_WINDOW, clock_running drops to false
+        // and accumulation freezes regardless of how many ticks elapse.
+        let stalled_at = now + CLOCK_RUNNING_WINDOW;
+        assert!(!wd.clock_running(sec_key, stalled_at));
+        for i in 0..100 {
+            let tick_at = stalled_at + Duration::from_millis(250 * i);
+            let running = wd.clock_running(sec_key, tick_at);
+            assert!(!running);
+            assert_eq!(wd.step_lock_watchdog(policy, 5, 0, running, 0.25), None);
+        }
+        assert_eq!(wd.lock_accum_sec.to_bits(), 1.0f32.to_bits());
+
+        // Resuming displayed clock advancement restores clock_running immediately and releases
+        // the orphaned lock once the remaining grace duration elapses.
+        let mut resumed = stalled_at + Duration::from_secs(30);
+        for _ in 0..55 {
+            resumed += Duration::from_millis(250);
+            sec_key += 1;
+            let running = wd.clock_running(sec_key, resumed);
+            assert!(running);
+            assert_eq!(wd.step_lock_watchdog(policy, 5, 0, running, 0.25), None);
+        }
+        assert_eq!(wd.lock_accum_sec.to_bits(), 14.75f32.to_bits());
+
+        resumed += Duration::from_millis(250);
+        sec_key += 1;
+        let running = wd.clock_running(sec_key, resumed);
+        assert!(running);
+        assert_eq!(
+            wd.step_lock_watchdog(policy, 5, 0, running, 0.25),
+            Some("post-mission grace elapsed")
+        );
+        assert_eq!(wd.lock_accum_sec.to_bits(), 0.0f32.to_bits());
+        assert_eq!(wd.tracked_lock_type, -2);
+        assert_eq!(wd.tracked_frozen, 0);
+        assert!(wd.mission_ended_at.is_none());
     }
 
     #[test]

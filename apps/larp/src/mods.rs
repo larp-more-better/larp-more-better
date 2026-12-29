@@ -6,7 +6,9 @@
 //!   Streamline initializes when present (picking Streamline automatically if external proxy +
 //!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
-//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
+//!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename), plus standalone `.asi` plugins in
+//!   `<exe-dir>\plugins` or `<exe-dir>\bin\plugins` when no XInput plugin host (VISE) owns them.
+//!   Set `LARP_NO_MODS=1` to disable.
 //!   Non-proxy `.dll` and `.asi` plugins load after the title image is ready. When an optional
 //!   delegated plugin host (`LARP_PLUGIN_HOST=<dll>`) loads successfully, it owns neighboring
 //!   `.asi` plugins; if the host fails to load, larp still tries those plugins itself.
@@ -75,6 +77,25 @@ fn load_library(path: &Path) -> Result<(), u32> {
     load_library_wide(&wide).map(|_| ())
 }
 
+#[cfg(windows)]
+fn load_library_altered_search(path: &Path) -> Result<(), u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    without_load_dialogs(|| {
+        // SAFETY: `wide` is NUL-terminated and absolute; altered search path resolves sibling
+        // runtime DLLs (e.g. `vise_core.dll`) from the proxy's own directory (`<root>/bin/`).
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if handle.is_null() {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    })
+}
+
 #[cfg(not(windows))]
 fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
@@ -100,6 +121,16 @@ fn is_plugin_host_xinput_proxy(bytes: &[u8], host_dll: &str, loader_log: &str) -
     })
 }
 
+fn xinput_proxy_path(exe_dir: &Path) -> Option<PathBuf> {
+    let beside = exe_dir.join("xinput1_4.dll");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    // Moonshot native layout keeps larp.exe in `<root>/` while VISE installs under `<root>/bin/`.
+    let native_bin = exe_dir.join("bin").join("xinput1_4.dll");
+    native_bin.is_file().then_some(native_bin)
+}
+
 /// Select XInput while it is still delay-loaded. If a forwarding proxy would
 /// bootstrap a configured plugin host early, load system XInput instead and
 /// let the native plugin loader run after the title image is ready.
@@ -110,11 +141,10 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
     let exe = std::env::current_exe()?;
-    let Some(bin) = exe.parent() else { return Ok(()) };
-    let proxy = bin.join("xinput1_4.dll");
-    if !proxy.is_file() {
+    let Some(exe_dir) = exe.parent() else { return Ok(()) };
+    let Some(proxy) = xinput_proxy_path(exe_dir) else {
         return Ok(());
-    }
+    };
     let bytes = std::fs::read(&proxy)?;
     let skip_proxy = configured_plugin_host().is_some_and(|host| {
         let stem = Path::new(&host).file_stem().and_then(|s| s.to_str()).unwrap_or(&host);
@@ -135,7 +165,7 @@ pub(crate) fn load_xinput() -> anyhow::Result<()> {
         .map_err(|code| std::io::Error::from_raw_os_error(code as i32))
         .context("loading system XInput for the native plugin loader")?;
         tracing::info!(path = %proxy.display(), "using system XInput and deferring plugin host to the native mod loader");
-    } else if let Err(code) = load_library(&proxy) {
+    } else if let Err(code) = load_library_altered_search(&proxy) {
         tracing::warn!(path = %proxy.display(), error = code, "XInput proxy failed to load");
     }
     Ok(())
@@ -684,6 +714,46 @@ fn bin_plugin_host_files(bin_dir: &Path, host_dll: &str) -> Option<Vec<PathBuf>>
     )
 }
 
+fn has_xinput_proxy(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().eq_ignore_ascii_case("xinput1_4.dll")
+                && entry.path().is_file()
+        })
+    })
+}
+
+/// Standalone `.asi` plugins placed by the launcher in `bin\plugins` (#944), supporting both
+/// classic `<root>\bin\larp.exe` (`<exe-dir>\plugins`) and native v0.9+ `<root>\larp.exe`
+/// (`<exe-dir>\bin\plugins`), when no XInput plugin host (`xinput1_4.dll`, case-insensitive,
+/// e.g. VISE) or `LARP_PLUGIN_HOST` owns that folder. VISE's own `vise-*` / `vise_*` plugins need
+/// its host and are left alone.
+fn standalone_bin_plugin_files(exe_dir: &Path, has_plugin_host: bool) -> Option<Vec<PathBuf>> {
+    if has_plugin_host {
+        return None;
+    }
+    let mut found = Vec::new();
+    for dir in [exe_dir.to_path_buf(), exe_dir.join("bin")] {
+        if has_xinput_proxy(&dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir.join("plugins")) else {
+            continue;
+        };
+        found.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| is_mod_file(p) && has_ext(p, "asi"))
+                .filter(|p| {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                    !name.starts_with("vise-") && !name.starts_with("vise_")
+                }),
+        );
+    }
+    (!found.is_empty()).then_some(found)
+}
+
 fn is_mfg_unlocker_dll(path: &Path, read_proxy: impl FnOnce(&Path) -> Option<Vec<u8>>) -> bool {
     let Some(name) = path.file_name() else { return false };
     if name.eq_ignore_ascii_case("MFGUnlocker.dll") {
@@ -857,39 +927,60 @@ fn mods_disabled() -> bool {
     CLEAN_LAUNCH.get().is_some_and(|&clean| clean) || no_mods_asked()
 }
 
-fn plan_installed_mods() -> ModPlan {
-    if mods_disabled() {
-        return ModPlan::default();
-    }
+fn plan_installed_mods_for(exe_dir: Option<&Path>, local_appdata: Option<&Path>, host_dll: Option<&str>) -> ModPlan {
     let mut folders: Vec<Vec<PathBuf>> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(bin_dir) = exe.parent()
-    {
-        if let Some(root) = bin_dir.parent()
-            && let Some(files) = read_dir_mods(root.join("mods"))
-        {
+    let mut seen_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |folders: &mut Vec<Vec<PathBuf>>, dir: PathBuf| {
+        let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if seen_dirs.iter().any(|existing| existing == &key) {
+            return;
+        }
+        if let Some(files) = read_dir_mods(dir) {
+            seen_dirs.push(key);
             folders.push(files);
         }
-        if let Some(files) = read_dir_mods(bin_dir.join("mods")) {
+    };
+    if let Some(bin_dir) = exe_dir {
+        if let Some(root) = bin_dir.parent() {
+            push_dir(&mut folders, root.join("mods"));
+        }
+        push_dir(&mut folders, bin_dir.join("mods"));
+        // Moonshot native layout keeps larp.exe in `<root>/` while the launcher stores mods in `<root>/bin/mods/`.
+        let native_bin = bin_dir.join("bin");
+        push_dir(&mut folders, native_bin.join("mods"));
+        if let Some(files) = standalone_bin_plugin_files(bin_dir, host_dll.is_some()) {
             folders.push(files);
         }
-        if let Some(host_dll) = configured_plugin_host() {
+        if let Some(host_dll) = host_dll {
             let already_has_host = folders.iter().flatten().any(|p| {
-                p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&host_dll))
+                p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host_dll))
             });
             if !already_has_host
-                && let Some(beside) = bin_plugin_host_files(bin_dir, &host_dll)
+                && let Some(beside) = bin_plugin_host_files(bin_dir, host_dll)
+                    .or_else(|| bin_plugin_host_files(&native_bin, host_dll))
             {
                 folders.push(beside);
             }
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA")
-        && let Some(files) = read_dir_mods(PathBuf::from(local).join("larp").join("mods"))
-    {
-        folders.push(files);
+    if let Some(local) = local_appdata {
+        push_dir(&mut folders, local.join("larp").join("mods"));
     }
     plan_mods(folders)
+}
+
+fn plan_installed_mods() -> ModPlan {
+    if mods_disabled() {
+        return ModPlan::default();
+    }
+    let exe = std::env::current_exe().ok();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let host_dll = configured_plugin_host();
+    plan_installed_mods_for(
+        exe.as_deref().and_then(Path::parent),
+        local.as_deref(),
+        host_dll.as_deref(),
+    )
 }
 
 /// Load early proxies and mods under the host alias. Return title patching mods
@@ -1582,6 +1673,56 @@ mod fg_choice_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn standalone_asi_in_bin_plugins_loads_only_without_an_xinput_plugin_host() {
+        let base = std::env::temp_dir().join(format!("larp-bin-plugins-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Classic layout: <root>/bin/larp.exe -> exe_dir is <root>/bin, plugins in <root>/bin/plugins.
+        let classic_bin = base.join("classic").join("bin");
+        std::fs::create_dir_all(classic_bin.join("plugins")).unwrap();
+        for f in [
+            "all-languages.asi",
+            "vise-menu.asi",
+            "VISE_MENU.ASI",
+            "._all-languages.asi",
+            "x.dll",
+            "x.ini",
+        ] {
+            std::fs::write(classic_bin.join("plugins").join(f), b"x").unwrap();
+        }
+        let got = standalone_bin_plugin_files(&classic_bin, false).expect("classic layout: bin\\plugins is ours");
+        let names: Vec<_> = got.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["all-languages.asi"]);
+        assert!(standalone_bin_plugin_files(&classic_bin, true).is_none(), "LARP_PLUGIN_HOST owns its plugins");
+        std::fs::write(classic_bin.join("xinput1_4.dll"), b"x").unwrap();
+        assert!(standalone_bin_plugin_files(&classic_bin, false).is_none(), "VISE loads bin\\plugins itself");
+
+        // 2. Native v0.9+ layout: <root>/larp.exe -> exe_dir is <root>, plugins in <root>/bin/plugins.
+        let native_root = base.join("native");
+        std::fs::create_dir_all(native_root.join("bin").join("plugins")).unwrap();
+        for f in ["all-languages.asi", "vise-mnk.asi", "._sidecar.asi", "helper.dll"] {
+            std::fs::write(native_root.join("bin").join("plugins").join(f), b"x").unwrap();
+        }
+        let got_native =
+            standalone_bin_plugin_files(&native_root, false).expect("native layout: <root>\\bin\\plugins is ours");
+        let native_names: Vec<_> = got_native.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(native_names, ["all-languages.asi"]);
+        // Deduplication with <root>/mods keeps the mods/ copy first without loading twice.
+        let plan = plan_mods_with(
+            [vec![native_root.join("mods").join("all-languages.asi")], got_native],
+            None,
+            |_| false,
+        );
+        let planned: Vec<_> = plan.late.libraries().collect();
+        assert_eq!(planned, [native_root.join("mods").join("all-languages.asi").as_path()]);
+        // VISE placed at <root>/bin/XINPUT1_4.DLL (case-insensitive) suppresses standalone scan under native layout too.
+        std::fs::write(native_root.join("bin").join("XINPUT1_4.DLL"), b"x").unwrap();
+        assert!(standalone_bin_plugin_files(&native_root, false).is_none(), "native VISE owns bin\\plugins");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[cfg(windows)]
     #[test]
     fn invalid_dll_load_restores_thread_error_mode() {
@@ -1665,5 +1806,57 @@ mod fg_choice_tests {
             |_| false,
         );
         assert_eq!(detect_external_achievement_mod(&unrelated), None);
+    }
+
+    #[test]
+    fn xinput_proxy_path_finds_root_and_native_bin_subdir() {
+        let dir = std::env::temp_dir().join(format!("larp-xinput-proxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("install");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(xinput_proxy_path(&root), None);
+
+        let bin_proxy = bin.join("xinput1_4.dll");
+        std::fs::write(&bin_proxy, b"vise-proxy").unwrap();
+        assert_eq!(xinput_proxy_path(&root).as_deref(), Some(bin_proxy.as_path()));
+
+        let root_proxy = root.join("xinput1_4.dll");
+        std::fs::write(&root_proxy, b"root-proxy").unwrap();
+        assert_eq!(xinput_proxy_path(&root).as_deref(), Some(root_proxy.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_installed_mods_discovers_bin_mods_and_plugin_host_in_moonshot_native_layout() {
+        let dir = std::env::temp_dir().join(format!("larp-native-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("install");
+        let bin = root.join("bin");
+        let bin_mods = bin.join("mods");
+        std::fs::create_dir_all(&bin_mods).unwrap();
+        let mod_dll = bin_mods.join("worldsmith.dll");
+        let vise_core = bin.join("vise_core.dll");
+        let xinput = bin.join("xinput1_4.dll");
+        std::fs::write(&mod_dll, b"mod").unwrap();
+        std::fs::write(&vise_core, b"vise").unwrap();
+        std::fs::write(&xinput, b"proxy").unwrap();
+
+        let plan = plan_installed_mods_for(Some(&root), None, Some("vise_core.dll"));
+        let mut all: Vec<&Path> = plan.early.iter().map(PathBuf::as_path).collect();
+        for item in &plan.late.0 {
+            match item {
+                DeferredMod::Library(p) => all.push(p.as_path()),
+                DeferredMod::PluginHost { dll, plugins } => {
+                    all.push(dll.as_path());
+                    all.extend(plugins.iter().map(PathBuf::as_path));
+                }
+            }
+        }
+        assert!(all.contains(&mod_dll.as_path()), "expected worldsmith.dll in {all:?}");
+        assert!(all.contains(&vise_core.as_path()), "expected vise_core.dll in {all:?}");
+        let mod_hits = all.iter().filter(|p| **p == mod_dll.as_path()).count();
+        assert_eq!(mod_hits, 1, "expected no duplicate mod entries in {all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

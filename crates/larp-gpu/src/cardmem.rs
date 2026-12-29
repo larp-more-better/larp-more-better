@@ -193,6 +193,15 @@ impl Figures {
     fn pressure_near_target(self) -> bool {
         self.system < PRESSURE_HYSTERESIS_BUDGET && self.near_target()
     }
+
+    /// Current VRAM usage in per-mille of the active budget (`0..=10_000`),
+    /// or `u32::MAX` when the active budget is zero.
+    fn budget_permille(self) -> u32 {
+        if self.budget == 0 {
+            return u32::MAX;
+        }
+        ((u128::from(self.used) * 1000) / u128::from(self.budget)).min(10_000) as u32
+    }
 }
 
 /// The budget under which [`Figures::tight_budget`] holds.
@@ -316,6 +325,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
     let next_state = LookState::of(l.figures);
     LOOK_STATE.store(next_state as u8, Relaxed);
     LOOK_PRESSURE_NEAR_TARGET.store(l.figures.is_some_and(Figures::pressure_near_target), Relaxed);
+    LOOK_BUDGET_PERMILLE.store(l.figures.map_or(u32::MAX, Figures::budget_permille), Relaxed);
     let budget_moved = match (prev_figures, l.figures) {
         (Some(prev), Some(curr)) => {
             curr.budget < prev.budget
@@ -1349,10 +1359,18 @@ pub(crate) fn look_state() -> LookState {
 }
 
 static LOOK_PRESSURE_NEAR_TARGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOOK_BUDGET_PERMILLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Current streaming pressure level (`0..=MOST_PRESSURE`), lock-free.
-pub(crate) fn pressure_level() -> u32 {
+pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed)
+}
+
+/// Latest cached VRAM usage in per-mille of the active budget (`0..=10_000`),
+/// or `None` when no budget has been observed yet. Lock-free.
+pub fn budget_usage_permille() -> Option<u32> {
+    let v = LOOK_BUDGET_PERMILLE.load(Relaxed);
+    (v != u32::MAX).then_some(v)
 }
 
 /// Whether the active card budget is tight (`< 10 GiB`), using the cached look

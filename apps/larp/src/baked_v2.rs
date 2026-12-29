@@ -266,10 +266,26 @@ impl Hal {
 }
 
 fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -> Result<[u64; 35]> {
+    let stage = larp_gpu::hud_layout::virtual_hud()
+        .then(larp_gpu::hud_layout::active_virtual_size)
+        .flatten();
+    cells_with_stage(series_s, res, threads, pause, stage)
+}
+
+/// `stage`: the virtual HUD's size, when it is on. A stage that is not 16:9
+/// also needs the title's pool check and its 16:9 HUD bounds out of the way.
+fn cells_with_stage(
+    series_s: bool,
+    res: Option<(u32, u32)>,
+    threads: usize,
+    pause: bool,
+    stage: Option<(u32, u32)>,
+) -> Result<[u64; 35]> {
     let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
     let output = res.unwrap_or(stock);
     let display = is_native_ultrawide(output);
-    let hud = larp_hle::settings::legacy_ui_size(None);
+    let stage = stage.filter(|_| display);
+    let hud = larp_hle::settings::legacy_ui_size(stage);
     ensure!(
         (1..=16384).contains(&output.0) && (1..=16384).contains(&output.1),
         "unsupported output size"
@@ -298,8 +314,8 @@ fn cells(series_s: bool, res: Option<(u32, u32)>, threads: usize, pause: bool) -
         if display { 0x3f800000 } else { 0x3f2aaaab },
         pools[0],
         pools[1],
-        0,
-        0, // virtual HUD is refused earlier by baked SGA
+        stage.is_some() as u64,
+        stage.is_some() as u64,
         // 8..16: alias counts, pieces, bars, audio, weather, pause, compaction.
         h::ALIAS_PAGES as u64,
         h::ALIAS_PAGES as u64,
@@ -1780,6 +1796,14 @@ fn observers(t: &mut Targets, o: &Originals, base: usize, size: usize, trace: bo
             t.before(0x2323392, map::map_center_cursor_before);
         }
     }
+    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
+        map::set_handler_vtable(base);
+        t.before(0x232470f, map::map_set_cursor_x_before);
+        t.before(0x592e7e, map::ui_bind_float_before);
+        if !*map::ON {
+            t.before(0x2322dc0, map::map_unbind_or_dtor_entered);
+        }
+    }
     mouse::know_title(base);
     let warp = larp_gpu::framewarp::wanted();
     if warp {
@@ -2466,6 +2490,21 @@ mod tests {
                 assert_eq!(cells[0], u64::from(w) | (u64::from(h) << 32), "{output:?}");
             }
         }
+        for (output, stage, pool) in [
+            ((3440, 1440), (5160, 2160), 128u64 << 20),
+            ((5120, 1440), (7680, 2160), 188 << 20),
+        ] {
+            let wide = cells_with_stage(false, Some(output), 8, true, Some(stage)).unwrap();
+            assert_eq!(wide[0], u64::from(stage.0) | (u64::from(stage.1) << 32), "{output:?}");
+            assert_eq!(wide[5..8], [pool, 1, 1], "{output:?}");
+            let off = cells_with_stage(false, Some(output), 8, true, None).unwrap();
+            assert_eq!(off[0], 3840 | (2160 << 32), "{output:?}");
+            assert_eq!(off[6..8], [0, 0], "{output:?}");
+        }
+        // A 16:9 output keeps the title's own interface size.
+        let flat = cells_with_stage(false, Some((2560, 1440)), 8, true, Some((5160, 2160))).unwrap();
+        assert_eq!(flat[0], 3840 | (2160 << 32));
+        assert_eq!(flat[6..8], [0, 0]);
         for n in [0, 9] {
             assert!(cells(false, None, n, false).is_err());
         }

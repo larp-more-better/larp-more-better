@@ -259,6 +259,26 @@ fn observe_frames(trace_jobs: bool) {
     larp_hle::on_frame_present(if trace_jobs { on_present::<true> } else { on_present::<false> });
 }
 
+/// `LARP_TREE_LOD_SCALE` (tree LOD distance relative to the stock title) over the world
+/// `lod_scale`: multiplies the title's tree imposter/SLOD distance settings for trees only.
+/// `None` when the variable is unset or asks for no more than the world scale.
+fn tree_distance_factor() -> Option<f32> {
+    let want = std::env::var("LARP_TREE_LOD_SCALE")
+        .ok()?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0)?;
+    let lod = larp_hle::settings::lmb_config::active_path()
+        .and_then(|p| larp_hle::settings::lmb_config::LmbDocument::load_file(&p).ok())
+        .and_then(|d| d.get_str("graphics", "lod_scale"))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0)
+        .unwrap_or(1.0);
+    let factor = (want / lod).clamp(1.0, 16.0);
+    (factor > 1.0).then_some(factor)
+}
+
 pub fn run(
     exe: &Path,
     stream_budget: Option<u64>,
@@ -285,7 +305,6 @@ pub fn run(
     let http_slots = direct_http_slots(&info)?;
     let bink_slots = direct_bink_slots(&info)?;
     let baked_sga = BakedSga::from_imports(&info)?;
-    anyhow::ensure!(!larp_hle::modules::d3d12x::virtual_hud(), "virtual HUD is not supported with baked SGA");
     let baked_sga = baked_sga
         .filter(|_| uses_native_vi_hal && larp_loader::has_nvi_direct_tls_in_pe(&info, &original))
         .context("direct startup requires the full baked SGA and TLS image")?;
@@ -338,6 +357,15 @@ pub fn run(
     validate_direct_header(&image)?;
     // SAFETY: The direct image is validated and no title threads have started.
     unsafe { gi_probe_latch::install(&image, &rva_hash_hex) };
+    let tree_scale = tree_distance_factor();
+    if let Some(scale) = tree_scale {
+        crate::tree_crossfade::set_scale(scale);
+    }
+    crate::tree_crossfade::install(&rva_hash_hex, image.base());
+    if tree_scale.is_some() {
+        unsafe { crate::tree_quality::unclamp_imposter_distance(image.base())? };
+    }
+    larp_hle::settings::set_tree_quality_hook(unsafe { crate::tree_quality::install(&rva_hash_hex, &image)? });
     let v2 = baked_v2::Boot::detect(&image)?.context("direct startup requires the .nvbc boot cells and HAL v2")?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -473,6 +501,16 @@ pub fn run(
     });
     if let Some(res) = resolved_res {
         if is_native_ultrawide(res) {
+            if crate::hud_center::wider_than_16_9(res) && !series_s {
+                larp_hle::modules::d3d12x::enable_auto_virtual_hud();
+            }
+            if larp_hle::modules::d3d12x::virtual_hud() {
+                anyhow::ensure!(!series_s, "virtual HUD requires Series X");
+                let stage = larp_hle::modules::d3d12x::selected_virtual_size(res)
+                    .context("HUD dimensions exceed supported texture limits")?;
+                larp_hle::modules::d3d12x::set_active_virtual_size(stage);
+                println!("hud            virtual stage {}x{}", stage.0, stage.1);
+            }
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         }
@@ -527,6 +565,10 @@ pub fn run(
     crate::phone_exposure::install(&rva_hash_hex, image.base());
     crate::frustum::install(&rva_hash_hex, image.base());
     crate::loading_guard::install(image.base());
+    if let Some(res) = larp_core::NATIVE_OUTPUT.get().filter(|_| larp_hle::modules::d3d12x::virtual_hud()) {
+        crate::hud_center::install(&rva_hash_hex, image.base(), larp_hle::modules::d3d12x::selected_edges(), *res);
+    }
+    crate::stream_speed::install(&rva_hash_hex, image.base());
     observe_frames(trace_jobs);
     larp_hle::modules::lifecycle::log_at_exit(larp_hle::hal_bridge::log_exit_summary);
     larp_hle::modules::lifecycle::log_at_exit(crate::subrender::log_a2_first_exit_summary);

@@ -386,9 +386,13 @@ mod tests {
             let anchored = ANCHORED.with(|n| n.take());
             let bodies = sun_shadows::body_ordinals(h);
             assert_eq!(anchored, bodies, "{h:016x}");
+            // Bindless translation reads the leaf's kinds through its checked loads.
+            sun_shadows::with_settings(on, || crate::emit::translate_pc(&bytes).unwrap());
+            assert_eq!(ANCHORED.with(|n| n.take()), bodies, "{h:016x} bindless");
             total += bodies.len();
             let off = Settings { leaf_alpha: false, ..Settings::DEFAULT };
             sun_shadows::with_settings(off, || crate::emit::translate(&bytes).unwrap());
+            sun_shadows::with_settings(off, || crate::emit::translate_pc(&bytes).unwrap());
             assert!(ANCHORED.with(|n| n.borrow().is_empty()), "{h:016x}");
         }
         assert_eq!(total, 256);

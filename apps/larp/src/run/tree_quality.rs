@@ -1,10 +1,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 #[path = "tree_keys.rs"]
 mod tree_keys;
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const CURRENT: usize = 0x068b_d138;
+/// World LOD scale the layer holds (`lod_scale`): every object's LOD distances are scaled by it.
+const LOD_SCALE_AT: usize = 0x0a15_e200;
+/// Tree-only LOD distance scale relative to the title (`1.0` = the title's own distances).
+const TREE_DISTANCE: &str = "LARP_TREE_LOD_SCALE";
 const LOOKUP: usize = 0x0529_0f80;
 const COUNT: usize = 0x0767_65a4;
 const ROWS: usize = 0x0767_65a8;
@@ -34,7 +39,7 @@ unsafe fn field<T: Copy>(p: Ptr, offset: usize) -> T {
 
 #[inline]
 fn best_fit(d: &[f32; 4], last: usize, requested: f32) -> f32 {
-    if !(1..=3).contains(&last) || (requested != 1.5 && requested != 2.0) {
+    if !(1..=3).contains(&last) || !(requested > 1.0 && requested.is_finite()) {
         return 1.0;
     }
     let mut prev = 0.0;
@@ -44,12 +49,50 @@ fn best_fit(d: &[f32; 4], last: usize, requested: f32) -> f32 {
         }
         prev = at;
     }
-    if requested == 2.0 && d[last - 1] * 2.0 < d[last] {
-        2.0
-    } else if d[last - 1] * 1.5 < d[last] {
-        1.5
-    } else {
-        1.0
+    if d[last - 1] * requested < d[last] {
+        return requested;
+    }
+    if requested > 2.0 && d[last - 1] * 2.0 < d[last] {
+        return 2.0;
+    }
+    if requested > 1.5 && d[last - 1] * 1.5 < d[last] {
+        return 1.5;
+    }
+    1.0
+}
+
+/// Requested tree distance scale relative to the title, `0` when unset.
+fn tree_distance() -> f32 {
+    static WANT: OnceLock<f32> = OnceLock::new();
+    *WANT.get_or_init(|| {
+        std::env::var(TREE_DISTANCE)
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 8.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// Factor for tree LOD distances: `LARP_TREE_LOD_SCALE` over the world LOD scale, or the title's
+/// own tree-quality factor (1.5 for high, 2.0 for ultra). `None` leaves the title's values alone.
+fn tree_factor(base: usize) -> Option<f32> {
+    unsafe {
+        let k = ((base + CURRENT) as *const f32).read_volatile();
+        let want = tree_distance();
+        if want > 0.0 {
+            let lod = ((base + LOD_SCALE_AT) as *const f32).read_volatile();
+            if lod.is_finite() && lod > 0.0 && lod <= 8.0 {
+                let k = (want / lod).clamp(1.0, 8.0);
+                static SAID: OnceLock<()> = OnceLock::new();
+                SAID.get_or_init(|| {
+                    tracing::info!(
+                        "trees: {TREE_DISTANCE}={want} over world lod_scale={lod} -> tree LOD distances x{k}"
+                    );
+                });
+                return Some(k);
+            }
+        }
+        (k == 1.5 || k == 2.0).then_some(k)
     }
 }
 
@@ -59,9 +102,10 @@ unsafe fn factor(base: usize, obj: Ptr, mesh: Ptr, last: u32) -> f32 {
         return 1.0;
     }
     unsafe {
-        let k = ((base + CURRENT) as *const f32).read_volatile();
-        if (k != 1.5 && k != 2.0) || field::<Ptr>(obj, 8) != mesh || u32::from(field::<u8>(obj, 0x127) & 3) != last
-        {
+        let Some(k) = tree_factor(base) else {
+            return 1.0;
+        };
+        if field::<Ptr>(obj, 8) != mesh || u32::from(field::<u8>(obj, 0x127) & 3) != last {
             return 1.0;
         }
         let handle = field::<u32>(obj, 0x100);
@@ -146,16 +190,23 @@ unsafe extern "win64" fn bounds(obj: Ptr, entity: Ptr, pass: Ptr, scale: f32, ma
         let last = u32::from(field::<u8>(obj, 0x127) & 3);
         if last != 0 && scale.is_finite() && scale > 0.0 {
             let k = factor(base, obj, field(obj, 8), last);
-            if k == 2.0 && (scale * 2.0).is_finite() {
-                original(obj, entity, pass, scale * 2.0, mask);
-                if mask.read_unaligned() & 31 != 0 {
-                    return;
-                }
+            let mut steps = [0.0f32; 3];
+            let mut count = 1;
+            steps[0] = k;
+            if k > 2.0 {
+                steps[count] = 2.0;
+                count += 1;
             }
-            if k >= 1.5 && (scale * 1.5).is_finite() {
-                original(obj, entity, pass, scale * 1.5, mask);
-                if mask.read_unaligned() & 31 != 0 {
-                    return;
+            if k > 1.5 {
+                steps[count] = 1.5;
+                count += 1;
+            }
+            for &step in &steps[..count] {
+                if step > 1.0 && (scale * step).is_finite() {
+                    original(obj, entity, pass, scale * step, mask);
+                    if mask.read_unaligned() & 31 != 0 {
+                        return;
+                    }
                 }
             }
         }
@@ -299,6 +350,26 @@ unsafe fn install_at(base: usize) -> anyhow::Result<bool> {
         }
     }
     BASE.store(base, Ordering::Release);
+    tracing::info!("trees: tree v10 LOD hooks installed (tree_quality/imposter_quality above retail unlocked)");
+    Ok(true)
+}
+
+/// The title caps `imposter.trees.imposterDistScale` at `1.0` before using it
+/// (`vminss xmm0, xmm0, [rip+...]` at title+0x1a7a01). Two `v_nop`s lift the cap so a
+/// tree-only scale above 1.0 from `LARP_TREE_LOD_SCALE` reaches the flat tree model distance.
+const IMPOSTER_CAP_AT: usize = 0x001a_7a01;
+const IMPOSTER_CAP_STOCK: [u8; 8] = [0xc5, 0xfa, 0x5d, 0x05, 0xcf, 0xf4, 0xe1, 0x05];
+// This is CPU (x86-64) code: eight one-byte `nop`s replace the 8-byte `vminss`; xmm0 already
+// holds the loaded `imposterDistScale` value, so skipping the cap leaves it in place.
+const IMPOSTER_CAP_FIXED: [u8; 8] = [0x90; 8];
+
+pub(crate) unsafe fn unclamp_imposter_distance(base: usize) -> anyhow::Result<bool> {
+    if unsafe { !matches(base + IMPOSTER_CAP_AT, &IMPOSTER_CAP_STOCK) } {
+        tracing::warn!("trees: imposter distance cap is not at title+{IMPOSTER_CAP_AT:#x} in this build; left as it is");
+        return Ok(false);
+    }
+    unsafe { larp_loader::patch(base + IMPOSTER_CAP_AT, &IMPOSTER_CAP_STOCK, &IMPOSTER_CAP_FIXED)? };
+    tracing::info!("trees: imposter distance cap 1.0 lifted for the tree-only scale");
     Ok(true)
 }
 

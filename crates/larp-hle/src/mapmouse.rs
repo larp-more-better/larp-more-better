@@ -220,11 +220,16 @@ fn map_stage_to_canvas(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
     [(point[0] - ox) / scale, (point[1] - oy) / scale]
 }
 
-unsafe extern "C" fn map_set_cursor_x_before(regs: *mut Regs) {
+pub unsafe extern "C" fn map_set_cursor_x_before(regs: *mut Regs) {
     let at = unsafe { (*regs).rcx };
     if ptr_ok(at) {
         MAP_CURSOR_AT.store(at, Ordering::Relaxed);
     }
+}
+
+/// For a caller that binds the reticle's two hooks itself (the baked title).
+pub fn set_handler_vtable(base: usize) {
+    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
 }
 
 fn cursor_axis(source: u64, at: u64, map_vtable: u64, vtable_of: impl FnOnce(u64) -> u64) -> Option<usize> {
@@ -238,7 +243,7 @@ fn forget_cursor_of(handler: u64) {
     let _ = MAP_CURSOR_AT.compare_exchange(handler + MAP_CURSOR_X, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
-unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
+pub unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     let at = MAP_CURSOR_AT.load(Ordering::Relaxed);
     let source = regs.rcx;
@@ -274,7 +279,7 @@ unsafe fn install_virtual_hud_reticle(base: usize) -> bool {
         tracing::warn!("virtual HUD: not build 1.0.2.1's map cursor: map reticle hook not placed");
         return false;
     }
-    MAP_HANDLER_VTABLE.store((base + MAP_INPUT_HANDLER_VTABLE) as u64, Ordering::Relaxed);
+    set_handler_vtable(base);
     let placed = unsafe {
         callhook::redirect_call(base + MAP_SET_CURSOR_X_SITE, base + MAP_SET_CURSOR_FLOAT, map_set_cursor_x_before)
             .and_then(|()| callhook::redirect_call(base + UI_BIND_FLOAT_SITE, base + UI_BIND_FLOAT, ui_bind_float_before))

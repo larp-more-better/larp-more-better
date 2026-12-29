@@ -68,8 +68,7 @@ pub(crate) fn active() -> bool {
 
 /// Virtual dimensions used for layout. A larger virtual surface makes the
 /// authored UI proportionally smaller when the title maps it to the output.
-/// The centered mode uses the 16:9 authored stage, while the edge mode
-/// spans the actual output aspect ratio.
+/// With `edges` it spans the output's aspect ratio, else it is 16:9.
 pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Option<(u32, u32)> {
     let (width, height) = output;
     if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=1.5).contains(&scale) {
@@ -100,11 +99,14 @@ pub fn selected_edges() -> bool {
     EDGES.load(Ordering::Relaxed)
 }
 
-/// Read the choices fixed for this run before title initialization.
+/// Read the choices fixed for this run before title initialization. The
+/// stage is always as wide as the output, because in-world markers are placed
+/// as shares of it (issue #630); "centered" is made by the title's own layout
+/// on that stage (`apps/larp` `hud_center`).
 pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
     virtual_size(
         output,
-        EDGES.load(Ordering::Relaxed),
+        true,
         f32::from_bits(SCALE.load(Ordering::Relaxed)),
     )
 }

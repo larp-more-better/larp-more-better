@@ -26,6 +26,7 @@ mod heap_events;
 mod hooks;
 mod frustum;
 mod host_name;
+mod hud_center;
 #[path = "native/jobpool.rs"]
 mod jobpool;
 #[path = "native/letterbox.rs"]
@@ -62,6 +63,9 @@ mod thread_policy;
 mod title_opt;
 #[path = "native/tupdate_trace.rs"]
 mod tupdate_trace;
+mod tree_crossfade;
+#[path = "run/tree_quality.rs"]
+mod tree_quality;
 #[path = "native/vehfree.rs"]
 mod vehfree;
 mod vehlock;
@@ -70,6 +74,8 @@ mod weather;
 #[path = "native/worker_poll.rs"]
 mod worker_poll;
 mod xbox_rip;
+#[path = "hooks/stream_speed.rs"]
+mod stream_speed;
 
 /// The process's global allocator: mimalloc v3 (bundled by `mimalloc`, no
 /// CRT `malloc` override) so multi-threaded translation and recording avoid

@@ -605,6 +605,8 @@ pub(crate) enum DiagKey {
     RrGlassCut,
     RrWaterCut,
     RrExposureKnee,
+    RrSettledRough,
+    RrGlassMemory,
     RtaoHalfRes,
     PtBounceFullEstimator,
     PtRetireProbeResolve,
@@ -617,7 +619,7 @@ pub(crate) enum DiagKey {
 
 impl DiagKey {
     #[cfg(test)]
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::ReloadPtShaders,
         Self::Counters,
         Self::Warp,
@@ -636,6 +638,8 @@ impl DiagKey {
         Self::RrGlassCut,
         Self::RrWaterCut,
         Self::RrExposureKnee,
+        Self::RrSettledRough,
+        Self::RrGlassMemory,
         Self::RtaoHalfRes,
         Self::PtBounceFullEstimator,
         Self::PtRetireProbeResolve,
@@ -666,6 +670,8 @@ impl DiagKey {
             Self::RrGlassCut => "diag.rr_glass_cut",
             Self::RrWaterCut => "diag.rr_water_cut",
             Self::RrExposureKnee => "diag.rr_exposure_knee",
+            Self::RrSettledRough => "diag.rr_settled_rough",
+            Self::RrGlassMemory => "diag.rr_glass_memory",
             Self::RtaoHalfRes => "diag.rtao_half_res",
             Self::PtBounceFullEstimator => "diag.pt_bounce_full_estimator",
             Self::PtRetireProbeResolve => "diag.pt_retire_probe_resolve",
@@ -699,6 +705,8 @@ impl DiagKey {
             "rr_glass_cut" => Some(Self::RrGlassCut),
             "rr_water_cut" => Some(Self::RrWaterCut),
             "rr_exposure_knee" => Some(Self::RrExposureKnee),
+            "rr_settled_rough" => Some(Self::RrSettledRough),
+            "rr_glass_memory" => Some(Self::RrGlassMemory),
             "rtao_half_res" => Some(Self::RtaoHalfRes),
             "pt_bounce_full_estimator" => Some(Self::PtBounceFullEstimator),
             "pt_retire_probe_resolve" => Some(Self::PtRetireProbeResolve),
@@ -1445,6 +1453,12 @@ fn apply_diag(diag: DiagKey, raw: &str, state: Option<&mut State>, expect: &mut 
         DiagKey::RrWaterCut => apply_pane_cut(key, raw, WATER, rrhit::set_water_cut_enabled, expect),
         DiagKey::RrExposureKnee => apply_live_diag(
             key, raw, rrdecode::frontdoor::set_exposure_knee_enabled, rrdecode::frontdoor::exposure_knee_enabled,
+        ),
+        DiagKey::RrSettledRough => apply_live_diag(
+            key, raw, rrdecode::frontdoor::set_settled_rough_enabled, rrdecode::frontdoor::settled_rough_enabled,
+        ),
+        DiagKey::RrGlassMemory => apply_live_diag(
+            key, raw, rrdecode::frontdoor::set_glass_memory_enabled, rrdecode::frontdoor::glass_memory_enabled,
         ),
         DiagKey::RtaoHalfRes => {
             apply_live_diag(key, raw, larp_gpu::pt::set_rtao_half_res_enabled, larp_gpu::pt::rtao_half_res_enabled)
@@ -3563,7 +3577,7 @@ bad_line_without_equals
             );
         }
 
-        assert_eq!(DiagKey::ALL.len(), 26);
+        assert_eq!(DiagKey::ALL.len(), 27);
         for diag in DiagKey::ALL {
             let full = diag.canonical_name();
             let short = full.strip_prefix("diag.").unwrap();
@@ -4673,6 +4687,36 @@ bad_line_without_equals
             for value in ["off", "on", "off"] {
                 boot.takes_now(KEY, value, value);
                 assert_eq!(rrdecode::frontdoor::exposure_knee_enabled(), value == "on");
+                assert!(!boot.reset_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn the_settled_rough_surfaces_change_without_a_reset() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_settled_rough";
+            let mut boot = Boot::new("settled-rough");
+            assert!(rrdecode::frontdoor::settled_rough_enabled());
+            boot.refuses(KEY, "perhaps");
+            for value in ["off", "on", "off"] {
+                boot.takes_now(KEY, value, value);
+                assert_eq!(rrdecode::frontdoor::settled_rough_enabled(), value == "on");
+                assert!(!boot.reset_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn the_memory_of_glass_changes_without_a_reset() {
+        in_a_boot_of_its_own(|| {
+            const KEY: &str = "diag.rr_glass_memory";
+            let mut boot = Boot::new("glass-memory");
+            assert!(rrdecode::frontdoor::glass_memory_enabled());
+            boot.refuses(KEY, "perhaps");
+            for value in ["off", "on", "off"] {
+                boot.takes_now(KEY, value, value);
+                assert_eq!(rrdecode::frontdoor::glass_memory_enabled(), value == "on");
                 assert!(!boot.reset_requested());
             }
         });

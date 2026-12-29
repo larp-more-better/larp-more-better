@@ -1468,7 +1468,9 @@ impl State {
     }
 
     pub(super) fn pack_native(&mut self, rec: &mut PcRecorder, pass: &Pass<'_>) -> Option<Result<Packet, PackError>> {
-        if !crate::pc_bindless::native_emit() {
+        if !crate::pc_bindless::native_emit()
+            || (pass.pipeline.vignette_cb.is_some() && crate::tonemap::vignette_off_now())
+        {
             return None;
         }
         let mut native = self.native.take().unwrap_or_default();

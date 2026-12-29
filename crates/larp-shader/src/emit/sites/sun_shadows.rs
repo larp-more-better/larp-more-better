@@ -164,6 +164,10 @@ pub fn with_settings<R>(s: Settings, f: impl FnOnce() -> R) -> R {
 }
 
 pub(crate) fn rules(hash: u64) -> Option<Vec<u32>> {
+    sun_rules(hash).or_else(|| tree_crossfade::rules(hash))
+}
+
+fn sun_rules(hash: u64) -> Option<Vec<u32>> {
     let s = settings();
     if let Some(site) = FULL_RATE_SITES.iter().find(|site| site.hash == hash) {
         return s.full_rate.then(|| vec![site.replacement]);
@@ -311,6 +315,7 @@ const FULL_RATE_SITES: [FullRateSite; 2] = [
 ];
 
 pub(crate) fn patch_code(code: &mut [u8]) {
+    tree_crossfade::patch_code(code);
     let rate_candidate = FULL_RATE_SITES.iter().find(|site| site.len == code.len());
     if rate_candidate.is_none() && BLOCK_MARKS.iter().all(|m| m.len != code.len()) {
         return;
@@ -331,6 +336,326 @@ pub(crate) fn patch_code(code: &mut [u8]) {
         let word = |k: usize| u32::from_le_bytes(code[at + 4 * k..at + 4 * k + 4].try_into().expect("a word"));
         if word(0) == op && word(1) == mark {
             code[at + 4..at + 8].copy_from_slice(&((mark & !MARK_SRC1) | ZERO_SRC1).to_le_bytes());
+        }
+    }
+}
+
+pub mod tree_crossfade {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::super::super::by_hash::code_key;
+
+    pub const SWITCH: &str = "LARP_TREE_CROSSFADE";
+
+    struct Cull {
+        hash: u64,
+        len: usize,
+        fnv: u64,
+        at: usize,
+        cave: usize,
+        flat_whole_at: u32,
+        view_scale: u32,
+        lengths: &'static [u32],
+        spare: [u32; 2],
+        before: &'static [u32],
+        after: &'static [u32],
+    }
+
+    const CULLS: &[Cull] = include!("tree_crossfade.rs");
+
+    const S_ADD_I32: u32 = 2;
+    const S_SUB_I32: u32 = 3;
+    const S_MIN_U32: u32 = 7;
+    const S_MAX_I32: u32 = 8;
+    const S_MAX_U32: u32 = 9;
+    const LITERAL: u32 = 255;
+    const ZERO: u32 = 128;
+    const WAIT_FOR_SCALAR_LOADS: u32 = 0xbf8c_c07f;
+    const S_BRANCH: u32 = 0xbf82_0000;
+    const TWO: u32 = 2.0f32.to_bits();
+    const EXPONENT_AT: u32 = 23;
+
+    const fn scalar(op: u32, into: u32, a: u32, b: u32) -> u32 {
+        0x8000_0000 | (op << 23) | (into << 16) | (b << 8) | a
+    }
+
+    fn branch(from: usize, to: usize) -> u32 {
+        let words = (to as i64 - from as i64) / 4 - 1;
+        let words = i16::try_from(words).expect("a branch that stays in its program");
+        S_BRANCH | u32::from(words as u16)
+    }
+
+    impl Cull {
+        fn words(&self, doublings: u32) -> Vec<u32> {
+            let [half_way, longer] = self.spare;
+            let mut words = vec![WAIT_FOR_SCALAR_LOADS];
+            words.extend(self.before);
+            words.extend([
+                scalar(S_ADD_I32, half_way, self.flat_whole_at, self.view_scale),
+                scalar(S_SUB_I32, half_way, half_way, LITERAL),
+                TWO,
+                scalar(S_MAX_I32, half_way, half_way, ZERO),
+            ]);
+            for &length in self.lengths {
+                words.extend([
+                    scalar(S_ADD_I32, longer, length, LITERAL),
+                    doublings << EXPONENT_AT,
+                    scalar(S_MIN_U32, longer, longer, half_way),
+                    scalar(S_MAX_U32, length, length, longer),
+                ]);
+            }
+            words.extend(self.after);
+            words.push(branch(self.cave + 4 * words.len(), self.at + 4));
+            words
+        }
+
+        fn lengthen(&self, code: &mut [u8], doublings: u32) {
+            let mut put = |at: usize, word: u32| code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            put(self.at, branch(self.at, self.cave));
+            for (k, word) in self.words(doublings).into_iter().enumerate() {
+                put(self.cave + 4 * k, word);
+            }
+        }
+    }
+
+    fn doublings_of(value: Option<&str>) -> u32 {
+        match value.map(str::trim) {
+            Some("2") => 1,
+            Some("4") => 2,
+            _ => 0,
+        }
+    }
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+    fn doublings() -> u32 {
+        static ENV: OnceLock<u32> = OnceLock::new();
+        OVERRIDE.get().unwrap_or_else(|| {
+            if GIVEN_UP.load(Ordering::Relaxed) {
+                return 0;
+            }
+            *ENV.get_or_init(|| doublings_of(std::env::var(SWITCH).ok().as_deref()))
+        })
+    }
+
+    pub fn times() -> f32 {
+        (1u32 << doublings()) as f32
+    }
+
+    pub fn give_up() {
+        GIVEN_UP.store(true, Ordering::Relaxed);
+    }
+
+    pub fn with_switch<R>(value: &str, f: impl FnOnce() -> R) -> R {
+        crate::with_translation_setting(&OVERRIDE, Some(doublings_of(Some(value))), f)
+    }
+
+    pub(super) fn rules(hash: u64) -> Option<Vec<u32>> {
+        let doublings = doublings();
+        if doublings == 0 {
+            return None;
+        }
+        let cull = CULLS.iter().find(|c| c.hash == hash)?;
+        Some([vec![cull.at as u32, cull.cave as u32], cull.words(doublings)].concat())
+    }
+
+    pub(super) fn patch_code(code: &mut [u8]) {
+        let doublings = doublings();
+        if doublings == 0 || CULLS.iter().all(|c| c.len != code.len()) {
+            return;
+        }
+        let fnv = code_key(code);
+        if let Some(cull) = CULLS.iter().find(|c| c.len == code.len() && c.fnv == fnv) {
+            cull.lengthen(code, doublings);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const S_NOP: u32 = 0xbf80_0000;
+        const S_ENDPGM: u32 = 0xbf81_0000;
+        const S_CODE_END: u32 = 0xbf9f_0000;
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        }
+
+        fn words(code: &[u8]) -> Vec<u32> {
+            code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+        }
+
+        fn stand_in(cull: &Cull) -> Vec<u8> {
+            let mut words = vec![S_NOP; cull.len / 4];
+            words[cull.at / 4] = WAIT_FOR_SCALAR_LOADS;
+            words[cull.cave / 4 - 1] = S_ENDPGM;
+            words[cull.cave / 4..].fill(S_CODE_END);
+            bytes(&words)
+        }
+
+        fn text(code: &[u8], from: usize) -> Vec<String> {
+            crate::gfx10::decode(code).unwrap().iter().filter(|i| i.offset >= from).map(|i| i.text(true)).collect()
+        }
+
+        #[test]
+        fn only_2_and_4_make_the_change_longer() {
+            assert_eq!(doublings_of(None), 0);
+            for (value, times) in [("", 1.0), ("0", 1.0), ("1", 1.0), ("2", 2.0), (" 4 ", 4.0), ("3", 1.0), ("8", 1.0), ("2x", 1.0), ("on", 1.0)] {
+                assert_eq!(with_switch(value, super::times), times, "{value:?}");
+            }
+        }
+
+        #[test]
+        fn the_programs_are_sorted_distinct_and_have_room_for_the_longer_change() {
+            assert_eq!(CULLS.len(), 6);
+            assert!(CULLS.windows(2).all(|w| w[0].hash < w[1].hash));
+            for (k, cull) in CULLS.iter().enumerate() {
+                assert!(CULLS[k + 1..].iter().all(|c| (c.len, c.fnv) != (cull.len, cull.fnv)), "{:016x}", cull.hash);
+                let end = cull.cave + 4 * cull.words(2).len();
+                assert!(cull.at.is_multiple_of(4) && cull.at < cull.cave && end <= cull.len, "{:016x}", cull.hash);
+            }
+        }
+
+        #[test]
+        fn the_longer_change_is_worked_out_behind_the_program_and_nothing_else_is_touched() {
+            for cull in CULLS {
+                let title = stand_in(cull);
+                let mut code = title.clone();
+                cull.lengthen(&mut code, 1);
+                let added = cull.words(1);
+                let (was, is) = (words(&title), words(&code));
+                for (k, (a, b)) in was.iter().zip(&is).enumerate() {
+                    let at = 4 * k;
+                    let own = at == cull.at || (cull.cave..cull.cave + 4 * added.len()).contains(&at);
+                    assert!(own || a == b, "{:016x} {at:#x}", cull.hash);
+                }
+                let [half_way, longer] = cull.spare;
+                let mut want = vec!["s_waitcnt lgkmcnt(0)".to_owned()];
+                if !cull.before.is_empty() {
+                    want.extend(["s_add_i32 s9, s8, -4", "s_buffer_load_dword s9, s[0:3], s9", "s_waitcnt lgkmcnt(0)"].map(String::from));
+                }
+                want.push(format!("s_add_i32 s{half_way}, s{}, s{}", cull.flat_whole_at, cull.view_scale));
+                want.push(format!("s_sub_i32 s{half_way}, s{half_way}, lit(0x40000000)"));
+                want.push(format!("s_max_i32 s{half_way}, s{half_way}, 0"));
+                for length in cull.lengths {
+                    want.push(format!("s_add_i32 s{longer}, s{length}, lit(0x00800000)"));
+                    want.push(format!("s_min_u32 s{longer}, s{longer}, s{half_way}"));
+                    want.push(format!("s_max_u32 s{length}, s{length}, s{longer}"));
+                }
+                if !cull.after.is_empty() {
+                    want.extend(["v_rcp_f32 v21, s12", "v_add_f32 v19, s12, v15"].map(String::from));
+                }
+                want.push(format!("s_branch label_{:04X}", cull.at + 4));
+                assert_eq!(text(&code, cull.cave)[..want.len()], want, "{:016x}", cull.hash);
+                assert_eq!(text(&code, cull.at)[0], format!("s_branch label_{:04X}", cull.cave), "{:016x}", cull.hash);
+            }
+        }
+
+        fn run(words: &[u32], registers: &mut [u32; 128]) {
+            let mut k = 0;
+            while k < words.len() {
+                let word = words[k];
+                k += 1;
+                if word >> 26 == 0x3d {
+                    k += 1;
+                }
+                if word >> 30 != 2 || word >> 23 == 0x17f {
+                    continue;
+                }
+                let mut read = |from: u32| match from {
+                    LITERAL => {
+                        k += 1;
+                        words[k - 1]
+                    }
+                    ZERO..=192 => from - ZERO,
+                    193..=208 => (192i32 - from as i32) as u32,
+                    _ => registers[from as usize],
+                };
+                let (a, b) = (read(word & 0xff), read((word >> 8) & 0xff));
+                registers[((word >> 16) & 0x7f) as usize] = match (word >> 23) & 0x7f {
+                    S_ADD_I32 => a.wrapping_add(b),
+                    S_SUB_I32 => a.wrapping_sub(b),
+                    S_MIN_U32 => a.min(b),
+                    S_MAX_I32 => (a as i32).max(b as i32) as u32,
+                    S_MAX_U32 => a.max(b),
+                    op => panic!("s_ op {op}"),
+                };
+            }
+        }
+
+        fn longer(cull: &Cull, doublings: u32, length: f32, flat_whole_at: f32, view_scale: f32) -> Vec<f32> {
+            let mut registers = [0u32; 128];
+            for &r in cull.lengths {
+                registers[r as usize] = length.to_bits();
+            }
+            registers[cull.view_scale as usize] = view_scale.to_bits();
+            registers[cull.flat_whole_at as usize] = flat_whole_at.to_bits();
+            let words = cull.words(doublings);
+            let from = 1 + cull.before.len();
+            run(&words[from..], &mut registers);
+            cull.lengths.iter().map(|&r| f32::from_bits(registers[r as usize])).collect()
+        }
+
+        #[test]
+        fn a_change_grows_as_asked_and_never_starts_before_half_the_way() {
+            for cull in CULLS {
+                for doublings in [1, 2] {
+                    for length in [0.5f32, 5.0, 12.5, 25.0, 40.0, 90.0] {
+                        for flat_whole_at in [30.0f32, 60.0, 100.0, 187.5, 400.0] {
+                            for view_scale in [0.35f32, 1.0, 1.5, 2.75] {
+                                let asked = length * (1 << doublings) as f32;
+                                let half_way = flat_whole_at * view_scale / 2.0;
+                                for made in longer(cull, doublings, length, flat_whole_at, view_scale) {
+                                    let case = format!("{:016x} x{} {length} {flat_whole_at} {view_scale}: {made}", cull.hash, 1 << doublings);
+                                    assert!(made >= length && made <= asked, "{case}");
+                                    assert!(made == length || made <= half_way, "{case}");
+                                    if asked <= half_way * 0.88 {
+                                        assert_eq!(made, asked, "{case}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_tree_without_a_flat_model_keeps_its_length() {
+            for cull in CULLS {
+                for flat_whole_at in [0.0f32, -1.0, -250.0] {
+                    for made in longer(cull, 2, 25.0, flat_whole_at, 1.0) {
+                        assert_eq!(made, 25.0, "{:016x} {flat_whole_at}", cull.hash);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn only_the_tree_programs_are_keyed_apart_and_only_while_it_is_on() {
+            for cull in CULLS {
+                let [off, one, two, four] = ["", "1", "2", "4"].map(|v| with_switch(v, || super::super::rules(cull.hash)));
+                assert_eq!((off, one), (None, None), "{:016x}", cull.hash);
+                assert!(two.is_some() && four.is_some() && two != four, "{:016x}", cull.hash);
+            }
+            assert_eq!(with_switch("4", || super::super::rules(0x0789_3bfb_77fe_cebb)), None);
+        }
+
+        #[test]
+        fn a_program_of_the_same_length_and_other_code_is_left_as_it_is() {
+            for cull in CULLS {
+                let title = stand_in(cull);
+                let mut code = title.clone();
+                with_switch("4", || super::super::patch_code(&mut code));
+                assert_eq!(code, title, "{:016x}", cull.hash);
+            }
         }
     }
 }

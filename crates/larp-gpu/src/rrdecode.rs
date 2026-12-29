@@ -26,7 +26,7 @@ const GROUP: u32 = 8;
 pub mod frontdoor;
 
 // t0..t4 base, hit, depth. t5/t6 are the wet pair. u0..u3 start at 7.
-const VIEWS: u32 = 12;
+const VIEWS: u32 = 16;
 // The marker is outside both the decode and resolve tables. Only the capture marker clear uses it.
 const MARKER: usize = VIEWS as usize;
 const HEAP_SIZE: usize = MARKER + 1;

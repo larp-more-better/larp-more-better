@@ -235,9 +235,11 @@ static GIVEN: AtomicU64 = AtomicU64::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u64 = u64::MAX;
 static LIMITER_REFUSED: AtomicBool = AtomicBool::new(false);
+static LIMIT_STUCK: AtomicBool = AtomicBool::new(false);
 static SLEEP_REFUSED: AtomicBool = AtomicBool::new(false);
 static SLEEP_REFUSALS: AtomicU32 = AtomicU32::new(0);
 static RESET: AtomicBool = AtomicBool::new(false);
+static WAS_PACED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
@@ -276,6 +278,15 @@ impl Setting {
 
 const fn key_mode(key: u64) -> u8 {
     (key & 0xF) as u8
+}
+
+const fn key_interval_us(key: u64) -> u32 {
+    (key >> 8) as u32
+}
+
+fn given_interval_us() -> u32 {
+    let given = GIVEN.load(Relaxed);
+    if given == NONE { 0 } else { key_interval_us(given) }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -519,10 +530,43 @@ fn api() -> Option<&'static Api> {
         return applied_api();
     }
     let wanted = wanted_now();
-    if given_mode() != Some(wanted) {
+    if WAS_PACED.load(Acquire) || given_interval_us() != 0 {
+        leave_paced(wanted);
+    } else if given_mode() != Some(wanted) {
         give(wanted, 0, false);
     }
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+}
+
+/// Clears any Reflex frame limit and pacing state left over when frame pacing
+/// switches live from `auto_vrr` / shown cap to `manual` (`CapRequest::Off`),
+/// retrying if the driver refuses the initial clear.
+#[cold]
+fn leave_paced(wanted: u8) {
+    let api = if wanted != Mode::Off as u8 { Some(API.get_or_init(load)) } else { API.get() };
+    leave_paced_with(wanted, api, &mut |s| send_to(api, s));
+}
+
+fn leave_paced_with(wanted: u8, api: Option<&Result<Api, String>>, send: &mut dyn FnMut(Setting) -> i32) {
+    let tick = TICKS.fetch_add(1, Relaxed) + 1;
+    let retry_pending = {
+        let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+        let want = wanted_setting(wanted, 0);
+        let before = *driver;
+        driver.give(want, true, tick, send);
+        publish_driver(&driver, &before, want, api);
+        driver.stuck.is_some() && driver.retries < CLEAR_RETRIES
+    };
+    crate::frame::set_pacing_override(None);
+    crate::pacing::arm(0);
+    DRIVER_SLEEPS.store(false, Relaxed);
+    *SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner) =
+        SleepArm { backend: BACKEND_UNLOADED, limit_us: 0, armed: 0, slept: 0 };
+    *SLEEP_LANDED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    publish_applied(0);
+    if !retry_pending {
+        WAS_PACED.store(false, Release);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -599,6 +643,7 @@ fn publish_driver(driver: &Driver, before: &Driver, want: Setting, api: Option<&
         revoke_driver_credit();
     }
     LIMITER_REFUSED.store(driver.limiter_refused, Relaxed);
+    LIMIT_STUCK.store(driver.stuck.is_some(), Relaxed);
     ACTIVE.store(driver.active(), Relaxed);
     GIVEN.store(driver.attempted.map_or(NONE, Setting::key), Relaxed);
     if driver.attempted != before.attempted {
@@ -985,6 +1030,7 @@ fn names() -> (&'static str, &'static str) {
 }
 
 fn paced_tick() -> Option<&'static Api> {
+    WAS_PACED.store(true, Release);
     crate::outputrate::on_tick();
     crate::pacing::transitions::say_queued();
     if RESET.swap(false, Relaxed) {
@@ -1615,7 +1661,11 @@ fn sleep_before_tick(api: &Api, frame: u64) -> Option<u64> {
         arm_after_sleep(paced, None);
         return None;
     }
-    let sleeps = if paced { DRIVER_SLEEPS.load(Relaxed) && !floor_took_over() } else { sleep_enabled() };
+    let sleeps = if paced {
+        DRIVER_SLEEPS.load(Relaxed) && !floor_took_over()
+    } else {
+        sleep_enabled() && !LIMIT_STUCK.load(Relaxed)
+    };
     let Some(backend) = sleeps.then(call_backend).flatten() else {
         arm_after_sleep(paced, None);
         return None;
@@ -2625,6 +2675,118 @@ mod tests {
         crate::frame::set_pacing_override(p.clock);
         assert_eq!(crate::frame::clock_interval(), interval.max(crate::frame::title_schedule()));
         assert_eq!(crate::frame::clock_interval(), interval);
+        crate::frame::tests::calm_schedule();
+    }
+
+    #[test]
+    fn live_pacing_off_clears_reflex_limit_and_pacing_state() {
+        let _one = crate::pacing::testing::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _clock = crate::frame::tests::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::pacing::testing::reset();
+        crate::frame::tests::calm_schedule();
+        let prev_driver = *DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_given = GIVEN.load(Relaxed);
+        let prev_was_paced = WAS_PACED.load(Relaxed);
+        let prev_active = ACTIVE.load(Relaxed);
+        let prev_stuck = LIMIT_STUCK.load(Relaxed);
+        let prev_sleeps = DRIVER_SLEEPS.load(Relaxed);
+        let prev_arm = *SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev_applied = APPLIED.load(Relaxed);
+        let prev_live = testing::LIVE_BACKEND.get();
+
+        // 1. Live switch from Auto VRR (`19_231 us` on Streamline) to Manual (`CapRequest::Off`):
+        //    must send `interval_us = 0` while keeping low-latency enabled, and clear pacing state.
+        testing::LIVE_BACKEND.set(Some(BACKEND_STREAMLINE));
+        let active_setting =
+            Setting { mode: Mode::On as u8, backend: BACKEND_STREAMLINE, interval_us: 19_231 };
+        {
+            let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+            *driver = Driver::new();
+            driver.accepted = Some(active_setting);
+            driver.attempted = Some(active_setting);
+        }
+        GIVEN.store(active_setting.key(), Relaxed);
+        WAS_PACED.store(true, Release);
+        ACTIVE.store(true, Relaxed);
+        DRIVER_SLEEPS.store(true, Relaxed);
+        *SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner) =
+            SleepArm { backend: BACKEND_STREAMLINE, limit_us: 19_231, armed: 1, slept: 1 };
+        crate::frame::set_pacing_override(Some(Duration::from_micros(19_231)));
+        crate::pacing::arm(1);
+        assert_eq!(given_interval_us(), 19_231);
+
+        crate::pacing::testing::force(Some(CapRequest::Off));
+        let mut sent = Vec::new();
+        leave_paced_with(Mode::On as u8, None, &mut |s| {
+            sent.push(s);
+            0
+        });
+
+        assert_eq!(sent, [Setting { mode: Mode::On as u8, backend: BACKEND_STREAMLINE, interval_us: 0 }]);
+        assert_eq!(given_interval_us(), 0);
+        assert!(!WAS_PACED.load(Acquire));
+        assert!(ACTIVE.load(Relaxed));
+        assert!(!DRIVER_SLEEPS.load(Relaxed));
+        assert_eq!(SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner).limit_us, 0);
+        assert_eq!(applied().setting.interval_us, 0);
+        assert_eq!(crate::frame::clock_interval(), crate::frame::title_schedule());
+
+        // 2. If the driver refuses the first clear (`-1`), `WAS_PACED` stays latched so a later
+        //    unpaced tick retries and clears it once accepted (`0`).
+        {
+            let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+            *driver = Driver::new();
+            driver.accepted = Some(active_setting);
+            driver.attempted = Some(active_setting);
+        }
+        GIVEN.store(active_setting.key(), Relaxed);
+        WAS_PACED.store(true, Release);
+        let mut script = Script::new(&[-1, 0]);
+        leave_paced_with(Mode::On as u8, None, &mut |s| script.send(s));
+        assert!(WAS_PACED.load(Acquire), "refused clear must stay armed for retry");
+        TICKS.fetch_add(CLEAR_RETRY_TICKS, Relaxed);
+        leave_paced_with(Mode::On as u8, None, &mut |s| script.send(s));
+        assert!(!WAS_PACED.load(Acquire), "accepted retry clears WAS_PACED");
+        assert!(!LIMIT_STUCK.load(Relaxed));
+        assert_eq!(
+            script.take(),
+            [
+                Setting { mode: Mode::On as u8, backend: BACKEND_STREAMLINE, interval_us: 0 },
+                Setting { mode: Mode::On as u8, backend: BACKEND_STREAMLINE, interval_us: 0 },
+            ]
+        );
+
+        // 3. If the driver refuses every clear attempt past `CLEAR_RETRIES`, `WAS_PACED` still
+        //    clears (bounded retries, no infinite loop) while `LIMIT_STUCK` stays true to skip sleep.
+        {
+            let mut driver = DRIVER.lock().unwrap_or_else(PoisonError::into_inner);
+            *driver = Driver::new();
+            driver.accepted = Some(active_setting);
+            driver.attempted = Some(active_setting);
+        }
+        GIVEN.store(active_setting.key(), Relaxed);
+        WAS_PACED.store(true, Release);
+        let mut refuse_all = Script::new(&[-1, -1, -1, -1, -1]);
+        leave_paced_with(Mode::On as u8, None, &mut |s| refuse_all.send(s));
+        for _ in 0..CLEAR_RETRIES {
+            TICKS.fetch_add(CLEAR_RETRY_TICKS, Relaxed);
+            leave_paced_with(Mode::On as u8, None, &mut |s| refuse_all.send(s));
+        }
+        assert!(!WAS_PACED.load(Acquire), "WAS_PACED must clear once retries are exhausted");
+        assert!(LIMIT_STUCK.load(Relaxed), "LIMIT_STUCK must stay set while driver still holds old limit");
+
+        // Restore shared globals so other reflex tests observe a clean state.
+        testing::LIVE_BACKEND.set(prev_live);
+        *DRIVER.lock().unwrap_or_else(PoisonError::into_inner) = prev_driver;
+        GIVEN.store(prev_given, Relaxed);
+        WAS_PACED.store(prev_was_paced, Release);
+        ACTIVE.store(prev_active, Relaxed);
+        LIMIT_STUCK.store(prev_stuck, Relaxed);
+        DRIVER_SLEEPS.store(prev_sleeps, Relaxed);
+        *SLEEP_ARM.lock().unwrap_or_else(PoisonError::into_inner) = prev_arm;
+        APPLIED.store(prev_applied, Relaxed);
+        crate::pacing::testing::force(None);
+        crate::pacing::testing::reset();
         crate::frame::tests::calm_schedule();
     }
 

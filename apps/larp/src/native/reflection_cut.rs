@@ -5,7 +5,7 @@ use larp_gpu::rrdecode::frontdoor as rr;
 use larp_gpu::rrhit::{self, PanePrepass, PanePrepassError};
 use larp_hle::rtultra;
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -39,6 +39,13 @@ fn has_open_ticket() -> bool {
 struct Resolved {
     ctx: usize,
     epoch: u64,
+    _ticket: Ticket,
+}
+
+struct Settling {
+    ctx: usize,
+    layer: Layer,
+    kept: Arc<rr::KeptReserve>,
     _ticket: Ticket,
 }
 
@@ -82,6 +89,7 @@ impl Generation {
 thread_local! {
     static RESOLVED: [RefCell<Option<Resolved>>; LAYERS] = const { [const { RefCell::new(None) }; LAYERS] };
     static PREPASS: [Cell<Option<PendingPrepass>>; LAYERS] = const { [const { Cell::new(None) }; LAYERS] };
+    static SETTLING: RefCell<Option<Settling>> = const { RefCell::new(None) };
     static PREPASS_PHASE: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -839,7 +847,38 @@ unsafe fn exposure_srv() -> usize {
     if texture == 0 { 0 } else { unsafe { read(texture + 0x28) } }
 }
 
-unsafe fn resolve_opaque(ctx: usize, layer: &Layer) -> Result<(), Outcome> {
+unsafe fn keep_reserve(ctx: usize, layer: &Layer) -> Option<Arc<rr::KeptReserve>> {
+    unsafe {
+        if !rr::settles_rough() || read::<u8>(ctx + 0x1220c) != 1 {
+            return None;
+        }
+        let reserve = srv(layer.spatial)?;
+        transition(ctx, reserve, 0x103);
+        let kept = rr::keep_reserve(open(ctx), layer.size, resource(reserve));
+        context_call(0x575f0, ctx);
+        transition(ctx, layer.spatial, 0x105);
+        context_call(0x4e34020, ctx + 0x12780);
+        kept.ok()
+    }
+}
+
+fn settle() {
+    let Some(Settling { ctx, layer, kept, _ticket }) = SETTLING.take() else {
+        return;
+    };
+    let same = layer_index() == Ok((ctx, 0)) && layer.epoch == EPOCHS[0].load(Acquire);
+    let done = if same { unsafe { resolve_opaque(ctx, &layer, Some(kept)) } } else { Err(Outcome::OtherLayer) };
+    match done {
+        Ok(()) => {
+            for view in layer.history.into_iter().flatten() {
+                unsafe { transition(ctx, view, 0x103) };
+            }
+        }
+        Err(why) => count(0, why),
+    }
+}
+
+unsafe fn resolve_opaque(ctx: usize, layer: &Layer, kept: Option<Arc<rr::KeptReserve>>) -> Result<(), Outcome> {
     unsafe {
         if read::<u8>(ctx + 0x1220c) != 1 {
             return Err(Outcome::TrackingOff);
@@ -856,9 +895,20 @@ unsafe fn resolve_opaque(ctx: usize, layer: &Layer) -> Result<(), Outcome> {
         if writes.contains(&0) {
             return Err(Outcome::MissingOutput);
         }
+        let light = [layer.spatial, global(0x9188b50)].map(|target| srv(target).unwrap_or(0));
         let stencil = SceneStencil::get(size)?;
         stencil.read(ctx);
+        for view in light.into_iter().filter(|&view| view != 0) {
+            transition(ctx, view, 0x103);
+        }
         // 0x3595e10 already queued the ray inputs and spatial UAV.
+        if kept.is_some() {
+            for view in [layer.raw, layer.distance, layer.owners] {
+                transition(ctx, srv(view).unwrap_or(view), 0x103);
+            }
+            transition(ctx, global(0x876e290), 0x103);
+            transition(ctx, mirror, 0x105);
+        }
         transition(ctx, exp_srv, 0x103);
         transition(ctx, previous, 0x103);
         transition(ctx, current, 0x105);
@@ -870,6 +920,8 @@ unsafe fn resolve_opaque(ctx: usize, layer: &Layer) -> Result<(), Outcome> {
                 grid,
                 reads,
                 writes,
+                light: light.map(|view| if view == 0 { 0 } else { resource(view) }),
+                kept,
             },
         );
         context_call(0x575f0, ctx);
@@ -999,6 +1051,7 @@ unsafe fn pane_resolve(layer: &Layer, exposure: usize) -> rr::PaneResolve {
         grid: layer.grid,
         reads: [layer.raw, layer.distance, layer.owners, exposure].map(|v| unsafe { resource(v) }),
         writes: [layer.spatial, layer.mirror, current].map(|v| unsafe { resource(v) }),
+        camera: unsafe { camera() },
     }
 }
 
@@ -1135,6 +1188,9 @@ unsafe extern "system" fn spatial<const INDEX: usize>() {
     let mut prepass = pending_prepass(INDEX);
     let hashed_rays = matches!(&prepass, Some(Ok(prepass)) if prepass.recording.hashed_noise().is_ok());
     RESOLVED.with(|resolved| resolved[INDEX].take());
+    if INDEX == 0 {
+        SETTLING.take();
+    }
     if INDEX != 0 && !switched_on(INDEX) && !DIRTY[INDEX].load(Acquire) {
         if hashed_rays {
             HASHED_TO_STOCK[INDEX].fetch_add(1, Relaxed);
@@ -1160,7 +1216,11 @@ unsafe extern "system" fn spatial<const INDEX: usize>() {
                 &mut || unsafe {
                     let (ctx, layer) = layer_context()?;
                     if INDEX == 0 {
-                        resolve_opaque(ctx, &layer)?;
+                        if let Some(kept) = keep_reserve(ctx, &layer) {
+                            SETTLING.replace(Some(Settling { ctx, layer, kept, _ticket: Ticket::new() }));
+                            return Ok(());
+                        }
+                        resolve_opaque(ctx, &layer, None)?;
                     } else {
                         resolve_pane(ctx, &layer, prepass.take())?;
                     }
@@ -1178,10 +1238,11 @@ unsafe extern "system" fn spatial<const INDEX: usize>() {
         Err(why) => why,
     };
     count(INDEX, outcome);
-    if outcome != Outcome::Resolved {
-        if hashed_rays {
-            HASHED_TO_STOCK[INDEX].fetch_add(1, Relaxed);
-        }
+    let resolved = outcome == Outcome::Resolved;
+    if !resolved && hashed_rays {
+        HASHED_TO_STOCK[INDEX].fetch_add(1, Relaxed);
+    }
+    if !resolved || INDEX == 0 && SETTLING.with_borrow(Option::is_some) {
         unsafe { call(0x3596520) };
     }
 }
@@ -1220,6 +1281,7 @@ unsafe extern "system" fn blur() {
         }
     } else {
         unsafe { call(0x4d5d90) };
+        settle();
     }
 }
 

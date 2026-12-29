@@ -12,6 +12,11 @@ use crate::{
     resource::{self, HostTexture},
 };
 
+#[path = "rr_glass.rs"]
+pub(crate) mod glass;
+#[path = "rr_pane_memory.rs"]
+mod pane_memory;
+
 static EXPOSURE_KNEE: OnceLock<AtomicBool> = OnceLock::new();
 
 fn exposure_knee_switch() -> &'static AtomicBool {
@@ -31,8 +36,206 @@ pub fn set_exposure_knee_enabled(on: bool) {
     exposure_knee_switch().store(on, Relaxed);
 }
 
+pub fn glass_memory_enabled() -> bool {
+    pane_memory::wanted()
+}
+
+pub fn set_glass_memory_enabled(on: bool) {
+    pane_memory::want(on);
+}
+
 fn resolve_options(guided: bool, exposure_knee: bool) -> u32 {
     (u32::from(guided) * GUIDED) | (u32::from(!exposure_knee) * SKIP_KNEE)
+}
+
+const FRAME_BYTES: usize = 0x2f0;
+const SCALES_BYTES: usize = 8;
+const FRAME_FLOATS: [usize; 17] = [
+    0x90, 0xc0, 0xc4, 0xc8, 0xcc, 0x100, 0x104, 0x108, 0x10c, 0x130, 0x134, 0x138, 0x13c, 0x2e0, 0x2e4, 0x2e8, 0x2ec,
+];
+pub(crate) const CONSTANTS: [(&str, (usize, u64)); 2] = [("f0c91b4d2578f5bf", (0, 1376)), ("cb6adcc6da2613ff", (0, 184))];
+static VIEWS_OF_CONSTANTS: Mutex<[Option<crate::descriptor::View>; 2]> = Mutex::new([None, None]);
+
+pub fn mixes_reserve() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| {
+        !std::env::var("LARP_RR_RAW_LIGHT")
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    wanted && crate::rrhit::reflection_cut_enabled()
+}
+
+static SETTLED_ROUGH: OnceLock<AtomicBool> = OnceLock::new();
+
+fn settled_rough_switch() -> &'static AtomicBool {
+    SETTLED_ROUGH.get_or_init(|| {
+        AtomicBool::new(
+            !std::env::var("LARP_RR_SETTLED_ROUGH")
+                .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")),
+        )
+    })
+}
+
+pub fn settled_rough_enabled() -> bool {
+    settled_rough_switch().load(Relaxed)
+}
+
+pub fn set_settled_rough_enabled(on: bool) {
+    settled_rough_switch().store(on, Relaxed);
+}
+
+pub fn settles_rough() -> bool {
+    settled_rough_enabled() && mixes_reserve()
+}
+
+pub(crate) fn note_constants(which: usize, view: crate::descriptor::View) {
+    VIEWS_OF_CONSTANTS.lock().unwrap_or_else(|e| e.into_inner())[which] = Some(view);
+}
+
+enum Slice<const N: usize> {
+    Known([u8; N]),
+    OnCard { buffer: ID3D12Resource, offset: u64 },
+}
+
+impl<const N: usize> Slice<N> {
+    fn of(list: &HostList, view: &crate::descriptor::View) -> Option<Self> {
+        use crate::askwhy::{Ask, Who};
+        use crate::descriptor::View;
+        let (address, size) = match view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            view => crate::descriptor::host::buffer_range(view)?,
+        };
+        let len = N as u64;
+        let end = address.checked_add(len)?;
+        if address == 0 || size < len {
+            return None;
+        }
+        let taken = crate::regions::touches_taken(usize::try_from(address).ok()?, N);
+        let shadow = match view {
+            View::Constant(..) if taken => crate::shadow::find_ahead(address, len),
+            View::Constant(..) => crate::shadow::peek_existing(address, len),
+            _ => crate::descriptor::host::buffer_copy(view)
+                .filter(|(_, base, bytes)| *base == address && *bytes >= len)
+                .map(|(copy, _, _)| copy.shared()),
+        };
+        let card_written = crate::host::late() && crate::host::flights_write(address as usize, end as usize);
+        if let Some(shadow) = shadow
+            && (!taken || shadow.only_held())
+            && (taken || shadow.only_held() || card_written || !matches!(view, View::Constant(..)))
+        {
+            let offset = shadow.offset_in(address)?;
+            if !offset.is_multiple_of(4) || shadow.left(address) < len {
+                return None;
+            }
+            shadow.refresh(list, address, len, Ask::sized(Who::TableCbv, len));
+            // SAFETY: the shadow keeps its buffer alive.
+            let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+            let copied = card_written && !shadow.writes_stay() || flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+            let (buffer, offset) =
+                if copied { list.card_constants_at(&shadow, address, len)? } else { (shadow.buffer.clone(), offset) };
+            list.keep(&buffer);
+            return Some(Self::OnCard { buffer, offset });
+        }
+        if taken || card_written {
+            return None;
+        }
+        let mut bytes = [0; N];
+        crate::host::read_into(address as usize as *const u8, &mut bytes).then_some(Self::Known(bytes))
+    }
+
+    fn address(&self) -> Option<u64> {
+        match self {
+            // SAFETY: the list keeps the buffer until its work retires.
+            Self::OnCard { buffer, offset } => Some(unsafe { buffer.GetGPUVirtualAddress() } + offset),
+            Self::Known(_) => None,
+        }
+    }
+
+    fn words<const M: usize>(&self, at: [usize; M]) -> [u32; M] {
+        match self {
+            Self::Known(bytes) => at.map(|at| u32::from_le_bytes(std::array::from_fn(|i| bytes[at + i]))),
+            Self::OnCard { .. } => [0; M],
+        }
+    }
+}
+
+struct TitleConstants {
+    frame: Slice<FRAME_BYTES>,
+    scales: Slice<SCALES_BYTES>,
+}
+
+impl TitleConstants {
+    fn of(list: &HostList) -> Option<Self> {
+        let [frame, scales] = VIEWS_OF_CONSTANTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(Self { frame: Slice::of(list, &frame?)?, scales: Slice::of(list, &scales?)? })
+    }
+
+    fn addresses(&self) -> [Option<u64>; 2] {
+        [self.frame.address(), self.scales.address()]
+    }
+
+    fn put(&self, words: &mut [u32]) {
+        let [frame, scales] = self.addresses().map(|address| u32::from(address.is_some()));
+        words[OPTIONS_WORD] |= frame * FRAME_ON_CARD | scales * SCALES_ON_CARD;
+        let [glare, curves @ ..] = self.frame.words(FRAME_FLOATS);
+        words[SCALES_WORD..SCALES_WORD + 2].copy_from_slice(&self.scales.words([0, 4]));
+        words[SCALES_WORD + 2] = glare;
+        words[CURVES_WORD..CURVES_WORD + curves.len()].copy_from_slice(&curves);
+    }
+}
+
+pub(crate) const MATERIAL_PROGRAM: &str = "f0c91b4d2578f5bf";
+static MATERIAL: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_material(id: usize) {
+    MATERIAL.store(id, Relaxed);
+}
+
+fn own_material(size: [u32; 2]) -> (Option<Surface>, DXGI_FORMAT) {
+    let [surface] = Surface::get_many([MATERIAL.load(Relaxed)]);
+    let found = surface.filter(|s| s.alias.is_none() && s.usable(size, false)).and_then(|s| {
+        let format = match s.desc().Format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+            _ => return None,
+        };
+        Some((s, format))
+    });
+    found.map_or((None, DXGI_FORMAT_R8G8B8A8_UNORM), |(surface, format)| (Some(surface), format))
+}
+
+fn say_material(used: bool) {
+    static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    SAID[usize::from(used)].call_once(|| {
+        if used {
+            tracing::info!("RR front door: reflections are weighed by the title's own roughness and normal of the shown layer");
+        } else {
+            tracing::warn!(noted = MATERIAL.load(Relaxed), "RR front door: reflections are weighed by the roughness of the scene's normals");
+        }
+    });
+}
+
+fn say_mixed(missing: &[&'static str]) {
+    static MIXED_SAID: std::sync::Once = std::sync::Once::new();
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+    if missing.is_empty() {
+        MIXED_SAID.call_once(|| tracing::info!("RR front door: reflections are mixed with the reserve light by its share"));
+    } else if mixes_reserve() {
+        let frames = MISSED.fetch_add(1, Relaxed) + 1;
+        if frames.is_power_of_two() {
+            tracing::warn!(frames, ?missing, "RR front door: reflections shown without the reserve light");
+        }
+    }
+}
+
+fn rays_by_surface() -> u32 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var("LARP_RR_RAY_LEVEL").ok().as_deref().is_none_or(|value| {
+            !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    });
+    u32::from(on) * BY_SURFACE
 }
 
 static REFRESH: OnceLock<unsafe fn() -> bool> = OnceLock::new();
@@ -786,7 +989,7 @@ pub unsafe fn evaluate_guides(
 #[derive(Default)]
 struct Brackets {
     // Initialized entries are copied into two stack slices at emission.
-    pairs: [Option<[barriers::Texture; 2]>; 6],
+    pairs: [Option<[barriers::Texture; 2]>; 8],
     count: usize,
 }
 impl Brackets {
@@ -802,7 +1005,7 @@ impl Brackets {
         if self.count == 0 {
             return;
         }
-        let mut group = [self.pairs[0].unwrap()[direction]; 6];
+        let mut group = [self.pairs[0].unwrap()[direction]; 8];
         for (dst, pair) in group.iter_mut().zip(&self.pairs[..self.count]) {
             *dst = pair.unwrap()[direction];
         }
@@ -1032,6 +1235,9 @@ fn decode(
             &req.camera,
             extras,
         );
+        if let Ok((outputs, _)) = &result {
+            glass::describe(list, size, &depth, req.inverted, &req.camera, outputs);
+        }
         if result.is_ok()
             && let Some((_, p)) = &wet
         {
@@ -1081,13 +1287,15 @@ fn decode(
 }
 
 const RESOLVE: &str = r#"
-#define RS "CBV(b0), DescriptorTable(SRV(t0,numDescriptors=9), UAV(u0,numDescriptors=3))"
+#define RS "CBV(b0), DescriptorTable(SRV(t0,numDescriptors=13), UAV(u0,numDescriptors=3)), SRV(t13), SRV(t14)"
 cbuffer Dimensions : register(b0) {
     uint2 size; uint2 grid;
     uint stride; uint options; float depth_bias; float depth_scale;
     float3 ray_x; float pad_x;
     float3 ray_y; float pad_y;
     float3 ray_z; float pad_z;
+    uint turn; float2 known_scales; float known_glare;
+    float4 known_wet; float4 known_rough; float4 known_dry; float4 known_ramps;
 };
 Texture2D<float3> radiance : register(t0);
 Texture2D<float> distance_in : register(t1);
@@ -1098,6 +1306,12 @@ Texture2D<float> scene_depth : register(t5);
 Texture2D<float4> scene_normal : register(t6);
 Texture2D<uint2> scene_stencil : register(t7);
 Texture2D<uint> previous : register(t8);
+Texture2D<float3> reserve : register(t9);
+Texture2D<float4> shine : register(t10);
+Texture2D<uint2> surface_kind : register(t11);
+Texture2D<float4> material : register(t12);
+ByteAddressBuffer frame_constants : register(t13);
+ByteAddressBuffer scale_constants : register(t14);
 RWTexture2D<float4> mirror : register(u0);
 RWTexture2D<uint> current : register(u1);
 RWTexture2D<uint> metres : register(u2);
@@ -1146,6 +1360,15 @@ float3 decode_direction(uint bits) {
 float3 world_normal(float3 encoded) {
     uint3 bytes = uint3(255.0 * encoded + 0.5);
     return decode_direction(bytes.x | (bytes.y << 8u) | (bytes.z << 16u));
+}
+
+float4 shown_surface(int2 p) {
+    [branch] if ((options & 16u) != 0u) {
+        float4 own = material[p];
+        return float4(world_normal(own.rgb), own.a);
+    }
+    float4 texel = scene_normal[p];
+    return float4(world_normal(texel.yzw), 1.0 - texel.x);
 }
 
 float3 unit(float3 v) {
@@ -1241,6 +1464,208 @@ Ray ray_at(int2 q) {
     return ray;
 }
 
+float3 tone(float3 c, float e) {
+    return c / (1.0 + e * max(dot(c, LUMINANCE), 0.0));
+}
+
+float3 untone(float3 c, float e) {
+    return c / max(1.0 - e * max(dot(c, LUMINANCE), 0.0), 1e-4);
+}
+
+static const int REACH = 8;
+static const uint TILE = 24u;
+static const float POLISHED = 0.0625;
+static const float ROUGH = 0.125;
+static const float SETTLED_FROM = 0.03;
+static const float SETTLED_WHOLE = 0.06;
+static const float SPREAD = 2.0;
+static const float ALIKE_ROUGHNESS = 0.1;
+static const float ALIKE_NORMAL = 0.9;
+
+groupshared float2 tile_seen[576];
+groupshared float3 tile_facing[576];
+
+void read_tile(uint2 group, uint thread, float e) {
+    int2 base = int2(group) * 8 - REACH;
+    [loop] for (uint at = thread; at < TILE * TILE; at += 64u) {
+        int2 cell = base + int2(at % TILE, at / TILE);
+        float2 seen = float2(0.0, -1.0);
+        float3 facing = 0.0;
+        [branch] if (all(cell >= 0) && all(cell < int2(grid))) {
+            uint word = owners[cell];
+            float3 rgb = radiance[cell];
+            [branch] if (word != 0xffffffffu && (word & 0x20000000u) == 0u && all(isfinite(rgb))) {
+                float4 shown = shown_surface(cell);
+                float light = e * max(dot(rgb, LUMINANCE), 0.0);
+                seen = float2(light / (1.0 + light), shown.w);
+                facing = shown.xyz;
+            }
+        }
+        tile_seen[at] = seen;
+        tile_facing[at] = facing;
+    }
+}
+
+static const uint NEAR_SIDE = 12u;
+
+void read_near(uint2 group, uint thread, float e) {
+    int2 base = int2(group) * 8 - 2;
+    [loop] for (uint at = thread; at < NEAR_SIDE * NEAR_SIDE; at += 64u) {
+        int2 place = int2(at % NEAR_SIDE, at / NEAR_SIDE);
+        int2 cell = base + place;
+        float2 seen = float2(0.0, -1.0);
+        [branch] if (all(cell >= 0) && all(cell < int2(grid))) {
+            uint word = owners[cell];
+            float3 rgb = radiance[cell];
+            if (word != 0xffffffffu && (word & 0x20000000u) == 0u && all(isfinite(rgb))) {
+                float light = e * max(dot(rgb, LUMINANCE), 0.0);
+                seen = float2(light / (1.0 + light), 0.0);
+            }
+        }
+        tile_seen[uint(place.y + REACH - 2) * TILE + uint(place.x + REACH - 2)] = seen;
+    }
+}
+
+float surface_level(uint2 at) {
+    uint own = at.y * TILE + at.x;
+    float roughness = tile_seen[own].y;
+    float3 facing = tile_facing[own];
+    float2 lit = 0.0;
+    [loop] for (int y = -REACH; y <= REACH; y += 2) {
+        [loop] for (int x = -REACH; x <= REACH; x += 2) {
+            uint near = uint(int(at.y) + y) * TILE + uint(int(at.x) + x);
+            float2 seen = tile_seen[near];
+            if (seen.y >= 0.0 && abs(seen.y - roughness) <= ALIKE_ROUGHNESS && dot(tile_facing[near], facing) >= ALIKE_NORMAL)
+                lit += float2(seen.x, 1.0) * exp(-1.5 * float(x * x + y * y) / float(REACH * REACH));
+        }
+    }
+    return lit.x / max(lit.y, 1e-6);
+}
+
+float4 frame_row(float4 known, uint at) {
+    return (options & 32u) != 0u ? asfloat(frame_constants.Load4(at)) : known;
+}
+
+float glare_scale(float e) {
+    if ((options & 8u) == 0u) return e;
+    float in_scale = (options & 64u) != 0u ? asfloat(scale_constants.Load(0u)) : known_scales.x;
+    float glare = (options & 32u) != 0u ? asfloat(frame_constants.Load(0x90u)) : known_glare;
+    float scale = glare * in_scale * e;
+    return isfinite(scale) && scale > 0.0 ? scale : e;
+}
+
+float over_rough(float rough) {
+    return saturate((rough - POLISHED) / (ROUGH - POLISHED));
+}
+
+float settled_share(float rough) {
+    return saturate((rough - SETTLED_FROM) / (SETTLED_WHOLE - SETTLED_FROM));
+}
+
+float3 at_its_surface_level(uint2 thread, float3 rgb, float e) {
+    uint2 at = thread + uint(REACH);
+    float2 own = tile_seen[at.y * TILE + at.x];
+    if (own.y < 0.0) return rgb;
+    float3 around = 0.0;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            float2 seen = tile_seen[uint(int(at.y) + y) * TILE + uint(int(at.x) + x)];
+            if (seen.y >= 0.0 && (x != 0 || y != 0)) around += float3(seen.x, seen.x * seen.x, 1.0);
+        }
+    }
+    float3 alone = tone(rgb, e);
+    float level = own.x;
+    if (around.z > 0.0) {
+        around /= around.z;
+        float limit = around.x + SPREAD * sqrt(max(around.y - around.x * around.x, 0.0));
+        float held = min(1.0, limit / max(level, 1e-9));
+        alone *= held;
+        level *= held;
+    }
+    float share = over_rough(own.y);
+    if (share > 0.0) level = lerp(level, surface_level(at), share);
+    return alone / max(1.0 - level, 1e-4);
+}
+
+static const uint NEAR_TAPS = 16u;
+static const float NEAR_REACH = 0.0096;
+
+struct Curves {
+    float2 facing;
+    float2 rougher;
+    float2 ramp;
+};
+
+float share_at(Curves curves, float towards, float rough) {
+    float grazing = saturate((towards + rough) * curves.facing.x + curves.facing.y);
+    grazing *= saturate(rough * curves.ramp.x + curves.ramp.y);
+    return max(saturate(rough * curves.rougher.x + curves.rougher.y), grazing);
+}
+
+float3 eye_ray(int2 p) {
+    float2 ndc = ((float2(p) + 0.5) / float2(size) * 2.0 - 1.0) * float2(1.0, -1.0);
+    return ray_x * ndc.x + ray_y * ndc.y + ray_z;
+}
+
+float reserve_share(int2 p) {
+    float4 own_surface = shown_surface(p);
+    float rough = own_surface.w;
+    float3 normal = own_surface.xyz;
+    float3 ray = eye_ray(p);
+    float towards = -dot(normalize(ray), normal);
+    uint kind = surface_kind[p].y;
+    bool thin = (kind & 8u) != 0u;
+    uint kept = (scene_stencil[p].y >> 4u) & 7u;
+    float4 facing_curves = kept == 3u ? frame_row(known_wet, 0xc0u) : frame_row(known_dry, 0x130u);
+    float4 rough_curves = frame_row(known_rough, 0x100u);
+    float4 ramps = frame_row(known_ramps, 0x2e0u);
+    Curves curves;
+    curves.facing = thin ? facing_curves.xy : facing_curves.zw;
+    curves.rougher = thin ? rough_curves.xy : rough_curves.zw;
+    curves.ramp = (kind & 7u) == 2u ? ramps.zw : ramps.xy;
+    float own = share_at(curves, towards, rough);
+    float3 shone = shine[p].rgb;
+    shone *= shone;
+    shone *= 2.0 - shone;
+    float metal = saturate(2.70270276 * (max(shone.r, max(shone.g, shone.b)) - 0.08));
+    if (kept != 0u || metal >= 1.0) return own;
+    float here = inverse_distance(p);
+    float side = dot(normal, ray);
+    float2 moved = float2(p) + 5.58823824 * float(turn & 7u);
+    float angle_of_p = 6.28318548 * frac(52.9829178 * frac(dot(moved, float2(0.0671105608, 0.00583714992))));
+    float3 sum = float3(own, own >= 0.95 ? 1.0 : 0.0, 1.0);
+    [loop] for (uint i = 0u; i < NEAR_TAPS; ++i) {
+        float reach = NEAR_REACH * float(size.y) * sqrt((float(i) + 0.5) / float(NEAR_TAPS));
+        float angle = angle_of_p + float(i) * 2.39996314;
+        int2 at = clamp(p + int2(round(reach * float2(cos(angle), sin(angle)))), int2(0, 0), int2(size) - 1);
+        uint near = scene_stencil[at].y;
+        float there = inverse_distance(at);
+        bool aligned = abs(there * side - here * dot(normal, eye_ray(at))) <= 0.02 * abs(here * side);
+        float4 other = shown_surface(at);
+        if ((near & 7u) != 0u && (near & 0x70u) == 0u && aligned && dot(other.xyz, normal) >= 0.9) {
+            float share = share_at(curves, towards, other.w);
+            sum += float3(share, share >= 0.95 ? 1.0 : 0.0, 1.0);
+        }
+    }
+    return lerp(lerp(sum.x / sum.z, 1.0, saturate(2.0 * sum.y / sum.z)), own, metal);
+}
+
+float3 reserve_around(int2 p, float e) {
+    float3 sum = 0.0;
+    float count = 0.0;
+    [loop] for (int y = -1; y <= 1; ++y) {
+        [loop] for (int x = -1; x <= 1; ++x) {
+            int2 at = p + int2(x, y);
+            if (any(at < 0) || any(at >= int2(size)) || (scene_stencil[at].y & 7u) == 0u) continue;
+            float3 light = reserve[at];
+            light = all(isfinite(light)) ? max(light, 0.0) : 0.0;
+            sum += tone(light, e);
+            count += 1.0;
+        }
+    }
+    return untone(sum / max(count, 1.0), e);
+}
+
 static const int2 CELLS[9] = {
     int2(0,0), int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
     int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
@@ -1249,14 +1674,6 @@ static const int2 CELLS[9] = {
 bool ray_traced(int2 p) {
     uint flags = scene_stencil[p].y;
     return flags != 0u && (flags & 4u) == 0u;
-}
-
-float3 tone(float3 c, float e) {
-    return c / (1.0 + e * max(dot(c, LUMINANCE), 0.0));
-}
-
-float3 untone(float3 c, float e) {
-    return c / max(1.0 - e * max(dot(c, LUMINANCE), 0.0), 1e-4);
 }
 
 static const int2 RING[8] = {
@@ -1388,9 +1805,82 @@ bool reconstruct(int2 p, int2 q, Site here, bool guided, bool outer, float e,
     return true;
 }
 
+static const uint WIDE_TAPS = 64u;
+static const uint WIDE_STEP = 4u;
+static const float WIDE_REACH = 0.02;
+static const float LEAST_REACH = 4.0;
+static const float ABOVE_THE_WALL = 1.05;
+float3 unpack_rgb(uint word) {
+    return float3(word & 511u, (word >> 9u) & 511u, (word >> 18u) & 511u) * exp2(float(word >> 27u) - 24.0);
+}
+
+static const float RARE_LIT = 0.2;
+static const float WIDE_LIT = 0.35;
+
+groupshared float2 wide_seen[WIDE_TAPS];
+groupshared uint wide_kind[WIDE_TAPS];
+
+int2 wide_place(uint2 group, uint tap) {
+    float2 corner = float2(group * 8u);
+    float first = 6.28318548 * frac(52.9829178 * frac(dot(corner, float2(0.0671105608, 0.00583714992))));
+    float reach = max(WIDE_REACH * float(size.y), LEAST_REACH) * sqrt((float(tap) + 0.5) / float(WIDE_TAPS));
+    float angle = first + float(tap) * 2.39996314;
+    return clamp(int2(round(corner + 3.5 + reach * float2(cos(angle), sin(angle)))), int2(0, 0), int2(size) - 1);
+}
+
+void read_wide(uint2 group, uint tap, float e) {
+    int2 at = wide_place(group, tap);
+    float3 light = reserve[at];
+    wide_seen[tap] = float2(level_of(all(isfinite(light)) ? max(light, 0.0) : 0.0, e), inverse_distance(at));
+    wide_kind[tap] = scene_stencil[at].y;
+}
+
+float above_the_wall(float level) {
+    return max(ABOVE_THE_WALL * level, level + 0.005);
+}
+
+float3 steady_reserve(int2 p, uint2 group, float e) {
+    float3 kept = reserve_around(p, e);
+    float own = level_of(kept, e);
+    uint flags = scene_stencil[p].y;
+    float3 normal = shown_surface(p).xyz;
+    float here = inverse_distance(p);
+    float side = dot(normal, eye_ray(p));
+    float levels[WIDE_TAPS / WIDE_STEP];
+    uint count = 0u;
+    [loop] for (uint tap = (uint(p.x) + 2u * uint(p.y)) % WIDE_STEP; tap < WIDE_TAPS; tap += WIDE_STEP) {
+        uint kind = wide_kind[tap];
+        if (((kind ^ flags) & 0x70u) != 0u || (kind & 7u) == 0u) continue;
+        float2 seen = wide_seen[tap];
+        if (abs(seen.y * side - here * dot(normal, eye_ray(wide_place(group, tap)))) > 0.02 * abs(here * side)) continue;
+        levels[count++] = seen.x;
+    }
+    if (count < 4u) return kept;
+    float mean = 0.0;
+    [loop] for (uint a = 0u; a < count; ++a) mean += levels[a];
+    float usual = above_the_wall(mean / float(count));
+    float2 wall = 0.0;
+    [loop] for (uint b = 0u; b < count; ++b) if (levels[b] <= usual) wall += float2(levels[b], 1.0);
+    float ceiling = above_the_wall(wall.x / max(wall.y, 1.0));
+    if (own <= ceiling) return kept;
+    float rare = saturate((WIDE_LIT - 1.0 + wall.y / float(count)) / (WIDE_LIT - RARE_LIT));
+    float sure = saturate((float(count) - 3.0) / 3.0);
+    return untone(tone(kept, e) * lerp(1.0, ceiling / own, rare * sure), e);
+}
+
 [RootSignature(RS)]
 [numthreads(8,8,1)]
-void resolve(uint3 id : SV_DispatchThreadID) {
+void resolve(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    bool by_surface = stride == 1u && (options & 4u) != 0u;
+    float shown = exposure[uint2(0,0)];
+    bool settled = (options & 128u) != 0u;
+    float level = isfinite(shown) && shown > 0.0 ? glare_scale(shown) : 0.0;
+    [branch] if (by_surface) {
+        [branch] if (settled) read_near(group.xy, index, level);
+        else read_tile(group.xy, index, level);
+    }
+    [branch] if ((options & 8u) != 0u) read_wide(group.xy, index, level);
+    GroupMemoryBarrierWithGroupSync();
     uint2 p = id.xy;
     if (any(p >= size)) return;
     uint2 q = p / stride;
@@ -1402,7 +1892,15 @@ void resolve(uint3 id : SV_DispatchThreadID) {
     Ray ray = direct;
     // GI and sky keep both histories. The capture row and mirror are
     // independent of ownership, even at an untraced dispatch origin.
-    [branch] if (traced) {
+    float held = 0.0;
+    float3 reserved = 0.0;
+    [branch] if (traced && level > 0.0 && (options & 8u) != 0u) {
+        held = reserve_share(int2(p));
+        [branch] if (held > 0.0) reserved = steady_reserve(int2(p), group.xy, level);
+    }
+    float calm = traced && settled ? settled_share(shown_surface(int2(p)).w) : 0.0;
+    float3 settled_light = settled ? lerp(unpack_rgb(current[p]), reserved, held) : 0.0;
+    [branch] if (traced && calm < 1.0) {
         float e = exposure[uint2(0,0)];
         bool found = false;
         [branch] if (isfinite(e) && e > 0.0) {
@@ -1411,23 +1909,29 @@ void resolve(uint3 id : SV_DispatchThreadID) {
             bool same = guided && site.solid;
             bool matched = false;
             found = owned;
-            if (same && owned) ray.rgb = bounded_own_ray(int2(p), int2(q), site, e, direct);
-            if (!found) found = reconstruct(int2(p), int2(q), site, same, false, e, ray, matched);
-            if (!found) found = reconstruct(int2(p), int2(q), site, same, true, e, ray, matched);
+            float glare = glare_scale(e);
+            [branch] if (owned && by_surface) ray.rgb = at_its_surface_level(thread.xy, direct.rgb, glare);
+            else if (same && owned) ray.rgb = bounded_own_ray(int2(p), int2(q), site, glare, direct);
+            if (!found) found = reconstruct(int2(p), int2(q), site, same, false, glare, ray, matched);
+            if (!found) found = reconstruct(int2(p), int2(q), site, same, true, glare, ray, matched);
             if (!found && same && !matched) {
-                found = reconstruct(int2(p), int2(q), site, false, false, e, ray, matched);
-                if (!found) found = reconstruct(int2(p), int2(q), site, false, true, e, ray, matched);
+                found = reconstruct(int2(p), int2(q), site, false, false, glare, ray, matched);
+                if (!found) found = reconstruct(int2(p), int2(q), site, false, true, glare, ray, matched);
             }
         }
+        ray.rgb = lerp(ray.rgb, reserved, held);
         [branch] if (found) {
-            current[p] = pack_rgb((options & 2u) != 0u ? ray.rgb : knee(ray.rgb, e));
+            float3 light = (options & 2u) != 0u ? ray.rgb : knee(ray.rgb, e);
+            if (calm > 0.0) light = untone(lerp(tone(light, level), tone(settled_light, level), calm), level);
+            current[p] = pack_rgb(light);
         } else {
-            current[p] = previous[p];
+            current[p] = settled ? pack_rgb(settled_light) : previous[p];
             ray = (Ray)0;
             // The third private texel accumulates only history fallbacks.
             if (size.x > 2u) InterlockedAdd(metres[uint2(2, size.y)], 1u);
         }
     }
+    [branch] if (calm >= 1.0 && held > 0.0) current[p] = pack_rgb(settled_light);
     metres[p] = asuint(traced && (guided || owned) ? ray.metres : 0.0);
     if (all(p == 0u)) {
         metres[uint2(0, size.y)] = asuint(guided ? 1.0 : float(stride));
@@ -1464,6 +1968,18 @@ void reset(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+const KEEP: &str = r#"
+#define RS "RootConstants(num32BitConstants=2,b0), DescriptorTable(SRV(t0,numDescriptors=1), UAV(u0,numDescriptors=1))"
+cbuffer Dimensions : register(b0) { uint2 size; };
+Texture2D<float3> reserve : register(t0);
+RWTexture2D<float3> kept : register(u0);
+[RootSignature(RS)]
+[numthreads(8,8,1)]
+void keep(uint3 id : SV_DispatchThreadID) {
+    if (all(id.xy < size)) kept[id.xy] = reserve[id.xy];
+}
+"#;
+
 const PANE_RESOLVE: &str = r#"
 #define RS "RootConstants(num32BitConstants=3,b0), DescriptorTable(SRV(t0,numDescriptors=4), UAV(u0,numDescriptors=3)), UAV(u3), SRV(t4)"
 cbuffer Dimensions : register(b0) { uint2 size; uint has_history; };
@@ -1489,9 +2005,9 @@ float channel(float c) {
     return isfinite(c) && c >= 0.0 ? c : 0.0;
 }
 
-float3 guard_layer(float3 c, float e) {
+float3 guard_layer(float3 c) {
     c = float3(channel(c.r), channel(c.g), channel(c.b));
-    float peak = max(c.r, max(c.g, c.b)) * e;
+    float peak = max(c.r, max(c.g, c.b));
     if (peak > 48.0) {
         uint prior;
         counters.InterlockedAdd(0, 1, prior);
@@ -1506,12 +2022,12 @@ void resolve_pane(uint3 id : SV_DispatchThreadID) {
     uint2 p = id.xy;
     if (any(p >= size)) return;
     uint owner = owners[p];
-    bool owned = owner != 0xffffffffu && (owner & 0x20000000u) == 0u;
+    bool owned = owner != 0xffffffffu;
     float e = exposure.Load(int3(0, 0, 0));
     float3 c = 0.0;
     float d = 10000.0;
     if (owned && isfinite(e) && e > 0.0) {
-        c = guard_layer(radiance[p], e);
+        c = guard_layer(radiance[p]);
         float hit = distance_in[p];
         if (isfinite(hit) && hit != 0.0) d = hit < 0.0 || hit >= 10000.0 ? -10000.0 : -hit;
     }
@@ -1536,13 +2052,29 @@ void reset_pane(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-const RESOLVE_READS: usize = 9;
+const RESOLVE_READS: usize = 13;
 const DEPTH_READ: usize = 5;
 const NORMAL_READ: usize = 6;
 const STENCIL_READ: usize = 7;
 const OPTIONS_WORD: usize = 5;
 const GUIDED: u32 = 1;
 const SKIP_KNEE: u32 = 2;
+const BY_SURFACE: u32 = 4;
+const MIXED: u32 = 8;
+const RESERVE_READ: usize = 9;
+const SHINE_READ: usize = 10;
+const KIND_READ: usize = 11;
+const MATERIAL_READ: usize = 12;
+const OWN_MATERIAL: u32 = 16;
+const FRAME_ON_CARD: u32 = 32;
+const SCALES_ON_CARD: u32 = 64;
+const SETTLED: u32 = 128;
+const FIXED_WORDS: usize = 20;
+#[cfg(test)]
+const TURN_WORD: usize = SCALES_WORD - 1;
+const SCALES_WORD: usize = FIXED_WORDS + 1;
+const CURVES_WORD: usize = FIXED_WORDS + 4;
+const RESOLVE_WORDS: usize = CURVES_WORD + 16;
 const CAPTURE_VIEW: usize = RESOLVE_READS + 2;
 
 const _: () = assert!(CAPTURE_VIEW + 1 == MARKER && MARKER < HEAP_SIZE);
@@ -1623,11 +2155,12 @@ fn geometry_reads(command: usize, size: [u32; 2]) -> Option<([(Option<Surface>, 
     })
 }
 
-pub(crate) const LIVE_SHADERS: [(&str, windows::core::PCSTR); 4] = [
+pub(crate) const LIVE_SHADERS: [(&str, windows::core::PCSTR); 5] = [
     ("rr_resolve", s!("resolve")),
     ("rr_reset", s!("reset")),
     ("rr_pane_resolve", s!("resolve_pane")),
     ("rr_pane_reset", s!("reset_pane")),
+    pane_memory::LIVE,
 ];
 
 pub(crate) fn compile_live_pass(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> Result<Pass, String> {
@@ -1637,9 +2170,22 @@ pub(crate) fn compile_live_pass(device: &ID3D12Device, source: &str, entry: wind
 }
 
 static PIPELINES: OnceLock<[Result<Pass, String>; 2]> = OnceLock::new();
+static KEEP_PIPELINE: OnceLock<Result<Pass, String>> = OnceLock::new();
+
+#[cfg(feature = "test-hooks")]
+static OPAQUE_CUT_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "test-hooks")]
+pub fn run_opaque_cut_for_test() {
+    OPAQUE_CUT_FOR_TEST.store(true, Relaxed);
+}
 
 /// Whether the installed opaque producer can take over from the title's denoiser.
 pub fn opaque_cut_active() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if OPAQUE_CUT_FOR_TEST.load(Relaxed) {
+        return true;
+    }
     GEOMETRY.get().is_some()
         && crate::dlss::rr_denoising()
         && crate::rrhit::reflection_cut_runs()
@@ -1650,6 +2196,16 @@ pub fn opaque_cut_active() -> bool {
 /// Called by the RR startup worker. Publish both pipelines together so a
 /// frame cannot bypass stock before the history reset is available.
 pub(crate) fn prewarm_pipelines(device: &ID3D12Device) {
+    KEEP_PIPELINE.get_or_init(|| {
+        compile_live_pass(device, KEEP, s!("keep"))
+            .inspect_err(|error| tracing::warn!(%error, "RR reserve light pipeline warm-up failed"))
+    });
+    if glass::wanted() || pane_memory::wanted() {
+        glass::prewarm(device);
+    }
+    if pane_memory::wanted() {
+        pane_memory::prewarm(device);
+    }
     PIPELINES.get_or_init(|| {
         [(RESOLVE, s!("resolve")), (RESET, s!("reset"))].map(|(source, entry)| {
             compile_live_pass(device, source, entry)
@@ -1716,7 +2272,7 @@ impl PerRenderGuideToken {
     }
 }
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 static HITS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static PT: AtomicU64 = AtomicU64::new(0);
@@ -2178,6 +2734,69 @@ pub fn clear_captures() {
     *captures = Captures::default();
 }
 
+pub struct KeptReserve {
+    size: [u32; 2],
+    texture: ID3D12Resource,
+}
+
+static KEPT_RESERVE: Mutex<Option<Arc<KeptReserve>>> = Mutex::new(None);
+
+fn kept_target(device: &ID3D12Device, size: [u32; 2]) -> ResultOf<Arc<KeptReserve>> {
+    let mut held = KEPT_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kept) = held.as_ref().filter(|kept| kept.size == size) {
+        return Ok(kept.clone());
+    }
+    let texture = output_as(device, size, DXGI_FORMAT_R11G11B10_FLOAT).map_err(Retry)?;
+    Ok(held.insert(Arc::new(KeptReserve { size, texture })).clone())
+}
+
+/// # Safety
+/// The caller owns the title DIRECT list and has made `reserve` shader-readable on it.
+pub unsafe fn keep_reserve(command: usize, size: [u32; 2], reserve: usize) -> ResultOf<Arc<KeptReserve>> {
+    let device = &crate::host::host().ok_or(Retry("no device"))?.device;
+    let pass = KEEP_PIPELINE
+        .get()
+        .ok_or(Retry("reserve light pipeline still warming"))?
+        .as_ref()
+        .map_err(|_| RecordError::Permanent("reserve light pipeline failed"))?;
+    let format = DXGI_FORMAT_R11G11B10_FLOAT;
+    let [reserve] = Surface::get_many([reserve]);
+    let reserve = reserve
+        .filter(|s| s.desc().Format == format && s.usable(size, false))
+        .ok_or(Retry("no reserve light to keep"))?;
+    let kept = kept_target(device, size)?;
+    let mut lease = private_heap(device, Table::Reset)?;
+    let ids = [reserve.alias.unwrap_or(reserve.id) as This];
+    let written = kept.clone();
+    let run = move |back| {
+        crate::list::with_state(back, |list, state| {
+            reserve.use_on(list, false);
+            let whole = [reserve.desc().Width, u64::from(reserve.desc().Height)];
+            let extent = size.map(u64::from);
+            lease.get().bind(device, 0, Some(reserve.texture()), format, whole, 0, false, Some(identity(&reserve.host)));
+            lease.get().bind(device, 1, Some(&written.texture), format, extent, 0, true, Some(identity(&written)));
+            barriers::flush(list);
+            list.mark_work();
+            list.foreign(|| {
+                let turn = |before, after| {
+                    // SAFETY: the list holds the texture until its work retires.
+                    unsafe { list.list().ResourceBarrier(&[crate::host::transition(&written.texture, before, after)]) };
+                };
+                turn(READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                pane_dispatch(list, pass, lease.slot.as_ref().unwrap(), &size, None);
+                turn(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ);
+            });
+            state.after_foreign(list);
+            list.hold(Box::new((lease, written)));
+        });
+    };
+    if unsafe { HostList::defer_foreign_pass(command as This, &ids, run) } {
+        Ok(kept)
+    } else {
+        Err(Retry("missing or closed DIRECT list"))
+    }
+}
+
 pub struct OpaqueResolve {
     pub size: [u32; 2],
     pub grid: [u32; 2],
@@ -2185,6 +2804,10 @@ pub struct OpaqueResolve {
     pub reads: [usize; 6],
     /// Spatial hit/vector and history j.
     pub writes: [usize; 2],
+    /// The probes' mirrored light and the surface's reflectance.
+    pub light: [usize; 2],
+    /// The probes' light as it was before the title's own passes, when history j already holds their result.
+    pub kept: Option<Arc<KeptReserve>>,
 }
 
 fn stride(size: [u32; 2], grid: [u32; 2]) -> Option<u32> {
@@ -2284,6 +2907,7 @@ fn exposure(s: Surface) -> Option<Surface> {
     (s.usable([1, 1], false) && exposure_format(s.desc().Format)).then_some(s)
 }
 
+#[cfg(test)]
 fn encode(
     cmd: &ID3D12GraphicsCommandList,
     pass: &Pass,
@@ -2291,6 +2915,18 @@ fn encode(
     words: &[u32],
     capture: Option<&Capture>,
     exposure: Option<&ExposureSlot>,
+) {
+    encode_with(cmd, pass, slot, words, capture, exposure, [None; 2]);
+}
+
+fn encode_with(
+    cmd: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    slot: &PrivateHeap,
+    words: &[u32],
+    capture: Option<&Capture>,
+    exposure: Option<&ExposureSlot>,
+    title: [Option<u64>; 2],
 ) {
     // SAFETY: all descriptor storage and resources are leased through retirement.
     unsafe {
@@ -2302,7 +2938,11 @@ fn encode(
         cmd.SetComputeRootSignature(&pass.root);
         cmd.SetPipelineState(&pass.pso);
         if let Some(upload) = &slot.resolve_constants {
-            cmd.SetComputeRootConstantBufferView(0, upload.write(words));
+            let constants = upload.write(words);
+            cmd.SetComputeRootConstantBufferView(0, constants);
+            for (root, address) in (2..).zip(title) {
+                cmd.SetComputeRootShaderResourceView(root, address.unwrap_or(constants));
+            }
         } else {
             cmd.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         }
@@ -2329,6 +2969,7 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
     mut reads: [(Option<Surface>, DXGI_FORMAT); R],
     mut writes: [(Option<Surface>, DXGI_FORMAT); W],
     capture: Option<Arc<Capture>>,
+    kept: Option<Arc<KeptReserve>>,
 ) -> Result<(), Refused> {
     let no_device = || Refused::retry(ResetRefusal::Pipeline, "no host device");
     let device = &crate::host::host().ok_or_else(no_device)?.device;
@@ -2367,6 +3008,7 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
             let resolving = lease.capture.is_some();
             let stencil_index = if resolving { STENCIL_READ } else { 0 };
             let mut pairs = Brackets::default();
+            let title = (resolving && mixes_reserve()).then(|| TitleConstants::of(list)).flatten();
             if resolving {
                 let layouts = [DEPTH_READ, NORMAL_READ].map(|i| {
                     let surface = reads[i].0.as_ref()?;
@@ -2378,6 +3020,38 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
                     }
                     words[OPTIONS_WORD] |= GUIDED;
                     FILLS_GUIDED.fetch_add(1, Relaxed);
+                    let light = [(SHINE_READ, 0), (KIND_READ, 1)].map(|(i, plane)| {
+                        let surface = reads.get(i)?.0.as_ref()?;
+                        Some((i, plane, plane_layout(list, surface, plane, Some(barriers::LAYOUT_SHADER_RESOURCE))?))
+                    });
+                    let missing = [
+                        ("the reserve light or the reflectance", reads.get(RESERVE_READ).is_some_and(|read| read.0.is_some())),
+                        ("the reflectance's layout", light[0].is_some()),
+                        ("the surface kinds' layout", light[1].is_some()),
+                        ("the frame's constants", title.is_some()),
+                    ]
+                    .into_iter()
+                    .filter_map(|(what, found)| (!found).then_some(what))
+                    .collect::<Vec<_>>();
+                    if let ([Some(shine), Some(kind)], true) = (light, missing.is_empty()) {
+                        for (i, plane, layout) in [shine, kind] {
+                            pairs.add(reads[i].0.as_ref().unwrap(), plane, layout);
+                        }
+                        words[OPTIONS_WORD] |= MIXED;
+                        if let Some(title) = &title {
+                            title.put(&mut words);
+                        }
+                        let own = reads.get(MATERIAL_READ).and_then(|read| {
+                            let surface = read.0.as_ref()?;
+                            Some((surface, plane_layout(list, surface, 0, Some(barriers::LAYOUT_SHADER_RESOURCE))?))
+                        });
+                        if let Some((surface, layout)) = own {
+                            pairs.add(surface, 0, layout);
+                            words[OPTIONS_WORD] |= OWN_MATERIAL;
+                        }
+                        say_material(words[OPTIONS_WORD] & OWN_MATERIAL != 0);
+                    }
+                    say_mixed(&missing);
                 } else {
                     reads[DEPTH_READ].0 = None;
                     reads[NORMAL_READ].0 = None;
@@ -2411,9 +3085,21 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
                     surface.as_ref().map(Surface::texture),
                     *fmt,
                     dims,
-                    u32::from(i == stencil_index),
+                    u32::from(i == stencil_index || resolving && i == KIND_READ),
                     uav,
                     surface.as_ref().map(|s| identity(&s.host)),
+                );
+            }
+            if let Some(kept) = &kept {
+                lease.get().bind(
+                    device,
+                    RESERVE_READ,
+                    Some(&kept.texture),
+                    DXGI_FORMAT_R11G11B10_FLOAT,
+                    kept.size.map(u64::from),
+                    0,
+                    false,
+                    Some(identity(kept)),
                 );
             }
             if let Some(c) = lease.capture.as_ref() {
@@ -2435,13 +3121,14 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
             let exposure = lease.capture.as_ref().and_then(|c| c.claim_exposure());
             list.foreign(|| {
                 pairs.emit(list, 0);
-                encode(
+                encode_with(
                     list.list(),
                     &pass,
                     lease.slot.as_ref().unwrap(),
                     &words,
                     lease.capture.as_deref(),
                     exposure.as_deref(),
+                    title.as_ref().map_or([None; 2], TitleConstants::addresses),
                 );
                 pairs.emit(list, 1);
             });
@@ -2452,7 +3139,7 @@ fn enqueue<const N: usize, const R: usize, const W: usize>(
             if let Some(slot) = exposure.clone() {
                 list.after_signal(move |signal| slot.submitted(signal));
             }
-            list.hold(Box::new((lease, exposure)));
+            list.hold(Box::new((lease, exposure, kept)));
         });
     };
     if !unsafe { HostList::defer_foreign_pass(command as This, &ids[..count], run) } {
@@ -2470,6 +3157,7 @@ pub unsafe fn resolve_opaque(command: usize, r: OpaqueResolve) -> ResultOf<()> {
 
 const PREVIOUS_HISTORY_NOT_MADE: RecordError = Retry("previous reflection history has no host copy yet");
 static UNMADE_PREVIOUS_HISTORIES: AtomicU64 = AtomicU64::new(0);
+
 
 fn resolve(command: usize, r: OpaqueResolve) -> ResultOf<()> {
     let device = &crate::host::host().ok_or(Retry("no device"))?.device;
@@ -2492,6 +3180,24 @@ fn resolve(command: usize, r: OpaqueResolve) -> ResultOf<()> {
     let exp_format = exp.desc().Format;
     let ([depth, normal, stencil], camera_words) =
         geometry_reads(command, r.size).ok_or(Retry("no scene surfaces for the reflections"))?;
+    let light = mixes_reserve().then_some(()).and_then(|()| {
+        let [reserve, shine] = Surface::get_many(r.light);
+        let rgb = DXGI_FORMAT_R11G11B10_FLOAT;
+        let reserve = reserve.filter(|s| s.desc().Format == rgb && s.usable(r.size, false))?;
+        let shine = shine.filter(|s| {
+            s.alias.is_none()
+                && s.usable(r.size, false)
+                && matches!(s.desc().Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM)
+        })?;
+        let kind = depth.0.clone()?;
+        let flags = stencil_format(kind.desc().Format).filter(|&format| shader_load(device, format))?;
+        Some([(Some(reserve), rgb), (Some(shine), DXGI_FORMAT_R8G8B8A8_UNORM), (Some(kind), flags)])
+    });
+    let [reserve, shine, kind] = light.unwrap_or([
+        (None, DXGI_FORMAT_R11G11B10_FLOAT),
+        (None, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (None, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+    ]);
     let reads = [
         read(rgb, DXGI_FORMAT_R11G11B10_FLOAT)?,
         read(distance, DXGI_FORMAT_R32_FLOAT)?,
@@ -2502,21 +3208,28 @@ fn resolve(command: usize, r: OpaqueResolve) -> ResultOf<()> {
         normal,
         stencil,
         (Some(surface(previous, r.size, uint, false)?), uint),
+        reserve,
+        shine,
+        kind,
+        own_material(r.size),
     ];
     let writes = [
         write(mirror, r.grid, half4)?,
         write(current, r.size, uint)?,
     ];
-    let mut words = [0; 20];
-    let options = resolve_options(false, exposure_knee_enabled());
+    let mut words = [0; RESOLVE_WORDS];
+    let settled = u32::from(r.kept.is_some()) * SETTLED;
+    let options = resolve_options(false, exposure_knee_enabled()) | rays_by_surface() | settled;
     words[..6].copy_from_slice(&[r.size[0], r.size[1], r.grid[0], r.grid[1], rate, options]);
-    words[6..].copy_from_slice(&camera_words);
+    words[6..FIXED_WORDS].copy_from_slice(&camera_words);
+    words[FIXED_WORDS] = crate::frame::current() as u32;
     enqueue(
         command,
         words,
         reads,
         writes,
         Some(capture_target(device, r.size)?),
+        r.kept,
     )?;
     Ok(())
 }
@@ -2566,6 +3279,7 @@ fn reset(command: usize, size: [u32; 2], stencil: usize, resources: [usize; 4]) 
         [(Some(stencil), flags)],
         writes,
         None,
+        None,
     )?;
     clear_captures();
     Ok(())
@@ -2578,6 +3292,7 @@ pub struct PaneResolve {
     pub grid: [u32; 2],
     pub reads: [usize; 4],
     pub writes: [usize; 3],
+    pub camera: Option<crate::dlssfg::Camera>,
 }
 
 static PANE_PIPELINES: OnceLock<[Result<Pass, String>; 2]> = OnceLock::new();
@@ -2672,6 +3387,7 @@ fn enqueue_pane<const N: usize, const R: usize, const W: usize>(
     writes: [(Option<Surface>, DXGI_FORMAT); W],
     pane: Option<usize>,
     prepass: Option<Arc<crate::rrhit::PaneNoise>>,
+    camera: Option<crate::dlssfg::Camera>,
 ) -> Result<(), Refused> {
     let device = &crate::host::host().ok_or_else(|| Refused::retry(ResetRefusal::Pipeline, "no host device"))?.device;
     let pass = pane_pipeline(device, pane.is_none()).map_err(Refused::of(ResetRefusal::Pipeline))?;
@@ -2725,6 +3441,12 @@ fn enqueue_pane<const N: usize, const R: usize, const W: usize>(
                 barriers::flush(list);
                 list.mark_work();
                 list.foreign(|| pane_dispatch(list, &pass, lease.slot.as_ref().unwrap(), &words, counter.as_deref()));
+                if let ([(radiance, _), (distance, _), (owners, _), (exposure, format)], [(Some(spatial), _), _, (history, _)]) =
+                    (&reads[..], &writes[..])
+                {
+                    let light = pane_memory::Light { radiance, exposure: (exposure, *format), spatial, history: history.as_ref(), camera };
+                    glass::keep(list, device, pane, [words[0], words[1]], distance, owners, &light);
+                }
                 state.after_foreign(list);
                 if let (Some(layer), Some(counter), Some(epoch)) = (pane, counter, epoch) {
                     counter.lend(list);
@@ -2826,7 +3548,7 @@ pub unsafe fn resolve_pane(command: usize, r: PaneResolve, prepass: Arc<crate::r
         pane_shape(&r)?;
         let (reads, writes) = PaneSurfaces::of(&r).all()?;
         let words = [r.size[0], r.size[1], u32::from(writes[2].0.is_some())];
-        enqueue_pane(command, words, reads, writes, Some(r.layer - 1), Some(prepass))
+        enqueue_pane(command, words, reads, writes, Some(r.layer - 1), Some(prepass), r.camera)
     };
     queue_resolve().map_err(|why| failed_pass(why.error))
 }
@@ -2837,7 +3559,7 @@ pub unsafe fn reset_pane_history(command: usize, size: [u32; 2], resources: [usi
         let [a, b] = Surface::make_many(resources);
         let format = DXGI_FORMAT_R32_UINT;
         let writes = [(Some(surface(a, size, format, true)?), format), (Some(surface(b, size, format, true)?), format)];
-        enqueue_pane(command, size, [], writes, None, None)
+        enqueue_pane(command, size, [], writes, None, None, None)
     };
     reset().map_err(|why| {
         failed_pass(why.error);
@@ -3829,11 +4551,11 @@ mod tests {
 void test_guard() {
     counters.Store(0, 0);
     DeviceMemoryBarrier();
-    test_output.Store3(0, asuint(guard_layer(float3(6.25, 3.5, 1.125), 2.0)));
-    test_output.Store3(12, asuint(guard_layer(float3(24.0, 12.0, 6.0), 2.0)));
-    test_output.Store3(24, asuint(guard_layer(float3(96.0, 48.0, 24.0), 2.0)));
-    test_output.Store3(36, asuint(guard_layer(float3(asfloat(0x7fc00000u), -1.0, 2.0), 1.0)));
-    test_output.Store3(48, asuint(guard_layer(float3(asfloat(0x7f800000u), 0.0, 1.0), 1.0)));
+    test_output.Store3(0, asuint(guard_layer(float3(6.25, 3.5, 1.125))));
+    test_output.Store3(12, asuint(guard_layer(float3(24.0, 12.0, 6.0))));
+    test_output.Store3(24, asuint(guard_layer(float3(96.0, 48.0, 24.0))));
+    test_output.Store3(36, asuint(guard_layer(float3(asfloat(0x7fc00000u), -1.0, 2.0))));
+    test_output.Store3(48, asuint(guard_layer(float3(asfloat(0x7f800000u), 0.0, 1.0))));
 }
 "#;
         let override_source = std::env::var_os("LARP_TEST_PANE_RESOLVE")
@@ -3899,7 +4621,7 @@ void test_guard() {
             read.Map(0, None, Some(&mut mapped)).unwrap();
             let result = mapped.cast::<[u32; 16]>().read();
             read.Unmap(0, None);
-            let expected: [f32; 15] = [6.25, 3.5, 1.125, 24., 12., 6., 24., 12., 6., 0., 0., 2., 0., 0., 1.];
+            let expected: [f32; 15] = [6.25, 3.5, 1.125, 24., 12., 6., 48., 24., 12., 0., 0., 2., 0., 0., 1.];
             assert_eq!(result[..15], expected.map(f32::to_bits));
             assert_eq!(result[15], 1);
         }
@@ -4070,6 +4792,34 @@ void test_guard() {
         flags: Option<[[u8; W]; H]>,
         tangent: f32,
     ) -> Resolved<W, H> {
+        resolve_lit(cells, rate, shot, exposure, options, flags, tangent, None)
+    }
+
+    const RIM_AT: usize = 8;
+    const GLOW_ROWS: std::ops::Range<usize> = 5..10;
+
+    #[derive(Clone, Copy, Default)]
+    struct Reserve {
+        light: [f32; 3],
+        share: f32,
+        share_by_roughness: f32,
+        material: [u8; 4],
+        rim: f32,
+        glow: f32,
+        turn: u32,
+        settled: f32,
+    }
+
+    fn resolve_lit<const W: usize, const H: usize>(
+        cells: [[Cell; W]; H],
+        rate: u32,
+        shot: impl Fn([usize; 2]) -> Option<Shot>,
+        exposure: f32,
+        options: u32,
+        flags: Option<[[u8; W]; H]>,
+        tangent: f32,
+        reserve: Option<Reserve>,
+    ) -> Resolved<W, H> {
         const PITCH: usize = 256;
         const PLANE: usize = 4096;
         assert!(W * 8 <= PITCH && (H + 1) * PITCH <= PLANE);
@@ -4096,7 +4846,7 @@ void test_guard() {
                         D3D12_HEAP_FLAG_NONE,
                         &D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Width: ((RESOLVE_READS + 2) * PLANE) as u64,
+                            Width: ((RESOLVE_READS + 3) * PLANE) as u64,
                             Height: 1,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
@@ -4136,17 +4886,23 @@ void test_guard() {
             };
             let size = [W as u32, H as u32];
             let grid = size.map(|n| n.div_ceil(rate));
-            let extents = [grid, grid, grid, grid, size, size, size, size, size];
+            let extents = [grid, grid, grid, grid, size, size, size, size, size, size, size, size, size];
             let wide = |extent: [u32; 2]| extent.map(u64::from);
             let float = DXGI_FORMAT_R32_FLOAT;
             let uint = DXGI_FORMAT_R32_UINT;
             let half = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            let formats = [DXGI_FORMAT_R11G11B10_FLOAT, float, uint, uint, float, float, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UINT, uint];
+            let rgb = DXGI_FORMAT_R11G11B10_FLOAT;
+            let unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let formats = [rgb, float, uint, uint, float, float, unorm, DXGI_FORMAT_R8G8_UINT, uint, rgb, unorm, DXGI_FORMAT_R8G8_UINT, unorm];
+            let small = |[r, g, b]: [f32; 3]| small_float(r, 6) | (small_float(g, 6) << 11) | (small_float(b, 5) << 22);
             let word = |plane: usize, [x, y]: [usize; 2]| match plane {
-                0 => {
-                    let [r, g, b] = shot([x, y]).map_or([0.; 3], |s| s.radiance);
-                    small_float(r, 6) | (small_float(g, 6) << 11) | (small_float(b, 5) << 22)
-                }
+                0 => small(shot([x, y]).map_or([0.; 3], |s| s.radiance)),
+                RESERVE_READ => reserve.map_or(0, |reserve| {
+                    let glows = reserve.glow > 0.0 && GLOW_ROWS.contains(&y);
+                    small(if x == RIM_AT && reserve.rim > 0.0 { [reserve.rim; 3] } else if glows { [reserve.glow; 3] } else { reserve.light })
+                }),
+                SHINE_READ => 0,
+                MATERIAL_READ => reserve.map_or(0, |reserve| u32::from_le_bytes(reserve.material)),
                 1 => shot([x, y]).map_or(0, |s| s.metres.to_bits()),
                 2 => shot([x, y]).map_or(u32::MAX, |s| {
                     let offset = if rate == 2 { [(s.owner >> 24) & 1, (s.owner >> 25) & 1] } else { [0; 2] };
@@ -4176,7 +4932,7 @@ void test_guard() {
                 std::array::from_fn(|plane| output_as(&device, extents[plane], formats[plane]).unwrap());
             for (plane, (texture, format)) in inputs.iter().zip(formats).enumerate() {
                 let extent = extents[plane];
-                if plane == STENCIL_READ && flags.is_none() {
+                if plane == STENCIL_READ && flags.is_none() || plane == KIND_READ {
                     slot.bind(&device, plane, None, DXGI_FORMAT_X24_TYPELESS_G8_UINT, [0; 2], 1, false, None);
                     continue;
                 }
@@ -4204,7 +4960,8 @@ void test_guard() {
                     let plane = RESOLVE_READS + i - 1;
                     for y in 0..H {
                         let row = mapped.cast::<u8>().add(plane * PLANE + y * PITCH);
-                        row.cast::<[u32; W]>().write([SENTINELS[i - 1]; W]);
+                        let settled = reserve.filter(|reserve| i == 1 && reserve.settled > 0.0);
+                        row.cast::<[u32; W]>().write([settled.map_or(SENTINELS[i - 1], |reserve| pack([reserve.settled; 3])); W]);
                     }
                     before = D3D12_RESOURCE_STATE_COPY_DEST;
                     list.ResourceBarrier(&[crate::host::transition(texture, READ, before)]);
@@ -4213,18 +4970,30 @@ void test_guard() {
                 list.ResourceBarrier(&[crate::host::transition(texture, before, uav)]);
                 slot.bind(&device, RESOLVE_READS + i, Some(texture), format, wide(size), 0, true, None);
             }
+            let constants = (RESOLVE_READS + 2) * PLANE;
+            if let Some(reserve) = reserve {
+                let level = [reserve.share_by_roughness, reserve.share, reserve.share_by_roughness, reserve.share];
+                let glare = [1.0, 0.0, 0.0, 0.0];
+                for (at, row) in [(0x90, glare), (0xc0, [0.0; 4]), (0x100, level), (0x130, [0.0; 4]), (0x2e0, [0.0; 4])] {
+                    mapped.cast::<u8>().add(constants + at).cast::<[f32; 4]>().write(row);
+                }
+            }
+            let frame = reserve.map(|_| upload.GetGPUVirtualAddress() + constants as u64);
             upload.Unmap(0, None);
             let capture = Capture::new(&device, size).unwrap();
             let captured = [size[0], size[1] + 1];
             slot.bind(&device, CAPTURE_VIEW, Some(&capture.texture), uint, wide(captured), 0, true, None);
-            let mut words = [0; 20];
+            let mut words = [0; RESOLVE_WORDS];
+            let options = options | u32::from(frame.is_some()) * FRAME_ON_CARD;
             words[..6].copy_from_slice(&[size[0], size[1], grid[0], grid[1], rate, options]);
+            words[TURN_WORD] = reserve.map_or(0, |reserve| reserve.turn);
+            words[SCALES_WORD..SCALES_WORD + 2].fill(1.0f32.to_bits());
             words[7] = NEAR.to_bits();
             words[8] = tangent.to_bits();
             words[13] = tangent.to_bits();
             words[18] = (-1.0f32).to_bits();
             let copied = capture.exposure.claim(|_| false).unwrap();
-            encode(&list, &pass, slot, &words, Some(&capture), Some(&*copied));
+            encode_with(&list, &pass, slot, &words, Some(&capture), Some(&*copied), [frame, None]);
             let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
             list.ResourceBarrier(&[
                 crate::host::transition(&outputs[0], uav, source),
@@ -4423,7 +5192,7 @@ void test_guard() {
             let before = UNMADE_PREVIOUS_HISTORIES.load(Relaxed);
             let writes = [mirror as usize, current as usize];
             let reads = [0, 0, 0, 0, 0, previous as usize];
-            let error = resolve(NO_LIST, OpaqueResolve { size: SIZE, grid: SIZE, reads, writes }).unwrap_err();
+            let error = resolve(NO_LIST, OpaqueResolve { size: SIZE, grid: SIZE, reads, writes, light: [0; 2], kept: None }).unwrap_err();
             (error, UNMADE_PREVIOUS_HISTORIES.load(Relaxed) - before)
         };
 
@@ -4688,6 +5457,144 @@ void test_guard() {
         };
         assert!(lit(4) < 0.65, "{}", lit(4));
         assert!(lit(1) > 1.9, "{}", lit(1));
+    }
+
+    fn evenly_lit(radiance: impl Fn(usize, usize) -> f32, normal: [u8; 4]) -> [[Cell; 16]; 12] {
+        std::array::from_fn(|y| {
+            std::array::from_fn(|x| Cell { radiance: [radiance(x, y); 3], traced: true, metres: 3.0, normal })
+        })
+    }
+
+    fn own_ray<const W: usize, const H: usize>(cells: [[Cell; W]; H]) -> impl Fn([usize; 2]) -> Option<Shot> {
+        move |[x, y]| Some(Shot { radiance: cells[y][x].radiance, metres: 3., owner: 0x8000_0000 })
+    }
+
+    #[test]
+    fn a_rough_surface_shows_its_rays_at_its_own_level_on_d3d12() {
+        let cells = evenly_lit(|x, y| if (x * 7 + y * 5) % 11 == 0 { 8.0 } else { 0.1 }, UP);
+        let options = resolve_options(true, true) | BY_SURFACE;
+        let got = resolve_seen(cells, 1, own_ray(cells), 1.0, options, Some([[1; 16]; 12]), 0.001).rgb;
+        let brightest = got.iter().flatten().map(|&word| unpack(word)[1]).fold(0.0, f32::max);
+        let plain = resolve_seen(cells, 1, own_ray(cells), 1.0, resolve_options(false, true) | SKIP_KNEE, Some([[1; 16]; 12]), 0.001).rgb;
+        let loudest = plain.iter().flatten().map(|&word| unpack(word)[1]).fold(0.0, f32::max);
+        assert!(loudest > 7.0, "{loudest}");
+        assert!(brightest < 1.0, "{brightest}");
+    }
+
+    #[test]
+    fn a_ray_weighs_only_what_the_reserve_light_leaves_it_on_d3d12() {
+        let cells = evenly_lit(|_, _| 0.8, UP);
+        let options = resolve_options(true, true) | BY_SURFACE | MIXED;
+        let shown = |share| {
+            let reserve = Reserve { light: [0.2; 3], share, ..Default::default() };
+            let got = resolve_lit(cells, 1, own_ray(cells), 1.0, options, Some([[1; 16]; 12]), 0.001, Some(reserve)).rgb;
+            unpack(got[6][8])[1]
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.03;
+        let [none, half, whole] = [0.0, 0.5, 1.0].map(shown);
+        assert!(near(none, 0.8) && near(half, 0.5) && near(whole, 0.2), "{none} {half} {whole}");
+    }
+
+    fn over_the_settled_light(normal: [u8; 4], reserve: Reserve) -> u32 {
+        let cells = evenly_lit(|_, _| 0.8, normal);
+        let options = resolve_options(true, true) | BY_SURFACE | MIXED | SETTLED;
+        resolve_lit(cells, 1, own_ray(cells), 1.0, options, Some([[1; 16]; 12]), 0.001, Some(reserve)).rgb[6][RIM_AT]
+    }
+
+    #[test]
+    fn a_rough_surface_keeps_the_settled_reflection_and_a_mirror_shows_its_own_ray_on_d3d12() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let settled = unpack(over_the_settled_light(UP, Reserve { light: [0.2; 3], settled: 0.6, ..Default::default() }))[1];
+        assert!(near(settled, 0.6), "{settled}");
+        let mirror = unpack(over_the_settled_light(POLISHED, Reserve { light: [0.2; 3], settled: 0.3, ..Default::default() }))[1];
+        assert!((mirror - 0.8).abs() < 0.03, "{mirror}");
+    }
+
+    #[test]
+    fn enamel_and_marble_take_the_settled_reflection_and_only_a_mirror_keeps_its_ray_on_d3d12() {
+        let shown = |smooth: u8| {
+            let surface = [smooth, POLISHED[1], POLISHED[2], POLISHED[3]];
+            unpack(over_the_settled_light(surface, Reserve { light: [0.2; 3], settled: 0.3, ..Default::default() }))[1]
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.03;
+        let [mirror, enamel] = [255, 239].map(shown);
+        assert!(near(mirror, 0.8) && near(enamel, 0.3), "{mirror} {enamel}");
+    }
+
+    #[test]
+    fn the_settled_reflection_weighs_only_what_the_reserve_light_leaves_it_on_d3d12() {
+        let shown = |share| unpack(over_the_settled_light(UP, Reserve { light: [0.2; 3], share, settled: 0.6, ..Default::default() }))[1];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let [quarter, half, whole] = [0.25, 0.5, 1.0].map(shown);
+        assert!(near(quarter, 0.5) && near(half, 0.4) && near(whole, 0.2), "{quarter} {half} {whole}");
+    }
+
+    #[test]
+    fn a_rim_in_the_reserve_light_is_held_to_its_wall_on_a_settled_surface_too_on_d3d12() {
+        let rim = Reserve { light: [0.2; 3], share: 1.0, rim: 5.0, settled: 0.64, ..Default::default() };
+        let light = unpack(over_the_settled_light(UP, rim))[1];
+        assert!((0.1..0.35).contains(&light), "{light}");
+    }
+
+    #[test]
+    fn a_pixel_with_no_ray_keeps_the_settled_reflection_on_d3d12() {
+        let options = resolve_options(true, true) | SETTLED;
+        let got = resolve_seen([[ROUGH; 3]; 3], 1, |_| None, 1.0, options, Some([[1; 3]; 3]), 0.001);
+        assert_eq!(got.rgb, [[SENTINELS[0]; 3]; 3]);
+    }
+
+    #[test]
+    fn a_bright_rim_in_the_reserve_light_is_held_to_the_rest_of_its_wall_on_d3d12() {
+        let cells = evenly_lit(|_, _| 0.2, UP);
+        let options = resolve_options(true, true) | BY_SURFACE | MIXED;
+        let reserve = Reserve { light: [0.2; 3], share: 1.0, rim: 5.0, ..Default::default() };
+        let got = resolve_lit(cells, 1, own_ray(cells), 1.0, options, Some([[1; 16]; 12]), 0.001, Some(reserve)).rgb;
+        let rim = unpack(got[6][RIM_AT])[1];
+        assert!((0.15..0.3).contains(&rim), "{rim}");
+    }
+
+    #[test]
+    fn a_soft_glow_on_a_thin_post_does_not_blink_from_frame_to_frame_on_d3d12() {
+        const POST: u8 = 1;
+        let options = resolve_options(true, true) | BY_SURFACE | MIXED;
+        let mut worst = 0.0f32;
+        for post in [14..17, 13..18] {
+            let on_post = |x: usize| post.contains(&x);
+            let cells: [[Cell; 32]; 15] = std::array::from_fn(|_| {
+                std::array::from_fn(|x| Cell { radiance: [0.2; 3], traced: true, metres: if on_post(x) { 2.0 } else { 20.0 }, normal: UP })
+            });
+            let frames: Vec<_> = (0..4)
+                .map(|turn| {
+                    let reserve = Reserve { light: [0.2; 3], share: 1.0, glow: 0.8, turn, ..Default::default() };
+                    resolve_lit(cells, 1, own_ray(cells), 1.0, options, Some([[POST; 32]; 15]), 0.001, Some(reserve)).rgb
+                })
+                .collect();
+            for x in post.clone() {
+                let seen = frames.iter().map(|frame| unpack(frame[7][x])[1]);
+                let (low, high) = seen.fold((f32::MAX, 0.0f32), |(low, high), v| (low.min(v), high.max(v)));
+                worst = worst.max((high - low) / high);
+            }
+        }
+        assert!(worst < 0.1, "{worst}");
+    }
+
+    #[test]
+    fn a_varnished_floor_is_weighed_by_its_varnish_and_not_by_the_wood_below_on_d3d12() {
+        const VARNISHED: u8 = 0x21;
+        let wood = |smooth| [smooth, 0, 8, 128];
+        let cells: [[Cell; 16]; 12] = std::array::from_fn(|_| {
+            std::array::from_fn(|x| Cell { radiance: [0.8; 3], traced: true, metres: 3.0, normal: wood(if x % 8 < 4 { 0 } else { 255 }) })
+        });
+        let reserve = Reserve { light: [0.2; 3], share_by_roughness: 1.0, material: [0, 8, 128, 0], ..Default::default() };
+        let options = resolve_options(true, true) | BY_SURFACE | MIXED;
+        let spread = |options| {
+            let got = resolve_lit(cells, 1, own_ray(cells), 1.0, options, Some([[VARNISHED; 16]; 12]), 0.001, Some(reserve)).rgb;
+            let row = got[6].map(|word| unpack(word)[1]);
+            row.iter().copied().fold(0.0, f32::max) - row.iter().copied().fold(f32::MAX, f32::min)
+        };
+        let [by_wood, by_varnish] = [options, options | OWN_MATERIAL].map(spread);
+        assert!(by_wood > 0.3, "{by_wood}");
+        assert!(by_varnish < 0.03, "{by_varnish}");
     }
 
     #[test]
