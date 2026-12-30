@@ -19,7 +19,7 @@ param(
     [switch]$Intro,
     [switch]$SeriesS,
     [switch]$NoAutoPreset,
-    [ValidateSet('', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)')][string]$Profile = '',
+    [ValidateSet('', 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB')][string]$Profile = '',
     [string]$CaptureDir,
     [int]$CaptureFrames = 30,
     [ValidateSet('release', 'bench', 'diag')][string]$Build = 'release',

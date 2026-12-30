@@ -4130,7 +4130,7 @@ $launcherPresetDir = Join-Path $presetDir 'launcher'
 # (bin\ is replaced by it; 12 Dec). bin\presets\launcher keeps the ones the launcher brings. Presets saved in bin\
 # by earlier builds are moved here once.
 $userPresetDir = Join-Path $Root 'presets'
-$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')
+$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB', 'Default')
 try {
     # Recover any built-in preset previously migrated into user storage before it joined $builtInLauncherPresets.
     if (Test-Path -LiteralPath $userPresetDir) {
@@ -4157,7 +4157,7 @@ function Get-LauncherPresetNames {
     foreach ($d in $launcherPresetDir, $userPresetDir) {
         if (Test-Path -LiteralPath $d) { foreach ($f in Get-ChildItem -LiteralPath $d -Filter *.ini) { if (-not $names.Contains($f.BaseName)) { $names.Add($f.BaseName) } } }
     }
-    $hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')
+    $hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB', 'Default')
     $ordered = [System.Collections.Generic.List[string]]::new()
     foreach ($h in $hero) { if ($names.Contains($h)) { $ordered.Add($h) } }
     foreach ($n in @($names | Sort-Object)) { if (-not $ordered.Contains($n)) { $ordered.Add($n) } }

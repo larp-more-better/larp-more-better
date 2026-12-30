@@ -1118,7 +1118,7 @@ try {
     }
 
     Test-Case 'bundled presets start unlimited except Low-End and keep the configured shadow tiers, RT sun shadows and VRS (#116)' {
-        foreach ($name in 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Default') {
+        foreach ($name in 'High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Radeon 8 GB', 'Default') {
             $rows = [IO.File]::ReadAllLines((Join-Path (Join-Path $Bin 'presets/launcher') "$name.ini"))
             Assert-Equal $true ($rows -ccontains 'frame_rate = unlimited')
             Assert-Equal $true ($rows -ccontains 'desired_fps = 30')
@@ -1795,7 +1795,7 @@ try {
         }
         $spec = $null
         . (Get-TestStatement $launch '^\$spec = \[ordered\]@\{')
-        foreach ($profileName in 'Low-End (6 GB)', 'Series S', 'XSX', 'Default', 'PS5 Pro', 'High End PC') {
+        foreach ($profileName in 'Low-End (6 GB)', 'Series S', 'Radeon 8 GB', 'XSX', 'Default', 'PS5 Pro', 'High End PC') {
             $results = @{}
             foreach ($mode in 'off', 'on') {
                 [IO.File]::WriteAllLines($optsIni, @("low_memory = $mode"))
@@ -3471,9 +3471,38 @@ try {
         )) {
             Assert-Equal $true ($lowEnd.Lines -ccontains $expected)
         }
+
         [IO.File]::WriteAllLines($optsIni, @('ui_half = on'))
         $o = Read-TestOptions $optsIni
         Assert-Equal 'default' $o.Values['ui_half']
+    }
+
+    Test-Case 'Radeon 8 GB profile keeps PS5 Pro people textures within a 7 GB VRAM budget' {
+        . (Get-TestFunction $launch 'Read-PresetSnapshot')
+        $radeon = Read-PresetSnapshot (Join-Path $LauncherRoot 'bin/presets/launcher/Radeon 8 GB.ini')
+        foreach ($expected in @(
+            'launcher._console = s',
+            'launcher.resolution = 1920x1080',
+            'launcher.stream_budget = 3000',
+            'launcher.streamline = off',
+            'launcher.stream_pool_12g = off',
+            'resolution = 1920x1080',
+            'frame_rate = unlimited',
+            'upscaler = fsr',
+            'upscaler_mode = quality',
+            'frame_generation = 2x',
+            'frame_generator = fsr',
+            'reflex = off',
+            'vram_limit = 80',
+            'texture_quality = high',
+            'texture_streaming_quality = high',
+            'ped_max_texture_quality = ultra',
+            'ped_prop_max_texture_quality = ultra',
+            'vehicle_max_texture_quality = high',
+            'weapon_max_texture_quality = high'
+        )) {
+            Assert-Equal $true ($radeon.Lines -ccontains $expected)
+        }
     }
 
     Test-Case 'T-LAUNCH: full VRAM x RAM x cores grid preserves >16 GB high-end defaults and engine-owned preload caps' {
@@ -3608,11 +3637,11 @@ try {
         Assert-Equal '' $rOver16.Warning
     }
 
-    Test-Case 'GUI launcher.ps1 built-in preset list preserves Low-End (6 GB) and launch.ps1 resolves migrated copies' {
+    Test-Case 'GUI launcher.ps1 built-in preset list preserves built-ins and launch.ps1 resolves migrated copies' {
         $guiAst = Read-ScriptAst 'launcher.ps1'
         $guiText = $guiAst.Extent.Text
-        Assert-Equal $true ($guiText.Contains("`$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
-        Assert-Equal $true ($guiText.Contains("`$hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')"))
+        Assert-Equal $true ($guiText.Contains("`$builtInLauncherPresets = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB', 'Default')"))
+        Assert-Equal $true ($guiText.Contains("`$hero = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB', 'Default')"))
         Assert-Equal $true ($guiText.Contains("Add-Choice 'ui_half'"))
         Assert-Equal $true ($guiText.Contains('Off explicitly uses full-resolution UI.'))
         Assert-Equal $false ($guiText.Contains('~200 MB VRAM'))
@@ -3627,7 +3656,7 @@ try {
         # Packaged copy stays in bin\presets\launcher when built-in list includes Low-End (6 GB).
         $packagedIni = Join-Path $fakePackagedDir 'Low-End (6 GB).ini'
         Copy-Item -LiteralPath (Join-Path $LauncherRoot 'bin/presets/launcher/Low-End (6 GB).ini') -Destination $packagedIni
-        $builtIn = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Default')
+        $builtIn = @('High End PC', 'PS5 Pro', 'XSX', 'Series S', 'Low-End (6 GB)', 'Radeon 8 GB', 'Default')
         $toMove = @(Get-ChildItem -LiteralPath $fakePackagedDir -Filter *.ini | Where-Object { $_.BaseName -notin $builtIn })
         Assert-Equal 0 $toMove.Count
         Assert-Equal $packagedIni (Resolve-PresetFile $fakeBin $fakeRoot 'Low-End (6 GB)')
