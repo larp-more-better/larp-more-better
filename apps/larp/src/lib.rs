@@ -37,6 +37,7 @@ mod mesh_producer;
 #[path = "native/mips.rs"]
 mod mips;
 mod mods;
+mod object_room;
 pub mod nvprofile;
 mod pc_binds;
 mod phone_exposure;

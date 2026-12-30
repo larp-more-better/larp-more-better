@@ -27,6 +27,7 @@ mod jobpool;
 mod letterbox;
 mod mips;
 mod mods;
+mod object_room;
 #[cfg(windows)]
 pub mod nvprofile;
 mod pc_binds;
