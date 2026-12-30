@@ -349,7 +349,11 @@ pub fn open() -> Result<(), String> {
                     None => HashMap::new(),
                 }
             };
-            let inserted = install_embedded_into(&mut files, gi_steady::enabled(off))?;
+            let inserted = install_embedded_into(
+                &mut files,
+                gi_steady::enabled(off),
+                smooth_lamp_shadows::enabled(off),
+            )?;
             if off {
                 if files.is_empty() {
                     tracing::info!(
@@ -358,14 +362,22 @@ pub fn open() -> Result<(), String> {
                 } else {
                     tracing::info!(
                         embedded = files.len(),
-                        "shader replacements: folder off (LARP_SHADER_REPLACE=0); embedded steady temporal GI explicitly enabled"
+                        "shader replacements: folder off (LARP_SHADER_REPLACE=0); embedded shader overrides explicitly enabled"
                     );
                 }
-            } else if inserted {
-                tracing::info!(
-                    hash = gi_steady::HASH,
-                    "shader replacements: embedded steady temporal GI loaded, logged again when it binds (LARP_GI_STEADY=1)"
-                );
+            } else {
+                if inserted.gi_steady {
+                    tracing::info!(
+                        hash = gi_steady::HASH,
+                        "shader replacements: embedded steady temporal GI loaded, logged again when it binds (LARP_GI_STEADY=1)"
+                    );
+                }
+                if inserted.smooth_lamp_shadows {
+                    tracing::info!(
+                        hash = smooth_lamp_shadows::HASH,
+                        "shader replacements: embedded smooth RT lamp shadows loaded, logged again when it binds (LARP_SMOOTH_LAMP_SHADOWS=1)"
+                    );
+                }
             }
             Ok(files)
         })
@@ -445,20 +457,68 @@ fn embedded_gi_steady() -> Result<File, String> {
     Ok(base)
 }
 
+mod smooth_lamp_shadows {
+    //! Embedded softer local-shadow denoiser for ray-traced lamp shadows
+    //! (`b1eb5db361c10621`, compute), adapted from VODKA Continued (GPL-3.0-or-later).
+    //! Eliminates dark 8x8 tile artifacts on RT lamp shadows above Low.
+
+    pub(crate) const HASH: &str = "b1eb5db361c10621";
+    pub(crate) const STAGE: &str = "compute";
+    pub(crate) const EMBEDDED: &str = "embedded/b1eb5db361c10621.compute.smooth.dxil";
+    pub(crate) const DXIL: &[u8] = include_bytes!("shaders/b1eb5db361c10621.compute.smooth.dxil");
+
+    pub(crate) fn enabled_value(value: Option<&str>, replacements_off: bool) -> bool {
+        value.is_some_and(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" => true,
+            "on" | "true" | "yes" => !replacements_off,
+            _ => false,
+        })
+    }
+
+    pub(crate) fn enabled(replacements_off: bool) -> bool {
+        let val = std::env::var("LARP_SMOOTH_LAMP_SHADOWS").ok();
+        enabled_value(val.as_deref(), replacements_off)
+    }
+}
+
+fn embedded_smooth_lamp_shadows() -> Result<File, String> {
+    load_bytes(
+        PathBuf::from(smooth_lamp_shadows::EMBEDDED),
+        smooth_lamp_shadows::STAGE,
+        ShaderKind::Compute,
+        smooth_lamp_shadows::DXIL.to_vec(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EmbeddedInstalled {
+    gi_steady: bool,
+    smooth_lamp_shadows: bool,
+}
+
 fn install_embedded_into(
     files: &mut HashMap<(ReplacementHash, &'static str), File>,
     gi_steady_on: bool,
-) -> Result<bool, String> {
-    if !gi_steady_on {
-        return Ok(false);
+    smooth_lamp_shadows_on: bool,
+) -> Result<EmbeddedInstalled, String> {
+    let mut installed = EmbeddedInstalled::default();
+    if gi_steady_on {
+        let hash = ReplacementHash::parse(gi_steady::HASH)
+            .ok_or_else(|| "invalid embedded steady GI hash".to_owned())?;
+        if !files.contains_key(&(hash, gi_steady::STAGE)) {
+            files.insert((hash, gi_steady::STAGE), embedded_gi_steady()?);
+            installed.gi_steady = true;
+        }
     }
-    let hash = ReplacementHash::parse(gi_steady::HASH)
-        .ok_or_else(|| "invalid embedded steady GI hash".to_owned())?;
-    if files.contains_key(&(hash, gi_steady::STAGE)) {
-        return Ok(false);
+    if smooth_lamp_shadows_on {
+        let hash = ReplacementHash::parse(smooth_lamp_shadows::HASH)
+            .ok_or_else(|| "invalid embedded smooth lamp shadows hash".to_owned())?;
+        if !files.contains_key(&(hash, smooth_lamp_shadows::STAGE)) {
+            files.insert((hash, smooth_lamp_shadows::STAGE), embedded_smooth_lamp_shadows()?);
+            installed.smooth_lamp_shadows = true;
+        }
     }
-    files.insert((hash, gi_steady::STAGE), embedded_gi_steady()?);
-    Ok(true)
+    Ok(installed)
 }
 
 /// Disable replacements unless the embedded steady resolve is explicitly enabled.
@@ -3557,11 +3617,11 @@ mod gi_steady_embedded_tests {
     #[test]
     fn embedded_gi_steady_respects_toggle_and_folder_precedence() {
         let mut off_map = HashMap::new();
-        assert!(!install_embedded_into(&mut off_map, false).unwrap());
+        assert_eq!(install_embedded_into(&mut off_map, false, false).unwrap(), EmbeddedInstalled::default());
         assert!(off_map.is_empty());
 
         let mut on_map = HashMap::new();
-        assert!(install_embedded_into(&mut on_map, true).unwrap());
+        assert!(install_embedded_into(&mut on_map, true, false).unwrap().gi_steady);
         let key = (ReplacementHash::parse(gi_steady::HASH).unwrap(), gi_steady::STAGE);
         assert!(on_map.contains_key(&key));
 
@@ -3570,8 +3630,40 @@ mod gi_steady_embedded_tests {
         custom.path = PathBuf::from("folder/34fb51b8a0312e82.compute.dxil");
         let mut folder_map = HashMap::new();
         folder_map.insert(key, custom);
-        assert!(!install_embedded_into(&mut folder_map, true).unwrap());
+        assert!(!install_embedded_into(&mut folder_map, true, false).unwrap().gi_steady);
         assert_eq!(folder_map[&key].path, PathBuf::from("folder/34fb51b8a0312e82.compute.dxil"));
+    }
+
+    #[test]
+    fn embedded_smooth_lamp_shadows_parses_and_respects_precedence() {
+        let source = include_str!("shaders/b1eb5db361c10621.compute.smooth.hlsl").replace("\r\n", "\n");
+        assert_eq!(source.len(), 22785);
+        assert_eq!(smooth_lamp_shadows::DXIL.len(), 7612);
+
+        let file = embedded_smooth_lamp_shadows().expect("embedded smooth lamp shadows parses");
+        assert_eq!(&*file.bytes, smooth_lamp_shadows::DXIL);
+        assert!(!file.digest_set);
+        assert!(file.views.is_empty() && file.interface.is_none());
+
+        assert!(!smooth_lamp_shadows::enabled_value(None, false));
+        assert!(!smooth_lamp_shadows::enabled_value(Some("0"), false));
+        assert!(smooth_lamp_shadows::enabled_value(Some("1"), false));
+        assert!(smooth_lamp_shadows::enabled_value(Some("on"), false));
+        assert!(!smooth_lamp_shadows::enabled_value(Some("on"), true));
+        assert!(smooth_lamp_shadows::enabled_value(Some("1"), true));
+
+        let key = (ReplacementHash::parse(smooth_lamp_shadows::HASH).unwrap(), smooth_lamp_shadows::STAGE);
+        let mut on_map = HashMap::new();
+        assert!(install_embedded_into(&mut on_map, false, true).unwrap().smooth_lamp_shadows);
+        assert!(on_map.contains_key(&key));
+
+        // Custom folder replacement must win over embedded smooth lamp shadows.
+        let mut custom = embedded_smooth_lamp_shadows().unwrap();
+        custom.path = PathBuf::from("folder/b1eb5db361c10621.compute.dxil");
+        let mut folder_map = HashMap::new();
+        folder_map.insert(key, custom);
+        assert!(!install_embedded_into(&mut folder_map, false, true).unwrap().smooth_lamp_shadows);
+        assert_eq!(folder_map[&key].path, PathBuf::from("folder/b1eb5db361c10621.compute.dxil"));
     }
 
     #[test]
