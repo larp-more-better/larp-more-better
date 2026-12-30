@@ -56,8 +56,15 @@ impl Band {
 
     /// The filtered frame for the next input frame, each channel in -1..=1.
     pub(super) fn push(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        self.filter(frame, 1.0).map(|x| x.clamp(-1.0, 1.0))
+    }
+
+    /// As [`Band::push`], but each input channel is held to `-headroom..=headroom`
+    /// and the output is not clamped, for a chain that limits its own peaks
+    /// (`super::usb_feel`).
+    pub(super) fn filter(&mut self, frame: [f32; 2], headroom: f32) -> [f32; 2] {
         for (history, x) in self.history.iter_mut().zip(frame) {
-            let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+            let x = if x.is_finite() { x.clamp(-headroom, headroom) } else { 0.0 };
             history[self.at] = x;
             history[self.at + TAPS] = x;
         }
@@ -65,7 +72,7 @@ impl Band {
         let at = self.at;
         self.history
             .each_ref()
-            .map(|history| dot(&history[at..at + TAPS], &FILTER[..]).clamp(-1.0, 1.0))
+            .map(|history| dot(&history[at..at + TAPS], &FILTER[..]))
     }
 }
 
@@ -107,5 +114,22 @@ mod tests {
             assert_eq!(out[0], 0.0);
             assert!((-1.0..=1.0).contains(&out[1]));
         }
+    }
+
+    #[test]
+    fn filter_keeps_the_headroom_it_is_given_and_push_is_filter_at_full() {
+        let (mut pushed, mut filtered, mut roomy) = (Band::new(), Band::new(), Band::new());
+        let mut most = 0f32;
+        for n in 0..4 * TAPS {
+            let x = 3.0 * (std::f32::consts::TAU * 100.0 * n as f32 / 48_000.0).sin();
+            let frame = [x, f32::INFINITY];
+            let full = filtered.filter(frame, 1.0).map(|y| y.clamp(-1.0, 1.0));
+            assert_eq!(pushed.push(frame), full);
+            let out = roomy.filter(frame, 1000.0);
+            assert_eq!(out[1], 0.0);
+            most = most.max(out[0].abs());
+        }
+        // A 100 Hz tone three times full passes the low-pass about whole.
+        assert!(most > 2.5, "{most}");
     }
 }
