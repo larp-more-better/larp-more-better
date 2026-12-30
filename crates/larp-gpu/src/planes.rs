@@ -40,6 +40,10 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
     float bar_u_scale;
+    // Screen-edge HUD over a wider than 16:9 output, else all 0 (`StageSeam`):
+    // fill under the plane at u < x and u > y, judging the fade from probes
+    // at u z and w.
+    float4 seam;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -90,6 +94,32 @@ float4 fetch(Texture2D<float4> t, float2 uv) {
     }
     return sum / max(total, 1e-6);
 }
+// Whether a premultiplied sample is black at coverage close to `a`.
+bool flat_black(float4 s, float a) {
+    return abs(s.a - a) <= 0.03 && max(s.r, max(s.g, s.b)) <= 0.04 * s.a + 0.004;
+}
+// The coverage of a black (or dimming) layer that spans the 16:9 stage
+// from edge to edge on this row, else 0: at both edges (u `lo` and `hi`)
+// and `step` and twice `step` inside them, the plane is black at the same
+// alpha. The colours are premultiplied, so a fade to black of any strength
+// has rgb near 0 against its alpha. Full-screen fades, loading-screen
+// backdrops and menu dims are authored for 16:9, so past 16:9 the scene
+// showed beside them until they were gone. A vignette (its alpha falls
+// inward) or a HUD element at one edge does not count.
+float edge_black(float lo, float hi, float v, float step) {
+    float4 l = plane.SampleLevel(stretch, float2(lo, v), 0);
+    float4 r = plane.SampleLevel(stretch, float2(hi, v), 0);
+    float a = min(l.a, r.a);
+    if (a < 1.0 / 255.0) {
+        return 0.0;
+    }
+    bool flat = flat_black(l, a) && flat_black(r, a)
+        && flat_black(plane.SampleLevel(stretch, float2(lo + step, v), 0), a)
+        && flat_black(plane.SampleLevel(stretch, float2(lo + 2.0 * step, v), 0), a)
+        && flat_black(plane.SampleLevel(stretch, float2(hi - step, v), 0), a)
+        && flat_black(plane.SampleLevel(stretch, float2(hi - 2.0 * step, v), 0), a);
+    return flat ? a : 0.0;
+}
 float4 texel(Corner c) : SV_Target {
     float2 uv = c.uv;
     if (bar_u_scale != 0.0) {
@@ -97,14 +127,21 @@ float4 texel(Corner c) : SV_Target {
     }
     float4 col = fetch(plane, saturate(uv));
     if (uv.x < 0.0 || uv.x > 1.0) {
-        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
-        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
-        float a = min(l.a, r.a);
-        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
-        if (a < 0.90 || m > 0.03) {
+        // Side bars of a 16:9 plane mapped onto a wider output.
+        float a = edge_black(0.0, 1.0, uv.y, 0.03);
+        if (a <= 0.0) {
             discard;
         }
         col = float4(0.0, 0.0, 0.0, a);
+    } else if (seam.y != 0.0) {
+        // The screen-edge HUD's plane spans the whole output, but the
+        // title still draws its full-screen layers in the centred 16:9
+        // stage. Past it, the same black goes under whatever the HUD drew
+        // there.
+        if (uv.x < seam.x || uv.x > seam.y) {
+            float a = edge_black(seam.z, seam.w, uv.y, 0.03 * (seam.w - seam.z));
+            col.a = col.a + a * (1.0 - col.a);
+        }
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
@@ -221,7 +258,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: 8,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -439,6 +476,58 @@ fn interface_viewport(vp: D3D12_VIEWPORT, size: [u32; 2], plane: [u64; 2]) -> D3
     D3D12_VIEWPORT { TopLeftY: vp.TopLeftY + (vp.Height - height) * 0.5, Height: height, ..vp }
 }
 
+/// For an interface plane drawn over the whole of a wider than 16:9 native
+/// output (the screen-edge HUD lays the title's stage out at the output's
+/// aspect, whatever the plane's own size): the share of the width that the
+/// centred 16:9 stage takes, where the title still draws its full-screen
+/// layers; 0 for an output no wider than 16:9 (within 1%).
+fn stage_u_share(output: [u32; 2]) -> f32 {
+    let (w, h) = (u64::from(output[0]), u64::from(output[1]));
+    if w == 0 || h == 0 || w * 900 <= h * 1600 * 101 / 100 {
+        return 0.0;
+    }
+    (output[1] as f32 * 16.0 / 9.0) / output[0] as f32
+}
+
+/// Where a screen-edge HUD plane meets the centred 16:9 stage, in the
+/// plane's u (the shader's `seam`; all 0 when there is no stage to fill
+/// past). The plane is filled under below `fill_below` and above
+/// `fill_above`, and the fade is judged between `probe_lo` and `probe_hi`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct StageSeam {
+    fill_below: f32,
+    fill_above: f32,
+    probe_lo: f32,
+    probe_hi: f32,
+}
+
+impl StageSeam {
+    fn bits(self) -> [u32; 4] {
+        [self.fill_below.to_bits(), self.fill_above.to_bits(), self.probe_lo.to_bits(), self.probe_hi.to_bits()]
+    }
+}
+
+/// The seam of the centred 16:9 stage (`stage_u_share`) on a plane
+/// `plane_width` texels wide. The stage's edge can fall inside a texel, so
+/// the partly covered column and the one next to it (which a bilinear
+/// sample blends with it) are filled too, or a thin line of the scene
+/// shows at the seam. The probes sit one column further in, where a
+/// bilinear sample reads only texels the stage fully covers.
+fn stage_seam(output: [u32; 2], plane_width: u64) -> StageSeam {
+    let share = stage_u_share(output);
+    if share == 0.0 || plane_width == 0 {
+        return StageSeam::default();
+    }
+    let texel = 1.0 / plane_width as f32;
+    let (lo, hi) = (0.5 - 0.5 * share, 0.5 + 0.5 * share);
+    StageSeam {
+        fill_below: lo + 2.0 * texel,
+        fill_above: hi - 2.0 * texel,
+        probe_lo: lo + 3.0 * texel,
+        probe_hi: hi - 3.0 * texel,
+    }
+}
+
 fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
     blend && !hud_layout && native == Some((size[0], size[1]))
 }
@@ -497,13 +586,19 @@ pub(crate) fn record(
             MaxDepth: 1.0,
         });
         let mut bar_u_scale = 0.0f32;
-        if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
-            let source = plane.GetDesc();
-            let source = [source.Width, u64::from(source.Height)];
+        let mut seam = StageSeam::default();
+        let native = larp_core::NATIVE_OUTPUT.get().copied();
+        let source = plane.GetDesc();
+        let source = [source.Width, u64::from(source.Height)];
+        if maps_interface(blend, crate::hud_layout::active(), native, size) {
             bar_u_scale = interface_u_scale(size, source);
             vp = interface_viewport(vp, size, source);
+        } else if blend && native.is_some() {
+            seam = stage_seam(size, source[0]);
         }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        let [seam_x, seam_y, seam_z, seam_w] = seam.bits();
+        let constants =
+            [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits(), seam_x, seam_y, seam_z, seam_w];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -607,6 +702,59 @@ mod tests {
     }
 
     #[test]
+    fn stage_u_share_is_the_centred_16_9_part_of_a_wider_plane() {
+        // 3440x1440: the 16:9 stage is the middle 2560 columns.
+        assert!((stage_u_share([3440, 1440]) - 2560.0 / 3440.0).abs() < 1e-6);
+        assert!((stage_u_share([2560, 1080]) - 1920.0 / 2560.0).abs() < 1e-6);
+        assert!((stage_u_share([5120, 1440]) - 0.5).abs() < 1e-6);
+        assert_eq!(stage_u_share([3840, 2160]), 0.0);
+        assert_eq!(stage_u_share([2560, 1440]), 0.0);
+        assert_eq!(stage_u_share([2560, 1600]), 0.0);
+        assert_eq!(stage_u_share([3860, 2160]), 0.0);
+        assert_eq!(stage_u_share([0, 0]), 0.0);
+        assert_eq!(stage_u_share([3440, 0]), 0.0);
+    }
+
+    #[test]
+    fn the_stage_seam_fills_the_partly_covered_columns_and_probes_inside() {
+        let cases = [
+            ([3440, 1440], 3440),
+            ([3440, 1440], 2560),
+            ([3440, 1440], 1920),
+            ([2560, 1080], 2560),
+            ([3840, 1600], 3840),
+            ([5120, 1440], 5120),
+        ];
+        for (output, width) in cases {
+            let seam = stage_seam(output, width);
+            let w = width as f64;
+            let share = f64::from(stage_u_share(output));
+            // The stage's edges, in texels of the plane.
+            let (lo, hi) = ((0.5 - 0.5 * share) * w, (0.5 + 0.5 * share) * w);
+            let (first_full, end_full) = (lo.ceil() as i64, hi.floor() as i64);
+            let filled = |k: i64| {
+                let centre = (k as f64 + 0.5) / w;
+                centre < f64::from(seam.fill_below) || centre > f64::from(seam.fill_above)
+            };
+            for k in 0..width as i64 {
+                if k < first_full || k >= end_full {
+                    assert!(filled(k), "{output:?} on {width}: column {k} is outside the stage but not filled");
+                }
+            }
+            // The fully covered column a bilinear sample blends with the
+            // partly covered one is filled; the one after it is not.
+            assert!(filled(first_full) && filled(end_full - 1), "{output:?} on {width}");
+            assert!(!filled(first_full + 2) && !filled(end_full - 3), "{output:?} on {width}");
+            // Each probe's bilinear footprint lies on fully covered texels.
+            let left = (f64::from(seam.probe_lo) * w - 0.5).floor() as i64;
+            let right = (f64::from(seam.probe_hi) * w - 0.5).floor() as i64 + 1;
+            assert!(left >= first_full && right < end_full, "{output:?} on {width}: {left}..={right}");
+        }
+        assert_eq!(stage_seam([2560, 1440], 2560), StageSeam::default());
+        assert_eq!(stage_seam([3440, 1440], 0), StageSeam::default());
+    }
+
+    #[test]
     fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
         let native = Some((5120, 1440));
         assert!(maps_interface(true, false, native, [5120, 1440]));
@@ -621,6 +769,7 @@ mod tests {
     fn the_plane_pass_shaders_compile_with_the_side_bar_mapping() {
         use windows::core::s;
         assert!(SOURCE.contains("bar_u_scale"));
+        assert!(SOURCE.contains("float4 seam"));
         assert!(!crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap().is_empty());
         assert!(!crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap().is_empty());
     }
