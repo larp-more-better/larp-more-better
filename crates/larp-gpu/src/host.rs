@@ -12933,6 +12933,7 @@ impl Host {
         }
         crate::sparse::send(self);
         crate::poolheap::send(self);
+        crate::hairtiled::send_maps(self);
         self.copies_behind_tiles();
         if !self.pieces_inline(number, queue, &copies) {
             self.copy_send(number, &copies);
@@ -17412,6 +17413,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         stages.to(crate::submitzones::Place::SmallSend);
         crate::poolheap::send(self);
+        crate::hairtiled::send_maps(self);
         self.flush_slab_zeros(this_submission);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission, queue);
@@ -17431,6 +17433,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::poolheap::send(self);
+        crate::hairtiled::send(self);
     }
 
     #[inline(never)]
@@ -27649,6 +27652,42 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// Creates a D3D12 reserved UAV buffer using Enhanced Barriers (`UNDEFINED`
+    /// initial layout) for demand-committed tiled backing (`crate::hairtiled`).
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain reserved buffer creation on a live device.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
                 None
             }
         }

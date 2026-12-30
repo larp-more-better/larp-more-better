@@ -46,6 +46,7 @@ mod drivercache;
 mod ownedslab;
 mod ramtrim;
 mod bufahead;
+pub mod hairtiled;
 mod sparse;
 pub mod cardmem;
 pub mod char_graph;

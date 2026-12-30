@@ -83,6 +83,7 @@ enum Owner {
     Direct(Arc<DirectLease>),
     Grid(Box<Lines>),
     Mapped,
+    HairTiled { _handle: crate::hairtiled::HairTiledHandle },
 }
 
 /// Immutable binding. The resource is released before the backing owner.
@@ -1767,6 +1768,12 @@ pub(crate) fn live_counts() -> [u64; 2] {
 }
 
 impl Shadow {
+    /// VRAM bytes accounted to this shadow (0 for `HairTiled`, whose backing 2 MiB
+    /// chunk heaps are tracked directly by `hostmem::heap`).
+    fn vram_bytes(&self) -> u64 {
+        if matches!(self.owner, Owner::HairTiled { .. }) { 0 } else { self.capacity }
+    }
+
     fn account(&self, add: bool) {
         let change = |counter: &AtomicU64, amount| {
             if add {
@@ -1775,9 +1782,10 @@ impl Shadow {
                 counter.fetch_sub(amount, Ordering::Relaxed);
             }
         };
+        let bytes = self.vram_bytes();
         let live = |stats: &[AtomicU64]| {
             change(&stats[0], 1);
-            change(&stats[1], self.capacity);
+            change(&stats[1], bytes);
         };
         match self.contents {
             Contents::Owned | Contents::Taken(_) => {
@@ -2521,6 +2529,10 @@ impl Shadow {
             let pool = if matches!(contents, Contents::Uploaded(_)) { PoolKind::Uploaded } else { PoolKind::Owned };
             let (buffer, owner) = if let Some(buffer) = pooled {
                 (buffer, Owner::Resource)
+            } else if matches!(contents, Contents::Taken(None))
+                && let Some((buffer, _handle)) = crate::hairtiled::try_alloc(start, len)
+            {
+                (buffer, Owner::HairTiled { _handle })
             } else if let Some((buffer, charge)) = crate::ownedslab::buffer(size, pool) {
                 (buffer, charge.map_or(Owner::Resource, |_charge| Owner::Placed { _charge }))
             } else {

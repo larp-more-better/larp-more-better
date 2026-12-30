@@ -1266,6 +1266,8 @@ fn engine(
     let p = field!(pieces);
     init!(pieces::AT, pieces::At { p, base });
     larp_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
+    // SAFETY: mapped image is live for `image_size` bytes.
+    unsafe { larp_hle::hairtiled::register_if_matched(hash, base, image_size) };
     larp_hle::rootsize::hooked();
     pieces::wcheap_hooked(true);
     larp_hle::wcheap::borrowed_releases_seen();

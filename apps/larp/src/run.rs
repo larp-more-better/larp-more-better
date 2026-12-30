@@ -465,6 +465,8 @@ pub fn run(
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // SAFETY: mapped image is live for `size_of_image` bytes.
+    unsafe { larp_hle::hairtiled::register_if_matched(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());

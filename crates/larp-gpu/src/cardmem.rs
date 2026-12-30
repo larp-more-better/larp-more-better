@@ -1665,6 +1665,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     } else {
         String::new()
     };
+    let hair_tiled = crate::hairtiled::summary_line();
     let heaps = crate::texheap::blocks().zip(crate::texheap::empty_since_line()).map_or(
         String::new(),
         |([blocks, pooled, all, spare], [most, ceiling, oldest])| {
@@ -1682,7 +1683,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     );
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}{owned_slabs}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{owned_slabs}{hair_tiled}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} reused existing heaps without a budget check, {} reused allocation requirements, {} on 4 KiB, {} MB less than at 64 KiB; \
          the growth ledger ({:?}): {} MB held, {} MB held and asked, {} growths refused, {} admitted past the target ({} MB), {} reliefs",
