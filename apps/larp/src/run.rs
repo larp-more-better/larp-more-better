@@ -433,6 +433,12 @@ pub fn run(
     }
     drop(original);
     larp_loader::report_crashes();
+    let kind_lookup_off = std::env::var("LARP_KIND_LOOKUP_GUARD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if !kind_lookup_off && larp_loader::enable_kind_lookup_guard(&hash, image.base()) {
+        tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
