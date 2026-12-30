@@ -830,10 +830,21 @@ pub(crate) fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
 
 /// Ultra Performance has a fixed DLSS input extent. Snapping it to the tile
 /// grid turns 640x360 into 640x368 at 1080p and NGX rejects the dispatch.
+///
+/// Ray Reconstruction's Performance extent is exactly half the output, and
+/// that is also the least render size it takes in that mode. The grid's
+/// nearest line can lie past it (4K: 1920x1088, 1080p: 960x544), and there
+/// Ray Reconstruction draws a full-width, blurred band about 100 pixels tall
+/// at the bottom of a 4K picture. Super Resolution keeps the grid: it shows
+/// no such band.
 fn size_for_mode(mode: u32, width: i32, height: i32, scale: f64) -> (i32, i32) {
     if matches!(mode, DLSS | DLSS_RR) && scale as f32 == 1.0 / 3.0 {
         let third = |side: i32| ((side + 1) / 3).max(1);
         return (third(width), third(height));
+    }
+    if mode == DLSS_RR && scale as f32 == 0.5 {
+        let half = |side: i32| ((side + 1) / 2).max(1);
+        return (half(width), half(height));
     }
     scaled_size(width, height, scale)
 }
@@ -2571,6 +2582,30 @@ mod tests {
             assert_eq!(size_for_mode(mode, 1920, 1080, 2.0 / 3.0), (1280, 720));
         }
         assert_eq!(size_for_mode(FSR, 1920, 1080, f64::from(scale)), (640, 368));
+    }
+
+    #[test]
+    fn ray_reconstruction_performance_renders_exactly_half_the_output() {
+        use super::{DLSS, DLSS_RR, FSR, UPSCALER_SHIFT, expected_render_for_asked, size_for_mode};
+        let half = 0.5f32;
+        let asked = (u64::from(DLSS_RR) << UPSCALER_SHIFT) | u64::from(half.to_bits());
+        // The grid would give 1920x1088 at 4K, past Ray Reconstruction's least
+        // Performance size of 1920x1080, and a blurred band at the bottom.
+        assert_eq!(expected_render_for_asked(asked, [3840, 2160]), Some([1920, 1080]));
+        for (output, render) in [
+            ((3840, 2160), (1920, 1080)),
+            ((1920, 1080), (960, 540)),
+            ((1920, 1200), (960, 600)),
+            ((2560, 1440), (1280, 720)),
+            ((3440, 1440), (1720, 720)),
+            ((7680, 4320), (3840, 2160)),
+        ] {
+            assert_eq!(size_for_mode(DLSS_RR, output.0, output.1, f64::from(half)), render, "{output:?}");
+        }
+        // Other scales and upscalers keep the grid.
+        assert_eq!(size_for_mode(DLSS_RR, 3840, 2160, 0.58), (2224, 1248));
+        assert_eq!(size_for_mode(DLSS, 3840, 2160, f64::from(half)), (1920, 1088));
+        assert_eq!(size_for_mode(FSR, 3840, 2160, f64::from(half)), (1920, 1088));
     }
 
     #[test]
