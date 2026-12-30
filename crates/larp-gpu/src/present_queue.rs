@@ -720,6 +720,322 @@ impl Present<'_> {
     }
 }
 
+/// Outcome of submitting a compute-queue command list via [`ComputeRunner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeRunOutcome {
+    Submitted,
+    NotSubmitted,
+    SignalFailed,
+}
+
+/// Parses `LARP_FG_QUEUE` (`1`/`on`/`true`/`normal` -> normal priority,
+/// `high` -> high priority, unset/`0`/`off`/`false`/`no` -> disabled).
+fn fg_queue_mode(value: Option<&str>) -> Option<bool> {
+    let raw = value?.trim();
+    if raw.eq_ignore_ascii_case("high") {
+        Some(true)
+    } else if raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("normal")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Creates the opt-in dedicated `COMPUTE` queue for AMD FSR frame generation
+/// when `LARP_FG_QUEUE=1|high` is set (default off).
+pub(crate) fn compute_queue_for_fg(device: &ID3D12Device) -> Option<ComputeRunner> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    let high = (*MODE.get_or_init(|| {
+        let value = std::env::var("LARP_FG_QUEUE").ok();
+        let mode = fg_queue_mode(value.as_deref());
+        if let Some(high) = mode {
+            tracing::info!(
+                priority = if high { "high" } else { "normal" },
+                "frame generation: dedicated COMPUTE queue active for FSR FG (LARP_FG_QUEUE)"
+            );
+        }
+        mode
+    }))?;
+    match ComputeRunner::new(device, high) {
+        Ok(runner) => Some(runner),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "frame generation: dedicated COMPUTE queue unavailable; keeping FSR FG on GRAPHICS"
+            );
+            None
+        }
+    }
+}
+
+/// Dedicated `COMPUTE` command queue runner for async FSR frame generation.
+///
+/// Orders itself behind `GRAPHICS` via [`ComputeRunner::behind`], exposes its
+/// completion fence so `PresentQueue` waits only for FG completion (never
+/// behind subsequent title draws), and fails closed with queue-local drain
+/// recovery if a post-execute `Signal()` fails or device removal (`u64::MAX`)
+/// is observed.
+pub(crate) struct ComputeRunner {
+    kind: D3D12_COMMAND_LIST_TYPE,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sent: u64,
+    drain_fence: ID3D12Fence,
+    drain_sent: u64,
+    quarantined: bool,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+    quarantined_lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    holds: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    quarantined_objects: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+// SAFETY: D3D12 queues, fences, allocators, and lists are safe to move between
+// threads when synchronized by `dlssfg::PRESENTING`.
+unsafe impl Send for ComputeRunner {}
+
+impl ComputeRunner {
+    pub(crate) fn new(device: &ID3D12Device, high: bool) -> windows::core::Result<Self> {
+        let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let priority = if high {
+            D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+        } else {
+            D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+        };
+        // SAFETY: plain D3D12 object creation.
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: kind,
+                Priority: priority,
+                ..Default::default()
+            })
+        }?;
+        Self::on_queue(device, queue, kind)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_direct_for_test(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+    ) -> windows::core::Result<Self> {
+        Self::on_queue(device, queue.clone(), D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    fn on_queue(
+        device: &ID3D12Device,
+        queue: ID3D12CommandQueue,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> windows::core::Result<Self> {
+        // SAFETY: plain D3D12 fence creation.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+        let drain_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+        Ok(Self {
+            kind,
+            queue,
+            fence,
+            sent: 0,
+            drain_fence,
+            drain_sent: 0,
+            quarantined: false,
+            lists: Vec::new(),
+            quarantined_lists: Vec::new(),
+            holds: Vec::new(),
+            quarantined_objects: Vec::new(),
+        })
+    }
+
+    pub(crate) fn fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    pub(crate) fn observe(&self) -> u64 {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.quarantined
+    }
+
+    pub(crate) fn reap(&mut self) -> DrainOutcome {
+        let done = self.observe();
+        if done == u64::MAX {
+            return DrainOutcome::DeviceRemoved;
+        }
+        self.holds.retain(|(v, _)| *v > done);
+        if done >= self.sent {
+            DrainOutcome::Drained
+        } else {
+            DrainOutcome::TimedOut
+        }
+    }
+
+    pub(crate) fn behind(&self, fence: &ID3D12Fence, value: u64) -> bool {
+        if self.quarantined {
+            return false;
+        }
+        if value == 0 {
+            return true;
+        }
+        // SAFETY: live queue and fence.
+        match unsafe { self.queue.Wait(fence, value) } {
+            Ok(()) => true,
+            Err(e) => {
+                crate::pacing::unpaced!(
+                    warn,
+                    error = %e,
+                    "frame generation: compute queue Wait behind graphics fence failed"
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        device: &ID3D12Device,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool,
+    ) -> ComputeRunOutcome {
+        if self.quarantined {
+            return ComputeRunOutcome::NotSubmitted;
+        }
+        let done = self.observe();
+        if done == u64::MAX {
+            return ComputeRunOutcome::NotSubmitted;
+        }
+        self.holds.retain(|(v, _)| *v > done);
+        let kind = self.kind;
+        let new = || {
+            // SAFETY: plain allocator/list creation.
+            let made = unsafe {
+                (|| -> windows::core::Result<(
+                    ID3D12CommandAllocator,
+                    ID3D12GraphicsCommandList,
+                    u64,
+                )> {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+                    let list: ID3D12GraphicsCommandList =
+                        device.CreateCommandList(0, kind, &allocator, None)?;
+                    list.Close()?;
+                    Ok((allocator, list, 0))
+                })()
+            };
+            made.inspect_err(|e| {
+                crate::pacing::unpaced!(warn, error = %e, "frame generation: compute list creation failed");
+            })
+            .ok()
+        };
+        let Some(index) = free_or_new(&mut self.lists, done, |l| &mut l.2, new) else {
+            return ComputeRunOutcome::NotSubmitted;
+        };
+        let (allocator, list, _) = &mut self.lists[index];
+        // SAFETY: idle list; cast BEFORE ExecuteCommandLists so any error occurs pre-submit.
+        let prepared: windows::core::Result<Option<ID3D12CommandList>> = unsafe {
+            (|| {
+                allocator.Reset()?;
+                list.Reset(&*allocator, None)?;
+                let submit = record(list);
+                list.Close()?;
+                if !submit {
+                    return Ok(None);
+                }
+                Ok(Some(list.cast()?))
+            })()
+        };
+        match prepared {
+            Ok(None) => ComputeRunOutcome::NotSubmitted,
+            Err(e) => {
+                crate::pacing::unpaced!(
+                    warn,
+                    error = %e,
+                    "frame generation: compute list failed before execute"
+                );
+                self.lists.swap_remove(index);
+                ComputeRunOutcome::NotSubmitted
+            }
+            Ok(Some(cmd)) => {
+                let next = self.sent + 1;
+                // SAFETY: closed, validated compute command list on owning queue.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(cmd)]) };
+                // SAFETY: monotonic signal behind the submitted list on owning queue.
+                match unsafe { self.queue.Signal(&self.fence, next) } {
+                    Ok(()) => {
+                        self.sent = next;
+                        self.lists[index].2 = next;
+                        ComputeRunOutcome::Submitted
+                    }
+                    Err(e) => {
+                        crate::pacing::unpaced!(
+                            warn,
+                            error = %e,
+                            "frame generation: compute queue fence signal failed after execute; quarantining list and leases until drain"
+                        );
+                        let (alloc, list, _) = self.lists.swap_remove(index);
+                        self.quarantined_lists.push((alloc, list));
+                        self.quarantined = true;
+                        ComputeRunOutcome::SignalFailed
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn hold(&mut self, outcome: ComputeRunOutcome, thing: Box<dyn std::any::Any + Send>) {
+        match outcome {
+            ComputeRunOutcome::Submitted => self.holds.push((self.sent, thing)),
+            ComputeRunOutcome::SignalFailed => self.quarantined_objects.push(thing),
+            ComputeRunOutcome::NotSubmitted => {}
+        }
+    }
+
+    pub(crate) fn drain(&mut self, until: std::time::Instant) -> DrainOutcome {
+        let mut done = self.observe();
+        while done != u64::MAX && done < self.sent && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            done = self.observe();
+        }
+        let own = classify_drain(true, done, self.sent);
+        let q_outcome = if self.quarantined {
+            // SAFETY: queue-local drain fence.
+            let init = unsafe { self.drain_fence.GetCompletedValue() };
+            if init == u64::MAX {
+                DrainOutcome::DeviceRemoved
+            } else {
+                let target = self.drain_sent + 1;
+                let signalled = unsafe { self.queue.Signal(&self.drain_fence, target) }.is_ok();
+                if signalled {
+                    self.drain_sent = target;
+                    let mut d = unsafe { self.drain_fence.GetCompletedValue() };
+                    while d != u64::MAX && d < target && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        d = unsafe { self.drain_fence.GetCompletedValue() };
+                    }
+                    classify_drain(true, d, target)
+                } else {
+                    classify_drain(false, unsafe { self.drain_fence.GetCompletedValue() }, target)
+                }
+            }
+        } else {
+            DrainOutcome::Drained
+        };
+        let outcome = own.combine(q_outcome);
+        if outcome == DrainOutcome::Drained {
+            self.holds.clear();
+            self.quarantined_lists.clear();
+            self.quarantined_objects.clear();
+            self.quarantined = false;
+        }
+        outcome
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +1142,19 @@ mod tests {
             DrainOutcome::TimedOut.combine(DrainOutcome::DeviceRemoved),
             DrainOutcome::DeviceRemoved
         );
+    }
+
+    #[test]
+    fn fg_queue_switch_defaults_off_and_parses_normal_and_high() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("garbage")] {
+            assert_eq!(fg_queue_mode(off), None, "{off:?}");
+        }
+        for normal in ["1", " 1 ", "on", "ON", "true", "normal"] {
+            assert_eq!(fg_queue_mode(Some(normal)), Some(false), "{normal}");
+        }
+        for high in ["high", " HIGH "] {
+            assert_eq!(fg_queue_mode(Some(high)), Some(true), "{high}");
+        }
     }
 
     #[test]

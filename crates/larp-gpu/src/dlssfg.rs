@@ -2213,6 +2213,8 @@ fn reuse_by(present: Instant, interval: Duration, step: Duration) -> Instant {
 struct Batch {
     pictures: Arc<Pictures>,
     eval: u64,
+    /// Dedicated compute-queue fence value when AMD FSR FG ran on `beside` (`0` otherwise).
+    eval_beside: u64,
     reflex_frame: u64,
     present: u64,
     last: u32,
@@ -2255,6 +2257,8 @@ struct Presenting {
     swap_chain: IDXGISwapChain3,
     /// Swap-chain-bound dedicated `PresentQueue` (`None` when swap chain is owned by `GRAPHICS`).
     present_queue: Option<Arc<crate::present_queue::PresentQueue>>,
+    /// Opt-in dedicated `COMPUTE` queue for AMD FSR frame generation (`LARP_FG_QUEUE=1|high`).
+    beside: Option<crate::present_queue::ComputeRunner>,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: ID3D12Fence,
@@ -2574,9 +2578,15 @@ impl Presenting {
         let graphics_drain_fence =
             unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let shown_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let beside = if present_queue.is_some() && !crate::present_queue::fallback_forced() {
+            crate::present_queue::compute_queue_for_fg(&host.device)
+        } else {
+            None
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             present_queue,
+            beside,
             window,
             fence,
             sent: 0,
@@ -2619,8 +2629,18 @@ impl Presenting {
         })
     }
 
+    fn rest(&self) -> D3D12_RESOURCE_STATES {
+        if self.beside.is_some() {
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON
+        } else {
+            PICTURE_REST
+        }
+    }
+
     fn is_quarantined(&self) -> bool {
-        self.quarantined_graphics || self.quarantined_present_queue
+        self.quarantined_graphics
+            || self.quarantined_present_queue
+            || self.beside.as_ref().is_some_and(|b| b.is_quarantined())
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -2630,7 +2650,13 @@ impl Presenting {
     /// submitted allocator/list is quarantined instead of reused and
     /// [`RunOutcome::SignalFailed`] is returned so callers quarantine input leases.
     #[inline(never)]
-    fn run(&mut self, host: &Host, after_shown: u64, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> RunOutcome {
+    fn run(
+        &mut self,
+        host: &Host,
+        after_shown: u64,
+        after_beside: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool,
+    ) -> RunOutcome {
         if self.is_quarantined() {
             return RunOutcome::NotSubmitted;
         }
@@ -2656,6 +2682,7 @@ impl Presenting {
         // an open list; the list is closed before it runs.
         let prepared = unsafe {
             let own = &mut self.lists[index];
+            let beside_fence = self.beside.as_ref().map(|b| b.fence());
             (|| -> windows::core::Result<bool> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
@@ -2663,6 +2690,11 @@ impl Presenting {
                 own.list.Close()?;
                 if submit && has_pq && after_shown != 0 {
                     host.with_queue(crate::queues::GRAPHICS, |g| g.Wait(&self.shown_fence, after_shown))?;
+                }
+                if submit && after_beside != 0
+                    && let Some(bf) = beside_fence
+                {
+                    host.with_queue(crate::queues::GRAPHICS, |g| g.Wait(bf, after_beside))?;
                 }
                 Ok(submit)
             })()
@@ -2706,6 +2738,11 @@ impl Presenting {
         if finished == u64::MAX || shown == u64::MAX {
             return None;
         }
+        if let Some(beside) = self.beside.as_mut()
+            && beside.reap() == crate::present_queue::DrainOutcome::DeviceRemoved
+        {
+            return None;
+        }
         self.retiring.retain(|(value, shown_value, _)| *value > finished || *shown_value > shown);
         Some((finished, shown))
     }
@@ -2714,6 +2751,7 @@ impl Presenting {
         &mut self,
         host: &Host,
         eval: u64,
+        eval_beside: u64,
         frame_id: u64,
         record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool,
     ) -> RunOutcome {
@@ -2744,6 +2782,7 @@ impl Presenting {
         };
         let queue = pq.queue();
         let next = self.shown_sent + 1;
+        let beside_fence = self.beside.as_ref().map(|b| b.fence().clone());
         let prepared = unsafe {
             let own = &mut self.shown_lists[index];
             (|| -> windows::core::Result<Option<ID3D12CommandList>> {
@@ -2755,7 +2794,12 @@ impl Presenting {
                     return Ok(None);
                 }
                 let cmd: ID3D12CommandList = own.list.cast()?;
-                if eval != 0 {
+                if eval_beside != 0 {
+                    let Some(bf) = beside_fence.as_ref() else {
+                        return Ok(None);
+                    };
+                    queue.Wait(bf, eval_beside)?;
+                } else if eval != 0 {
                     queue.Wait(&self.fence, eval)?;
                 }
                 Ok(Some(cmd))
@@ -2864,6 +2908,14 @@ impl Presenting {
                 if completed != u64::MAX && completed < batch.eval {
                     return Some(None);
                 }
+                if batch.eval_beside != 0
+                    && let Some(beside) = self.beside.as_ref()
+                {
+                    let beside_done = beside.observe();
+                    if beside_done != u64::MAX && beside_done < batch.eval_beside {
+                        return Some(None);
+                    }
+                }
                 *batch.made.insert(Instant::now())
             }
         };
@@ -2897,9 +2949,11 @@ impl Presenting {
     }
 
     fn copy_and_present(&mut self, host: &Host, slot: usize, shown: Shown) {
+        let picture_rest = self.rest();
         let Some(batch) = self.batches[slot].as_mut() else { return };
         let pictures = batch.pictures.clone();
-        let (eval, frame_id, present) = (batch.eval, reflex_frame_or_active(batch.reflex_frame), batch.present);
+        let (eval, eval_beside, frame_id, present) =
+            (batch.eval, batch.eval_beside, reflex_frame_or_active(batch.reflex_frame), batch.present);
         let warp_batch = batch.warp.take();
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -2981,7 +3035,7 @@ impl Presenting {
                         Shown::Kept => (None, 1.0),
                         Shown::Generated(i) => (Some(source), (i + 1) as f64 / (f64::from(batch.generated) + 1.0)),
                     };
-                    warp.record(host, list, fence, &pictures.kept, generated, &batch.copies.depth,
+                    warp.record(host, list, fence, &pictures.kept, generated, picture_rest, &batch.copies.depth,
                         &batch.motion, fraction, batch.depth_inverted, whole.then_some(&back))
                 });
                 if skip_paced_picture(shown, warp_batch.is_some(), warped.is_some()) {
@@ -3034,9 +3088,9 @@ impl Presenting {
             true
         };
         let run_outcome = if on_present_queue {
-            self.run_on_present_queue(host, eval, frame_id, &mut record)
+            self.run_on_present_queue(host, eval, eval_beside, frame_id, &mut record)
         } else {
-            self.run(host, 0, &mut record)
+            self.run(host, 0, 0, &mut record)
         };
         if let Some(pending) = ingame.take() {
             let sent = match run_outcome {
@@ -3184,15 +3238,18 @@ impl Presenting {
             DrainOutcome::Drained
         };
 
-        // 3. Drain PresentQueue using its own queue-local `idle` fence (covers
-        //    both normal queued presents and `quarantined_present_queue`).
+        // 3. Drain dedicated FSR compute queue (if active) and PresentQueue.
+        let beside_outcome = match self.beside.as_mut() {
+            Some(beside) => beside.drain(until),
+            None => DrainOutcome::Drained,
+        };
         let pq_outcome = match self.present_queue.as_deref() {
             Some(q) => q.idle(),
             None if self.quarantined_present_queue => DrainOutcome::TimedOut,
             None => DrainOutcome::Drained,
         };
 
-        let outcome = own_outcome.combine(gfx_outcome).combine(pq_outcome);
+        let outcome = own_outcome.combine(beside_outcome).combine(gfx_outcome).combine(pq_outcome);
         if outcome == DrainOutcome::Drained {
             self.retiring.clear();
             self.quarantined_lists.clear();
@@ -3228,8 +3285,9 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let rest = self.rest();
+        let kept = texture(&desc, rest)?;
+        let generated = (0..count).map(|_| texture(&desc, rest)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -4517,8 +4575,12 @@ fn present_frame(
     let mvf_submit_gen = SUBMITTED_GEN.load(Acquire);
     let mvf_present_seq = crate::qa_remote::present_seq().wrapping_add(1);
     let slot_read = p.batches[slot].as_ref().map_or(0, |b| b.read);
+    let slot_beside = p.batches[slot].as_ref().map_or(0, |b| b.eval_beside);
     let after_shown = slot_read.max(p.warp_read);
-    let run_outcome = p.run(host, after_shown, |list| {
+    let picture_rest = p.rest();
+    let has_beside = p.beside.is_some();
+    let mut deferred_fsr: Option<bool> = None;
+    let run_outcome = p.run(host, after_shown, slot_beside, |list| {
         if each != 0 && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().and_then(Result::ok);
@@ -4536,7 +4598,7 @@ fn present_frame(
                 unread.extend(from);
             }
             crate::barriers::record_textures_q(list, &read, false);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, picture_rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             if bundle.0 != 0 {
                 burst_copy = crate::bug_bundle::record_burst_copy(&host.device, list, &shown.texture);
@@ -4568,10 +4630,18 @@ fn present_frame(
                 ordinary_hudless
             };
             let ui_for_eval = if bare_used { None } else { opt_ui_plane };
-            if let Some(feature) = &feature {
+            let defer_fsr = has_beside
+                && !bare_used
+                && matches!(
+                    feature.as_deref().map(|f| &f.of),
+                    Some(Of::Fsr(context)) if context.library() == crate::ffx::Library::Amd
+                );
+            if defer_fsr {
+                deferred_fsr = Some(reset);
+            } else if let Some(feature) = &feature {
                 let to_write: Vec<_> = generated_slice
                     .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .map(|g| transition(g, picture_rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
                 if let Some(hudless) = hudless {
@@ -4683,7 +4753,7 @@ fn present_frame(
                 }
                 let to_show: Vec<_> = generated_slice
                     .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, picture_rest))
                     .collect();
                 list.ResourceBarrier(&to_show);
                 if let Some(ui_tex) = ui_for_eval {
@@ -4728,10 +4798,97 @@ fn present_frame(
                     Some(&mvf_in),
                 );
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, picture_rest)]);
         }
         true
     });
+    let mut eval_beside = 0u64;
+    if run_outcome.submitted()
+        && let Some(fsr_reset) = deferred_fsr
+        && let Some(Of::Fsr(context)) = feature.as_deref().map(|f| &f.of)
+    {
+        if let Some(beside) = p.beside.as_mut() {
+            if !beside.behind(&p.fence, p.sent) {
+                failure = Some("FSR compute queue could not wait for graphics copy".to_owned());
+            } else {
+                let common = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+                let [right, up, forward, position] = view.axes();
+                let frame = crate::fsrfg::Frame {
+                    swap_chain,
+                    depth: &inputs.copies.depth,
+                    vectors: &inputs.copies.vectors,
+                    picture: &pictures.kept,
+                    output: &generated_slice[0],
+                    size,
+                    format,
+                    render: inputs.render,
+                    jitter: inputs.jitter,
+                    vectors_scale: inputs.vectors_scale,
+                    planes: inputs.planes,
+                    fov: inputs.fov,
+                    frame_ms,
+                    reset: fsr_reset,
+                    position,
+                    up,
+                    right,
+                    forward,
+                    hudless: ordinary_hudless,
+                };
+                let beside_outcome = beside.run(&host.device, |list| {
+                    // SAFETY: `pictures.kept`, `generated_slice[0]`, and `ordinary_hudless`
+                    // rest in `COMMON`; `depth` and `vectors` rest in `NON_PIXEL_SHADER_RESOURCE`.
+                    unsafe {
+                        list.ResourceBarrier(&[
+                            transition(&pictures.kept, common, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            transition(&generated_slice[0], common, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        ]);
+                        if let Some(h) = ordinary_hudless {
+                            list.ResourceBarrier(&[transition(
+                                h,
+                                crate::hudless::COPY_REST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                    }
+                    failure = context.generate(list, &frame).err();
+                    unsafe {
+                        list.ResourceBarrier(&[
+                            transition(&generated_slice[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, common),
+                            transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, common),
+                        ]);
+                        if let Some(h) = ordinary_hudless {
+                            list.ResourceBarrier(&[transition(
+                                h,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                crate::hudless::COPY_REST,
+                            )]);
+                        }
+                    }
+                    true
+                });
+                beside.hold(
+                    beside_outcome,
+                    Box::new((
+                        pictures.clone(),
+                        inputs.copies.clone(),
+                        feature.clone(),
+                        hudless.clone(),
+                    )),
+                );
+                match beside_outcome {
+                    crate::present_queue::ComputeRunOutcome::Submitted => {
+                        eval_beside = beside.sent();
+                    }
+                    crate::present_queue::ComputeRunOutcome::NotSubmitted => {
+                        failure.get_or_insert_with(|| "FSR compute queue list did not submit".to_owned());
+                    }
+                    crate::present_queue::ComputeRunOutcome::SignalFailed => {
+                        failure.get_or_insert_with(|| "FSR compute queue fence signal failed".to_owned());
+                    }
+                }
+            }
+        }
+    }
     if run_outcome.submitted() {
         crate::mv_flicker::commit_direct_fence(mvf_ticket, p.fence.clone(), p.sent);
     } else {
@@ -4793,6 +4950,7 @@ fn present_frame(
         p.batches[slot] = Some(Batch {
             pictures: pictures.clone(),
             eval: p.sent,
+            eval_beside,
             reflex_frame: crate::reflex::active_present_frame(),
             present: title_frame,
             last: each,
