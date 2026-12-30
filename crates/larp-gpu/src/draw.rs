@@ -9051,7 +9051,24 @@ impl State {
             list.bump_indirect_epoch();
             c.clear();
         }
+        self.smooth_fog(list, p);
         self.local_dispatched += 1;
+    }
+
+    /// Right after one of the title's fog reconstruction dispatches: applies
+    /// opt-in depth-aware spatial smoothing (`fogsmooth`) without mutating shader keys.
+    fn smooth_fog(&mut self, list: &HostList, p: &HostPipeline) {
+        if crate::fogsmooth::enabled()
+            && let Some(moved) = p.stages.first().and_then(|s| crate::fogsmooth::moved_for(s.shader.hash.as_str()))
+            && let Some(bound) = crate::fogsmooth::resolve_bound(moved, |slot, dwords| {
+                let &Root::Table(base) = self.roots_ref(true).get(slot)? else { return None };
+                let handle = base.checked_add(dwords.checked_mul(4)?)?;
+                crate::descriptor::view(handle)
+            })
+            && crate::fogsmooth::smooth(list, bound)
+        {
+            self.after_foreign(list);
+        }
     }
 
     fn run_uber(&self, list: &HostList, p: Option<&HostPipeline>, compute: bool, command: impl Fn()) {
@@ -14765,6 +14782,7 @@ impl State {
                 list.bump_indirect_epoch();
                 c.clear();
             }
+            self.smooth_fog(list, p);
             self.local_dispatched += 1;
         } else {
             self.local_drawn += 1;

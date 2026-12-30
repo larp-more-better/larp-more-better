@@ -98,6 +98,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fogsmooth;
 mod fsrfg;
 pub mod xess;
 pub mod xefg;

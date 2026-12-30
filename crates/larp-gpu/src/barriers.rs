@@ -305,6 +305,23 @@ impl Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Whole-texture enhanced barrier helper for layer-internal compute passes.
+pub(crate) fn whole_transition(
+    resource: &ID3D12Resource,
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> Texture {
+    Texture {
+        sync,
+        access,
+        layout,
+        resource: resource.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
