@@ -34,6 +34,9 @@
 //! so the same description is passed with the first's type, and the camera's
 //! axes after them are not read.
 
+mod car;
+mod passes;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -79,6 +82,19 @@ struct CreateVersion {
     header: Header,
     version: u32,
 }
+
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_REGISTERDISTORTIONRESOURCE`.
+const DISTORTED_BETWEEN: u64 = 0x0002_0008;
+/// `FFX_API_RESOURCE_STATE_COMMON`.
+const STATE_COMMON: u32 = 1;
+
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct DistortedBetween {
+    header: Header,
+    field: Resource,
+}
+const _: () = assert!(size_of::<DistortedBetween>() == 64);
 
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
@@ -284,6 +300,9 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    flags: u32,
+    ours: passes::Ours,
+    car: std::sync::Mutex<Option<car::Car>>,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -369,8 +388,10 @@ impl Context {
         } else {
             Vec::new()
         };
+        let host = crate::host::host().ok_or("no host device")?;
         let mut handle: ffx::Context = std::ptr::null_mut();
         let mut result = ffx::ERROR;
+        let mut ours = passes::Ours::default();
         // FSR 3.1 fallback where the runtime's default pick (e.g. FSR 4) is refused.
         for pick in ffx::attempts(&offered, None) {
             let mut over = ffx::OverrideVersion {
@@ -392,7 +413,15 @@ impl Context {
             handle = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let mut make = || unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            if library == ffx::Library::Amd {
+                let (r, o) = passes::making(&host.device, flags & car::INVERTED != 0, passes::wanted(), make);
+                result = r;
+                ours = o;
+            } else {
+                result = make();
+                ours = passes::Ours::default();
+            }
             if result == OK && !handle.is_null() {
                 break;
             }
@@ -401,6 +430,17 @@ impl Context {
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
+        let car = if ours.car() {
+            match car::Car::new(&host.device) {
+                Ok(c) => Some(c),
+                Err(why) => {
+                    tracing::warn!("FSR FG car-fix mask disabled: {why}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -410,7 +450,18 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        Ok(Context {
+            library,
+            handle,
+            size,
+            max_render: render,
+            next: AtomicU64::new(0),
+            provider,
+            memory,
+            flags,
+            ours,
+            car: std::sync::Mutex::new(car),
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -435,8 +486,49 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let car_field = if self.ours.car() {
+            if let Some(host) = crate::host::host() {
+                let mut guard = self.car.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(car) = guard.as_mut() {
+                    let of = car::Of {
+                        depth: f.depth,
+                        motion: f.vectors,
+                        render: f.render,
+                        motion_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+                        flags: self.flags,
+                        angle: f.fov,
+                        reset: f.reset,
+                    };
+                    // SAFETY: live device and open command list; textures stay alive until list completes.
+                    match unsafe { car.find(&host.device, list, &of) } {
+                        Ok(tex) => Some(tex),
+                        Err(why) => {
+                            tracing::debug!("fgcar skipped frame: {why}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut distortion = self.ours.car().then(|| DistortedBetween {
+            header: Header::new(DISTORTED_BETWEEN),
+            field: car_field
+                .as_ref()
+                .map_or(Resource::NONE, |tex| ffx::resource(tex, STATE_COMMON)),
+        });
         let configure = Configure {
-            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            header: Header {
+                kind: ffx::CONFIGURE_FRAMEGENERATION,
+                next: distortion
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |d| (&raw mut d.header).cast()),
+            },
             swap_chain: f.swap_chain,
             present_callback: std::ptr::null(),
             present_callback_context: std::ptr::null_mut(),
@@ -558,5 +650,19 @@ mod tests {
         assert!(unfit_frame(size, max_render, size, [1920, 1080], [1920, 1080], [1920, 1080], size, size).is_some());
         assert!(unfit_frame(size, max_render, size, max_render, [1280, 720], max_render, size, size).is_some());
         assert!(unfit_frame(size, max_render, size, max_render, max_render, [1280, 720], size, size).is_some());
+    }
+
+    #[test]
+    fn fg_car_and_edge_passes_are_opt_in_by_default() {
+        assert!(!super::passes::Ours::default().car());
+        assert!(super::passes::Ours { hidden: true, mixed: true }.car());
+        assert!(!super::passes::Ours { hidden: true, mixed: false }.car());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn car_pipelines_create_on_hardware() {
+        let host = crate::host::host().expect("host D3D12 device unavailable");
+        let _car = super::car::Car::new(&host.device).expect("Car::new failed on hardware");
     }
 }
