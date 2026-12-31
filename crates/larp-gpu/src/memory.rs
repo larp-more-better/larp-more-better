@@ -79,6 +79,8 @@ struct Memory {
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    /// Idle copies named again, without a new descriptor.
+    reactivated: u64,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
@@ -275,6 +277,7 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
+            reactivated: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
@@ -294,7 +297,7 @@ impl Memory {
         let n = self.copy_number(page);
         if n != 0 {
             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
-                c_used(c, self.now);
+                c_used(&c.used, self.now, &mut self.reactivated);
             }
             return Ok(());
         }
@@ -399,7 +402,7 @@ impl Memory {
             }
         }
         if let Some(Some(c)) = self.copies.get(n) {
-            c_used(c, self.now);
+            c_used(&c.used, self.now, &mut self.reactivated);
         }
         Ok(())
     }
@@ -557,9 +560,12 @@ impl Memory {
     }
 }
 
-/// Notes copy `c` named in frame `now`.
-fn c_used(c: &Numbered, now: u64) {
-    c.used.set(c.used.get().max(now));
+/// Record a use without moving the last frame backwards.
+fn c_used(used: &std::cell::Cell<u64>, now: u64, reactivated: &mut u64) {
+    if used.get() + IDLE_FRAMES <= now {
+        *reactivated += 1;
+    }
+    used.set(used.get().max(now));
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
@@ -752,6 +758,28 @@ pub(crate) fn ready(
     let base = run.base;
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
+    visit(m, list, writes, |c, write| {
+        let (start, len) = c.span();
+        if !write {
+            c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+        } else if c.shadow.uploaded() {
+            // A buffer object the title made for the CPU to write and the
+            // GPU to read: that a program storing by address could reach
+            // its copy through the directory is not a write of it
+            // (counted).
+            crate::bufobj::directory_declared();
+        } else {
+            c.shadow.gpu_writes(list, start, len);
+        }
+    });
+    if first_read {
+        list.keep(&m.directory.0);
+        list.keep(&m.faults.0);
+    }
+    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+fn visit(m: &Memory, list: &HostList, writes: bool, mut operation: impl FnMut(&Numbered, bool)) {
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this
@@ -759,7 +787,7 @@ pub(crate) fn ready(
     // it has not brought up to date, or not declared written, would be read
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
+    // over again when a copy gets a number or becomes active again.
     // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
     // textures' and the others'.
     //
@@ -775,8 +803,9 @@ pub(crate) fn ready(
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
+    let revision = m.handed + m.reactivated;
     for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
+        if !wanted || !list.first_use(key(epoch, revision)) {
             continue;
         }
         let count = |w: usize, bytes: u64| {
@@ -787,35 +816,22 @@ pub(crate) fn ready(
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            let (start, len) = c.span();
+            // An idle visit must not consume the refresh or write key.
             if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+                if each == 2 && list.first_use(key(4, c.id)) {
+                    count(W_IDLE, c.span().1);
                 }
                 continue;
             }
-            if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
+            if !list.first_use(key(each, c.id)) {
+                continue;
             }
+            if each == 2 {
+                count(W_REFRESHED, c.span().1);
+            }
+            operation(c, each == 3);
         }
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
-    }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }
 
 #[cfg(test)]
@@ -848,5 +864,91 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn only_reactivation_invalidates_a_scan() {
+        let used = std::cell::Cell::new(0);
+        let mut revision = 1;
+        c_used(&used, IDLE_FRAMES - 1, &mut revision);
+        assert_eq!(revision, 1);
+        let now = 2 * IDLE_FRAMES - 1;
+        c_used(&used, now, &mut revision);
+        assert_eq!(revision, 2);
+        c_used(&used, now, &mut revision);
+        c_used(&used, now - 1, &mut revision);
+        assert_eq!((revision, used.get()), (2, now));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 hardware device with enhanced barriers"]
+    fn reactivated_page_records_both_operations_on_the_same_list() {
+        use std::cell::Cell;
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Dxgi::*;
+        let host = host().expect("D3D12 device");
+        // SAFETY: query the adapter used by this device.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            assert_eq!(adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        }
+        let Some((_, shadow)) = crate::shadow::copy_memo_precedence_tests::fed_heap() else {
+            panic!("fed_heap requires a D3D12 device");
+        };
+        let mut m = Memory::new().unwrap();
+        // Use a synthetic directory page independent of the host allocation address.
+        m.handed = 1;
+        m.copies.push(Some(Numbered {
+            shadow,
+            _piece_pin: None,
+            id: 1,
+            used: Cell::new(0),
+            pages: vec![1],
+            section: None,
+        }));
+        m.fill(1, 1, 0);
+        let (input, data) = host.upload_buffer(Pool::Bind, 8).unwrap();
+        let expected = [17u32, 23];
+        // SAFETY: two mapped words, kept alive until execution completes.
+        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), data.cast(), 2) };
+        for (now, extra) in [(IDLE_FRAMES - 1, false), (IDLE_FRAMES, false), (IDLE_FRAMES, true)] {
+            let output = host.read_back_buffer(Pool::ReadBack, 8).unwrap();
+            m.copies[0].as_ref().unwrap().used.set(0);
+            m.now = now;
+            let list = host.new_list().unwrap();
+            let calls = Cell::new([0, 0]);
+            // Record a distinct marker for each operation the scan schedules.
+            let mut record = |_: &Numbered, write: bool| {
+                let mut counts = calls.get();
+                counts[write as usize] += 1;
+                calls.set(counts);
+                let at = u64::from(write) * 4;
+                // SAFETY: each marker occupies one word in both buffers.
+                unsafe { list.list().CopyBufferRegion(&output, at, &input, at, 4) };
+            };
+            visit(&m, &list, true, &mut record);
+            assert_eq!(calls.get(), if now < IDLE_FRAMES { [1, 1] } else { [0, 0] });
+            m.map(PAGE).unwrap();
+            if extra {
+                m.handed += 1;
+            }
+            visit(&m, &list, false, &mut record);
+            assert_eq!(calls.get(), if now < IDLE_FRAMES { [1, 1] } else { [1, 0] });
+            visit(&m, &list, true, &mut record);
+            visit(&m, &list, true, &mut record);
+            list.close();
+            host.execute(&[&list]);
+            assert_eq!(calls.get(), [1, 1], "frame {now}, extra handout {extra}");
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: the synchronous submission has finished writing both words.
+            unsafe {
+                output.Map(0, None, Some(&mut ptr)).unwrap();
+                let actual = ptr.cast::<[u32; 2]>().read_unaligned();
+                output.Unmap(0, None);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
