@@ -520,6 +520,7 @@ fn every_control_keeps_to_the_page_margins_and_a_usable_size() -> Result<()> {
         Page::Saves,
         Page::Snapshots,
         Page::Achievements,
+        Page::Servers,
         Page::Setup(1),
         Page::Setup(2),
         Page::Setup(3),

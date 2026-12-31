@@ -4,7 +4,7 @@ use paint::tab_rects;
 
 const SIZES: [(u32, u32); 2] = [(1280, 800), (1024, 680)];
 const BROKEN: &[u8] = b"[graphics\nvignette = = nope\n";
-const HEADER_PAGES: [Page; 14] = [
+const HEADER_PAGES: [Page; 15] = [
     Page::Home,
     Page::Graphics,
     Page::Display,
@@ -15,6 +15,7 @@ const HEADER_PAGES: [Page; 14] = [
     Page::Mods,
     Page::Tools,
     Page::Achievements,
+    Page::Servers,
     Page::Shader,
     Page::Saves,
     Page::Snapshots,
@@ -146,6 +147,7 @@ fn open_page(a: &mut AppState, page: Page) {
             is_zip: false,
         })
         .collect();
+    a.show_servers(Ok(servers_tests::servers(30)));
     a.backups = (0..4).map(|n| a.root.join(format!("backup{n}"))).collect();
     a.snapshots = (0..20)
         .map(|n| store::SnapshotInfo {

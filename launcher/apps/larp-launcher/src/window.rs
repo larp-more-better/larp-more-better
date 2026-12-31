@@ -1059,6 +1059,10 @@ fn handle(a: &mut AppState, hwnd: HWND, effect: Result<Action>) -> Option<Action
             Action::Draft(url) => {
                 shell_open(hwnd, &HSTRING::from(url), "Could not open your browser")?
             }
+            Action::JoinServer(link) => {
+                shell_open(hwnd, &HSTRING::from(link), "Could not open AmericasM")?;
+                a.toast("Opening AmericasM…".into(), None);
+            }
             Action::Copy(text) => {
                 copy_text(hwnd, &text).context("Could not copy to the clipboard")?;
                 a.toast("Copied to the clipboard".into(), None);

@@ -43,6 +43,7 @@ mod native_setup_backend;
 pub(crate) mod native_setup_view;
 mod paint;
 mod rows;
+mod servers_view;
 pub mod smoke;
 #[cfg(test)]
 mod tests;
@@ -164,6 +165,8 @@ const MOD_ITEM_BASE: u32 = 0x0100_0000;
 const MOD_ITEM_END: u32 = 0x0200_0000;
 const MOD_CONFLICT_FIX: u32 = 0x0200_0000;
 const MOD_CONFLICT_END: u32 = 0x0300_0000;
+const SERVER_ITEM_BASE: u32 = 0x0300_0000;
+const SERVER_ITEM_END: u32 = SERVER_ITEM_BASE + core::servers::LIST_MAX as u32;
 const MOD_DIR_SCRIPTS: u32 = 1900;
 const MOD_DIR_PLUGINS: u32 = 1901;
 const MOD_DIR_STREAM: u32 = 1902;
@@ -219,6 +222,10 @@ const QUAR_DISMISS: u32 = 2092;
 const ADVANCED_TOGGLE: u32 = 2093;
 const PRESET_UNDO: u32 = 2094;
 const PRESET_KEEP: u32 = 2095;
+const SERVERS: u32 = 2096;
+const SERVERS_REFRESH: u32 = 2097;
+const SERVER_JOIN: u32 = 2098;
+const AMERICASM_SITE: u32 = 2099;
 const ACH_ITEM_BASE: u32 = 2100;
 const CHOICE: u32 = 2700;
 const TEMPLATE: u32 = 3000;
@@ -235,6 +242,7 @@ pub(crate) enum Page {
     Mods,
     Tools,
     Achievements,
+    Servers,
     Shader,
     Saves,
     Snapshots,
@@ -247,7 +255,7 @@ pub(crate) enum Page {
 impl Page {
     fn tab(self) -> Option<usize> {
         match self {
-            Self::Achievements => Self::Home.tab(),
+            Self::Achievements | Self::Servers => Self::Home.tab(),
             Self::Shader | Self::Saves | Self::Snapshots => Self::Tools.tab(),
             page => PAGES.iter().position(|candidate| *candidate == page),
         }
@@ -265,6 +273,9 @@ impl Page {
     }
     fn list(self) -> bool {
         self.section().is_some()
+    }
+    fn searchable(self) -> bool {
+        self.list() || self == Self::Servers
     }
 }
 fn select_streamline(doc: &mut LmbDoc) {
@@ -307,6 +318,7 @@ pub enum Action {
     Reveal(PathBuf),
     Open(PathBuf),
     Draft(String),
+    JoinServer(String),
     Copy(String),
     DeveloperMode,
     PagefileSettings,
@@ -522,6 +534,7 @@ pub struct AppState {
     achievements: achievements::AchievementsSnapshot,
     ach_filter: AchievementFilter,
     ach_selected: usize,
+    servers: servers_view::Servers,
     developer_mode: Option<bool>,
     confirm: Option<PendingConfirm>,
     banner_page: usize,
@@ -801,6 +814,7 @@ impl AppState {
             achievements: achievements::AchievementsSnapshot::default(),
             ach_filter: AchievementFilter::All,
             ach_selected: 0,
+            servers: Default::default(),
             developer_mode: developer_mode(),
             confirm: None,
             banner_page: 0,
@@ -1418,6 +1432,9 @@ impl AppState {
         if matches!(self.page, Page::Home | Page::Tools | Page::Achievements) {
             self.refresh_achievements();
         }
+        if self.page == Page::Servers {
+            self.check_americasm();
+        }
     }
     pub fn check_game_owner(&mut self) -> bool {
         self.refresh_game_owner(launch::check_game_processes)
@@ -1948,6 +1965,8 @@ impl AppState {
             }
             NEXT => self.page != Page::Setup(1) || self.game.is_some(),
             UPDATE_CHECK => self.update_job.is_none(),
+            SERVERS_REFRESH => !self.servers.loading(),
+            SERVER_JOIN => self.can_join_server(),
             STEAM if self.page == Page::Setup(3) => true,
             STEAM => self.writable() && idle && !self.steam.is_empty(),
             HOME_MODS_PILL => {
@@ -2001,6 +2020,9 @@ impl AppState {
                     .is_some_and(|row| matches!(row.kind, Kind::Text))
     }
     fn first_row(&self) -> u32 {
+        if self.page == Page::Servers {
+            return self.server_ids().first().copied().unwrap_or(SERVERS_REFRESH);
+        }
         self.items()
             .iter()
             .find_map(|item| match item {
@@ -2060,6 +2082,10 @@ impl AppState {
                 self.refresh_mods();
                 self.refresh_achievements();
                 ACH_FILTER_BASE
+            }
+            Page::Servers => {
+                self.open_servers();
+                self.first_row()
             }
             Page::Shader => {
                 self.refresh_cache_size();
@@ -2147,6 +2173,7 @@ impl AppState {
             self.start_health();
         }
         self.poll_catalog_carry();
+        self.poll_servers();
         if self.health_job.as_ref().is_some_and(|j| j.is_finished()) {
             match self.health_job.take().unwrap().join() {
                 Ok(Ok(report)) => self.health = Some(report),
@@ -3390,6 +3417,10 @@ impl AppState {
         match id {
             NAV..=28 => self.goto(PAGES[(id - NAV) as usize]),
             HOME_ACHIEVEMENTS_PILL | TOOLS_ACHIEVEMENTS => self.goto(Achievements),
+            SERVERS => self.goto(Servers),
+            SERVERS_REFRESH..=AMERICASM_SITE | SERVER_ITEM_BASE..SERVER_ITEM_END => {
+                return self.activate_server(id);
+            }
             ACH_FILTER_BASE..=2012 => {
                 let idx = (id - ACH_FILTER_BASE) as usize;
                 if let Some(&filter) = AchievementFilter::ALL.get(idx) {
@@ -4319,6 +4350,7 @@ impl AppState {
             || self.pending.is_some()
             || self.health_job.is_some()
             || self.update_job.is_some()
+            || self.servers.loading()
             || self.launch.is_some()
             || self.cleanup.pending()
             || self.confirm.is_some()
@@ -4393,7 +4425,7 @@ impl AppState {
         }
     }
     pub(crate) fn wheel(&mut self, notches: f32) {
-        if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements) {
+        if self.page.list() || matches!(self.page, Page::Mods | Page::Achievements | Page::Servers) {
             self.scroll = (self.scroll - notches * 132.).clamp(0., self.scroll_max);
         } else if self.page == Page::Snapshots {
             if notches < 0. && self.offset + PAGE_SIZE < self.snapshots.len() {
@@ -4411,6 +4443,7 @@ impl AppState {
                 .take(256)
                 .map(|idx| ACH_ITEM_BASE + idx as u32)
                 .collect(),
+            Page::Servers => self.server_ids(),
             Page::Mods => {
                 let slot = if (MOD_ITEM_BASE..MOD_ITEM_END).contains(&self.focus) {
                     (self.focus - MOD_ITEM_BASE) % 4
@@ -4453,6 +4486,7 @@ impl AppState {
     }
     fn focus_list_item(&mut self, id: u32) {
         match id {
+            SERVER_ITEM_BASE..SERVER_ITEM_END => self.select_server(id),
             ACH_ITEM_BASE..CHOICE => self.ach_selected = (id - ACH_ITEM_BASE) as usize,
             MOD_ITEM_BASE..MOD_ITEM_END => {
                 if let Some(index) = self.mod_index(id) {
@@ -4668,7 +4702,7 @@ impl AppState {
                         Page::Setup(_) | Page::NativeSetup | Page::Launching | Page::Crash
                     )
                 {
-                    if !self.page.list() {
+                    if !self.page.searchable() {
                         self.goto(Page::Graphics);
                     }
                     self.commit_edits(false)?;
@@ -4685,7 +4719,7 @@ impl AppState {
                     if c.is_ascii_digit() && s.len() < 10 {
                         s.push(c);
                     }
-                } else if self.page.list() && self.launch.is_none() {
+                } else if self.page.searchable() && self.launch.is_none() {
                     if self.search_focused {
                         if !c.is_control() && self.settings_search.chars().count() < 64 {
                             self.settings_search.push(c);
@@ -4794,7 +4828,7 @@ impl AppState {
                 self.reveal = true;
                 return Ok(Action::None);
             }
-            if self.page.list() && !self.settings_search.is_empty() {
+            if self.page.searchable() && !self.settings_search.is_empty() {
                 self.settings_search.clear();
                 self.scroll = 0.;
                 self.focus = self.first_row();

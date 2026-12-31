@@ -6,6 +6,8 @@ mod feedback_tests;
 mod polish_tests;
 #[path = "safety_tests.rs"]
 mod safety_tests;
+#[path = "servers_tests.rs"]
+mod servers_tests;
 
 use super::*;
 use larp_launcher::{native_preflight as probe, native_setup as setup};
