@@ -482,6 +482,9 @@ pub fn run(
     drop(original);
     larp_gpu::pieces::arm_eviction();
     larp_loader::report_crashes();
+    if larp_loader::enable_script_null_guard(&rva_hash_hex, image.base()) {
+        tracing::info!("script null guard on (LARP_SCRIPT_NULL=0 disables)");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();

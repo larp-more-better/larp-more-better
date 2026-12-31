@@ -416,6 +416,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: as above; recovers script-interpreter null dereferences when enabled.
+    if unsafe { crate::script_null::recover(&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
