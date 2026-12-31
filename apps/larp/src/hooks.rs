@@ -5,6 +5,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+const WATCHDOG_BUILD: &str = RETAIL_BUILD;
+
+mod node_lock;
+mod node_wait;
 mod tupdate_hle;
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -18,6 +22,8 @@ static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Installs the native fence wait on the supported retail build.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    node_wait::install(blake3_hex, base);
+    node_lock::install(blake3_hex, base);
     if !larp_hle::opt_fence_wait() {
         return;
     }
