@@ -5880,6 +5880,10 @@ public:
     // larp: deletes the block that has been empty the longest, never below the minimum block
     // count. False if it deleted none.
     bool ReleaseOldestEmptyBlock();
+    // larp: background refill helpers (`LARP_MEMORY_AHEAD`).
+    bool LarpShortLocked() const;
+    bool LarpShort();
+    HRESULT LarpReserve();
 
 private:
     // larp: the index of the empty block that has been empty the longest, SIZE_MAX if none.
@@ -9232,6 +9236,72 @@ HRESULT BlockVector::CreateBlock(
 
     return hr;
 }
+
+bool BlockVector::LarpShortLocked() const
+{
+    if (m_Blocks.empty() || m_Blocks.size() >= m_MaxBlockCount)
+    {
+        return false;
+    }
+    for (size_t i = m_Blocks.size(); i--; )
+    {
+        if (m_Blocks[i]->m_pMetadata->GetSumFreeSize() >= m_PreferredBlockSize / 2)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool BlockVector::LarpShort()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    return LarpShortLocked();
+}
+
+HRESULT BlockVector::LarpReserve()
+{
+    UINT id;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!LarpShortLocked())
+        {
+            return S_FALSE;
+        }
+        id = m_NextBlockId++;
+    }
+    NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
+        m_hAllocator,
+        this,
+        m_HeapProps,
+        m_HeapFlags,
+        m_PreferredBlockSize,
+        id);
+    HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+    if (FAILED(hr))
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return hr;
+    }
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    bool publish = false;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (LarpShortLocked())
+        {
+            m_Blocks.push_back(pBlock);
+            ++m_EmptyBlockCount;
+            pBlock->m_EmptySinceMs = GetTickCount64();
+            publish = true;
+        }
+    }
+    if (!publish)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return S_FALSE;
+    }
+    return S_OK;
+}
 #endif // _D3D12MA_BLOCK_VECTOR_FUNCTIONS
 
 #ifndef _D3D12MA_DEFRAGMENTATION_CONTEXT_PIMPL_FUNCTIONS
@@ -10309,6 +10379,17 @@ BOOL Pool::GetOldestEmptySince(UINT64* pSinceMs)
 BOOL Pool::ReleaseOldestEmptyBlock()
 {
     return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock();
+}
+
+UINT64 Pool::LarpShortSize()
+{
+    BlockVector* const blocks = m_Pimpl->GetBlockVector();
+    return blocks->LarpShort() ? blocks->GetPreferredBlockSize() : 0;
+}
+
+HRESULT Pool::LarpReserve()
+{
+    return m_Pimpl->GetBlockVector()->LarpReserve();
 }
 
 HRESULT Pool::AllocateDenser(

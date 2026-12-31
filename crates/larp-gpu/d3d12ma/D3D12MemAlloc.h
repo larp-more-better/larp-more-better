@@ -1048,6 +1048,14 @@ public:
     the pool's minimum block count. FALSE if it released none. */
     BOOL ReleaseOldestEmptyBlock();
 
+    /** \brief larp: returns preferred block size if this pool is active, below max blocks, and
+    no block has at least half a block free; 0 otherwise (`LARP_MEMORY_AHEAD`). */
+    UINT64 LarpShortSize();
+
+    /** \brief larp: allocates a reserve block off the pool write lock and publishes it only if
+    still short on write-lock recheck (`S_OK` published, `S_FALSE` skipped). */
+    HRESULT LarpReserve();
+
     HRESULT AllocateDenser(
         const ALLOCATION_DESC* pAllocDesc,
         const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,

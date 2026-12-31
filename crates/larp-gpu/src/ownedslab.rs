@@ -371,6 +371,50 @@ impl<H: Clone> ReuseSlabs<H> {
         });
         place(heaps)
     }
+
+    /// Pre-allocates a reserve heap for `pool` off-lock when it is active and no
+    /// heap is at least half free. Rechecks pool demand under the lock before
+    /// publishing so concurrent foreground returns never leave a second empty
+    /// heap behind (unpublished `Book` rolls back `reserved` on drop).
+    fn refill(
+        &self,
+        pool: PoolKind,
+        capacity: u64,
+        allow: impl FnOnce(u64) -> bool,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> bool {
+        let short = |heaps: &[ReuseHeap<H>]| {
+            !heaps.is_empty() && heaps.iter().all(|h| h.free_bytes < capacity / 2)
+        };
+        let is_short = short(&self.pools.lock().unwrap_or_else(|e| e.into_inner())[pool as usize]);
+        if !is_short || !allow(capacity) {
+            return false;
+        }
+        self.counts.reserved.fetch_add(capacity, Relaxed);
+        let mut book = Book { counts: self.counts, capacity, published: false };
+        let Some(heap) = make(capacity) else { return false };
+        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let heaps = &mut pools[pool as usize];
+        if !short(heaps) {
+            drop(pools);
+            drop(heap);
+            return false;
+        }
+        self.counts.kept.fetch_add(capacity, Relaxed);
+        book.published = true;
+        heaps.push(ReuseHeap {
+            id: crate::host::fresh_id(),
+            heap,
+            size: capacity,
+            zeroed_hwm: 0,
+            free: FreeRuns::default(),
+            live_bytes: 0,
+            free_bytes: capacity,
+            empty_since: Some(crate::host::moment()),
+            _book: book,
+        });
+        true
+    }
 }
 
 /// Moved into the COM `SlotTag` on successful placement. Failed resource
@@ -657,7 +701,24 @@ pub(crate) fn buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Optio
         (buffer, Some(placed))
     };
     crate::host::note_buffer("unordered access", &buffer, size);
+    crate::ahead::nudge();
     Some((buffer, charge))
+}
+
+/// Pre-allocates the next reusable copy-slab heap on `crate::ahead`'s worker
+/// while valid VRAM telemetry is under target.
+pub(crate) fn reserve() {
+    if !enabled() || !reuse_enabled() || !crate::ahead::room() {
+        return;
+    }
+    let capacity = reuse_capacity(crate::cardmem::tight_budget());
+    let tex_block = crate::texheap::block_size();
+    let allow = |cap: u64| crate::ahead::room() && crate::cardmem::may_grow(cap.saturating_add(tex_block));
+    for pool in [PoolKind::Owned, PoolKind::Uploaded] {
+        if REUSE_SLABS.refill(pool, capacity, allow, make) {
+            crate::ahead::made(1);
+        }
+    }
 }
 
 fn make(capacity: u64) -> Option<ID3D12Heap> {
@@ -1110,5 +1171,46 @@ mod tests {
             }
         });
         assert_eq!(slabs.counts.live.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn refill_discards_unpublished_heap_when_slot_returns_during_make() {
+        let slabs = reusable(|| false);
+        let cap = 4 * ALIGN;
+        // 3 * ALIGN live -> 1 * ALIGN free (< cap / 2): pool is short.
+        let live = slabs
+            .allocate(PoolKind::Owned, 3 * ALIGN, cap, true, |_| true, |_| Some(1))
+            .unwrap();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new(std::sync::Barrier::new(2));
+        let entered_w = entered.clone();
+        let proceed_w = proceed.clone();
+        let worker = std::thread::spawn(move || {
+            slabs.refill(PoolKind::Owned, cap, |_| true, move |_| {
+                entered_w.wait();
+                proceed_w.wait();
+                Some(2)
+            })
+        });
+        entered.wait();
+        // Return the sole live slot while `make` runs so the pool is no longer short.
+        drop(live);
+        proceed.wait();
+        assert!(!worker.join().unwrap(), "stale refill must not publish a second empty heap");
+        assert_eq!(slabs.counts.reserved.load(Relaxed), cap);
+        assert_eq!(slabs.counts.kept.load(Relaxed), cap);
+        assert_eq!(slabs.counts.live.load(Relaxed), 0);
+
+        // Control: with live demand still present, refill publishes one spare heap.
+        let live2 = slabs
+            .allocate(PoolKind::Owned, 3 * ALIGN, cap, true, |_| true, |_| unreachable!())
+            .unwrap();
+        assert!(slabs.refill(PoolKind::Owned, cap, |_| true, |_| Some(3)));
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 2 * cap);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 2 * cap);
+        assert!(!slabs.refill(PoolKind::Owned, cap, |_| true, |_| unreachable!()));
+        drop(live2);
+        slabs.sweep(|_| true);
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
     }
 }

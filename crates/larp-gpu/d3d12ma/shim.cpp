@@ -637,3 +637,19 @@ extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64
     }
     return released;
 }
+
+extern "C" UINT64 larp_d3d12ma_short(Heaps* heaps, int kind, int tier) {
+    if (heaps == nullptr || kind < 0 || kind >= KINDS || tier < 0 || tier >= TIERS) {
+        return 0;
+    }
+    D3D12MA::Pool* pool = heaps->pools[kind][tier];
+    return pool != nullptr ? pool->LarpShortSize() : 0;
+}
+
+extern "C" HRESULT larp_d3d12ma_reserve(Heaps* heaps, int kind, int tier) {
+    if (heaps == nullptr || kind < 0 || kind >= KINDS || tier < 0 || tier >= TIERS) {
+        return S_FALSE;
+    }
+    D3D12MA::Pool* pool = heaps->pools[kind][tier];
+    return pool != nullptr ? pool->LarpReserve() : S_FALSE;
+}

@@ -32,6 +32,7 @@ pub mod nr;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ahead;
 mod askwhy;
 mod texheap;
 mod keptagain;
