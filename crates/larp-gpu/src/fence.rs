@@ -3,8 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -21,6 +21,12 @@ pub(crate) const FENCE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+enum Wake {
+    Event(usize),
+    /// Private to one blocking call. Both accesses hold the waiters lock.
+    Blocking(Arc<AtomicBool>),
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -28,9 +34,9 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
-    /// Signalled whenever [`set`] publishes a new fence value so null-event
+    /// Events and blocking calls to complete once the value reaches theirs.
+    waiters: Mutex<Vec<(u64, Wake)>>,
+    /// Signalled whenever [`publish`] updates the fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
 }
@@ -171,18 +177,25 @@ pub(crate) fn value(this: This) -> u64 {
 }
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
-    /// with a null event handle). Invokes `settle` once without holding
-    /// `self.waiters` when `value` has not been reached yet, then waits on
-    /// `self.changed` under `self.waiters` so signals from [`set`] cannot be lost.
+    /// with a null event handle). Registers a private completion flag under
+    /// `self.waiters` before invoking `settle` (unlocked) so a signal followed
+    /// by a rewind during settlement still completes this wait.
     fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
         if self.value.load(Ordering::Acquire) >= value {
             return S_OK;
         }
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        let reached = Arc::new(AtomicBool::new(false));
+        waiters.push((value, Wake::Blocking(Arc::clone(&reached))));
+        drop(waiters);
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let _waiters = self
             .changed
-            .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
+            .wait_while(waiters, |_| !reached.load(Ordering::Relaxed))
             .unwrap_or_else(|e| e.into_inner());
         S_OK
     }
@@ -206,7 +219,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         set_event(event as usize);
         return S_OK;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, Wake::Event(event as usize)));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -244,14 +257,19 @@ fn publish(this: This, value: u64, monotonic: bool) {
         wake_address((&raw const fence.value).cast());
     }
     crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
+    waiters.retain(|(wanted, wake)| {
+        if *wanted > value {
+            return true;
         }
-        !reached
+        match wake {
+            Wake::Blocking(reached) => reached.store(true, Ordering::Relaxed),
+            Wake::Event(event) => {
+                set_event(*event);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::fence_set(*event);
+            }
+        }
+        false
     });
     drop(waiters);
     fence.changed.notify_all();
@@ -289,8 +307,8 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     struct TestFence(This);
@@ -334,6 +352,47 @@ mod tests {
         let f = TestFence::new(5);
         assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
         assert_eq!(set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()), S_OK);
+    }
+
+    #[test]
+    fn null_wait_survives_rewind_during_settlement() {
+        let f = TestFence::new(0);
+        let held = FenceRef::retain(f.ptr());
+        let (settled, ready) = mpsc::channel();
+        let (done, returned) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(move || {
+                let ptr = held.as_this();
+                let hr = fence(ptr).wait_null_event_with(7, || {
+                    set(ptr, 7);
+                    signal_cpu(ptr, 2);
+                    assert_eq!(value(ptr), 2);
+                    settled.send(()).unwrap();
+                });
+                done.send(hr).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            let result = returned.recv_timeout(Duration::from_secs(2));
+            if result.is_err() {
+                set(f.ptr(), 7);
+            }
+            waiter.join().unwrap();
+            assert_eq!(result.expect("lost the completion at 7 during settlement"), S_OK);
+            assert_eq!(value(f.ptr()), 2);
+        });
+
+        // A new wait at the same threshold after the rewind needs a fresh signal.
+        let mut pending = false;
+        let hr = fence(f.ptr()).wait_null_event_with(7, || {
+            set(f.ptr(), 6);
+            pending = fence(f.ptr()).waiters.lock().unwrap().iter().any(|(wanted, wake)| {
+                *wanted == 7 && matches!(wake, Wake::Blocking(done) if !done.load(Ordering::Relaxed))
+            });
+            set(f.ptr(), 7);
+        });
+        assert!(pending);
+        assert_eq!(hr, S_OK);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
     }
 
     #[test]
