@@ -5062,6 +5062,49 @@ fn count_draw() {
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
+const INDIRECT_DISPATCH: u32 = 2;
+
+/// Validates `ExecuteIndirect` argument and count buffer ranges when range
+/// checking is enabled, notifying active graphics queries (`rejected_draw`)
+/// whenever a non-dispatch indirect command is rejected so open D3D12 queries
+/// stay balanced across skipped draws.
+/// Adapted from `@Sinkleberg` (`vodka-continued ff7568f4`) and `Rssln-0o0`
+/// (`vodka-rdna 941f5847`, GPL-3.0-or-later).
+#[allow(clippy::too_many_arguments)]
+fn resolve_indirect_buffers(
+    spec: (u32, u32, u32),
+    argument_buffer: Option<(*mut u8, u64)>,
+    offset: u64,
+    counted: bool,
+    count_buffer: Option<(*mut u8, u64)>,
+    count_offset: u64,
+    reject_ranges: bool,
+    rejected_draw: impl FnOnce(),
+) -> Option<((u64, u64), Option<u64>)> {
+    let valid = argument_buffer.and_then(|(arg_ptr, arg_width)| {
+        let counter = if counted {
+            let (cnt_ptr, cnt_width) = count_buffer?;
+            Some((cnt_ptr as u64 + count_offset, cnt_width))
+        } else {
+            None
+        };
+        if reject_ranges
+            && !crate::indirect::ranges_fit(
+                spec,
+                (arg_width, offset),
+                counter.map(|(_, cnt_width)| (cnt_width, count_offset)),
+            )
+        {
+            return None;
+        }
+        Some(((arg_ptr as u64, arg_ptr as u64 + offset), counter.map(|(addr, _)| addr)))
+    });
+    if valid.is_none() && spec.0 != INDIRECT_DISPATCH {
+        rejected_draw();
+    }
+    valid
+}
+
 /// 105 (stride 12: the three group counts; its flags live in the
 /// signature, the title passes none), run as a plain dispatch. They run
 /// through the host's indirect execution (`State::execute_indirect`).
@@ -5085,25 +5128,53 @@ extern "system" fn execute_indirect(
     };
     let argument_buffer = crate::resource::buffer_bytes(arguments);
     let count_buffer = crate::resource::buffer_bytes(count);
-    let address = argument_buffer
-        .filter(|&(_, width)| {
-            !crate::indirect::rejects_ranges()
-                || crate::indirect::ranges_fit(
-                    (args.first().map_or(0, |arg| arg[0]), stride, max),
-                    (width, offset),
-                    count_buffer.map(|(_, width)| (width, count_offset)),
-                )
-        })
-        .map(|(p, _)| (p as u64, p as u64 + offset));
-    let counter = count_buffer.map(|(p, _)| p as u64 + count_offset);
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
+    let counted = !count.is_null();
+    let mut address: Option<(u64, u64)> = None;
+    if let [[raw_kind, ..]] = args {
         const DRAW: u32 = 0;
-        const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        let use_wave = if kind == DISPATCH {
+        let kind = if *raw_kind == DISPATCH_SINGLE { INDIRECT_DISPATCH } else { *raw_kind };
+        let resolved = resolve_indirect_buffers(
+            (kind, stride, max),
+            argument_buffer,
+            offset,
+            counted,
+            count_buffer,
+            count_offset,
+            crate::indirect::rejects_ranges(),
+            || {
+                with_state(this, |list, s| s.queried(list, false));
+            },
+        );
+        let Some((resolved_address, counter)) = resolved else {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let argument_bytes = u64::from(stride) * u64::from(max);
+                tracing::warn!(
+                    signature = ?args,
+                    stride,
+                    max,
+                    argument_offset = offset,
+                    argument_bytes,
+                    argument_width = ?argument_buffer.map(|(_, width)| width),
+                    count_offset,
+                    count_width = ?count_buffer.map(|(_, width)| width),
+                    "ExecuteIndirect rejected an invalid buffer range"
+                );
+            }
+            note_indirect_drop(this, Some(kind), Reason::InvalidBuffer);
+            crate::mini_pix::request_anomaly_dump("indirect_drop");
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(format!(
+                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+                argument_buffer.map(|(_, width)| width),
+                count_buffer.map(|(_, width)| width),
+            ));
+            INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        address = Some(resolved_address);
+        let use_wave = if kind == INDIRECT_DISPATCH {
             note_rect_wave_hazard(this);
             false
         } else if kind == DRAW && max > 0 {
@@ -5113,8 +5184,8 @@ extern "system" fn execute_indirect(
         };
         let mut ran = false;
         with_state_and_rect_wave(this, use_wave, |list, s, wave| {
-            ran = s.execute_indirect_with_rect_wave(list, (kind, stride, max), address, counter, wave);
-            if kind != DISPATCH {
+            ran = s.execute_indirect_with_rect_wave(list, (kind, stride, max), resolved_address, counter, wave);
+            if kind != INDIRECT_DISPATCH {
                 s.queried(list, ran);
             }
         });
@@ -5127,7 +5198,6 @@ extern "system" fn execute_indirect(
         }
     } else {
         let (kind, reason) = match args {
-            [[kind, ..]] => (Some(*kind), Reason::InvalidBuffer),
             [] => (None, Reason::InvalidSignature),
             [.., last] => (Some(last[0]), Reason::UnsupportedSignature),
         };
@@ -5136,8 +5206,8 @@ extern "system" fn execute_indirect(
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
+            argument_buffer.is_some(),
+            !counted || count_buffer.is_some()
         ));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5152,7 +5222,7 @@ extern "system" fn execute_indirect(
             offset,
             width = ?argument_buffer.map(|(_, width)| width),
             address = ?address.map(|(_, a)| format!("{a:#x}")),
-            counted = !count.is_null(),
+            counted,
             "indirect execution: dropped (said once per signature)"
         );
     }
@@ -6090,5 +6160,41 @@ mod real_compute_idle_pool_tests {
         assert_eq!(pools[1].lists.len(), 0);
         assert!(pools[0].pop().is_none());
         assert!(pools[1].pop().is_none());
+    }
+}
+
+#[cfg(test)]
+mod indirect_query_tests {
+    use super::{INDIRECT_DISPATCH, resolve_indirect_buffers};
+
+    #[test]
+    fn rejected_indirect_ranges_notify_graphics_queries_only() {
+        let args = (0x1000usize as *mut u8, 16u64);
+        let short = (0x1000usize as *mut u8, 8u64);
+        let cnt = (0x2000usize as *mut u8, 16u64);
+        for (kind, source, counted, counter, count_off, reject, valid, notify) in [
+            (0, Some(short), false, None, 0, true, false, true),
+            (0, Some(args), true, Some(cnt), 16, true, false, true),
+            (0, Some(args), true, None, 0, true, false, true),
+            (0, None, false, None, 0, true, false, true),
+            (INDIRECT_DISPATCH, Some(short), false, None, 0, true, false, false),
+            (10, Some(short), false, None, 0, true, false, true),
+            (0, Some(args), false, None, 0, true, true, false),
+            (0, Some(short), false, None, 0, false, true, false),
+        ] {
+            let mut notified = false;
+            let got = resolve_indirect_buffers(
+                (kind, 16, 1),
+                source,
+                0,
+                counted,
+                counter,
+                count_off,
+                reject,
+                || notified = true,
+            );
+            assert_eq!(got.is_some(), valid);
+            assert_eq!(notified, notify);
+        }
     }
 }
