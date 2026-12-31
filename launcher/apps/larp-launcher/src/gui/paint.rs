@@ -440,7 +440,7 @@ impl AppState {
         p.rect(track, if on { enabled } else { LINE }, ROUND);
         p.rect(knob, if on { BASE } else { WHITE }, ROUND)
     }
-    fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {
+    pub(super) fn back(&mut self, p: &mut Painter, x: f32, y: f32, title: &str) {
         self.button(
             p,
             BACK,
@@ -594,6 +594,7 @@ impl AppState {
                 Page::Mods => self.paint_mods(&mut p, x + slide, y, list_bottom),
                 Page::Tools => self.tools(&mut p, x + slide, y),
                 Page::Achievements => self.paint_achievements(&mut p, x + slide, y),
+                Page::Servers => self.paint_servers(&mut p, x + slide, y),
                 Page::Shader => self.shader(&mut p, x + slide, y),
                 Page::Saves => self.saves(&mut p, x + slide, y),
                 Page::Snapshots => self.history(&mut p, x + slide, y),
@@ -828,6 +829,7 @@ impl AppState {
         if self.native_backend.is_some() {
             chips.push((OPEN_NATIVE_SETUP, "Native Setup".into()));
         }
+        chips.push((SERVERS, "Multiplayer Servers".into()));
         if let Some(clean) = self.cleanup.label(true) {
             chips.push((CLEAN, clean));
         }
@@ -1166,25 +1168,9 @@ impl AppState {
             Item::Preset(_) | Item::Choice(..) => OPTION_H,
         }
     }
-    fn list(&mut self, p: &mut Painter, x: f32, y: f32, bottom: f32) {
-        let title = self.page.section().unwrap().title();
-        label(p, title, x + LIST_X, y + 140., font::TITLE, WHITE);
-        let bar = Rect::new(x + 420., y + 105., 392., BTN_MD);
-        let count = ROWS.iter().filter(|row| !row.common()).count();
-        let toggle = if self.show_advanced {
-            "Hide Advanced"
-        } else {
-            "Show Advanced"
-        };
-        self.button(
-            p,
-            ADVANCED_TOGGLE,
-            Rect::new(x + SIDE_X, bar.y, SIDE_W, bar.h),
-            &format!("{toggle} ({count})"),
-            self.show_advanced,
-        );
+    /// The field for `settings_search`, also used by the Servers page.
+    pub(super) fn search_bar(&mut self, p: &mut Painter, bar: Rect, hint: &str, locked: bool) {
         let has_query = !self.settings_search.trim().is_empty();
-        let locked = self.settings_locked_by_setup() && !self.search_focused;
         p.rect(bar, if locked { DISABLED_FILL } else { BASE }, RADIUS_SM);
         p.border(
             bar,
@@ -1211,7 +1197,7 @@ impl AppState {
         } else if has_query {
             self.settings_search.clone()
         } else {
-            "Search settings… (/)".into()
+            hint.into()
         };
         let display_q = fit(p, &shown, input_rect.w - 24., font::LABEL);
         label(
@@ -1245,6 +1231,27 @@ impl AppState {
             p.hit(SETTINGS_SEARCH_CLEAR, Part::Button, clr);
             self.mark(p, SETTINGS_SEARCH_CLEAR, clr);
         }
+    }
+    fn list(&mut self, p: &mut Painter, x: f32, y: f32, bottom: f32) {
+        let title = self.page.section().unwrap().title();
+        label(p, title, x + LIST_X, y + 140., font::TITLE, WHITE);
+        let bar = Rect::new(x + 420., y + 105., 392., BTN_MD);
+        let count = ROWS.iter().filter(|row| !row.common()).count();
+        let toggle = if self.show_advanced {
+            "Hide Advanced"
+        } else {
+            "Show Advanced"
+        };
+        self.button(
+            p,
+            ADVANCED_TOGGLE,
+            Rect::new(x + SIDE_X, bar.y, SIDE_W, bar.h),
+            &format!("{toggle} ({count})"),
+            self.show_advanced,
+        );
+        let has_query = !self.settings_search.trim().is_empty();
+        let locked = self.settings_locked_by_setup() && !self.search_focused;
+        self.search_bar(p, bar, "Search settings… (/)", locked);
         let items = self.items();
         let total: f32 = items.iter().map(|i| Self::item_height(*i)).sum();
         let view = bottom - LIST_TOP;

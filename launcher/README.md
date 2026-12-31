@@ -21,7 +21,7 @@ The launcher has nine tabs.
 
 | Tab | Use it for |
 |---|---|
-| Home | Play, install health and update notices |
+| Home | Play, install health, update notices and multiplayer servers |
 | Graphics | Quality presets, preset import and export, upscaling, frame generation and ray tracing |
 | Display | Monitor, resolution, frame rate and HDR |
 | Controls | Mouse, keyboard and gamepad |
@@ -36,6 +36,10 @@ Settings pages show the common settings first. Select Show Advanced for the rest
 Use Tab and Shift+Tab, the arrow keys or the D-pad to move. Left and right adjust a value. Page Up, Page Down, Home and End move through long lists. Enter or A selects, Esc or B goes back and Ctrl+F searches.
 
 Settings save when changed. Typed values commit on blur, Tab, Enter, tab switch and Play. Undo reverses the last edit while the toast is visible. If `lmb.toml` changes outside the launcher, it reloads on focus or asks Reload or Keep Mine when there are unsaved edits.
+
+### Multiplayer servers
+
+Home → Multiplayer Servers lists the public servers of [AmericasM](https://americasm.tech), a separate multiplayer program. The list is loaded only when you open the page or select Refresh. Join opens the AmericasM installed on this PC. It connects by itself with its own runner and settings, so nothing from this launcher applies. If AmericasM is missing, the page links to its website.
 
 ### Shader prewarm
 

@@ -369,6 +369,7 @@ pub mod preflight;
 pub mod preset_library;
 pub mod report;
 pub mod saves;
+pub mod servers;
 pub mod sm86_fg;
 pub mod steam_shortcut;
 pub mod updater;
