@@ -3067,9 +3067,19 @@ $script:dsRowSets = [System.Collections.Generic.List[object]]::new()
 function Get-DualSenseLink {
     $pnp = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and ($_.DeviceID -match 'VID_054C|VID&0002054C' -or $_.Name -match 'DualSense|DUALSHOCK') })
     $sound = @(Get-CimInstance Win32_SoundDevice -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'DualSense|Wireless Controller' })
+    Get-DualSenseLinkFrom $pnp $sound
+}
+# The same from the present Sony/PlayStation PnP devices and the matching sound devices.
+function Get-DualSenseLinkFrom($pnp, $sound) {
+    # Only a DualSense (0CE6) or a DualSense Edge (0DF2) counts as the pad on Bluetooth: other Sony
+    # Bluetooth devices, such as the PSVR2 Sense controllers (0E45, 0E46), are not it (#140).
+    $pads = @($pnp | Where-Object { $_.DeviceID -match 'PID[_&](0CE6|0DF2)' })
     $usb = @($pnp | Where-Object { $_.DeviceID -match '^USB\\|^HID\\VID_054C' }).Count -gt 0
-    $bt = @($pnp | Where-Object { $_.DeviceID -match '^BTHENUM|^BTHLEDEVICE|^HID\\\{00001124' }).Count -gt 0
-    [pscustomobject]@{ Usb = $usb; Bluetooth = $bt; Sound = $sound.Count -gt 0; Edge = @($pnp | Where-Object { $_.DeviceID -match 'PID_0DF2' }).Count -gt 0 }
+    $bt = @($pads | Where-Object { $_.DeviceID -match '^BTHENUM|^BTHLEDEVICE|^HID\\\{00001124' }).Count -gt 0
+    # Windows may list the pad's audio endpoint only as a PnP entity (SWD\MMDEVAPI, named in the system
+    # language around 'DualSense Wireless Controller'), with a generic USB audio sound device (#140).
+    $endpoint = @($pnp | Where-Object { $_.DeviceID -match '^SWD\\MMDEVAPI' -and $_.Name -match 'DualSense|Wireless Controller' }).Count -gt 0
+    [pscustomobject]@{ Usb = $usb; Bluetooth = $bt; Sound = (@($sound).Count -gt 0) -or $endpoint; Edge = @($pnp | Where-Object { $_.DeviceID -match 'PID[_&]0DF2' }).Count -gt 0 }
 }
 # The rows on $parent at ($x, $y), in $cols columns: the connection line and its Check again, then the lists.
 function New-DualSenseRows($parent, [int]$x, [int]$y, [int]$cols) {

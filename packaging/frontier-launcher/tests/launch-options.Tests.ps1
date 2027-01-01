@@ -58,6 +58,7 @@ foreach ($name in 'Find-MfgUnlockerDll', 'Test-MfgUnlockerDll', 'Get-MfgUnlocker
 . (Get-TestFunction $launch 'Set-EnvIni')
 . (Get-TestFunction $launcher 'Get-EnvLines')
 . (Get-TestFunction $launcher 'Test-MfgUnlockerAvailable')
+. (Get-TestFunction $launcher 'Get-DualSenseLinkFrom')
 . (Get-TestFunction $launcher 'Test-WizardMfgOn')
 
 # Evaluate the launcher's option schema and parsing statements without starting the game.
@@ -368,6 +369,46 @@ try {
         Assert-Equal '0' $env:LARP_DS_HAPTICS
         Assert-Equal 'red' $env:LARP_DS_LIGHTBAR
         Assert-Equal 'wall' $env:LARP_DS_TRIGGER_RUMBLE
+    }
+
+    Test-Case 'a USB DualSense is not reported on Bluetooth because PSVR2 Sense controllers are paired (#140)' {
+        $dev = { param($id, $name) [pscustomobject]@{ DeviceID = $id; Name = $name; Status = 'OK' } }
+        $usbPad = @(
+            (& $dev 'USB\VID_054C&PID_0CE6\5&2B3A1C&0&4' 'DualSense Wireless Controller'),
+            (& $dev 'HID\VID_054C&PID_0CE6&MI_03\7&1F2E3D&0&0000' 'USB Input Device')
+        )
+        $sense = @(
+            (& $dev 'BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0E45\8&AA&0&C0FFEE000001_C00000000' 'PlayStation VR2 Sense Controller (L)'),
+            (& $dev 'BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0E46\8&AA&0&C0FFEE000002_C00000000' 'PlayStation VR2 Sense Controller (R)')
+        )
+        $endpoint = & $dev 'SWD\MMDEVAPI\{0.0.0.00000000}.{5C1F1E0A-0000-4000-8000-000000000001}' "$([char]0x626C)$([char]0x58F0)$([char]0x5668) (4- DualSense Wireless Controller)"
+
+        # The report's PC: no Win32_SoundDevice named for the pad, only its MMDEVAPI endpoint.
+        $s = Get-DualSenseLinkFrom ($usbPad + $sense + @($endpoint)) @()
+        Assert-Equal $true $s.Usb
+        Assert-Equal $false $s.Bluetooth
+        Assert-Equal $true $s.Sound
+        Assert-Equal $false $s.Edge
+
+        $s = Get-DualSenseLinkFrom ($usbPad + $sense) @()
+        Assert-Equal $false $s.Bluetooth
+        Assert-Equal $false $s.Sound
+        $s = Get-DualSenseLinkFrom $usbPad @([pscustomobject]@{ Name = 'DualSense Wireless Controller' })
+        Assert-Equal $true $s.Sound
+
+        # A DualSense and a DualSense Edge on Bluetooth still are (Windows may write the ID in lower case).
+        $s = Get-DualSenseLinkFrom @(
+            (& $dev 'BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002054c_PID&0ce6\8&BB&0&A0B1C2D3E4F5_C00000000' 'Wireless Controller'),
+            (& $dev 'HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0CE6&COL01\9&CC&0&0000' 'HID-compliant game controller')
+        ) @()
+        Assert-Equal $true $s.Bluetooth
+        Assert-Equal $false $s.Usb
+        Assert-Equal $false $s.Edge
+        $s = Get-DualSenseLinkFrom @(& $dev 'HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002054C_PID&0DF2&COL01\9&DD&0&0000' 'HID-compliant game controller') @()
+        Assert-Equal $true $s.Bluetooth
+        Assert-Equal $true $s.Edge
+        $s = Get-DualSenseLinkFrom @() @()
+        Assert-Equal $false ($s.Usb -or $s.Bluetooth -or $s.Sound -or $s.Edge)
     }
 
     Test-Case 'DualSense speaker, speaker gain and police radio options reach the engine' {
