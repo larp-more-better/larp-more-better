@@ -37,7 +37,7 @@ use windows::{
     },
     core::{HSTRING, Interface, PCWSTR, w},
 };
-use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+use windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 const RTV: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -1275,9 +1275,9 @@ fn interact(root: &Path) -> Result<()> {
             let now = Instant::now();
             let active = GetForegroundWindow() == hwnd;
             if active && now >= next_pad && !v.exit.closing() {
-                let mut input = XINPUT_STATE::default();
-                let connected = (0..4).any(|i| XInputGetState(i, &mut input) == 0);
-                let b = if connected { buttons(&input) } else { 0 };
+                let state = pad_state();
+                let connected = state.is_some();
+                let b = state.as_ref().map_or(0, buttons);
                 let mut pressed = b & !pad;
                 if b & 15 != pad & 15 {
                     repeat = now + Duration::from_millis(380)
@@ -1445,11 +1445,80 @@ pub fn run(root: &Path) -> Result<()> {
     result
 }
 
+type XInputGetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+
+/// `XInputGetState` from System32's `xinput1_4.dll`, loaded once; `None` if
+/// it cannot be. Loading the DLL by name would look in the launcher's own
+/// folder first, where a mod loader's proxy of the same name (VISE) sits
+/// beside `larp-launcher.exe`: the mod then started inside the launcher and
+/// overwrote the last game session's log (GitHub #1385).
+fn xinput_get_state() -> Option<XInputGetState> {
+    static GET: std::sync::OnceLock<Option<XInputGetState>> = std::sync::OnceLock::new();
+    *GET.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        // SAFETY: a System32 DLL, loaded for the life of the process; the
+        // export has the signature `XInputGetState` documents.
+        unsafe {
+            let module =
+                LoadLibraryExW(w!("xinput1_4.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let get = GetProcAddress(module, windows::core::s!("XInputGetState"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                XInputGetState,
+            >(get))
+        }
+    })
+}
+
+/// The state of the first connected XInput pad, if any.
+fn pad_state() -> Option<XINPUT_STATE> {
+    let get = xinput_get_state()?;
+    let mut input = XINPUT_STATE::default();
+    // SAFETY: a valid out pointer for each call.
+    (0..4)
+        .any(|i| unsafe { get(i, &mut input) } == 0)
+        .then_some(input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, thread::sleep};
     use windows::Win32::System::{ProcessStatus::*, Threading::*};
+    #[test]
+    fn xinput_comes_from_system32_even_with_a_proxy_beside_the_launcher() -> Result<()> {
+        use windows::Win32::System::{
+            LibraryLoader::GetModuleFileNameW, SystemInformation::GetSystemDirectoryW,
+        };
+        let mut system = [0u16; 260];
+        let n = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
+        let system = PathBuf::from(String::from_utf16_lossy(&system[..n]));
+        // A mod loader's proxy of the same name beside the program, as VISE
+        // puts one beside larp-launcher.exe (GitHub #1385).
+        let proxy = std::env::current_exe()?.with_file_name("xinput1_4.dll");
+        let placed = !proxy.exists();
+        if placed {
+            fs::copy(system.join("xinput1_4.dll"), &proxy)?;
+        }
+        let _ = pad_state();
+        let loaded =
+            unsafe { GetModuleHandleW(w!("xinput1_4.dll")) }.context("xinput1_4.dll loaded")?;
+        let mut path = [0u16; 1024];
+        let n = unsafe { GetModuleFileNameW(Some(loaded), &mut path) } as usize;
+        let path = PathBuf::from(String::from_utf16_lossy(&path[..n]));
+        if placed {
+            let _ = fs::remove_file(&proxy);
+        }
+        let dir = path.parent().map(|d| d.to_string_lossy().to_lowercase());
+        ensure!(
+            dir.as_deref() == Some(system.to_string_lossy().to_lowercase().as_str()),
+            "xinput1_4.dll was loaded from {}",
+            path.display()
+        );
+        Ok(())
+    }
     #[test]
     fn stick_deadzone() {
         let mut s = XINPUT_STATE::default();
