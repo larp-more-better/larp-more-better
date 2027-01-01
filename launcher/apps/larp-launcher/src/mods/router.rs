@@ -600,13 +600,19 @@ fn route_structured_entries(
             continue;
         }
 
-        // Skip duplicate ViceHook.dll / xinput1_4.dll inside multi-file zips when VISE is active
+        // Skip duplicate VISE files inside multi-file zips when VISE is active
         if vise_active
             && (file_name.eq_ignore_ascii_case("vicehook.dll")
-                || file_name.eq_ignore_ascii_case("xinput1_4.dll"))
+                || file_name.eq_ignore_ascii_case("xinput1_4.dll")
+                || file_name.eq_ignore_ascii_case("vise_core.dll"))
         {
+            let why = if file_name.eq_ignore_ascii_case("vise_core.dll") {
+                "VISE is already installed"
+            } else {
+                "VISE provides built-in ViceHook support"
+            };
             summary.warnings.push(format!(
-                "Skipped bundled '{file_name}' from '{pack_label}' (VISE provides built-in ViceHook support)"
+                "Skipped bundled '{file_name}' from '{pack_label}' ({why})"
             ));
             continue;
         }
@@ -1164,6 +1170,44 @@ mod tests {
         assert!(!root.join("Install.bat").exists());
         assert!(s.warnings.iter().any(|w| w.contains("Install.bat")));
 
+        Ok(())
+    }
+
+    #[test]
+    fn router_skips_bundled_vise_core_when_vise_active() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("install");
+        let drop_dir = d.path().join("drop");
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir_all(&drop_dir)?;
+        fs::write(root.join("bin/xinput1_4.dll"), pe::synthetic_vise_xinput())?;
+
+        let zip_path = drop_dir.join("POSEIDON-1-1-1.zip");
+        {
+            let mut buf = Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("POSEIDON-1-1-1/vise_core.dll", opts)?;
+            zw.write_all(&pe::synthetic_pe(0x8664, true, b"vise_core"))?;
+            zw.start_file("POSEIDON-1-1-1/scripts/poseidon.luau", opts)?;
+            zw.write_all(b"return {}\n")?;
+            zw.finish()?;
+            fs::write(&zip_path, buf.into_inner())?;
+        }
+
+        let summary = import_paths(&root, &[zip_path], &LmbConfig::default())?;
+        assert!(root.join("bin/scripts/poseidon.luau").is_file());
+        assert!(!root.join("vise_core.dll").exists());
+        assert!(!root.join("bin/vise_core.dll").exists());
+        assert!(root.join("bin/xinput1_4.dll").is_file());
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("vise_core.dll") && w.contains("POSEIDON-1-1-1")),
+            "warnings: {:?}",
+            summary.warnings
+        );
         Ok(())
     }
 }
