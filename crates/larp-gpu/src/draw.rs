@@ -8966,6 +8966,17 @@ impl State {
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        let split = if let Some(base) = p.group_base.filter(|_| x > crate::indirect::PART) {
+            let count = x.div_ceil(crate::indirect::PART);
+            let Some(constants) = self.split_constants(list, p, base, count) else {
+                once!("fresh constants: direct split snapshot unavailable");
+                note_dropped();
+                return;
+            };
+            Some((constants, base.0, count))
+        } else {
+            None
+        };
         if clamped {
             once!(
                 requested = format_args!("{}x{}x{}", groups[0], groups[1], groups[2]),
@@ -9006,22 +9017,21 @@ impl State {
                 _ => None,
             });
         }
-        if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
+        if let Some((constants, param, count)) = split {
             // More than the host runs in one dimension: in parts.
             // SAFETY: an open list with everything set; the parameter
             // and dword are the pipeline's.
             unsafe {
-                let mut base = 0;
-                while base < x {
+                for i in 0..count {
+                    let base = i * crate::indirect::PART;
                     let part = (x - base).min(crate::indirect::PART);
                     if flicker_enabled {
                         self.flicker_batch_cull(list, p, Some([part, y, z]), None);
                     }
-                    list.list().SetComputeRoot32BitConstant(param, base, dword);
+                    constants.set(list, Some(i));
                     list.list().Dispatch(part, y, z);
-                    base += crate::indirect::PART;
                 }
-                list.list().SetComputeRoot32BitConstant(param, 0, dword);
+                constants.set(list, None);
             }
             self.sent.forget(true, param);
             self.bind_cache[1].valid = false;
@@ -14610,6 +14620,15 @@ impl State {
             why("prepare failed");
             return dropped(Reason::BindFailed);
         };
+        let split = if let Some((base, count)) = parts {
+            let Some(constants) = self.split_constants(list, bound_p, base, count) else {
+                why("fresh constants: indirect split snapshot unavailable");
+                return dropped(Reason::BindFailed);
+            };
+            Some((constants, base.0, count))
+        } else {
+            None
+        };
         if crate::flicker::enabled() {
             if kind == DISPATCH {
                 self.flicker_compute_writer(list, p);
@@ -14682,18 +14701,18 @@ impl State {
         let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        if let Some(((param, dword), n_parts)) = &parts {
+        if let Some((constants, param, n_parts)) = split {
             with_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32, |signature| unsafe {
-                for part in 0..*n_parts {
-                    list.list().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                for part in 0..n_parts {
+                    constants.set(list, Some(part));
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list().ExecuteIndirect(signature, 1, bounded, at, None, 0);
                     #[cfg(test)]
                     INDIRECT_SPLIT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                list.list().SetComputeRoot32BitConstant(*param, 0, *dword);
+                constants.set(list, None);
             });
-            self.sent.forget(true, *param);
+            self.sent.forget(true, param);
             self.bind_cache[1].valid = false;
         } else {
             self.with_half_ui(kind != DISPATCH, |rects, views| {

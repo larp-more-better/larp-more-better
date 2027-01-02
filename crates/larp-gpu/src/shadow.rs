@@ -5002,6 +5002,25 @@ pub(crate) fn find_ahead(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found_inner(address, len, LooseAsk::Ahead, AnswerCaller::Find).map(Found::shared)
 }
 
+/// A cached snapshot is only reusable across the same registration and
+/// ownership epochs. Sample both before resolving its owner.
+pub(crate) fn taken_epochs() -> (u64, u64) {
+    (RADIX.epoch(), crate::regions::taken_epoch())
+}
+
+/// Resolve an existing, fully covered, GPU-owned title buffer. Never
+/// create a loose window or accept a readback object or an alias pool.
+pub(crate) fn taken_for_snapshot(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 || address.checked_add(len).is_none() || in_null_page(address)
+        || !crate::regions::in_taken(address as usize, len as usize)
+    {
+        return None;
+    }
+    let copy = peek_existing(address, len)?;
+    (matches!(copy.contents, Contents::Taken(None)) && copy.offset_in(address).is_some()
+        && copy.left(address) >= len).then_some(copy)
+}
+
 /// Observe an existing bound copy without creating or promoting title memory (used by Mini-PIX).
 pub(crate) fn peek_existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;

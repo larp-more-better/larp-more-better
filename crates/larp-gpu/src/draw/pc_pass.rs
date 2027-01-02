@@ -42,6 +42,80 @@ use direct::{ListRecordSpan, MAT_COUNTS, Quiet, SlotUse, Used, UsedRoom, Wanted}
 pub(crate) use native::{FLUSH_WORDS as NATIVE_FLUSH_WORDS, FrozenTables, NativeState, native_free_horizon, native_free_ticket, native_view_tracker};
 
 const INLINE_WORDS: usize = PC_INLINE_CONST_DWORDS as usize;
+const FRESH_BYTES: u64 = larp_shader_abi::pc::PC_CBV_ALIGNMENT_BYTES as u64;
+const BASE_WORD: usize = larp_shader_abi::pc::PC_INLINE_GROUP_X_BASE_DWORD as usize;
+const _: () = assert!(BASE_WORD < INLINE_WORDS && INLINE_WORDS * 4 <= FRESH_BYTES as usize);
+
+/// Split dispatches patch the X offset between parts. A root CBV must
+/// never receive SetComputeRoot32BitConstant, and already-recorded parts
+/// must not see the next part's offset. Reserve all slices before issuing
+/// any dispatch, then restore the original binding at the end.
+pub(super) enum SplitConstants {
+    RootWords { param: u32, dword: u32 },
+    Snapshots { param: u32, start: u64, restore: u64 },
+}
+
+fn split_words(mut words: [u32; INLINE_WORDS], part: u32) -> [u32; INLINE_WORDS] {
+    words[BASE_WORD] = part * crate::indirect::PART;
+    words
+}
+
+impl SplitConstants {
+    pub(super) fn set(&self, list: &HostList, part: Option<u32>) {
+        // SAFETY: constructed only for the matching bound dispatch, with
+        // one slice per part in command-list memory, followed by a restore.
+        unsafe {
+            match *self {
+                Self::RootWords { param, dword } => list.list().SetComputeRoot32BitConstant(
+                    param, part.unwrap_or(0) * crate::indirect::PART, dword,
+                ),
+                Self::Snapshots { param, start, restore } => list.list().SetComputeRootConstantBufferView(
+                    param, part.map_or(restore, |i| start + u64::from(i) * FRESH_BYTES),
+                ),
+            }
+        }
+    }
+}
+
+impl State {
+    pub(super) fn split_constants(
+        &self, list: &HostList, pipeline: &HostPipeline, (param, dword): (u32, u32), parts: u32,
+    ) -> Option<SplitConstants> {
+        if pipeline.pc_meta().is_none() || !crate::pipeline::pc_root::fresh_constants(true) {
+            return Some(SplitConstants::RootWords { param, dword });
+        }
+        let rec = self.pc.as_deref()?;
+        let base = &rec.fresh_b4[1];
+        if rec.list != list.id() || base.gpu == 0 || param != PcRootOrdinal::InlineConstants.as_u32()
+            || dword as usize != BASE_WORD || parts == 0 || parts > u32::MAX.div_ceil(crate::indirect::PART)
+        {
+            return None;
+        }
+        let words: [u32; INLINE_WORDS] = base.words.as_slice().try_into().ok()?;
+        let (start, data) = list.scratch(u64::from(parts) * FRESH_BYTES)?;
+        for i in 0..parts {
+            let current = split_words(words, i);
+            // SAFETY: 256-byte slices of the single list-owned reservation above.
+            unsafe {
+                let dst = data.add(i as usize * FRESH_BYTES as usize);
+                std::ptr::copy_nonoverlapping(current.as_ptr(), dst.cast(), current.len());
+                zero_tail(dst, size_of_val(&current), FRESH_BYTES as usize);
+            }
+        }
+        Some(SplitConstants::Snapshots { param, start, restore: base.gpu })
+    }
+}
+
+#[test]
+fn fresh_split_preserves_all_other_inline_words() {
+    let words = std::array::from_fn(|i| 0xabcdef00 + i as u32);
+    for i in [0, 1, crate::indirect::SPLIT - 1, u32::MAX.div_ceil(crate::indirect::PART) - 1] {
+        let snapshot = split_words(words, i);
+        for (k, word) in snapshot.into_iter().enumerate() {
+            assert_eq!(word, if k == BASE_WORD { i * 65535 } else { words[k] });
+        }
+    }
+}
 const PC_HEAP: u64 = 1 << 63;
 const RAW_VIEW_MAX: u64 = 512 << 20;
 const ROOT_VIEW: u64 = 1 << 63;
@@ -829,6 +903,9 @@ pub(super) struct PcRecorder {
     pass_words: Uploaded,
     pass_rows: Uploaded,
     layer_words: Uploaded,
+    // Independent immutable b4 allocations for the two bind points. Slots
+    // never cross a list reset. Unchanged words can reuse the same snapshot.
+    fresh_b4: [Uploaded; 2],
     words: Vec<u32>,
     counts: [u64; 3],
     work: Work,
@@ -917,6 +994,7 @@ impl PcRecorder {
         self.directs_at.clear();
         self.uses.clear();
         self.wanted = None;
+        self.fresh_b4 = Default::default();
         for uploaded in [&mut self.pass_words, &mut self.pass_rows, &mut self.layer_words] {
             uploaded.words.clear();
             uploaded.sent.clear();
@@ -1456,21 +1534,18 @@ impl State {
             if meta.plan.static_table.is_some() && packet.static_slice == 0 {
                 return Err(PackError::StaticSlice);
             }
-            Ok(packet)
+            if compute
+                && crate::pt::sun::needed()
+                && let Some(trace) = crate::pt::sun::trace(hash)
+            {
+                self.capture_sun_inputs(host, pc, trace);
+            }
+            self.send_pc(&mut recorder, &pass, &packet)
         });
         recorder.counts[0] += u64::from(packed.is_ok());
         self.pc = Some(recorder);
         match packed {
-            Ok(packet) => {
-                if compute
-                    && crate::pt::sun::needed()
-                    && let Some(trace) = crate::pt::sun::trace(hash)
-                {
-                    self.capture_sun_inputs(host, pc, trace);
-                }
-                self.send_pc(list, pc, meta, compute, &packet);
-                true
-            }
+            Ok(()) => true,
             Err(PackError::Structure(..)) if meta.plan.static_table.is_none() => false,
             Err(why) => {
                 self.pc_refused(&why);
@@ -1512,7 +1587,18 @@ impl State {
         sun::publish(trace, pc.raw_identity(), &depth, constants, buffers, textures);
     }
 
-    fn send_pc(&mut self, list: &HostList, pc: &IdentityHeap, meta: &PcPassPipelineMeta, compute: bool, packet: &Packet) {
+    fn send_pc(&mut self, rec: &mut PcRecorder, pass: &Pass<'_>, packet: &Packet) -> Result<(), PackError> {
+        let (list, pc, meta, compute) = (pass.list, pass.pc, pass.meta, pass.compute);
+        let inline = if crate::pipeline::pc_root::fresh_constants(compute) {
+            let gpu = rec.fresh_b4[usize::from(compute)].of(list, &packet.inline, FRESH_BYTES)?;
+            static FIRST: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+            FIRST[usize::from(compute)].call_once(|| {
+                tracing::info!(compute, words = INLINE_WORDS, "fresh constants: first b4 snapshot");
+            });
+            Some(gpu)
+        } else {
+            None
+        };
         let mut skipped = 0;
         if meta.draw_record.is_some() && meta.pass_cbv_words.is_empty() && packet.banks[PcCbvBank::PassB2.as_usize()] == 0
             && let Some((_, gpu)) = zero_cb()
@@ -1526,7 +1612,12 @@ impl State {
             (PcRootOrdinal::HdrLayerCbv, packet.layer),
         ];
         unsafe {
-            skipped += u64::from(!self.sent.emit_constants(list, compute, PcRootOrdinal::InlineConstants.as_u32(), &packet.inline));
+            let b4 = PcRootOrdinal::InlineConstants.as_u32();
+            let emitted = match inline {
+                Some(gpu) => self.sent.emit_set(list, compute, b4, Arg::Cbv, gpu),
+                None => self.sent.emit_constants(list, compute, b4, &packet.inline),
+            };
+            skipped += u64::from(!emitted);
             for (ordinal, at) in banks.chain(blocks).filter(|(_, at)| *at != 0) {
                 skipped += u64::from(!self.sent.emit_set(list, compute, ordinal.as_u32(), Arg::Cbv, at));
             }
@@ -1539,9 +1630,8 @@ impl State {
                 skipped += u64::from(!self.sent.emit_set(list, compute, PcRootOrdinal::NvapiOp98MarkerUav.as_u32(), Arg::Table, marker));
             }
         }
-        if let Some(rec) = self.pc.as_deref_mut() {
-            rec.work[ROOT_SKIP] += skipped;
-        }
+        rec.work[ROOT_SKIP] += skipped;
+        Ok(())
     }
 
     fn pack_pc(&mut self, rec: &mut PcRecorder, pass: &Pass<'_>) -> Result<Packet, PackError> {

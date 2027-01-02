@@ -1798,7 +1798,7 @@ impl HostPipeline {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
         let policies = pc_build::PcPolicies::current(host.mesh_shaders());
-        let root = match super::pc_root::universal_pc_root(&host.device) {
+        let root = match super::pc_root::recording_pc_root(&host.device, family == PcPipelineFamily::Compute) {
             Ok(root) => root,
             Err(error) => {
                 tracing::warn!(?error, ?shaders, "pc pipeline: no universal root");

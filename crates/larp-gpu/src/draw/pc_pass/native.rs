@@ -5,6 +5,7 @@ use crate::heapfeed::{self, ConstantStoreSite, p3::ListWrites};
 use crate::pc_bindless::emit::{Count, DenseUses, EmitPage, PublishedSnapshot, PublishedViews, Tally, refusal};
 
 mod bind;
+mod glow_copy;
 mod mesh;
 pub(in crate::draw) use mesh::MeshRunStats;
 use mesh::Producer;
@@ -1098,6 +1099,7 @@ fn binding_raw(inline: &[u32], block: &[u32], record: &[u32], binding: &PcPassBi
 
 #[derive(Default)]
 pub(crate) struct NativeState {
+    glow: glow_copy::Cache,
     list: u64,
     heap: usize,
     points: [Option<Box<Point>>; 2],
@@ -1216,6 +1218,7 @@ impl NativeState {
 
     pub(crate) fn leave_list(&mut self) {
         self.list = 0;
+        self.glow.clear();
         self.stores = None;
         self.pages.close();
         self.inline_cards.clear();
@@ -1542,7 +1545,8 @@ impl State {
         });
         let published = pass.pc.published();
         let now = (published.revision(), published.arrivals(), rec.stamps.views);
-        let keyed = producer.is_none() && point.outcome != Outcome::Nothing && point.key == key;
+        let keyed = producer.is_none() && point.outcome != Outcome::Nothing && point.key == key
+            && self.glow_current(&native.glow, point);
         let changed = if !keyed || (point.table_epochs == epochs && point.other_epoch == other) {
             0
         } else {
@@ -1922,6 +1926,7 @@ impl State {
             native.pages.reserve(&mut native.tally, pass, room)?;
             Self::write_wanted(native, point, rec, pass)?;
             Self::write_cards(native, point, rec, pass)?;
+            self.snapshot_glow(native, point, rec, pass);
             if producer {
                 point.pass_block = 0;
             } else {
