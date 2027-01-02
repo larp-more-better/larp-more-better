@@ -1008,6 +1008,18 @@ pub(crate) fn may_hold_gpu_write(va: u64, len: u64) -> bool {
         && (!p3::tracks_gpu_writes() || p3::overlaps_gpu_write(va as usize, va.saturating_add(len) as usize))
 }
 
+/// Check the same exclusions as title writeback. This is only a veto,
+/// not certification of arbitrary fed memory as CPU constant data.
+pub(crate) fn glow_excluded(va: u64, len: u64) -> bool {
+    let Some(end) = va.checked_add(len) else { return true };
+    if len == 0 || !holds(va, len) || CARDS_GEN.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let (a, b) = (va as usize, end as usize);
+    with_cards_own_here(|own| overlaps(own, a, b)) || p3::overlaps_gpu_write(a, b)
+        || (overlaps_cpu_constants(va, len) && !cpu_constants(va, len))
+}
+
 static CONSTANT_SLAB_ALLOCS: AtomicU64 = AtomicU64::new(0);
 static CONSTANT_SLAB_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
 static CONSTANT_SLAB_OVERFLOW: AtomicU64 = AtomicU64::new(0);

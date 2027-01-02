@@ -52,6 +52,15 @@ cargo test --locked --release
 cargo build --locked --release --target x86_64-pc-windows-msvc -p larp-launcher
 ```
 
+## Night lighting
+
+The optional fixes for nighttime flicker and disappearing lights adapt [diesel/Cobalt at `a47d90d`](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7) (GPL-3.0-or-later). The original street lighting work comes from crsN's Nightlight Fix (GPL-3.0-or-later).
+
+- [Lamp list overflow and distance limits](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/engine/lamps.rs), [building and city light visibility](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/engine/hidden_lamps.rs), [city light submission](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/engine/lamp_hand.rs), and [shadow map priority](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/engine/lamp_maps.rs).
+- [Window brightness and lamp constants](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/render/room_light.rs), [root signatures](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/render/rootsig.rs), and [command recording](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/render/recorder.rs).
+
+See the [night lighting settings](docs/environment-variables.md#nighttime-light-flicker-and-disappearing-building-lights) to enable these fixes.
+
 ## Third-party notices
 
 See [`LICENSE`](LICENSE) for the `GPL-3.0-or-later` license text and [`packaging/frontier-launcher/THIRD-PARTY.txt`](packaging/frontier-launcher/THIRD-PARTY.txt) for unmodified redistributable runtime libraries, statically linked open-source libraries (`libdeflate` 1.27 under `MIT`, `libopus` 1.5.2 under `BSD-3-Clause`) and `RenoDX` (`MIT`, Carlos Lopez / `clshortfuse` and contributors).

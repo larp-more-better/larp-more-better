@@ -170,6 +170,37 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache mapping resource addresses and descriptions to placed textures. Uses up to about 1 MiB per recording thread. |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot weak memo for repeated shadow lookups inside a draw. Invalidates at list close/reset, a stage sequence change or the next frame. |
 
+### Nighttime light flicker and disappearing building lights
+
+These optional fixes target city lights that blink out at night, windows that flash, and shadows that switch between nearby lamps. All eight switches default to off. To enable them together, add the following to `lmb.toml` and restart. If the file already has an `[overrides]` section, merge the keys into it and keep just one section header.
+
+```toml
+[overrides]
+LARP_LAMP_OVERFLOW = "1"
+LARP_BUILDING_LIGHTS = "1"
+LARP_LAMP_CULL = "1"
+LARP_LAMP_HAND = "1"
+LARP_LAMP_STABILITY = "1"
+LARP_GLOW_COPY = "1"
+LARP_FRESH_WORDS = "1"
+LARP_FRESH_COMPUTE = "1"
+```
+
+| Variable | What it changes |
+|---|---|
+| `LARP_LAMP_OVERFLOW` | Reserves 40 of the 384 light slots when adding distant street lamps. When the list fills, the engine retries skipped city lights and can replace more distant lamps. Distant lamps may fade sooner in crowded areas. |
+| `LARP_BUILDING_LIGHTS` | Keeps recently visible building lights and their parts visible through brief occlusion changes for up to 12 presents. |
+| `LARP_LAMP_CULL` | Extends the same protection to city light sets and outdoor visibility. Tracks short drops in city light counts and their recovery. |
+| `LARP_LAMP_HAND` | Gives the city lighting job time to finish before submission and guards against overlapping list resets. Each wait is capped at 4 ms. |
+| `LARP_LAMP_STABILITY` | Gives priority to returning shadow maps and to lamps that have waited 30 consecutive turns. Keeps the existing shadow budget. |
+| `LARP_GLOW_COPY` | Preserves lighting constants per command list and viewport. Copies GPU-owned entry 41 on the GPU and stabilizes window brightness in entry 50. Large, sustained brightness changes can take 12 observations to appear. |
+| `LARP_FRESH_WORDS` | Gives each PC graphics draw its own copy of the `b4` constants so a later update cannot change that draw. |
+| `LARP_FRESH_COMPUTE` | Gives each PC compute dispatch its own `b4` constants, including a separate offset for each part of a split dispatch. |
+
+The first five switches require the native 1.0.2.1 build. The runtime checks the expected code and data before enabling each hook. The two fresh-constant switches use separate pipeline cache entries, so the first launch after enabling them may take longer.
+
+The flicker recorder is off by default. For diagnosis only, set `LARP_FLICKER_RECORDER = "1"` alongside these overrides. With `LARP_GLOW_COPY` enabled, this also records the day/night brightness at byte 1576 of entry 55 without changing its value. Remove the recorder override after testing. To turn off any fix, remove its key or set it to `"0"`, then restart.
+
 ### v0.6.0 Runtime Defaults
 
 | Variable | Values | Default | Description |

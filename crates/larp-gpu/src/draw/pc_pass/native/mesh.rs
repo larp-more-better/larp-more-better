@@ -298,7 +298,7 @@ impl Run<'_> {
             self.parts.clear();
             self.sources = Default::default();
         }
-        state.send_pc(pass.list, pass.pc, pass.meta, false, &packet);
+        state.send_pc(rec, pass, &packet)?;
         emit(state, self.start..end, RunRecords { first: packet.pass_block, stride: self.stride })?;
         self.start = end;
         Ok(())

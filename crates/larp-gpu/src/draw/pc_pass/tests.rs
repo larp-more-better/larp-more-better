@@ -1653,8 +1653,8 @@ fn pc_slot_rewritten_between_snapshot_and_mirror_never_lends_its_buffer_to_the_o
     let views = recorder.seen.values().filter(|seen| seen.record == identity_of(old));
     let buffers: Vec<_> = views.map(|seen| seen.buffer).collect();
     assert_eq!(buffers, [copy.buffer.as_raw() as usize; 4], "both entries, typed and raw");
+    state.send_pc(&mut recorder, &pass, &packet).unwrap();
     state.pc = Some(recorder);
-    state.send_pc(&list, pc, meta, true, &packet);
     unsafe { list.list().Dispatch(1, 1, 1) };
 
     rewrite(world.handle(TABLES[1] + COPIED_ENTRY));

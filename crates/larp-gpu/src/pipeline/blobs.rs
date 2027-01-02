@@ -621,6 +621,11 @@ pub(crate) fn name_pc(
 ) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"larp-pc-pso-blob-v4\0");
+    // Shader metadata is shared, but cached driver PSOs depend on the
+    // actual D3D12 root signature. Keep the original cache usable when off.
+    if super::pc_root::fresh_constants(meta.family == larp_shader_abi::pc::PcPipelineFamily::Compute) {
+        h.update(b"fresh-b4-cbv-v1\0");
+    }
     h.update(&meta.abi_version.to_le_bytes());
     h.update(&meta.abi_digest);
     h.update(&meta.root_blob_sha256);

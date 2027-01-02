@@ -5,6 +5,41 @@
 use super::{At, get};
 use std::sync::Mutex;
 
+#[path = "lamp_budget.rs"]
+pub(crate) mod budget;
+
+struct Distant {
+    distance: f32,
+    at: Vector,
+    rgb: u32,
+    power: f32,
+}
+
+fn select(seen: &mut [Distant], room: usize, reach: &mut f32, mut send: impl FnMut(&Distant, f32)) {
+    if room == 0 {
+        // Only the nearest distance matters to the fade when no lamp fits.
+        let nearest = seen.iter().map(|d| d.distance).fold(POOL_END_M, f32::min);
+        budget::approach(reach, std::iter::once(nearest), 0, POOL_END_M);
+        return;
+    }
+    seen.sort_unstable_by(|a, b| {
+        a.distance
+            .total_cmp(&b.distance)
+            .then_with(|| a.at.0[0].total_cmp(&b.at.0[0]))
+            .then_with(|| a.at.0[1].total_cmp(&b.at.0[1]))
+            .then_with(|| a.at.0[2].total_cmp(&b.at.0[2]))
+            .then_with(|| a.rgb.cmp(&b.rgb))
+            .then_with(|| a.power.total_cmp(&b.power))
+    });
+    budget::approach(reach, seen.iter().map(|d| d.distance), room, POOL_END_M);
+    for lamp in seen.iter().take(room) {
+        let factor = budget::fade(*reach, lamp.distance, POOL_END_M);
+        if factor > 0.0 {
+            send(lamp, factor);
+        }
+    }
+}
+
 const POOL_END_M: f32 = 850.0;
 const POOL_FADE_M: f32 = POOL_END_M - 200.0;
 
@@ -143,10 +178,13 @@ impl Tile {
 // SAFETY: game thread only, after the build hash and game clock have been
 // verified. This is the live table used by the title's LOD light renderer.
 pub(super) unsafe fn draw(t: &At, night: u32) {
+    let protect = budget::begin();
     if !t.globe_model || night == 0 {
         return;
     }
-    static CACHE: Mutex<Vec<Tile>> = Mutex::new(Vec::new());
+    // Only the native loader enables the extra pass, after validating
+    // both the engine join and its lock. Preserve the legacy CLI path.
+    static CACHE: Mutex<(Vec<Tile>, Vec<Distant>, f32)> = Mutex::new((Vec::new(), Vec::new(), 0.0));
     unsafe {
         if get::<u8>(t.g(0x6b526ec)) != 1 {
             return;
@@ -171,7 +209,20 @@ pub(super) unsafe fn draw(t: &At, night: u32) {
         let (sp, cp) = angles.0[0].sin_cos();
         let (sy, cy) = angles.0[2].sin_cos();
         let half = (fov().clamp(5.0, 160.0).to_radians() * 0.5).tan();
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let (cache, seen, reach) = &mut *state;
+        seen.clear();
+        let submit = |lamp: &Distant, fade: f32| {
+            let rgb = lamp.rgb;
+            light(
+                &lamp.at,
+                (rgb & 255) as i32,
+                ((rgb >> 8) & 255) as i32,
+                ((rgb >> 16) & 255) as i32,
+                12.0,
+                lamp.power * fade,
+            );
+        };
         cache.resize_with(count as usize, Tile::default);
         for (i, tile) in cache.iter_mut().enumerate() {
             let row = rows + i * 64;
@@ -217,15 +268,27 @@ pub(super) unsafe fn draw(t: &At, night: u32) {
                 }
                 let coverage = 1.0 / (1.0 + d2 * half * half / 1300000.0);
                 let gain = night as f32 * blend * pool * coverage / 255.0;
-                light(
-                    &Vector([a, b, c, 0.0]),
-                    (rgb & 255) as i32,
-                    ((rgb >> 8) & 255) as i32,
-                    ((rgb >> 16) & 255) as i32,
-                    12.0,
-                    power * 0.65 * gain,
-                );
+                let lamp = Distant {
+                    distance: if protect { d2.sqrt() } else { 0.0 },
+                    at: Vector([a, b, c, 0.0]),
+                    rgb,
+                    power: power * 0.65 * gain,
+                };
+                if !protect {
+                    submit(&lamp, 1.0);
+                } else if lamp.distance.is_finite() && lamp.power.is_finite() {
+                    seen.push(lamp);
+                }
             }
+        }
+        if protect {
+            // The original light function may reject a request. Count the
+            // net increase in occupied slots, never the number of attempts.
+            let listed = t.g(budget::LISTED);
+            let before = get::<u32>(listed) as usize;
+            let room = budget::room(before);
+            select(seen, room, reach, submit);
+            budget::added(before, get::<u32>(listed) as usize);
         }
     }
 }
@@ -233,6 +296,27 @@ pub(super) unsafe fn draw(t: &At, night: u32) {
 #[cfg(test)]
 mod tests {
     use super::{Tile, pool_fade, profile};
+
+    #[test]
+    fn protected_globes_select_nearest_first_even_when_tiles_arrive_out_of_order() {
+        let mut seen = [100.0, 40.0, 80.0, 60.0].map(|distance| super::Distant {
+            distance,
+            at: super::Vector::default(),
+            rgb: 1,
+            power: 42.0,
+        });
+        let mut reach = 850.0;
+        let mut chosen = Vec::new();
+        super::select(&mut seen, 2, &mut reach, |d, f| {
+            chosen.push((d.distance, d.power * f))
+        });
+        assert_eq!(chosen, [(40.0, 42.0), (60.0, 42.0)]);
+        seen.reverse();
+        let before = reach;
+        super::select(&mut seen, 0, &mut reach, |_, _| panic!("full list"));
+        assert_eq!(reach, before + (40.0 - before) * 0.08);
+        assert_eq!(seen[0].distance, 100.0);
+    }
 
     const LAMPS: usize = 4;
     const SPARE: usize = 4;

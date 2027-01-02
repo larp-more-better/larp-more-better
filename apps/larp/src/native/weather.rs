@@ -221,6 +221,7 @@ unsafe fn put<T>(addr: usize, value: T) {
 
 #[path = "../globes.rs"]
 mod globes;
+pub(crate) use globes::budget;
 
 impl At {
     unsafe fn refresh_globe(&self) {

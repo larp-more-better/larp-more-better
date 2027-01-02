@@ -455,17 +455,48 @@ fn build_dxbc_container(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
 /// Serializes the raw D3D12 Version 1.1 `RTS0` chunk payload for the canonical 48-DWORD
 /// universal PC root signature (`UNIVERSAL_PC_ROOT_PARAMS` + 27 `TITLE_SAMPLERS`).
 pub fn serialize_universal_pc_root_rts0() -> Result<Vec<u8>, PcRootError> {
+    serialize_pc_root_rts0(false)
+}
+
+// Port of diesel/Cobalt's render/rootsig.rs and recorder.rs (GPL-3.0-or-later,
+// a47d90d). The compiled shaders still declare b4. Only the command-list
+// representation changes. Never change the canonical serialized shader ABI.
+pub(crate) fn fresh_constants(compute: bool) -> bool {
+    static MODES: OnceLock<[bool; 2]> = OnceLock::new();
+    MODES.get_or_init(|| {
+        let [draws, dispatches] = ["LARP_FRESH_WORDS", "LARP_FRESH_COMPUTE"]
+            .map(|name| std::env::var(name).is_ok_and(|value| value.trim() == "1"));
+        if draws || dispatches {
+            tracing::info!(draws, dispatches, "fresh constants: PC b4 snapshots enabled");
+        }
+        [draws, dispatches]
+    })[usize::from(compute)]
+}
+
+fn serialize_pc_root_rts0(fresh: bool) -> Result<Vec<u8>, PcRootError> {
     validate_universal_root_spec().map_err(|e| PcRootError::InvalidRootSpec(format!("{e:?}")))?;
 
-    let num_params = UNIVERSAL_PC_ROOT_PARAMS.len() as u32;
+    let mut params = UNIVERSAL_PC_ROOT_PARAMS;
+    if fresh {
+        let inline = &mut params[PcRootOrdinal::InlineConstants.as_usize()];
+        if inline.shader_register != 4 || inline.register_space != 0 ||
+            !matches!(inline.kind, PcRootParamKind::RootConstants { num_32bit_values: larp_shader_abi::pc::PC_INLINE_CONST_DWORDS }) {
+            return Err(PcRootError::InvalidRootSpec("unexpected PC inline constant layout".into()));
+        }
+        inline.kind = PcRootParamKind::RootCbv {
+            flags: larp_shader_abi::pc::PcRootDescriptorFlags::DataStaticWhileSetAtExecute,
+        };
+        inline.dwords = 2;
+    }
+    let num_params = params.len() as u32;
     let num_samplers = UNIVERSAL_PC_STATIC_SAMPLER_COUNT as u32;
 
     let params_offset = RTS0_HEADER_BYTES;
     let first_payload_offset = params_offset + num_params * RTS0_PARAM_HEADER_BYTES;
 
-    let mut payload_offsets = Vec::with_capacity(UNIVERSAL_PC_ROOT_PARAMS.len());
+    let mut payload_offsets = Vec::with_capacity(params.len());
     let mut cursor = first_payload_offset;
-    for param in &UNIVERSAL_PC_ROOT_PARAMS {
+    for param in &params {
         payload_offsets.push(cursor);
         cursor += match param.kind {
             PcRootParamKind::RootCbv { .. } => RTS0_ROOT_CBV_BYTES,
@@ -489,7 +520,7 @@ pub fn serialize_universal_pc_root_rts0() -> Result<Vec<u8>, PcRootError> {
     push_u32(&mut out, static_samplers_offset);
     push_u32(&mut out, UNIVERSAL_PC_ROOT_FLAGS);
 
-    for (param, &offset) in UNIVERSAL_PC_ROOT_PARAMS.iter().zip(&payload_offsets) {
+    for (param, &offset) in params.iter().zip(&payload_offsets) {
         let param_type = match (param.kind, param.register_kind) {
             (PcRootParamKind::RootCbv { .. }, PcRegisterKind::Cbv) => RTS0_PARAM_CBV,
             (PcRootParamKind::RootConstants { .. }, PcRegisterKind::Cbv) => {
@@ -511,7 +542,7 @@ pub fn serialize_universal_pc_root_rts0() -> Result<Vec<u8>, PcRootError> {
         push_u32(&mut out, offset);
     }
 
-    for (param, &offset) in UNIVERSAL_PC_ROOT_PARAMS.iter().zip(&payload_offsets) {
+    for (param, &offset) in params.iter().zip(&payload_offsets) {
         debug_assert_eq!(out.len(), offset as usize);
         match param.kind {
             PcRootParamKind::RootCbv { flags } => {
@@ -642,6 +673,29 @@ pub(crate) fn universal_pc_root(device: &ID3D12Device) -> Result<ID3D12RootSigna
     super::roots::get_universal_pc(device, blob)
         .map_err(|e| PcRootError::D3dCreateRootFailed(e.to_string()))
 }
+
+fn fresh_pc_blob() -> Result<&'static [u8], PcRootError> {
+    static FRESH: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(blob) = FRESH.get() {
+        return Ok(blob);
+    }
+    verify_universal_pc_root_blob(universal_pc_root_blob())?;
+    let rts0 = serialize_pc_root_rts0(true)?;
+    Ok(FRESH.get_or_init(|| build_dxbc_container(b"RTS0", &rts0)))
+}
+
+pub(crate) fn recording_pc_root(device: &ID3D12Device, compute: bool) -> Result<ID3D12RootSignature, PcRootError> {
+    if !fresh_constants(compute) {
+        return universal_pc_root(device);
+    }
+    // The usual single-instance cache assumes only one root per device.
+    // Intern by the actual bytes so the two switches are independent.
+    super::roots::get(device, fresh_pc_blob()?)
+        .map_err(|e| PcRootError::D3dCreateRootFailed(e.to_string()))
+}
+
+#[cfg(test)]
+mod fresh_tests;
 
 /// Builds the indirect argument descriptors for `AUTO_ZERO_GS` `RectMode::MeshShader`
 /// targeting universal PC root **ordinal 7 (`b0 space51`)**.

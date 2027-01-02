@@ -4,6 +4,12 @@ mod baked_v2;
 mod list_slices;
 #[path = "gi_probe_latch.rs"]
 mod gi_probe_latch;
+#[path = "lamp_stability.rs"]
+mod lamp_stability;
+#[path = "building_lights.rs"]
+mod building_lights;
+#[path = "lamp_overflow.rs"]
+mod lamp_overflow;
 #[path = "reflection_cut.rs"]
 mod reflection_cut;
 #[path = "pt_frontdoor.rs"]
@@ -517,6 +523,13 @@ pub fn run(
         capture_ped: crate::spawn_spot::ped_detour_allowed(&deferred_mods),
     };
     let trace_jobs = v2.initialize(&image, &hal, options, || dlss(&rva_hash_hex, &image))?;
+    // SAFETY: the direct image, its imports and baked lock entry are ready.
+    // These optional hooks validate their sites before any title thread starts.
+    unsafe {
+        lamp_stability::install(&image, &rva_hash_hex);
+        building_lights::install(&image, &rva_hash_hex);
+        lamp_overflow::install(&image, &rva_hash_hex);
+    }
     crate::spawn_spot::start_route(image.base());
     crate::hooks::start_empty_wake_gate();
     crate::hooks::start_ready_wake_cap();
