@@ -52,6 +52,10 @@ cargo test --locked --release
 cargo build --locked --release --target x86_64-pc-windows-msvc -p larp-launcher
 ```
 
+## Night lighting
+
+The optional city lamp overflow protection adapts [diesel/Cobalt's lamp list handling](https://git.gtahub.st/diesel/cobalt/src/commit/a47d90d91cf727efb1205de557d0b0ed889a16e7/crates/hustler-pc/src/engine/lamps.rs), based on crsN's Nightlight Fix (GPL-3.0-or-later).
+
 ## Third-party notices
 
 See [`LICENSE`](LICENSE) for the `GPL-3.0-or-later` license text and [`packaging/frontier-launcher/THIRD-PARTY.txt`](packaging/frontier-launcher/THIRD-PARTY.txt) for unmodified redistributable runtime libraries, statically linked open-source libraries (`libdeflate` 1.27 under `MIT`, `libopus` 1.5.2 under `BSD-3-Clause`) and `RenoDX` (`MIT`, Carlos Lopez / `clshortfuse` and contributors).
